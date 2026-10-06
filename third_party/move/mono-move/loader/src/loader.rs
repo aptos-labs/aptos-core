@@ -24,6 +24,7 @@ use crate::{
 };
 use mono_move_core::{
     abilities::{AbilityCalculator, AbilityError},
+    check_well_formedness,
     interner::{
         is_script_module_id, script_module_id, view_module_id, InternedFunctionRef,
         InternedIdentifier, InternedModuleId, SCRIPT_MAIN,
@@ -33,10 +34,9 @@ use mono_move_core::{
         infer_function_type_args, view_name, view_type, view_type_list, FunctionTypeMismatch,
         InternedType, InternedTypeList, Type, EMPTY_TYPE_LIST,
     },
-    verify_function, DescriptorId, ErrorLocation, ExecutionErrorKind, FrameOffset,
-    FrameworkSymbols, Function, FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider,
-    ModuleId, ModuleProvider, NominalFields, PreparedModule, VMInternalError, VMResult,
-    ValueLayout,
+    DescriptorId, ErrorLocation, ExecutionErrorKind, FrameOffset, FrameworkSymbols, Function,
+    FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider, ModuleId, ModuleProvider,
+    NominalFields, PreparedModule, VMInternalError, VMResult, ValueLayout,
 };
 use mono_move_global_context::{
     ArenaRef, ExecutionGuard, FunctionIrLookup, FunctionSlot, LoadedModule, LoadedModuleSlot,
@@ -111,7 +111,7 @@ pub struct Loader<'guard, 'ctx> {
     natives: &'guard dyn NativeResolver,
 }
 
-/// Preserves the verifier's error details, including its location.
+/// Preserves the checker's error details, including its location.
 fn script_verification_failed(error: VMError) -> VMInternalError {
     VMInternalError::new(LoaderError::ScriptVerificationFailed { error })
 }
@@ -627,7 +627,7 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
                 },
             ));
         }
-        // TODO(metering): the lowering work, including micro-op verification
+        // TODO(metering): the lowering work, including the well-formedness check
         // below, needs to be charged deterministically.
         let mut loading_ctx = LoweringContext::new(self, read_set);
         let descriptors = try_discover_types_for_lowering_in_function(
@@ -677,11 +677,12 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
                 }))
             },
         };
-        // Verify once per lowering, before the function is leaked into a
-        // cache: a rejected function is dropped here and never executed.
-        let errors = verify_function(&function, self.guard);
+        // Check well-formedness once per lowering, before the function is
+        // leaked into a cache: a rejected function is dropped here and never
+        // executed.
+        let errors = check_well_formedness(&function, self.guard, &module.ir().module);
         if !errors.is_empty() {
-            invariant_violation!(MicroOpVerificationFailed { errors });
+            invariant_violation!(NotWellFormed { errors });
         }
         Ok((function, function_ms))
     }

@@ -19,8 +19,8 @@ pub mod storage;
 pub mod types;
 pub mod value_format;
 pub mod value_layout;
-mod verifier;
 pub mod vm_error;
+mod well_formedness;
 
 pub use align::{
     align_max, align_up, align_up_u32, checked_align_max, checked_align_up, checked_align_up_u32,
@@ -40,8 +40,9 @@ pub use instruction::{
     captured_values_size, next_captured_value_offset, CallClosureOp, ClosureFuncRef, CmpKind,
     CodeOffset, DescriptorId, FrameOffset, IntBinaryOp, IntCastOp, IntCmpOp, IntNegateOp,
     IntOperand, IntShiftOp, IntTy, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, MicroOp,
-    PackClosureOp, ShiftOperand, SizedSlot, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp,
-    CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
+    OperandAccess, OperandKind, PackClosureOp, ShiftOperand, SizedSlot, UnknownOperandLayout,
+    ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
+    CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_FLAGS_OFFSET,
@@ -61,7 +62,7 @@ pub use object_descriptor::{
     TRIVIAL_DESCRIPTOR_ID,
 };
 pub use prepared_module::{
-    intern_sig_token, intern_struct_tag, intern_type_tag, FieldDecl,
+    intern_sig_token, intern_struct_tag, intern_type_tag, ConstantPoolProvider, FieldDecl,
     FunctionInstantiationSignature, FunctionSignature, NominalFields, PreparedModule,
     PreparedModuleError, VariantDecl,
 };
@@ -76,5 +77,5 @@ pub use value_layout::{
     reserved_layout_id, reserved_layouts, FieldValueLayout, LayoutFlags, LayoutId, LayoutKind,
     LayoutProvider, ValueLayout, ValueLayoutTable, VariantValueLayout,
 };
-pub use verifier::{assert_verified, verify_function, verify_program, VerificationError};
 pub use vm_error::{CallFrame, ErrorLocation, VMInternalError, VMResult};
+pub use well_formedness::{assert_well_formed, check_well_formedness, WellFormednessError};
