@@ -21,7 +21,9 @@ use crate::{
     errors::ResourceGroupSerializationError,
     executor_utilities::Materializer,
     mono_move::{
-        group_chain::{committed_value, post_commit_group_views, GroupMetadata},
+        group_chain::{
+            committed_value, post_commit_group_views, validate_size_before, GroupMetadata,
+        },
         version_matches, MonoValue, ParallelReader,
     },
     single_transaction_executor::{SharedViewArgs, SingleTransactionExecutor, ViewMode},
@@ -52,8 +54,9 @@ use aptos_vm_environment::environment::AptosEnvironment;
 use aptos_vm_types::{resolver::ResourceGroupSize, resource_group_adapter::group_size_as_sum};
 use bytes::Bytes;
 use mono_move_aptos_transaction_executor::GroupView;
-use mono_move_core::storage::resource_provider::{
-    ReadPin, ResourceProviderError, StorageRead, Version,
+use mono_move_core::{
+    storage::resource_provider::{ReadPin, ResourceProviderError, StorageRead, Version},
+    GroupSize,
 };
 use mono_move_global_context::GlobalContext;
 use move_binary_format::CompiledModule;
@@ -84,6 +87,7 @@ fn mock_value(bytes: &[u8], kind: WriteOpKind) -> MonoValue<MockKey> {
     let ptr = NonNull::new(blob.0.as_ptr().cast_mut()).expect("A boxed slice is never null");
     MonoValue::Write {
         ptr,
+        bcs_size: bytes.len(),
         kind,
         pin: blob,
     }
@@ -331,6 +335,9 @@ impl TxnOutput for MonoMockOutput {
 /// spec. The real VM keeps them in its read-write set instead.
 pub(crate) struct MockReads {
     reads: HashMap<MockKey, Version>,
+    /// The metadata of the groups the incarnation wrote, each built on a read
+    /// of its group's size.
+    group_metadata: Vec<(MockKey, Arc<GroupMetadata<MockKey>>)>,
     /// [`None`] in sequential execution.
     incarnation: Option<Incarnation>,
     speculative_failure: bool,
@@ -340,6 +347,7 @@ impl MockReads {
     fn new(incarnation: Option<Incarnation>) -> Self {
         Self {
             reads: HashMap::new(),
+            group_metadata: vec![],
             incarnation,
             speculative_failure: false,
         }
@@ -364,6 +372,9 @@ impl TxnInput for MockReads {
                     },
                     Err(MVDataError::Uninitialized | MVDataError::Dependency(_)) => false,
                 }
+            })
+            && self.group_metadata.iter().all(|(group_key, metadata)| {
+                validate_size_before(data_map, group_key, idx_to_validate, metadata)
             })
     }
 
@@ -509,23 +520,7 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
                 if let Some(value) = unsync_map.fetch_data(&key) {
                     return value.as_storage_read(None);
                 }
-                let metadata = match unsync_map.fetch_data(&group_slot) {
-                    Some(MonoValue::GroupMetadata { group }) => group,
-                    Some(MonoValue::Write { .. } | MonoValue::Deletion) => {
-                        return Err(ResourceProviderError::InvariantViolation(
-                            "A group slot holds a value that is not group metadata".to_string(),
-                        ))
-                    },
-                    None => {
-                        let metadata = Arc::new(GroupMetadata::from_storage(
-                            session.get_pre_block_group(group_key)?,
-                        ));
-                        unsync_map.set_base_value(group_slot, MonoValue::GroupMetadata {
-                            group: metadata.clone(),
-                        });
-                        metadata
-                    },
-                };
+                let metadata = session.sequential_group_metadata(unsync_map, group_key)?;
                 let view = metadata.current().ok_or_else(|| {
                     ResourceProviderError::InvariantViolation(
                         "The group slot's metadata has no view".to_string(),
@@ -557,6 +552,34 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
     }
 
     /// Serves a read from the cache, or through `read` on the first one.
+    /// The latest metadata at the group's slot in sequential execution.
+    /// Initializes the slot from storage on the block's first read of the
+    /// group.
+    fn sequential_group_metadata(
+        &self,
+        unsync_map: &MockUnsyncMap,
+        group_key: &KeyType<[u8; 32]>,
+    ) -> Result<Arc<GroupMetadata<MockKey>>, ResourceProviderError> {
+        let group_slot = MockKey::Resource(*group_key);
+        Ok(match unsync_map.fetch_data(&group_slot) {
+            Some(MonoValue::GroupMetadata { group }) => group,
+            Some(MonoValue::Write { .. } | MonoValue::Deletion) => {
+                return Err(ResourceProviderError::InvariantViolation(
+                    "A group slot holds a value that is not group metadata".to_string(),
+                ))
+            },
+            None => {
+                let metadata = Arc::new(GroupMetadata::from_storage(
+                    self.get_pre_block_group(group_key)?,
+                ));
+                unsync_map.set_base_value(group_slot, MonoValue::GroupMetadata {
+                    group: metadata.clone(),
+                });
+                metadata
+            },
+        })
+    }
+
     fn read(
         &mut self,
         key: &MockKey,
@@ -572,11 +595,13 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
         Ok(bytes)
     }
 
-    /// Replays a spec: reads first, then the writes derived from them.
+    /// Replays a spec: reads first, then the writes derived from them. Returns
+    /// [`None`] if the size of a group it wrote does not add up, which only
+    /// inconsistent speculative reads cause.
     fn run(
         &mut self,
         behavior: &MockIncarnation<KeyType<[u8; 32]>, MockEvent>,
-    ) -> Result<ExecutedTxn, ResourceProviderError> {
+    ) -> Result<Option<ExecutedTxn>, ResourceProviderError> {
         assert!(
             behavior.deltas.is_empty()
                 && behavior.module_reads.is_empty()
@@ -620,13 +645,30 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
             if members.is_empty() {
                 continue;
             }
+            let group_slot = MockKey::Resource(*group_key);
+            let size_before = match self.reader {
+                MockReader::Parallel(reader) => reader
+                    .read_group_size(&group_slot, || self.get_pre_block_group(group_key))?,
+                MockReader::Sequential(unsync_map) => {
+                    self.sequential_group_metadata(unsync_map, group_key)?.size()
+                },
+            };
+            let Some(size) = self.group_size_after_writes(group_key, size_before, &members)
+            else {
+                return Ok(None);
+            };
             let group_metadata = Arc::new(GroupMetadata::from_changes(
                 members
                     .keys()
                     .map(|tag| MockKey::GroupMember(*group_key, *tag))
                     .collect(),
+                size_before,
+                size,
             ));
-            versioned_writes.insert(MockKey::Resource(*group_key), MonoValue::GroupMetadata {
+            self.reads
+                .group_metadata
+                .push((group_slot, group_metadata.clone()));
+            versioned_writes.insert(group_slot, MonoValue::GroupMetadata {
                 group: group_metadata.clone(),
             });
             group_writes.insert(*group_key, MockGroupWrite {
@@ -636,14 +678,37 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
             });
         }
 
-        Ok(ExecutedTxn {
+        Ok(Some(ExecutedTxn {
             read_results,
             resource_writes,
             group_writes,
             versioned_writes,
             events: behavior.events.clone(),
             gas: behavior.gas,
-        })
+        }))
+    }
+
+    /// The size of the group at `group_key` after `members` are written, or
+    /// [`None`] if the members' sizes read do not add up to `size_before`.
+    fn group_size_after_writes(
+        &self,
+        group_key: &KeyType<[u8; 32]>,
+        size_before: GroupSize,
+        members: &BTreeMap<u32, MonoValue<MockKey>>,
+    ) -> Option<GroupSize> {
+        let mut size = size_before;
+        for (tag, value) in members {
+            let tag_len = tag_bytes(*tag).len();
+            // `group_member_op` read every written member, so each is cached.
+            if let Some(Some(before)) = self.cache.get(&MockKey::GroupMember(*group_key, *tag)) {
+                size.remove_member(tag_len, before.len())?;
+            }
+            match value {
+                MonoValue::Write { bcs_size, .. } => size.add_member(tag_len, *bcs_size)?,
+                MonoValue::Deletion | MonoValue::GroupMetadata { .. } => {},
+            }
+        }
+        Some(size)
     }
 
     /// Turns a generated group member op into one Block-STM accepts, whose kind
@@ -741,6 +806,13 @@ impl MonoMockExecutor {
                     .1
                 },
             };
+            if view.size() != group_metadata.size() {
+                return Err(code_invariant_error(format!(
+                    "Group has size {:?}, recorded size {:?}",
+                    view.size(),
+                    group_metadata.size()
+                )));
+            }
             let assembled = view
                 .iter()
                 .map(|(tag, bytes)| {
@@ -874,7 +946,10 @@ impl SingleTransactionExecutor for MonoMockExecutor {
                     MockSession::new(MockReader::Sequential(unsync_map), shared.base_view, None);
                 let executed = session
                     .run(behavior)
-                    .map_err(|e| code_invariant_error(format!("{e}")))?;
+                    .map_err(|e| code_invariant_error(format!("{e}")))?
+                    .ok_or_else(|| {
+                        code_invariant_error("Group sizes do not add up in sequential execution")
+                    })?;
                 // The previous metadata at each group's slot is replaced before
                 // this transaction is materialized, so its view is kept here.
                 for (group_key, group_write) in &executed.group_writes {
@@ -904,15 +979,19 @@ impl SingleTransactionExecutor for MonoMockExecutor {
                     Some(incarnation),
                 );
                 let executed = session.run(behavior);
-                if reader.speculative_failure() {
-                    // A read could not be served, so whatever came out of it
-                    // must not commit.
+                let executed = if reader.speculative_failure() {
+                    None
+                } else {
+                    executed.map_err(|e| code_invariant_error(format!("{e}")))?
+                };
+                let Some(executed) = executed else {
+                    // A read could not be served, or the sizes read do not add
+                    // up, so whatever came out of it must not commit.
                     return Ok((
                         ExecutionStatus::SpeculativeFailure,
                         MockReads::new(Some(incarnation)),
                     ));
-                }
-                let executed = executed.map_err(|e| code_invariant_error(format!("{e}")))?;
+                };
                 (executed, session.reads)
             },
         };

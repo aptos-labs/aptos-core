@@ -5,6 +5,7 @@
 
 use aptos_types::write_set::WriteOp;
 use bytes::Bytes;
+use mono_move_core::GroupSize;
 use std::collections::BTreeMap;
 
 /// A group's members, keyed by the BCS encoding of their tags. Byte order on
@@ -26,6 +27,10 @@ impl GroupView {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn size(&self) -> GroupSize {
+        GroupSize::from_members(self.0.iter().map(|(tag, bytes)| (tag.len(), bytes.len())))
     }
 
     /// Each member's tag encoding and bytes, in key order.
@@ -65,13 +70,7 @@ impl GroupView {
     /// BCS-encodes the group: the member count, then each entry's tag and
     /// length-prefixed bytes in key order.
     pub fn encode(&self) -> Bytes {
-        let len = uleb128_len(self.0.len())
-            + self
-                .0
-                .iter()
-                .map(|(tag, bytes)| tag.len() + uleb128_len(bytes.len()) + bytes.len())
-                .sum::<usize>();
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::with_capacity(self.size().bcs_size());
         write_uleb128(&mut out, self.0.len());
         for (tag, bytes) in &self.0 {
             out.extend_from_slice(tag);
@@ -80,15 +79,6 @@ impl GroupView {
         }
         Bytes::from(out)
     }
-}
-
-fn uleb128_len(mut value: usize) -> usize {
-    let mut len = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-    len
 }
 
 fn write_uleb128(out: &mut Vec<u8>, mut value: usize) {
@@ -102,6 +92,10 @@ fn write_uleb128(out: &mut Vec<u8>, mut value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tag(idx: u32) -> Bytes {
+        Bytes::from(idx.to_le_bytes().to_vec())
+    }
 
     #[test]
     fn encode_matches_bcs() {
@@ -118,5 +112,35 @@ mod tests {
                 .map(|(tag, bytes)| (Bytes::from(bcs::to_bytes(tag).unwrap()), bytes.clone())),
         );
         assert_eq!(view.encode(), bcs::to_bytes(&members).unwrap());
+        assert_eq!(view.size().bcs_size(), view.encode().len());
+    }
+
+    #[test]
+    fn size_follows_member_changes() {
+        let view = GroupView::new([
+            (tag(1), Bytes::from(vec![7; 200])),
+            (tag(2), Bytes::from(vec![1, 2])),
+        ]);
+        // Member 1 is modified, member 2 is deleted and member 3 is created.
+        let changed = view.with_changes([
+            (tag(1), Some(Bytes::from(vec![7; 3]))),
+            (tag(2), None),
+            (tag(3), Some(Bytes::new())),
+        ]);
+
+        let tag_len = tag(1).len();
+        let mut size = view.size();
+        size.remove_member(tag_len, 200).unwrap();
+        size.add_member(tag_len, 3).unwrap();
+        size.remove_member(tag_len, 2).unwrap();
+        size.add_member(tag_len, 0).unwrap();
+        assert_eq!(size, changed.size());
+        assert_eq!(size.bcs_size(), changed.encode().len());
+
+        // A group cannot lose a member it does not hold, and an empty group is
+        // not stored.
+        let mut empty = GroupSize::default();
+        assert!(empty.remove_member(tag_len, 0).is_none());
+        assert_eq!(empty.bcs_size(), 0);
     }
 }

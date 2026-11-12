@@ -19,6 +19,7 @@ use aptos_mvhashmap::{
 use aptos_types::error::{code_invariant_error, PanicError};
 use bytes::Bytes;
 use mono_move_aptos_transaction_executor::GroupView;
+use mono_move_core::GroupSize;
 use std::{
     fmt::Debug,
     hash::Hash,
@@ -45,6 +46,11 @@ pub struct GroupMetadata<K> {
     /// Their new values are that transaction's entries under these keys.
     /// Empty for the stored group.
     changes: Vec<K>,
+    /// The group's size before these changes, as the transaction that wrote
+    /// this entry read it.
+    size_before: GroupSize,
+    /// The group's size after these changes.
+    size: GroupSize,
     /// The group's members after these changes. Built when the stored group is
     /// initialized, or once for a transaction's entry.
     current: Mutex<GroupViewState>,
@@ -62,18 +68,24 @@ pub struct GroupMetadata<K> {
 impl<K> GroupMetadata<K> {
     /// The metadata for the group as storage holds it.
     pub(crate) fn from_storage(view: GroupView) -> Self {
+        let size = view.size();
         Self {
             changes: vec![],
+            size_before: size,
+            size,
             current: Mutex::new(GroupViewState::Built(Arc::new(view))),
             pending_post_commits: AtomicU8::new(0),
             before: OnceLock::new(),
         }
     }
 
-    /// The metadata for one transaction's changes to the group.
-    pub(crate) fn from_changes(changes: Vec<K>) -> Self {
+    /// The metadata for one transaction's changes to the group, which take its
+    /// size from `size_before` to `size`.
+    pub(crate) fn from_changes(changes: Vec<K>, size_before: GroupSize, size: GroupSize) -> Self {
         Self {
             changes,
+            size_before,
+            size,
             current: Mutex::new(GroupViewState::None),
             pending_post_commits: AtomicU8::new(2),
             before: OnceLock::new(),
@@ -82,6 +94,14 @@ impl<K> GroupMetadata<K> {
 
     pub(crate) fn changes(&self) -> &[K] {
         &self.changes
+    }
+
+    pub(crate) fn size_before(&self) -> GroupSize {
+        self.size_before
+    }
+
+    pub(crate) fn size(&self) -> GroupSize {
+        self.size
     }
 
     /// Records the group's members before this entry's changes.
@@ -254,6 +274,23 @@ fn finish_group_post_commit<K: Hash + Clone + Debug + Eq + Send + Sync>(
     Ok(())
 }
 
+/// Whether the group's size just before `idx` is still the size `metadata` was
+/// built on.
+pub(crate) fn validate_size_before<K: Hash + Clone + Debug + Eq + Send + Sync>(
+    data: &VersionedData<K, MonoValue<K>>,
+    group_key: &K,
+    idx: TxnIndex,
+    metadata: &GroupMetadata<K>,
+) -> bool {
+    match data.fetch_data_no_record(group_key, idx) {
+        Ok(MVDataOutput::Versioned(_, MonoValue::GroupMetadata { group })) => {
+            group.size() == metadata.size_before()
+        },
+        Ok(MVDataOutput::Versioned(_, MonoValue::Write { .. } | MonoValue::Deletion))
+        | Err(MVDataError::Uninitialized | MVDataError::Dependency(_)) => false,
+    }
+}
+
 /// The latest metadata entry at the group's slot below `idx`, with its
 /// version.
 ///
@@ -334,7 +371,12 @@ mod tests {
             |_, _| {},
         );
         let [first, second, third] = [1, 3, 5].map(|idx| {
-            let metadata = Arc::new(GroupMetadata::from_changes(vec![idx]));
+            // Sizes are not under test here.
+            let metadata = Arc::new(GroupMetadata::from_changes(
+                vec![idx],
+                GroupSize::default(),
+                GroupSize::default(),
+            ));
             data.write(0, idx, 0, MonoValue::GroupMetadata {
                 group: metadata.clone(),
             })
