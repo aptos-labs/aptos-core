@@ -18,7 +18,7 @@ use mono_move_core::{
     value_layout::LayoutProvider,
 };
 use mono_move_output::to_contract_events;
-use mono_move_runtime::{serialize, SessionEffects, WriteClass};
+use mono_move_runtime::{serialize, GroupEntry, SessionEffects, WriteClass};
 use move_core_types::{language_storage::StructTag, vm_status::StatusCode};
 use shared_dsa::UnorderedMap;
 use std::{collections::BTreeMap, ptr::NonNull};
@@ -156,20 +156,18 @@ fn resource_writes(
 ) -> Result<Vec<(StateKey, WriteOp)>, Vec<String>> {
     let convert = |key: &InMemoryStorageKey, class: WriteClass| -> Result<_, String> {
         let state_key = key.as_state_key().map_err(|e| format!("{e:#}"))?;
-        // TODO(correctness): ops carry no `StateValueMetadata` (slot deposits,
-        // refunds, creation time); the legacy VM's `WriteOpConverter` fills
-        // these.
-        //
         // SAFETY: written pointers refer to live values in the effects' frozen
         // heap, `layouts` describes their interned types, and no GC runs here.
         let op = match class {
-            WriteClass::Creation { ptr, .. } => {
-                WriteOp::legacy_creation(unsafe { written_bytes(layouts, ptr, key.value_ty()) }?)
-            },
-            WriteClass::Modification { ptr, .. } => WriteOp::legacy_modification(unsafe {
-                written_bytes(layouts, ptr, key.value_ty())
-            }?),
-            WriteClass::Deletion => WriteOp::legacy_deletion(),
+            WriteClass::Creation { ptr, metadata, .. } => WriteOp::creation(
+                unsafe { written_bytes(layouts, ptr, key.value_ty()) }?,
+                metadata,
+            ),
+            WriteClass::Modification { ptr, metadata, .. } => WriteOp::modification(
+                unsafe { written_bytes(layouts, ptr, key.value_ty()) }?,
+                metadata,
+            ),
+            WriteClass::Deletion { metadata } => WriteOp::deletion(metadata),
         };
         Ok((state_key, op))
     };
@@ -231,7 +229,7 @@ pub(crate) fn group_writes(
             WriteClass::Creation { ptr, .. } | WriteClass::Modification { ptr, .. } => {
                 Some(unsafe { written_bytes(layouts, ptr, key.value_ty()) }?)
             },
-            WriteClass::Deletion => None,
+            WriteClass::Deletion { .. } => None,
         };
         let member_tag = nominal_tag(key.value_ty()).map_err(|e| format!("{e:#}"))?;
         group_ops
@@ -253,10 +251,10 @@ pub(crate) fn group_writes(
     // sorts the failures, so the order does not reach the result.
     let mut writes = vec![];
     for (group_key, member_ops) in group_ops.into_iter_unordered() {
-        let merged = merge_group(provider, &group_key, member_ops).and_then(|op| {
-            let state_key = group_key.as_state_key().map_err(|e| format!("{e:#}"))?;
-            Ok((state_key, op))
-        });
+        let merged = effects
+            .written_group(&group_key)
+            .ok_or_else(|| format!("written group {group_key:?} was not recorded"))
+            .and_then(|group| merge_group(provider, &group_key, group, member_ops));
         match merged {
             Ok(write) => writes.push(write),
             Err(e) => failures.push(e),
@@ -269,26 +267,33 @@ pub(crate) fn group_writes(
     }
 }
 
-/// Merges a group's member ops into a single write for the group's slot.
+/// Merges a group's member ops into a single write for the group's slot:
+/// creation, modification or deletion by the group's slot before and after the
+/// transaction, which `group` records.
 ///
 /// SAFETY: this function needs to guarantee that its result (both the write set
 /// and the error) are deterministic, not depending on iteration order.
 fn merge_group(
     provider: &dyn AptosDataProvider,
     group_key: &InMemoryStorageKey,
+    group: &GroupEntry,
     member_ops: BTreeMap<StructTag, MemberOp>,
-) -> Result<WriteOp, String> {
-    let old = provider
-        .group_members(group_key)
+) -> Result<(StateKey, WriteOp), String> {
+    let stored = provider
+        .stored_group(group_key)
         .map_err(|e| format!("failed to read the members of group {group_key:?}: {e:#}"))?;
-    let existed = old.is_some();
+    let state_key = group_key.as_state_key().map_err(|e| format!("{e:#}"))?;
+    let slot = group
+        .slot()
+        .ok_or_else(|| format!("the size of group {group_key:?} does not add up"))?;
 
     let tag_bytes = |tag: &StructTag| {
         bcs::to_bytes(tag)
             .map(Bytes::from)
             .map_err(|e| format!("failed to encode a tag of group {group_key:?}: {e}"))
     };
-    let members = old
+    let members = stored
+        .map(|stored| stored.members)
         .unwrap_or_default()
         .into_iter()
         .map(|(tag, bytes)| Ok((tag_bytes(&tag)?, bytes)))
@@ -297,7 +302,8 @@ fn merge_group(
         .into_iter()
         .map(|(tag, op)| Ok((tag_bytes(&tag)?, op)))
         .collect::<Result<Vec<_>, String>>()?;
-    GroupView::new(members)
+    let op = GroupView::new(members)
         .with_changes(changes)
-        .write_op(existed)
+        .write_op(group.slot_before(), slot)?;
+    Ok((state_key, op))
 }
