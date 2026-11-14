@@ -1,0 +1,66 @@
+processed 9 tasks
+task 0 lines 1-46:  publish [// Each instruction constructs `S<A>` or `E<A>` of depth 20, which is within the limit.]
+task 1 lines 49-64:  publish [// `pack` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::pack_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::pack_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 2 lines 67-81:  publish [// `unpack` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::unpack_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::unpack_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 3 lines 84-99:  publish [// `borrow_field` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::borrow_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::borrow_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 4 lines 102-117:  publish [// `borrow_global` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::borrow_global_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::borrow_global_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 5 lines 120-135:  publish [// `move_from` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::move_from_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::move_from_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 6 lines 138-153:  publish [// `move_to` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::move_to_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::move_to_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 2)],
+}
+task 7 lines 156-170:  publish [// `exists` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::exists_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::exists_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 8 lines 173-187:  publish [// `test_variant` constructs a type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::test_variant_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::test_variant_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}

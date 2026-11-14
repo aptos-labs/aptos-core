@@ -100,4 +100,5 @@ mod transaction_context;
 mod transaction_limits;
 mod type_too_large;
 mod upgrade_compatibility;
+mod verifier_constructed_type_bound;
 mod vm;

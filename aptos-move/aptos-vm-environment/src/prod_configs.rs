@@ -189,6 +189,8 @@ pub fn aptos_prod_verifier_config(
     let revised_bounds = timed_features.is_enabled(TimedFeatureFlag::RevisedBoundsInProdConfig);
     let uniform_variant_field_handles =
         timed_features.is_enabled(TimedFeatureFlag::UniformVariantFieldHandles);
+    let bound_constructed_types =
+        timed_features.is_enabled(TimedFeatureFlag::BoundVerifierConstructedTypes);
 
     VerifierConfig {
         scope: VerificationScope::Everything,
@@ -246,6 +248,11 @@ pub fn aptos_prod_verifier_config(
             None
         },
         uniform_variant_field_handles,
+        // Currently equal to the runtime's default type limits. Fixed rather than read from gas
+        // parameters, so that changing those parameters does not change which published modules
+        // verify.
+        max_constructed_type_nodes: bound_constructed_types.then_some(128),
+        max_constructed_type_depth: bound_constructed_types.then_some(20),
     }
 }
 
@@ -369,5 +376,58 @@ impl RandomnessConfig {
             randomness_api_v0_required_deposit,
             allow_rand_contract_custom_max_gas,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_gas_schedule::InitialGasSchedule;
+    use aptos_types::on_chain_config::TimedFeaturesBuilder;
+
+    /// Builds the production verifier config with runtime type limits that differ from the
+    /// verifier's own.
+    fn verifier_config_with(timed_features: &TimedFeatures) -> VerifierConfig {
+        let features = Features::default();
+        let ty_builder = ty_builder_for(LATEST_GAS_FEATURE_VERSION, &features, 64, 10);
+        aptos_prod_vm_config(
+            ChainId::mainnet(),
+            LATEST_GAS_FEATURE_VERSION,
+            &features,
+            timed_features,
+            ty_builder,
+        )
+        .verifier_config
+    }
+
+    #[test]
+    fn constructed_type_bounds_follow_flag_not_runtime_limits() {
+        let before_activation = TimedFeaturesBuilder::new(ChainId::mainnet(), 0).build();
+        let config = verifier_config_with(&before_activation);
+        assert_eq!(config.max_constructed_type_nodes, None);
+        assert_eq!(config.max_constructed_type_depth, None);
+
+        let after_activation = TimedFeaturesBuilder::enable_all().build();
+        let config = verifier_config_with(&after_activation);
+        assert_eq!(config.max_constructed_type_nodes, Some(128));
+        assert_eq!(config.max_constructed_type_depth, Some(20));
+    }
+
+    /// Fails if the default runtime type limits change, so that the verifier's fixed limits are
+    /// revisited with them.
+    #[test]
+    fn constructed_type_bounds_match_default_runtime_limits() {
+        let txn_params = AptosGasParameters::initial().vm.txn;
+        let to_usize = |limit: u64| usize::try_from(limit).expect("type limit fits in usize");
+
+        let config = verifier_config_with(&TimedFeaturesBuilder::enable_all().build());
+        assert_eq!(
+            config.max_constructed_type_nodes,
+            Some(to_usize(txn_params.max_ty_size.into()))
+        );
+        assert_eq!(
+            config.max_constructed_type_depth,
+            Some(to_usize(txn_params.max_ty_depth.into()))
+        );
     }
 }
