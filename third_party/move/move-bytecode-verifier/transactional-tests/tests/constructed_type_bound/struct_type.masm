@@ -1,0 +1,187 @@
+//# publish
+// Each instruction constructs `S<A>` or `E<A>` of depth 20, which is within the limit.
+module 0x42::struct_type_at_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun pack_and_unpack(): u64
+    ld_u64 1
+    pack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    unpack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    ret
+
+fun publish(l0: &signer)
+    move_loc l0
+    ld_u64 1
+    pack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    move_to S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    ret
+
+fun read(l0: address): u64 acquires S
+    move_loc l0
+    borrow_global S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    borrow_field S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>, x
+    read_ref
+    ret
+
+fun remove(l0: address): u64 acquires S
+    move_loc l0
+    move_from S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    unpack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    ret
+
+fun has(l0: address): bool
+    move_loc l0
+    exists S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    ret
+
+fun is_v0(l0: E<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>): bool
+    borrow_loc l0
+    test_variant E<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>, V0
+    ret
+
+
+//# publish
+// `pack` constructs a type of depth 21.
+module 0x42::pack_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(): u64
+    ld_u64 1
+    pack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    unpack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    ret
+
+
+//# publish
+// `unpack` constructs a type of depth 21.
+module 0x42::unpack_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(): u64
+    ld_u64 1
+    unpack S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    ret
+
+
+//# publish
+// `borrow_field` constructs a type of depth 21.
+module 0x42::borrow_field_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: &u64): u64
+    move_loc l0
+    borrow_field S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>, x
+    read_ref
+    ret
+
+
+//# publish
+// `borrow_global` constructs a type of depth 21.
+module 0x42::borrow_global_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: address) acquires S
+    move_loc l0
+    borrow_global S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    pop
+    ret
+
+
+//# publish
+// `move_from` constructs a type of depth 21.
+module 0x42::move_from_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: address) acquires S
+    move_loc l0
+    move_from S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    pop
+    ret
+
+
+//# publish
+// `move_to` constructs a type of depth 21.
+module 0x42::move_to_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: &signer)
+    move_loc l0
+    ld_u64 1
+    move_to S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    ret
+
+
+//# publish
+// `exists` constructs a type of depth 21.
+module 0x42::exists_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: address): bool
+    move_loc l0
+    exists S<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    ret
+
+
+//# publish
+// `test_variant` constructs a type of depth 21.
+module 0x42::test_variant_over_limit
+struct S<phantom T0> has drop + key
+  x: u64
+enum E<phantom T0> has drop
+  V0
+    x: u64
+  V1
+    x: u64
+
+fun f(l0: &u64): bool
+    move_loc l0
+    test_variant E<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>, V0
+    ret

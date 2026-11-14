@@ -1,0 +1,35 @@
+//# publish
+// Packs `vector<E>` with `E` of depth 19, which gives depth 20, within the limit.
+module 0x42::depth_at_limit
+fun f()
+    vec_pack <vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>, 0
+    pop
+    ret
+
+
+//# publish
+// Packs `vector<E>` with `E` of depth 20, which gives depth 21.
+module 0x42::depth_over_limit
+fun f()
+    vec_pack <vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>, 0
+    pop
+    ret
+
+
+//# publish
+// Packs `vector<E>` with `E` of 127 nodes, which gives 128 nodes, within the limit.
+module 0x42::nodes_at_limit
+fun f()
+    vec_pack <|u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8|u8 has drop>, 0
+    pop
+    ret
+
+
+//# publish
+// Packs `vector<E>` with `E` of 128 nodes, which gives 129 nodes.
+module 0x42::nodes_over_limit
+fun f()
+    vec_pack <|u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8|u8 has drop>, 0
+    pop
+    ret
+

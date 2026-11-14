@@ -71,6 +71,13 @@ pub struct VerifierConfig {
     /// Requires every variant field handle to list distinct variants that all
     /// declare the field with the same (uninstantiated) type.
     pub uniform_variant_field_handles: bool,
+    /// Maximum number of nodes in a type that type-safety verification constructs by
+    /// instantiation or by building struct and closure types. Measured as the runtime measures
+    /// types: reference nodes are not counted.
+    pub max_constructed_type_nodes: Option<usize>,
+    /// Maximum depth of a type that type-safety verification constructs, measured as for
+    /// `max_constructed_type_nodes`.
+    pub max_constructed_type_depth: Option<usize>,
 }
 
 /// Scope of verification.
@@ -284,6 +291,9 @@ impl VerifierConfig {
         max_type_depth: None,
 
         uniform_variant_field_handles: true,
+
+        max_constructed_type_nodes: None,
+        max_constructed_type_depth: None,
     };
 }
 
@@ -335,6 +345,9 @@ impl VerifierConfig {
             max_type_depth: Some(20),
 
             uniform_variant_field_handles: true,
+
+            max_constructed_type_nodes: Some(128),
+            max_constructed_type_depth: Some(20),
         }
     }
 
