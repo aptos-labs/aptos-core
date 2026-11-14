@@ -28,10 +28,10 @@ public fun entry_at_limit(s: &signer) acquires A
     pop
     ret
 
-public fun entry_above_limit()
+public fun entry_above_limit<T>()
     ld_u64 1
     // Type depth of this struct is 21, fails. So not even possible to do any borrows.
-    pack A<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+    pack A<T>
     pop
     ret
 
@@ -39,4 +39,4 @@ public fun entry_above_limit()
 
 //# run 0x22::test::entry_at_limit --signers 0x22
 
-//# run 0x22::test::entry_above_limit
+//# run 0x22::test::entry_above_limit --type-args vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>

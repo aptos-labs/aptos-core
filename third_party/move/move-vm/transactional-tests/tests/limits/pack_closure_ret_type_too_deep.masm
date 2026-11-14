@@ -9,9 +9,9 @@ fun make<T>(): ||vector<vector<vector<vector<vector<vector<vector<vector<vector<
     pack_closure h<T>, 0
     ret
 
-public fun entry()
-    call make<vector<u8>>
+public fun entry<T>()
+    call make<T>
     pop
     ret
 
-//# run --verbose 0x77::test::entry
+//# run --verbose 0x77::test::entry --type-args vector<u8>

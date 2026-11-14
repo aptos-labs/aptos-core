@@ -83,6 +83,10 @@ pub enum TimedFeatureFlag {
     /// Include the serialized size of a closure's captured layouts in its
     /// abstract value size, since serialization writes them in full.
     MeterClosureCapturedLayouts,
+
+    /// Bounds the types the bytecode verifier constructs during type-safety checking by the
+    /// runtime's type size limits, checked before the types are materialized.
+    BoundVerifierConstructedTypes,
 }
 
 /// Representation of features that are gated by the block timestamps.
@@ -116,6 +120,8 @@ impl TimedFeatureOverride {
             (Replay, _ModuleComplexityCheck) => Some(true),
             // TODO: we may want to remove this before merging, but keep it for replay run.
             (Replay, UniformVariantFieldHandles) => Some(true),
+            // TODO: we may want to remove this before merging, but keep it for replay run.
+            (Replay, BoundVerifierConstructedTypes) => Some(true),
             // Add overrides for testing here.
             (Testing, EntryCompatibility) => Some(true),
 
@@ -149,7 +155,8 @@ impl TimedFeatureOverride {
                 | MeterClosureTypeArguments
                 | MeterPackClosureCapturedValues
                 | UniformVariantFieldHandles
-                | MeterClosureCapturedLayouts,
+                | MeterClosureCapturedLayouts
+                | BoundVerifierConstructedTypes,
             ) => None,
         }
     }
@@ -384,6 +391,22 @@ impl TimedFeatureFlag {
                 .with_timezone(&Utc),
             (MeterClosureCapturedLayouts, MAINNET) => Los_Angeles
                 .with_ymd_and_hms(2026, 10, 31, 12, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+
+            // TODO: set actual dates instead of the following dummy ones.
+            // Note: Set to a future date so forge's framework-upgrade compat test runs
+            // with this feature off (see MeterClosureTypeArguments).
+            (BoundVerifierConstructedTypes, TESTING) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (BoundVerifierConstructedTypes, TESTNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (BoundVerifierConstructedTypes, MAINNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 

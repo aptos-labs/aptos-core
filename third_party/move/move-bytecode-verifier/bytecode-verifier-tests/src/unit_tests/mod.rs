@@ -8,6 +8,7 @@ pub mod bounds_tests;
 pub mod catch_unwind;
 pub mod code_unit_tests;
 pub mod constants_tests;
+pub mod constructed_type_tests;
 pub mod control_flow_tests;
 pub mod dependencies_tests;
 pub mod duplication_tests;

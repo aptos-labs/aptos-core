@@ -10,11 +10,11 @@ public fun entry_below_limit()
     pop
     ret
 
-public fun entry_above_limit()
-    call make_vec<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>>
+public fun entry_above_limit<T: drop>()
+    call make_vec<T>
     pop
     ret
 
 //# run 0x22::test::entry_below_limit
 
-//# run 0x22::test::entry_above_limit
+//# run 0x22::test::entry_above_limit --type-args vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>

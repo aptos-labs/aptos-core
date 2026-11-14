@@ -1,0 +1,143 @@
+//# publish
+// Each instruction instantiates a field type, `T0` nested in 10 vectors, with `T0` of depth 10,
+// which gives depth 20, within the limit.
+module 0x42::field_type_at_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun struct_fields(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>): vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    move_loc l0
+    pack W<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>
+    unpack W<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>
+    ret
+
+fun borrow_struct_field(l0: W<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>): vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    borrow_loc l0
+    borrow_field W<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>, x
+    read_ref
+    ret
+
+fun variant_fields(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>): vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    move_loc l0
+    pack_variant F<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>, V0
+    unpack_variant F<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>, V0
+    ret
+
+fun borrow_variant_field(l0: F<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>): vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>
+    borrow_loc l0
+    borrow_variant_field F<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>, V0::x, V1::x
+    read_ref
+    ret
+
+
+//# publish
+// `pack` instantiates a field type of depth 21.
+module 0x42::pack_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f()
+    ld_u64 1
+    pack W<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>
+    pop
+    ret
+
+
+//# publish
+// `unpack` instantiates a field type of depth 21.
+module 0x42::unpack_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f(l0: W<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>)
+    move_loc l0
+    unpack W<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>
+    pop
+    ret
+
+
+//# publish
+// `borrow_field` instantiates a field type of depth 21.
+module 0x42::borrow_field_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f(l0: W<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>)
+    borrow_loc l0
+    borrow_field W<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>, x
+    pop
+    ret
+
+
+//# publish
+// `pack_variant` instantiates a field type of depth 21.
+module 0x42::pack_variant_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f()
+    ld_u64 1
+    pack_variant F<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>, V0
+    pop
+    ret
+
+
+//# publish
+// `unpack_variant` instantiates a field type of depth 21.
+module 0x42::unpack_variant_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f(l0: F<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>)
+    move_loc l0
+    unpack_variant F<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>, V0
+    pop
+    ret
+
+
+//# publish
+// `borrow_variant_field` instantiates a field type of depth 21.
+module 0x42::borrow_variant_field_field_over_limit
+struct W<T0> has drop
+  x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+enum F<T0> has drop
+  V0
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+  V1
+    x: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>
+
+fun f(l0: F<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>)
+    borrow_loc l0
+    borrow_variant_field F<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>, V0::x, V1::x
+    pop
+    ret
