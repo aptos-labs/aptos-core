@@ -1,0 +1,29 @@
+processed 7 tasks
+task 0 lines 1-12:  publish [// `make` returns `vector<T0>`. Instantiated with `T0` of 127 nodes, the return type has 128]
+task 1 lines 15-26:  publish [// `make` returns `vector<T0>`. Instantiated with `T0` of 128 nodes, the return type has 129]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::return_type_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::return_type_over_limit,
+    indices: [(FunctionDefinition, 1)],
+    offsets: [(FunctionDefinitionIndex(1), 0)],
+}
+task 2 lines 29-38:  publish [// The closure type `|T0|`, with `T0` of 127 nodes, has 128 nodes, within the limit.]
+task 3 lines 41-50:  publish [// The closure type `|T0|`, with `T0` of 128 nodes, has 129 nodes.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::closure_type_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::closure_type_over_limit,
+    indices: [(FunctionDefinition, 1)],
+    offsets: [(FunctionDefinitionIndex(1), 0)],
+}
+task 4 lines 53-63:  publish [// The closure type `|&T0|`, with `T0` of 127 nodes, has 128 nodes, within the limit: the]
+task 5 lines 66-75:  publish [// `S<A, B>`, with `A` of 63 nodes and `B` of 64 nodes, has 128 nodes, within the limit.]
+task 6 lines 78-87:  publish [// `S<A, B>`, with `A` of 63 nodes and `B` of 65 nodes, has 129 nodes.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::struct_type_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::struct_type_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}

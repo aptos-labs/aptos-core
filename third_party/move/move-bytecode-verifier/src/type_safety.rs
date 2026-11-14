@@ -62,13 +62,15 @@ struct TypeSafetyChecker<'a> {
     /// If set, each variant field handle has been verified to select the same
     /// declared field type across all listed variants, before instantiation.
     uniform_variant_field_handles: bool,
+    max_constructed_type_nodes: Option<usize>,
+    max_constructed_type_depth: Option<usize>,
 }
 
 impl<'a> TypeSafetyChecker<'a> {
     fn new(
+        verifier_config: &VerifierConfig,
         resolver: &'a BinaryIndexedView<'a>,
         function_view: &'a FunctionView<'a>,
-        uniform_variant_field_handles: bool,
     ) -> Self {
         let locals = Locals::new(function_view.parameters(), function_view.locals());
         Self {
@@ -76,8 +78,126 @@ impl<'a> TypeSafetyChecker<'a> {
             function_view,
             locals,
             stack: vec![],
-            uniform_variant_field_handles,
+            uniform_variant_field_handles: verifier_config.uniform_variant_field_handles,
+            max_constructed_type_nodes: verifier_config.max_constructed_type_nodes,
+            max_constructed_type_depth: verifier_config.max_constructed_type_depth,
         }
+    }
+
+    /// Rejects a type that would exceed the limits on constructed types, without building it.
+    ///
+    /// The type to measure is given by `has_root` and `components`:
+    /// - `has_root == false`: `components` is the one type to measure, e.g. `[vector<T>]` for an
+    ///   instantiated return type `vector<T>`.
+    /// - `has_root == true`: the type is a new node whose children are `components`, e.g. the
+    ///   struct node `S` with `components == [A, B]` for `S<A, B>`, or a function node with its
+    ///   parameter and return types as `components`.
+    ///
+    /// `type_args` are substituted for type parameters in `components`. As in the runtime,
+    /// references count toward neither node count nor depth. Stops at the first exceeded limit,
+    /// so the work is bounded by the limits.
+    fn check_constructed_type<'t>(
+        &self,
+        offset: CodeOffset,
+        has_root: bool,
+        components: impl IntoIterator<Item = &'t SignatureToken>,
+        type_args: &'t [SignatureToken],
+    ) -> PartialVMResult<()> {
+        if self.max_constructed_type_nodes.is_none() && self.max_constructed_type_depth.is_none() {
+            return Ok(());
+        }
+        let max_nodes = self.max_constructed_type_nodes.unwrap_or(usize::MAX);
+        let max_depth = self.max_constructed_type_depth.unwrap_or(usize::MAX);
+
+        let root_nodes = usize::from(has_root);
+        let mut nodes = root_nodes;
+        // Each entry is a type, the depth of its parent, and whether `type_args` are substituted
+        // into it. Type arguments are already instantiated, so their type parameters are leaves.
+        let mut pending: Vec<(&SignatureToken, usize, bool)> = components
+            .into_iter()
+            .map(|ty| (ty, root_nodes, !type_args.is_empty()))
+            .collect();
+        while let Some((ty, parent_depth, substitute)) = pending.pop() {
+            let depth = parent_depth.saturating_add(1);
+            let counted = match ty {
+                ST::Reference(inner) | ST::MutableReference(inner) => {
+                    pending.push((inner, parent_depth, substitute));
+                    false
+                },
+                ST::TypeParameter(idx) if substitute => {
+                    let type_arg = safe_unwrap!(type_args.get(*idx as usize));
+                    pending.push((type_arg, parent_depth, false));
+                    false
+                },
+                ST::Vector(inner) => {
+                    pending.push((inner, depth, substitute));
+                    true
+                },
+                ST::StructInstantiation(_, tys) => {
+                    pending.extend(tys.iter().map(|ty| (ty, depth, substitute)));
+                    true
+                },
+                ST::Function(params, results, _) => {
+                    pending.extend(
+                        params
+                            .iter()
+                            .chain(results)
+                            .map(|ty| (ty, depth, substitute)),
+                    );
+                    true
+                },
+                ST::Bool
+                | ST::U8
+                | ST::U16
+                | ST::U32
+                | ST::U64
+                | ST::U128
+                | ST::U256
+                | ST::I8
+                | ST::I16
+                | ST::I32
+                | ST::I64
+                | ST::I128
+                | ST::I256
+                | ST::Address
+                | ST::Signer
+                | ST::Struct(_)
+                | ST::TypeParameter(_) => true,
+            };
+            if counted {
+                nodes = nodes.saturating_add(1);
+                if nodes > max_nodes || depth > max_depth {
+                    return Err(self
+                        .error(StatusCode::TOO_MANY_TYPE_NODES, offset)
+                        .with_message("constructed type exceeds size limits".to_owned()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Substitutes `type_args` into `ty`, first rejecting the result if it would exceed the limits
+    /// on constructed types.
+    fn instantiate_checked(
+        &self,
+        offset: CodeOffset,
+        ty: &SignatureToken,
+        type_args: &Signature,
+    ) -> PartialVMResult<SignatureToken> {
+        self.check_constructed_type(offset, false, [ty], &type_args.0)?;
+        Ok(instantiate(ty, type_args))
+    }
+
+    /// Builds the struct type `struct_handle<type_args>`, first rejecting it if it would exceed
+    /// the limits on constructed types.
+    fn materialize_struct_type_checked(
+        &self,
+        offset: CodeOffset,
+        struct_handle: StructHandleIndex,
+        type_args: &Signature,
+    ) -> PartialVMResult<SignatureToken> {
+        self.check_constructed_type(offset, true, &type_args.0, &[])?;
+        Ok(materialize_struct_type(struct_handle, type_args))
     }
 
     fn local_at(&self, i: LocalIndex) -> &SignatureToken {
@@ -156,11 +276,7 @@ pub(crate) fn verify<'a>(
     function_view: &'a FunctionView<'a>,
     meter: &mut impl Meter,
 ) -> PartialVMResult<()> {
-    let verifier = &mut TypeSafetyChecker::new(
-        resolver,
-        function_view,
-        verifier_config.uniform_variant_field_handles,
-    );
+    let verifier = &mut TypeSafetyChecker::new(verifier_config, resolver, function_view);
 
     for block_id in function_view.cfg().blocks() {
         for offset in function_view.cfg().instr_indexes(block_id) {
@@ -205,7 +321,8 @@ fn borrow_field(
         },
     };
     let struct_def = verifier.resolver.struct_def_at(struct_def_index)?;
-    let expected_type = materialize_type(struct_def.struct_handle, type_args);
+    let expected_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     match operand {
         // For inner types use equality
         ST::Reference(inner) | ST::MutableReference(inner) if expected_type == *inner => (),
@@ -233,7 +350,7 @@ fn borrow_field(
                 .field_information
                 .field(Some(*variant), field_idx)
             {
-                let ty = instantiate(&field_def.signature.0, type_args);
+                let ty = verifier.instantiate_checked(offset, &field_def.signature.0, type_args)?;
                 if let Some(field_ty) = &field_ty {
                     // More than one field possible, compare types. Notice these types
                     // must be equal, not just assignable.
@@ -255,7 +372,10 @@ fn borrow_field(
         struct_def
             .field_information
             .field(None, field_idx)
-            .map(|field_def| instantiate(&field_def.signature.0, type_args))
+            .map(|field_def| {
+                verifier.instantiate_checked(offset, &field_def.signature.0, type_args)
+            })
+            .transpose()?
     };
     if let Some(field_ty) = field_ty {
         verifier.push(
@@ -314,12 +434,11 @@ fn borrow_global(
     }
 
     let struct_def = verifier.resolver.struct_def_at(idx)?;
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     if !verifier.abilities(&struct_type)?.has_key() {
         return Err(verifier.error(StatusCode::BORROWGLOBAL_WITHOUT_KEY_ABILITY, offset));
     }
-
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
     verifier.push(
         meter,
         if mut_ {
@@ -344,13 +463,16 @@ fn call(
         // For parameter to argument, use assignability
         if (type_actuals.is_empty() && !parameter.is_assignable_from(&arg))
             || (!type_actuals.is_empty()
-                && !instantiate(parameter, type_actuals).is_assignable_from(&arg))
+                && !verifier
+                    .instantiate_checked(offset, parameter, type_actuals)?
+                    .is_assignable_from(&arg))
         {
             return Err(verifier.error(StatusCode::CALL_TYPE_MISMATCH_ERROR, offset));
         }
     }
     for return_type in &verifier.resolver.signature_at(function_handle.return_).0 {
-        verifier.push(meter, instantiate(return_type, type_actuals))?
+        let return_type = verifier.instantiate_checked(offset, return_type, type_actuals)?;
+        verifier.push(meter, return_type)?
     }
     Ok(())
 }
@@ -419,7 +541,10 @@ fn clos_pack(
         abilities = abilities.intersect(verifier.abilities(&arg)?);
         // For captured param type to argument, use assignability
         if (type_actuals.is_empty() && !ty.is_assignable_from(&arg))
-            || (!type_actuals.is_empty() && !instantiate(ty, type_actuals).is_assignable_from(&arg))
+            || (!type_actuals.is_empty()
+                && !verifier
+                    .instantiate_checked(offset, ty, type_actuals)?
+                    .is_assignable_from(&arg))
         {
             return Err(verifier
                 .error(StatusCode::PACK_TYPE_MISMATCH_ERROR, offset)
@@ -434,12 +559,18 @@ fn clos_pack(
     }
 
     // Construct the resulting function type
-    let not_captured_param_tys = mask
-        .extract(&param_sgn.0, false)
+    let not_captured_param_tys = mask.extract(&param_sgn.0, false);
+    let ret_sign = verifier.resolver.signature_at(func_handle.return_);
+    verifier.check_constructed_type(
+        offset,
+        true,
+        not_captured_param_tys.iter().copied().chain(&ret_sign.0),
+        &type_actuals.0,
+    )?;
+    let not_captured_param_tys = not_captured_param_tys
         .into_iter()
         .cloned()
         .collect::<Vec<_>>();
-    let ret_sign = verifier.resolver.signature_at(func_handle.return_);
     verifier.push(
         meter,
         instantiate(
@@ -461,8 +592,10 @@ fn type_fields_signature(
         (StructFieldInformation::Declared(fields), None) => Ok(Signature(
             fields
                 .iter()
-                .map(|field_def| instantiate(&field_def.signature.0, type_args))
-                .collect(),
+                .map(|field_def| {
+                    verifier.instantiate_checked(offset, &field_def.signature.0, type_args)
+                })
+                .collect::<PartialVMResult<_>>()?,
         )),
         (StructFieldInformation::DeclaredVariants(variants), Some(variant))
             if (variant as usize) < variants.len() =>
@@ -471,8 +604,10 @@ fn type_fields_signature(
                 variants[variant as usize]
                     .fields
                     .iter()
-                    .map(|field_def| instantiate(&field_def.signature.0, type_args))
-                    .collect(),
+                    .map(|field_def| {
+                        verifier.instantiate_checked(offset, &field_def.signature.0, type_args)
+                    })
+                    .collect::<PartialVMResult<_>>()?,
             ))
         },
         _ => {
@@ -490,7 +625,8 @@ fn pack(
     variant: Option<VariantIndex>,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     let field_sig = type_fields_signature(verifier, meter, offset, struct_def, variant, type_args)?;
     for sig in field_sig.0.iter().rev() {
         let arg = safe_unwrap!(verifier.stack.pop());
@@ -512,7 +648,8 @@ fn unpack(
     variant: Option<VariantIndex>,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
 
     // Pop an abstract value from the stack and check if its type is equal to the one
     // declared.
@@ -535,7 +672,8 @@ fn test_variant(
     struct_def: &StructDefinition,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     let arg = safe_unwrap!(verifier.stack.pop());
     match arg {
         // For inner type, use equality
@@ -552,7 +690,8 @@ fn exists(
     struct_def: &StructDefinition,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     if !verifier.abilities(&struct_type)?.has_key() {
         return Err(verifier.error(
             StatusCode::EXISTS_WITHOUT_KEY_ABILITY_OR_BAD_ARGUMENT,
@@ -580,12 +719,12 @@ fn move_from(
     struct_def: &StructDefinition,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     if !verifier.abilities(&struct_type)?.has_key() {
         return Err(verifier.error(StatusCode::MOVEFROM_WITHOUT_KEY_ABILITY, offset));
     }
 
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
     let operand = safe_unwrap!(verifier.stack.pop());
     if operand != ST::Address {
         return Err(verifier.error(StatusCode::MOVEFROM_TYPE_MISMATCH_ERROR, offset));
@@ -601,12 +740,12 @@ fn move_to(
     struct_def: &StructDefinition,
     type_args: &Signature,
 ) -> PartialVMResult<()> {
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
+    let struct_type =
+        verifier.materialize_struct_type_checked(offset, struct_def.struct_handle, type_args)?;
     if !verifier.abilities(&struct_type)?.has_key() {
         return Err(verifier.error(StatusCode::MOVETO_WITHOUT_KEY_ABILITY, offset));
     }
 
-    let struct_type = materialize_type(struct_def.struct_handle, type_args);
     let key_struct_operand = safe_unwrap!(verifier.stack.pop());
     let signer_reference_operand = safe_unwrap!(verifier.stack.pop());
     if key_struct_operand != struct_type {
@@ -1237,6 +1376,7 @@ fn verify_instr(
                     return Err(verifier.error(StatusCode::TYPE_MISMATCH, offset));
                 }
             }
+            verifier.check_constructed_type(offset, true, [element_type], &[])?;
             verifier
                 .stack
                 .push(ST::Vector(Box::new(element_type.clone())));
@@ -1387,7 +1527,10 @@ fn verify_instr(
 // Helpers functions for types
 //
 
-fn materialize_type(struct_handle: StructHandleIndex, type_args: &Signature) -> SignatureToken {
+fn materialize_struct_type(
+    struct_handle: StructHandleIndex,
+    type_args: &Signature,
+) -> SignatureToken {
     if type_args.is_empty() {
         ST::Struct(struct_handle)
     } else {

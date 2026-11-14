@@ -272,6 +272,9 @@ crate::gas_schedule::macros::define_gas_parameters!(
             { RELEASE_V1_12.. => "keyless.base" },
             320_000_000,
         ],
+        // The bytecode verifier bounds the types it constructs by fixed limits equal to the
+        // defaults of `max_ty_size` and `max_ty_depth` (see `aptos_prod_verifier_config`). Changing
+        // these parameters does not change the verifier's limits.
         [
             max_ty_size: NumTypeNodes,
             { RELEASE_V1_15.. => "max_ty_size" },

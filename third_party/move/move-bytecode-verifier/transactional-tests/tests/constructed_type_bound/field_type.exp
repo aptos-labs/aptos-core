@@ -1,0 +1,50 @@
+processed 7 tasks
+task 0 lines 1-35:  publish [// Each instruction instantiates a field type, `T0` nested in 10 vectors, with `T0` of depth 10,]
+task 1 lines 38-53:  publish [// `pack` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::pack_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::pack_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 2 lines 56-71:  publish [// `unpack` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::unpack_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::unpack_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 3 lines 74-89:  publish [// `borrow_field` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::borrow_field_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::borrow_field_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 4 lines 92-107:  publish [// `pack_variant` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::pack_variant_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::pack_variant_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 5 lines 110-125:  publish [// `unpack_variant` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::unpack_variant_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::unpack_variant_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}
+task 6 lines 128-143:  publish [// `borrow_variant_field` instantiates a field type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::borrow_variant_field_field_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::borrow_variant_field_field_over_limit,
+    indices: [(FunctionDefinition, 0)],
+    offsets: [(FunctionDefinitionIndex(0), 1)],
+}

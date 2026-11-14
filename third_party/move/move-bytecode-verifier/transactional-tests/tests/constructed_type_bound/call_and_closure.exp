@@ -1,0 +1,18 @@
+processed 3 tasks
+task 0 lines 1-17:  publish [// The parameter type, `T0` nested in 10 vectors, is instantiated with `T0` of depth 10, which]
+task 1 lines 20-29:  publish [// The call instantiates a parameter type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::call_param_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::call_param_over_limit,
+    indices: [(FunctionDefinition, 1)],
+    offsets: [(FunctionDefinitionIndex(1), 1)],
+}
+task 2 lines 32-42:  publish [// The closure instantiates a captured parameter type of depth 21.]
+Error: Unable to publish module '0000000000000000000000000000000000000000000000000000000000000042::captured_param_over_limit'. Got VMError: {
+    major_status: TOO_MANY_TYPE_NODES,
+    sub_status: None,
+    location: 0x42::captured_param_over_limit,
+    indices: [(FunctionDefinition, 1)],
+    offsets: [(FunctionDefinitionIndex(1), 1)],
+}

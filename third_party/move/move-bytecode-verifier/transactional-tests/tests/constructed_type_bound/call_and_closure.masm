@@ -1,0 +1,42 @@
+//# publish
+// The parameter type, `T0` nested in 10 vectors, is instantiated with `T0` of depth 10, which
+// gives depth 20, within the limit.
+module 0x42::param_type_at_limit
+fun take<T0: drop>(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>)
+    ret
+
+fun call_take(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>)
+    move_loc l0
+    call take<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>
+    ret
+
+fun capture(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>>>>>>>>>)
+    move_loc l0
+    pack_closure take<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>, 1
+    pop
+    ret
+
+
+//# publish
+// The call instantiates a parameter type of depth 21.
+module 0x42::call_param_over_limit
+fun take<T0: drop>(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>)
+    ret
+
+fun f()
+    ld_u64 1
+    call take<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>
+    ret
+
+
+//# publish
+// The closure instantiates a captured parameter type of depth 21.
+module 0x42::captured_param_over_limit
+fun take<T0: drop>(l0: vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<T0>>>>>>>>>>)
+    ret
+
+fun f()
+    ld_u64 1
+    pack_closure take<vector<vector<vector<vector<vector<vector<vector<vector<vector<vector<u8>>>>>>>>>>>, 1
+    pop
+    ret
