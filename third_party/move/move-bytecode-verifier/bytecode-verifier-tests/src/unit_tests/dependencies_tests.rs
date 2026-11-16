@@ -364,3 +364,232 @@ fn use_unpublished_module() {
         StatusCode::MISSING_DEPENDENCY,
     );
 }
+
+fn config_with(public_implies_persistent: bool) -> VerifierConfig {
+    VerifierConfig {
+        public_implies_persistent,
+        ..VerifierConfig::default()
+    }
+}
+
+/// Returns module `0x0::M` with function `f()` of the given visibility and attributes. Module
+/// `0x0::Test` is declared as a friend.
+fn mk_attributed_module(
+    visibility: Visibility,
+    attributes: Vec<FunctionAttribute>,
+) -> CompiledModule {
+    let m = CompiledModule {
+        version: move_binary_format::file_format_common::VERSION_MAX,
+        module_handles: vec![ModuleHandle {
+            address: AddressIdentifierIndex(0),
+            name: IdentifierIndex(0),
+        }],
+        self_module_handle_idx: ModuleHandleIndex(0),
+        identifiers: vec![
+            Identifier::new("M").unwrap(),
+            Identifier::new("f").unwrap(),
+            Identifier::new("Test").unwrap(),
+        ],
+        address_identifiers: vec![AccountAddress::ZERO],
+        function_handles: vec![FunctionHandle {
+            module: ModuleHandleIndex(0),
+            name: IdentifierIndex(1),
+            parameters: SignatureIndex(0),
+            return_: SignatureIndex(0),
+            type_parameters: vec![],
+            access_specifiers: None,
+            attributes,
+        }],
+        function_defs: vec![FunctionDefinition {
+            function: FunctionHandleIndex(0),
+            visibility,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: Some(CodeUnit {
+                locals: SignatureIndex(0),
+                code: vec![Bytecode::Ret],
+            }),
+        }],
+        struct_variant_handles: vec![],
+        struct_variant_instantiations: vec![],
+        variant_field_handles: vec![],
+        signatures: vec![Signature(vec![])],
+        struct_defs: vec![],
+        struct_handles: vec![],
+        constant_pool: vec![],
+        metadata: vec![],
+        field_handles: vec![],
+        friend_decls: vec![ModuleHandle {
+            address: AddressIdentifierIndex(0),
+            name: IdentifierIndex(2),
+        }],
+        struct_def_instantiations: vec![],
+        function_instantiations: vec![],
+        field_instantiations: vec![],
+        variant_field_instantiations: vec![],
+    };
+    move_bytecode_verifier::verify_module(&m).unwrap();
+    m
+}
+
+/// Returns module `0x0::Test` calling `0x0::M::f()` through a handle with `persistent` attribute.
+fn mk_persistent_caller_module() -> CompiledModule {
+    let m = CompiledModule {
+        version: move_binary_format::file_format_common::VERSION_MAX,
+        module_handles: vec![
+            ModuleHandle {
+                address: AddressIdentifierIndex(0),
+                name: IdentifierIndex(0),
+            },
+            ModuleHandle {
+                address: AddressIdentifierIndex(0),
+                name: IdentifierIndex(1),
+            },
+        ],
+        self_module_handle_idx: ModuleHandleIndex(0),
+        identifiers: vec![
+            Identifier::new("Test").unwrap(),
+            Identifier::new("M").unwrap(),
+            Identifier::new("test_fn").unwrap(),
+            Identifier::new("f").unwrap(),
+        ],
+        address_identifiers: vec![AccountAddress::ZERO],
+        function_handles: vec![
+            FunctionHandle {
+                module: ModuleHandleIndex(0),
+                name: IdentifierIndex(2),
+                parameters: SignatureIndex(0),
+                return_: SignatureIndex(0),
+                type_parameters: vec![],
+                access_specifiers: None,
+                attributes: vec![],
+            },
+            FunctionHandle {
+                module: ModuleHandleIndex(1),
+                name: IdentifierIndex(3),
+                parameters: SignatureIndex(0),
+                return_: SignatureIndex(0),
+                type_parameters: vec![],
+                access_specifiers: None,
+                attributes: vec![FunctionAttribute::Persistent],
+            },
+        ],
+        function_defs: vec![FunctionDefinition {
+            function: FunctionHandleIndex(0),
+            visibility: Visibility::Private,
+            is_entry: false,
+            acquires_global_resources: vec![],
+            code: Some(CodeUnit {
+                locals: SignatureIndex(0),
+                code: vec![Bytecode::Call(FunctionHandleIndex(1)), Bytecode::Ret],
+            }),
+        }],
+        struct_variant_handles: vec![],
+        struct_variant_instantiations: vec![],
+        variant_field_handles: vec![],
+        signatures: vec![Signature(vec![])],
+        struct_defs: vec![],
+        struct_handles: vec![],
+        constant_pool: vec![],
+        metadata: vec![],
+        field_handles: vec![],
+        friend_decls: vec![],
+        struct_def_instantiations: vec![],
+        function_instantiations: vec![],
+        field_instantiations: vec![],
+        variant_field_instantiations: vec![],
+    };
+    move_bytecode_verifier::verify_module(&m).unwrap();
+    m
+}
+
+/// Returns a script calling `0x0::M::f()` through a handle with `persistent` attribute.
+fn mk_persistent_caller_script() -> CompiledScript {
+    let s = CompiledScript {
+        version: move_binary_format::file_format_common::VERSION_MAX,
+        module_handles: vec![ModuleHandle {
+            address: AddressIdentifierIndex(0),
+            name: IdentifierIndex(0),
+        }],
+        identifiers: vec![Identifier::new("M").unwrap(), Identifier::new("f").unwrap()],
+        address_identifiers: vec![AccountAddress::ZERO],
+        function_handles: vec![FunctionHandle {
+            module: ModuleHandleIndex(0),
+            name: IdentifierIndex(1),
+            parameters: SignatureIndex(0),
+            return_: SignatureIndex(0),
+            type_parameters: vec![],
+            access_specifiers: None,
+            attributes: vec![FunctionAttribute::Persistent],
+        }],
+        function_instantiations: vec![],
+        type_parameters: vec![],
+        parameters: SignatureIndex(0),
+        access_specifiers: None,
+        code: CodeUnit {
+            locals: SignatureIndex(0),
+            code: vec![Bytecode::Call(FunctionHandleIndex(0)), Bytecode::Ret],
+        },
+        signatures: vec![Signature(vec![])],
+        struct_handles: vec![],
+        constant_pool: vec![],
+        metadata: vec![],
+    };
+    move_bytecode_verifier::verify_script(&s).unwrap();
+    s
+}
+
+#[test]
+fn public_function_linked_as_persistent() {
+    use FunctionAttribute::*;
+
+    // Definition attributes of public `f`, and the expected linking error when public functions
+    // are not (first) and are (second) treated as persistent.
+    let cases = [
+        (vec![], None, None),
+        (vec![Persistent], None, None),
+        (vec![ModuleLock], Some(StatusCode::LINKER_ERROR), None),
+        (vec![Persistent, ModuleLock], None, None),
+    ];
+    for (attributes, expected_if_disabled, expected_if_enabled) in cases {
+        let deps = &[mk_attributed_module(Visibility::Public, attributes.clone())];
+        for (public_implies_persistent, expected) in
+            [(false, expected_if_disabled), (true, expected_if_enabled)]
+        {
+            let config = config_with(public_implies_persistent);
+
+            let result = dependencies::verify_script(&config, &mk_persistent_caller_script(), deps);
+            assert_eq!(
+                result.err().map(|err| err.major_status()),
+                expected,
+                "script linking against {:?} with public_implies_persistent = {}",
+                attributes,
+                public_implies_persistent,
+            );
+
+            let result = dependencies::verify_module(&config, &mk_persistent_caller_module(), deps);
+            assert_eq!(
+                result.err().map(|err| err.major_status()),
+                expected,
+                "module linking against {:?} with public_implies_persistent = {}",
+                attributes,
+                public_implies_persistent,
+            );
+        }
+    }
+}
+
+#[test]
+fn friend_function_not_linked_as_persistent() {
+    let deps = &[mk_attributed_module(Visibility::Friend, vec![])];
+    for public_implies_persistent in [false, true] {
+        let config = config_with(public_implies_persistent);
+        let result = dependencies::verify_module(&config, &mk_persistent_caller_module(), deps);
+        assert_eq!(
+            result.unwrap_err().major_status(),
+            StatusCode::LINKER_ERROR,
+            "public_implies_persistent = {}",
+            public_implies_persistent,
+        );
+    }
+}

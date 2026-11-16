@@ -244,7 +244,7 @@ impl Compatibility {
                     !old_func.is_entry() || new_func.is_entry()
                 };
             let is_attribute_compatible =
-                FunctionAttribute::is_compatible_with(old_func.attributes(), new_func.attributes());
+                FunctionAttribute::is_upgradable_to(old_func.attributes(), new_func.attributes());
             let error_msg = if !is_vis_compatible {
                 Some("changed visibility")
             } else if !is_entry_compatible {

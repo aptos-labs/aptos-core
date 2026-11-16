@@ -87,6 +87,10 @@ pub struct VerifierConfig {
     /// Maximum depth of a type that type-safety verification constructs, measured as for
     /// `max_constructed_type_nodes`.
     pub max_constructed_type_depth: Option<usize>,
+    /// If enabled, linking treats every public function as persistent. Otherwise, a public
+    /// function without the `persistent` attribute is treated as persistent only if it has no
+    /// attributes at all.
+    pub public_implies_persistent: bool,
 }
 
 /// Scope of verification.
@@ -298,6 +302,8 @@ impl VerifierConfig {
 
         max_constructed_type_nodes: None,
         max_constructed_type_depth: None,
+
+        public_implies_persistent: true,
     };
 }
 
@@ -354,6 +360,8 @@ impl VerifierConfig {
 
             max_constructed_type_nodes: Some(128),
             max_constructed_type_depth: Some(20),
+
+            public_implies_persistent: true,
         }
     }
 

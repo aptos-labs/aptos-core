@@ -388,17 +388,32 @@ pub enum FunctionAttribute {
 }
 
 impl FunctionAttribute {
-    /// Returns true if the attributes in `with` are compatible with
-    /// the attributes in `this`. Typically, `this` is an imported
-    /// function handle and `with` the matching definition. Currently,
-    /// `persistent` and all non-private struct related attributes are relevant for this check.
-    pub fn is_compatible_with(this: &[Self], with: &[Self]) -> bool {
-        for attr in this {
-            if attr.cannot_be_removed() && !with.contains(attr) {
-                return false;
-            }
-        }
-        true
+    /// Returns true if a function handle with `imported` attributes can link to a definition
+    /// with `defined` attributes and `defined_visibility`.
+    ///
+    /// Invariant: every attribute in `imported` that cannot be removed holds for the definition.
+    /// `Persistent` holds if the definition is public or has the attribute; any other such
+    /// attribute holds if `defined` contains it. Compatible upgrades keep these attributes and
+    /// public visibility, so a valid link stays valid across upgrades.
+    pub fn is_linkable_to(
+        imported: &[Self],
+        defined: &[Self],
+        defined_visibility: Visibility,
+    ) -> bool {
+        imported.iter().all(|attr| {
+            !attr.cannot_be_removed()
+                || defined.contains(attr)
+                || (*attr == FunctionAttribute::Persistent
+                    && defined_visibility == Visibility::Public)
+        })
+    }
+
+    /// Returns true if a function with `old` attributes can be upgraded to a function with `new`
+    /// attributes: attributes which cannot be removed must be kept. Attributes are compared
+    /// literally, ignoring visibility, so this must not be used for linking.
+    pub fn is_upgradable_to(old: &[Self], new: &[Self]) -> bool {
+        old.iter()
+            .all(|attr| !attr.cannot_be_removed() || new.contains(attr))
     }
 
     /// Returns true if the attribute cannot be removed from the function handle once added.

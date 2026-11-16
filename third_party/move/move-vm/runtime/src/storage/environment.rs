@@ -8,7 +8,7 @@ use crate::{
     native_functions::{NativeFunction, NativeFunctions},
     storage::{
         ty_tag_converter::{TypeTagCache, TypeTagConverter},
-        verified_module_cache::{VerifierCacheKey, VERIFIED_MODULES_CACHE},
+        verified_module_cache::{VerifierCacheKey, VERIFIED_MODULES_CACHE, VERIFIED_SCRIPTS_CACHE},
     },
     Module, Script,
 };
@@ -157,19 +157,30 @@ impl RuntimeEnvironment {
     ///   1. Binary complexity check, if enabled,
     ///   2. Move bytecode verifier,
     ///   3. Verifier extension, if provided.
+    ///
+    /// `serialized_script_sha3_256` must be the SHA3-256 hash of the serialized
+    /// script. It is used as the key for caching verification results.
     pub fn build_locally_verified_script(
         &self,
         compiled_script: Arc<CompiledScript>,
         script_size: usize,
+        serialized_script_sha3_256: &[u8; 32],
     ) -> VMResult<LocallyVerifiedScript> {
+        // Runs outside the verification cache because the cache key does not
+        // cover whether the check is enabled.
         if self.vm_config.enable_script_complexity_check {
             check_script_complexity(&compiled_script, complexity_budget(script_size))
                 .map_err(|err| err.finish(Location::Script))?;
         }
-        move_bytecode_verifier::verify_script_with_config(
-            &self.vm_config().verifier_config,
-            compiled_script.as_ref(),
-        )?;
+        let cache_key =
+            VerifierCacheKey::new(*serialized_script_sha3_256, self.verifier_config_hash);
+        if !VERIFIED_SCRIPTS_CACHE.contains(&cache_key) {
+            move_bytecode_verifier::verify_script_with_config(
+                &self.vm_config().verifier_config,
+                compiled_script.as_ref(),
+            )?;
+            VERIFIED_SCRIPTS_CACHE.put(cache_key);
+        }
         Ok(LocallyVerifiedScript(compiled_script))
     }
 
@@ -413,6 +424,12 @@ impl RuntimeEnvironment {
         VERIFIED_MODULES_CACHE.flush();
     }
 
+    /// Flushes the global verified script cache. Should be used when verifier configuration has
+    /// changed.
+    pub fn flush_verified_script_cache() {
+        VERIFIED_SCRIPTS_CACHE.flush();
+    }
+
     /// Logs the size of the verified module cache.
     pub fn log_verified_cache_size() {
         let size = VERIFIED_MODULES_CACHE.size();
@@ -527,4 +544,54 @@ fn check_natives(module: &CompiledModule) -> VMResult<()> {
         }
     }
     Ok(())
+}
+
+// The verifier cache is always empty if disabled, e.g., when features are unified with the
+// integration tests.
+#[cfg(all(test, not(feature = "disable_verifier_cache")))]
+mod test {
+    use super::*;
+    use move_binary_format::file_format::{empty_script, Bytecode};
+    use move_bytecode_verifier::VerifierConfig;
+
+    #[test]
+    fn test_verified_scripts_cache() {
+        // Unique hash so that no other test uses the same cache entry.
+        let hash = [0xAB; 32];
+        let environment = RuntimeEnvironment::new(vec![]);
+        let key = VerifierCacheKey::new(hash, *environment.verifier_config_hash());
+        assert!(!VERIFIED_SCRIPTS_CACHE.contains(&key));
+
+        // The base complexity budget covers the scripts below, so their size does not matter.
+        let size = 0;
+        let script = Arc::new(empty_script());
+        assert!(environment
+            .build_locally_verified_script(script, size, &hash)
+            .is_ok());
+        assert!(VERIFIED_SCRIPTS_CACHE.contains(&key));
+
+        // Verification is skipped for a cached hash, even if the script itself does not verify.
+        let mut invalid_script = empty_script();
+        invalid_script.code.code = vec![Bytecode::Pop, Bytecode::Ret];
+        assert!(environment
+            .build_locally_verified_script(Arc::new(invalid_script.clone()), size, &[0xCD; 32])
+            .is_err());
+        assert!(environment
+            .build_locally_verified_script(Arc::new(invalid_script), size, &hash)
+            .is_ok());
+
+        // Scripts verified under a different config are not treated as verified.
+        let other_environment = RuntimeEnvironment::new_with_config(vec![], VMConfig {
+            verifier_config: VerifierConfig {
+                max_loop_depth: Some(1),
+                ..VerifierConfig::default()
+            },
+            ..VMConfig::default()
+        });
+        let other_key = VerifierCacheKey::new(hash, *other_environment.verifier_config_hash());
+        assert!(!VERIFIED_SCRIPTS_CACHE.contains(&other_key));
+
+        RuntimeEnvironment::flush_verified_script_cache();
+        assert!(!VERIFIED_SCRIPTS_CACHE.contains(&key));
+    }
 }

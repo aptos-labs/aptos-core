@@ -120,7 +120,7 @@ where
     T: ModuleStorage
         + ScriptCache<Key = [u8; 32], Deserialized = CompiledScript, Verified = Script>,
 {
-    fn metered_verify_and_cache_script(
+    fn metered_verify_script(
         &self,
         gas_meter: &mut impl DependencyGasMeter,
         traversal_context: &mut TraversalContext,
@@ -128,8 +128,24 @@ where
     ) -> VMResult<Arc<Script>> {
         use Code::*;
 
+        let public_implies_persistent = self
+            .runtime_environment()
+            .vm_config()
+            .verifier_config
+            .public_implies_persistent;
+
         let hash = sha3_256(serialized_script);
-        let deserialized_script = match self.module_storage.get_script(&hash) {
+
+        // TODO: remove the per-block script cache (and this gate) once `LinkPublicAsPersistent`
+        // is enabled on mainnet. Caching the linked script is only sound once a compatible
+        // upgrade can no longer make linking fail; until then, keeping the old behavior here
+        // ensures upgrading to this binary does not change outcomes before the flag activates.
+        let cached_script = if public_implies_persistent {
+            None
+        } else {
+            self.module_storage.get_script(&hash)
+        };
+        let deserialized_script = match cached_script {
             Some(Verified(script)) => {
                 // Before returning early, meter modules because script might have been cached by
                 // other thread.
@@ -147,9 +163,11 @@ where
                 .map(Arc::new)?,
         };
 
-        let locally_verified_script = self
-            .runtime_environment()
-            .build_locally_verified_script(deserialized_script, serialized_script.len())?;
+        let locally_verified_script = self.runtime_environment().build_locally_verified_script(
+            deserialized_script,
+            serialized_script.len(),
+            &hash,
+        )?;
 
         let immediate_dependencies = locally_verified_script
             .immediate_dependencies_iter()
@@ -163,9 +181,13 @@ where
             .runtime_environment()
             .build_verified_script(locally_verified_script, &immediate_dependencies)?;
 
-        Ok(self
-            .module_storage
-            .insert_verified_script(hash, verified_script))
+        if public_implies_persistent {
+            Ok(Arc::new(verified_script))
+        } else {
+            Ok(self
+                .module_storage
+                .insert_verified_script(hash, verified_script))
+        }
     }
 }
 
@@ -383,8 +405,7 @@ where
         serialized_script: &[u8],
         ty_args: &[TypeTag],
     ) -> VMResult<LoadedFunction> {
-        let script =
-            self.metered_verify_and_cache_script(gas_meter, traversal_context, serialized_script)?;
+        let script = self.metered_verify_script(gas_meter, traversal_context, serialized_script)?;
         self.build_instantiated_script(gas_meter, traversal_context, script, ty_args)
     }
 }
