@@ -90,6 +90,9 @@ pub enum TimedFeatureFlag {
 
     /// Checks scripts against the binary complexity budget before they are verified and loaded.
     ScriptComplexityCheck,
+    /// Charge every struct variant and variant field instantiation in the module complexity
+    /// check, not only those referenced from code.
+    MeterVariantInstantiationTables,
 }
 
 /// Representation of features that are gated by the block timestamps.
@@ -126,6 +129,8 @@ impl TimedFeatureOverride {
             // TODO: we may want to remove this before merging, but keep it for replay run.
             (Replay, BoundVerifierConstructedTypes) => Some(true),
             (Replay, ScriptComplexityCheck) => Some(true),
+            // TODO: we may want to remove this before merging, but keep it for replay run.
+            (Replay, MeterVariantInstantiationTables) => Some(true),
             // Add overrides for testing here.
             (Testing, EntryCompatibility) => Some(true),
 
@@ -161,7 +166,8 @@ impl TimedFeatureOverride {
                 | UniformVariantFieldHandles
                 | MeterClosureCapturedLayouts
                 | BoundVerifierConstructedTypes
-                | ScriptComplexityCheck,
+                | ScriptComplexityCheck
+                | MeterVariantInstantiationTables,
             ) => None,
         }
     }
@@ -427,6 +433,22 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
             (ScriptComplexityCheck, MAINNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+
+            // Without a date, TESTING enables this from genesis. On a network where only some
+            // validators run a release with the check, they would then disagree on modules over
+            // the budget.
+            (MeterVariantInstantiationTables, TESTING) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (MeterVariantInstantiationTables, TESTNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (MeterVariantInstantiationTables, MAINNET) => Los_Angeles
                 .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
