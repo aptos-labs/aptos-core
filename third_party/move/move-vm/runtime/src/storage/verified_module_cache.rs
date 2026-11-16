@@ -70,6 +70,11 @@ impl VerifiedModuleCache {
 lazy_static! {
     pub(crate) static ref VERIFIED_MODULES_CACHE: VerifiedModuleCache =
         VerifiedModuleCache::empty();
+
+    /// Cache for already locally verified scripts, keyed by script hash. Linking a script depends
+    /// on its dependencies and is never cached.
+    pub(crate) static ref VERIFIED_SCRIPTS_CACHE: VerifiedModuleCache =
+        VerifiedModuleCache::empty();
 }
 
 #[cfg_attr(feature = "force-inline", inline(always))]
