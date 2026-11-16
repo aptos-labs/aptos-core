@@ -44,7 +44,8 @@ use mono_move_global_context::{
 };
 use move_binary_format::{
     access::{ModuleAccess, ScriptAccess},
-    errors::VMError,
+    check_complexity::{check_script_complexity, complexity_budget},
+    errors::{Location, VMError},
     file_format::{CompiledScript, Visibility},
     module_script_conversion::script_into_module,
 };
@@ -531,6 +532,8 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
             })
             .at(ErrorLocation::Script)
         })?;
+        check_script_complexity(&script, complexity_budget(script_code.len()))
+            .map_err(|err| script_verification_failed(err.finish(Location::Script)))?;
         let verifier_config = self.module_provider.verifier_config();
         move_bytecode_verifier::verify_script_with_config(verifier_config, &script)
             .map_err(script_verification_failed)?;

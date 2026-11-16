@@ -347,6 +347,8 @@ pub fn aptos_prod_vm_config(
         meter_closure_captured_layouts: timed_features
             .is_enabled(TimedFeatureFlag::MeterClosureCapturedLayouts)
             || gas_feature_version >= RELEASE_V1_50,
+        enable_script_complexity_check: timed_features
+            .is_enabled(TimedFeatureFlag::ScriptComplexityCheck),
     };
 
     // Note: if max_value_nest_depth changed, make sure the constant is in-sync. Do not remove this

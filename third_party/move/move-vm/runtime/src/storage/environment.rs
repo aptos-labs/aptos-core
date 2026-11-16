@@ -16,6 +16,7 @@ use ambassador::delegatable_trait;
 use bytes::Bytes;
 use move_binary_format::{
     access::{ModuleAccess, ScriptAccess},
+    check_complexity::{check_script_complexity, complexity_budget},
     errors::{verification_error, Location, PartialVMError, PartialVMResult, VMResult},
     file_format::{CompiledScript, StructFieldInformation, TableIndex},
     CompiledModule, IndexKind,
@@ -152,13 +153,19 @@ impl RuntimeEnvironment {
         self.vm_config.delayed_field_optimization_enabled = true;
     }
 
-    /// Creates a locally verified compiled script by running:
-    ///   1. Move bytecode verifier,
-    ///   2. Verifier extension, if provided.
+    /// Creates a locally verified compiled script of the given serialized size by running:
+    ///   1. Binary complexity check, if enabled,
+    ///   2. Move bytecode verifier,
+    ///   3. Verifier extension, if provided.
     pub fn build_locally_verified_script(
         &self,
         compiled_script: Arc<CompiledScript>,
+        script_size: usize,
     ) -> VMResult<LocallyVerifiedScript> {
+        if self.vm_config.enable_script_complexity_check {
+            check_script_complexity(&compiled_script, complexity_budget(script_size))
+                .map_err(|err| err.finish(Location::Script))?;
+        }
         move_bytecode_verifier::verify_script_with_config(
             &self.vm_config().verifier_config,
             compiled_script.as_ref(),
