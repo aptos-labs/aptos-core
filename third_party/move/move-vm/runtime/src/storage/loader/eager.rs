@@ -89,39 +89,30 @@ where
     T: ModuleStorage
         + ScriptCache<Key = [u8; 32], Deserialized = CompiledScript, Verified = Script>,
 {
-    fn unmetered_deserialize_and_cache_script(
+    fn unmetered_verify_script(
         &self,
-        serialized_script: &[u8],
-    ) -> VMResult<Arc<CompiledScript>> {
-        let hash = sha3_256(serialized_script);
-        Ok(match self.module_storage.get_script(&hash) {
-            Some(script) => script.deserialized().clone(),
-            None => {
-                let deserialized_script = self
-                    .runtime_environment()
-                    .deserialize_into_script(serialized_script)?;
-                self.module_storage
-                    .insert_deserialized_script(hash, deserialized_script)
-            },
-        })
-    }
-
-    fn unmetered_verify_and_cache_script(&self, serialized_script: &[u8]) -> VMResult<Arc<Script>> {
+        deserialized_script: Arc<CompiledScript>,
+        script_size: usize,
+        hash: &[u8; 32],
+        public_implies_persistent: bool,
+    ) -> VMResult<Arc<Script>> {
         use Code::*;
 
-        let hash = sha3_256(serialized_script);
-        let deserialized_script = match self.module_storage.get_script(&hash) {
-            Some(Verified(script)) => return Ok(script),
-            Some(Deserialized(deserialized_script)) => deserialized_script,
-            None => self
-                .runtime_environment()
-                .deserialize_into_script(serialized_script)
-                .map(Arc::new)?,
-        };
+        // TODO: remove the per-block script cache (and this gate) once `LinkPublicAsPersistent`
+        // is enabled on mainnet. Caching the linked script is only sound once a compatible
+        // upgrade can no longer make linking fail; until then, keeping the old behavior here
+        // ensures upgrading to this binary does not change outcomes before the flag activates.
+        if !public_implies_persistent {
+            if let Some(Verified(script)) = self.module_storage.get_script(hash) {
+                return Ok(script);
+            }
+        }
 
-        let locally_verified_script = self
-            .runtime_environment()
-            .build_locally_verified_script(deserialized_script, serialized_script.len())?;
+        let locally_verified_script = self.runtime_environment().build_locally_verified_script(
+            deserialized_script,
+            script_size,
+            hash,
+        )?;
 
         let immediate_dependencies = locally_verified_script
             .immediate_dependencies_iter()
@@ -135,9 +126,13 @@ where
             .runtime_environment()
             .build_verified_script(locally_verified_script, &immediate_dependencies)?;
 
-        Ok(self
-            .module_storage
-            .insert_verified_script(hash, verified_script))
+        if public_implies_persistent {
+            Ok(Arc::new(verified_script))
+        } else {
+            Ok(self
+                .module_storage
+                .insert_verified_script(*hash, verified_script))
+        }
     }
 }
 
@@ -342,9 +337,40 @@ where
         serialized_script: &[u8],
         ty_args: &[TypeTag],
     ) -> VMResult<LoadedFunction> {
+        let public_implies_persistent = self
+            .runtime_environment()
+            .vm_config()
+            .verifier_config
+            .public_implies_persistent;
+
+        let hash = sha3_256(serialized_script);
+
+        // TODO: remove the per-block script cache (and this gate) once `LinkPublicAsPersistent`
+        // is enabled on mainnet.
+        let cached_script = if public_implies_persistent {
+            None
+        } else {
+            self.module_storage.get_script(&hash)
+        };
+        let deserialized_script = match cached_script {
+            Some(script) => script.deserialized().clone(),
+            None => {
+                let deserialized_script = self
+                    .runtime_environment()
+                    .deserialize_into_script(serialized_script)?;
+                if public_implies_persistent {
+                    Arc::new(deserialized_script)
+                } else {
+                    self.module_storage
+                        .insert_deserialized_script(hash, deserialized_script)
+                }
+            },
+        };
+
         if config.charge_for_dependencies {
-            let compiled_script = self.unmetered_deserialize_and_cache_script(serialized_script)?;
-            let compiled_script = traversal_context.referenced_scripts.alloc(compiled_script);
+            let compiled_script = traversal_context
+                .referenced_scripts
+                .alloc(deserialized_script.clone());
 
             // TODO(Gas): Should we charge dependency gas for the script itself?
             check_dependencies_and_charge_gas(
@@ -364,7 +390,12 @@ where
             )?;
         }
 
-        let script = self.unmetered_verify_and_cache_script(serialized_script)?;
+        let script = self.unmetered_verify_script(
+            deserialized_script,
+            serialized_script.len(),
+            &hash,
+            public_implies_persistent,
+        )?;
         self.build_instantiated_script(gas_meter, traversal_context, script, ty_args)
     }
 }

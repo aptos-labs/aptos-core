@@ -22,7 +22,7 @@ use move_vm_runtime::{
     RuntimeEnvironment, ScriptLoader, StructDefinitionLoader,
 };
 use move_vm_test_utils::InMemoryStorage;
-use move_vm_types::{gas::UnmeteredGasMeter, sha3_256};
+use move_vm_types::gas::UnmeteredGasMeter;
 use test_case::test_case;
 
 fn in_memory_storage(enable_lazy_loading: bool) -> InMemoryStorage {
@@ -297,7 +297,6 @@ fn test_load_script(enable_lazy_loading: bool) {
     let code_storage = module_bytes_storage.into_unsync_code_storage();
 
     let serialized_script = make_script(vec!["a"]);
-    let hash = sha3_256(&serialized_script);
 
     dispatch_loader!(&code_storage, loader, {
         let traversal_storage = TraversalStorage::new();
@@ -309,7 +308,8 @@ fn test_load_script(enable_lazy_loading: bool) {
             &[],
         ));
 
-        code_storage.assert_cached_state(vec![], vec![&hash]);
+        // Scripts are not cached.
+        code_storage.assert_cached_state(vec![], vec![]);
         if loader.is_lazy_loading_enabled() {
             // For lazy loading, we load only immediate dependencies.
             code_storage

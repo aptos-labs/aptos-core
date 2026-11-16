@@ -128,6 +128,7 @@ where
                     // Additionally, if the verifier config changes, we flush static verifier cache
                     // as well.
                     RuntimeEnvironment::flush_verified_module_cache();
+                    RuntimeEnvironment::flush_verified_script_cache();
                 }
             }
 

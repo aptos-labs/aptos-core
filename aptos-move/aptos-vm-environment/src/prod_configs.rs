@@ -191,6 +191,8 @@ pub fn aptos_prod_verifier_config(
         timed_features.is_enabled(TimedFeatureFlag::UniformVariantFieldHandles);
     let bound_constructed_types =
         timed_features.is_enabled(TimedFeatureFlag::BoundVerifierConstructedTypes);
+    let public_implies_persistent =
+        timed_features.is_enabled(TimedFeatureFlag::LinkPublicAsPersistent);
 
     VerifierConfig {
         scope: VerificationScope::Everything,
@@ -253,6 +255,7 @@ pub fn aptos_prod_verifier_config(
         // verify.
         max_constructed_type_nodes: bound_constructed_types.then_some(128),
         max_constructed_type_depth: bound_constructed_types.then_some(20),
+        public_implies_persistent,
     }
 }
 

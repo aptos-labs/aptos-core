@@ -93,6 +93,10 @@ pub enum TimedFeatureFlag {
     /// Charge every struct variant and variant field instantiation in the module complexity
     /// check, not only those referenced from code.
     MeterVariantInstantiationTables,
+
+    /// Linking treats every public function as persistent, as the runtime and the upgrade
+    /// compatibility checks do.
+    LinkPublicAsPersistent,
 }
 
 /// Representation of features that are gated by the block timestamps.
@@ -131,6 +135,7 @@ impl TimedFeatureOverride {
             (Replay, ScriptComplexityCheck) => Some(true),
             // TODO: we may want to remove this before merging, but keep it for replay run.
             (Replay, MeterVariantInstantiationTables) => Some(true),
+            (Replay, LinkPublicAsPersistent) => Some(true),
             // Add overrides for testing here.
             (Testing, EntryCompatibility) => Some(true),
 
@@ -167,7 +172,8 @@ impl TimedFeatureOverride {
                 | MeterClosureCapturedLayouts
                 | BoundVerifierConstructedTypes
                 | ScriptComplexityCheck
-                | MeterVariantInstantiationTables,
+                | MeterVariantInstantiationTables
+                | LinkPublicAsPersistent,
             ) => None,
         }
     }
@@ -450,6 +456,18 @@ impl TimedFeatureFlag {
                 .with_timezone(&Utc),
             (MeterVariantInstantiationTables, MAINNET) => Los_Angeles
                 .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+
+            // For testing, time set to 1 hour after the beginning of time to test the old and new behaviors in tests.
+            (LinkPublicAsPersistent, TESTING) => BEGINNING_OF_TIME.with_hour(1).unwrap(),
+            // TODO: set actual dates instead of the following dummy ones.
+            (LinkPublicAsPersistent, TESTNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (LinkPublicAsPersistent, MAINNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 
