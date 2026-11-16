@@ -12,7 +12,7 @@ use hashbrown::{Equivalent, HashMap};
 use move_binary_format::{errors::PartialVMResult, CompiledModule};
 use move_core_types::language_storage::ModuleId;
 use move_vm_runtime::{LayoutCacheEntry, LayoutCacheKey, Module, RuntimeEnvironment};
-use move_vm_types::code::{ModuleCache, ModuleCode, WithSize};
+use move_vm_types::code::{ModuleCache, ModuleCode, WithSize, WithSizeEstimate};
 use std::{
     hash::Hash,
     ops::Deref,
@@ -30,11 +30,13 @@ struct Entry<Deserialized, Verified, Extension> {
     overridden: AtomicBool,
     /// Cached verified module. Must always be verified.
     module: Arc<ModuleCode<Deserialized, Verified, Extension>>,
+    /// Estimated number of bytes the module occupies in memory.
+    size_in_bytes: usize,
 }
 
 impl<Deserialized, Verified, Extension> Entry<Deserialized, Verified, Extension>
 where
-    Verified: Deref<Target = Arc<Deserialized>>,
+    Verified: Deref<Target = Arc<Deserialized>> + WithSizeEstimate,
     Extension: WithSize,
 {
     /// Returns a new valid module. Returns a (panic) error if the module is not verified.
@@ -45,10 +47,28 @@ where
             ));
         }
 
+        // Entry size is the sum of the module's serialized bytes, held by the extension, and the
+        // estimated memory of the module loaded from them.
+        let size_in_bytes = module
+            .extension()
+            .size_in_bytes()
+            .saturating_add(module.code().verified().size_estimate_in_bytes());
         Ok(Self {
             overridden: AtomicBool::new(false),
             module,
+            size_in_bytes,
         })
+    }
+}
+
+impl<Deserialized, Verified, Extension> Entry<Deserialized, Verified, Extension>
+where
+    Verified: Deref<Target = Arc<Deserialized>>,
+    Extension: WithSize,
+{
+    /// Returns the estimated number of bytes the module occupies in memory.
+    fn size_in_bytes(&self) -> usize {
+        self.size_in_bytes
     }
 
     /// Marks the module as overridden.
@@ -78,6 +98,7 @@ where
         Self {
             overridden: AtomicBool::new(overridden),
             module: Arc::clone(&self.module),
+            size_in_bytes: self.size_in_bytes,
         }
     }
 }
@@ -92,7 +113,8 @@ pub const DEFAULT_MAX_LAYOUT_CACHE_SIZE_IN_BYTES: usize = 1024 * 1024 * 1024;
 pub struct GlobalModuleCache<K, D, V, E> {
     /// Module cache containing the verified code.
     module_cache: HashMap<K, Entry<D, V, E>>,
-    /// Sum of serialized sizes (in bytes) of all cached modules.
+    /// Sum of estimated sizes (in bytes) of all cached modules, covering both their serialized
+    /// bytes and their loaded representation.
     size: usize,
     /// Cached layouts of structs or enums. This cache stores roots only and is invalidated when
     /// modules are published.
@@ -174,7 +196,7 @@ where
             .load(Ordering::Relaxed)
     }
 
-    /// Returns the sum of serialized sizes of modules stored in cache.
+    /// Returns the sum of estimated sizes (in bytes) of modules stored in cache.
     pub fn size_in_bytes(&self) -> usize {
         self.size
     }
@@ -285,7 +307,10 @@ where
     pub fn insert_verified(
         &mut self,
         modules: impl Iterator<Item = (K, Arc<ModuleCode<D, V, E>>)>,
-    ) -> Result<(), PanicError> {
+    ) -> Result<(), PanicError>
+    where
+        V: WithSizeEstimate,
+    {
         use hashbrown::hash_map::Entry::*;
 
         for (key, module) in modules {
@@ -295,15 +320,25 @@ where
                         "Should never replace a non-overridden module".to_string(),
                     ));
                 } else {
-                    self.size -= entry.get().module_code().extension().size_in_bytes();
+                    // Remove the size this entry added on insertion; the total includes it, so
+                    // this cannot underflow.
+                    self.size = self
+                        .size
+                        .checked_sub(entry.get().size_in_bytes())
+                        .ok_or_else(|| {
+                            PanicError::CodeInvariantError(
+                                "Module cache size is smaller than the entry being removed"
+                                    .to_string(),
+                            )
+                        })?;
                     entry.remove();
                 }
             }
 
             if module.code().is_verified() {
-                self.size += module.extension().size_in_bytes();
                 let entry =
                     Entry::new(module).expect("Module has been checked and must be verified");
+                self.size = self.size.saturating_add(entry.size_in_bytes());
                 let prev = self.module_cache.insert(key.clone(), entry);
 
                 // At this point, we must have removed the entry, or returned a panic error.
@@ -315,12 +350,13 @@ where
 
     /// Insert the module to cache. Used for tests only.
     #[cfg(any(test, feature = "testing"))]
-    pub fn insert(&mut self, key: K, module: Arc<ModuleCode<D, V, E>>) {
-        self.size += module.extension().size_in_bytes();
-        self.module_cache.insert(
-            key,
-            Entry::new(module).expect("Module code should be verified"),
-        );
+    pub fn insert(&mut self, key: K, module: Arc<ModuleCode<D, V, E>>)
+    where
+        V: WithSizeEstimate,
+    {
+        let entry = Entry::new(module).expect("Module code should be verified");
+        self.size = self.size.saturating_add(entry.size_in_bytes());
+        self.module_cache.insert(key, entry);
     }
 
     /// Removes the module from cache and returns true. If the module does not exist for the
@@ -328,7 +364,10 @@ where
     #[cfg(any(test, feature = "testing"))]
     pub fn remove(&mut self, key: &K) -> bool {
         if let Some(entry) = self.module_cache.remove(key) {
-            self.size -= entry.module_code().extension().size_in_bytes();
+            self.size = self
+                .size
+                .checked_sub(entry.size_in_bytes())
+                .expect("Module cache size must cover the entry being removed");
             true
         } else {
             false
@@ -467,6 +506,29 @@ mod test {
 
         cache.flush_all_caches();
         assert_eq!(cache.num_modules(), 0);
+        assert_eq!(cache.size_in_bytes(), 0);
+    }
+
+    #[test]
+    fn test_cache_size_includes_verified_code_size_estimate() {
+        let module = |size_estimate_in_bytes| {
+            Arc::new(ModuleCode::from_verified(
+                MockVerifiedCode::with_size_estimate(0, size_estimate_in_bytes),
+                Arc::new(MockExtension::new(8)),
+            ))
+        };
+
+        let mut cache = GlobalModuleCache::empty();
+        cache.insert(0, module(100));
+        assert_eq!(cache.size_in_bytes(), 108);
+
+        // Replacing an overridden module subtracts exactly what was accounted for it.
+        cache.mark_overridden(&0);
+        assert_ok!(cache.insert_verified(vec![(0, module(50))].into_iter()));
+        assert_eq!(cache.num_modules(), 1);
+        assert_eq!(cache.size_in_bytes(), 58);
+
+        assert!(cache.remove(&0));
         assert_eq!(cache.size_in_bytes(), 0);
     }
 

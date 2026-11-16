@@ -167,6 +167,9 @@ where
         GLOBAL_MODULE_CACHE_NUM_MODULES.set(self.module_cache.num_modules() as i64);
 
         // If module cache stores too many modules, flush everything (including layouts).
+        // Checked here rather than on insertion, so the modules a single block loads can carry
+        // the cache past the bound until the next block starts: the memory held is the bound
+        // plus one block's worth of loads, which the block gas limit caps.
         if module_cache_size_in_bytes > config.max_module_cache_size_in_bytes {
             self.module_cache.flush_all_caches();
         }

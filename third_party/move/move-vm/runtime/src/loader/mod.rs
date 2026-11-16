@@ -19,5 +19,7 @@ pub use script::Script;
 
 mod single_signature_loader;
 
+mod size_estimate;
+
 mod type_loader;
 use type_loader::convert_tok_to_type;

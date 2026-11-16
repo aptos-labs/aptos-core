@@ -12,8 +12,8 @@ const DEFAULT_GAS_PRICE_TO_BURN: u64 = 90;
 pub struct BlockExecutorModuleCacheLocalConfig {
     /// If true, when global caches are empty, Aptos framework is prefetched into module cache.
     pub prefetch_framework_code: bool,
-    /// The maximum size of module cache (the sum of serialized sizes of all cached modules in
-    /// bytes).
+    /// The maximum size of module cache: the sum of estimated sizes (in bytes) of all cached
+    /// modules, covering their serialized bytes and their loaded representation.
     pub max_module_cache_size_in_bytes: usize,
     /// The maximum size (in terms of entries) of struct name re-indexing map stored in the runtime
     /// environment.
@@ -33,9 +33,11 @@ impl Default for BlockExecutorModuleCacheLocalConfig {
     fn default() -> Self {
         Self {
             prefetch_framework_code: true,
-            // Use 1Gb for now, should be large enough to cache all mainnet modules (at the time
-            // of writing this comment, 13.11.24).
-            max_module_cache_size_in_bytes: 1024 * 1024 * 1024,
+            // Counts serialized bytes plus the estimated size of each loaded module, about 40x the
+            // serialized bytes in aggregate. Every module currently deployed to mainnet comes to
+            // 3.8 GiB; entries are only dropped by flushing the whole cache, so this allows about
+            // twice that.
+            max_module_cache_size_in_bytes: 8 * 1024 * 1024 * 1024,
             max_struct_name_index_map_num_entries: 1_000_000,
             // Each entry is 4 + 2 * 8 = 20 bytes. This allows ~200 Mb of distinct types.
             max_interned_tys: 10 * 1024 * 1024,

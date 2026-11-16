@@ -18,6 +18,6 @@ pub use cache::{
         UnsyncModuleCache,
     },
     script_cache::{ambassador_impl_ScriptCache, ScriptCache, SyncScriptCache, UnsyncScriptCache},
-    types::{Code, WithAddress, WithBytes, WithHash, WithName, WithSize},
+    types::{Code, WithAddress, WithBytes, WithHash, WithName, WithSize, WithSizeEstimate},
 };
 pub use storage::ModuleBytesStorage;

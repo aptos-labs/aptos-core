@@ -390,7 +390,7 @@ pub static PAR_EXEC_POOL_SIZE: Lazy<IntGauge> = Lazy::new(|| {
 pub static GLOBAL_MODULE_CACHE_SIZE_IN_BYTES: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "global_module_cache_size_in_bytes",
-        "Sum of sizes of all serialized modules stored in global module cache"
+        "Sum of estimated in-memory sizes of all modules stored in global module cache"
     )
     .unwrap()
 });
