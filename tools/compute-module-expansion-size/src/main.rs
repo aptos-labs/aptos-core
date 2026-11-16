@@ -15,6 +15,11 @@ struct Args {
     /// Path to the module directory
     #[clap(long, value_parser)]
     path: String,
+
+    /// Charge every struct variant and variant field instantiation. Run with and without it to
+    /// find the modules whose expansion size changes.
+    #[clap(long, action = clap::ArgAction::Set, default_value_t = true)]
+    meter_variant_instantiation_tables: bool,
 }
 
 async fn list_files_with_extension(
@@ -59,12 +64,19 @@ struct ModuleInfo {
     expansion_size: u64,
 }
 
-fn extract_module_info_single(bytes: &[u8]) -> Result<(ModuleId, ModuleInfo)> {
+fn extract_module_info_single(
+    bytes: &[u8],
+    meter_variant_instantiation_tables: bool,
+) -> Result<(ModuleId, ModuleInfo)> {
     let res = CompiledModule::deserialize(bytes);
     let module = res?;
 
-    let expansion_size =
-        move_binary_format::check_complexity::check_module_complexity(&module, u64::MAX).unwrap();
+    let expansion_size = move_binary_format::check_complexity::check_module_complexity(
+        &module,
+        u64::MAX,
+        meter_variant_instantiation_tables,
+    )
+    .expect("complexity check must succeed with an unlimited budget");
 
     Ok((module.self_id().clone(), ModuleInfo {
         size: bytes.len(),
@@ -72,11 +84,14 @@ fn extract_module_info_single(bytes: &[u8]) -> Result<(ModuleId, ModuleInfo)> {
     }))
 }
 
-fn extract_module_info(modules: &Vec<Vec<u8>>) -> Result<Vec<(ModuleId, ModuleInfo)>> {
+fn extract_module_info(
+    modules: &Vec<Vec<u8>>,
+    meter_variant_instantiation_tables: bool,
+) -> Result<Vec<(ModuleId, ModuleInfo)>> {
     Ok(rayon::scope(move |_s| {
-        modules
-            .par_iter()
-            .flat_map(|bytes| extract_module_info_single(bytes).ok())
+        modules.par_iter().flat_map(move |bytes| {
+            extract_module_info_single(bytes, meter_variant_instantiation_tables).ok()
+        })
     })
     .collect())
 }
@@ -101,7 +116,7 @@ async fn main() -> Result<()> {
     let modules = read_modules(&args.path).await?;
     println!("Read {} modules", modules.len());
 
-    let info = extract_module_info(&modules)?;
+    let info = extract_module_info(&modules, args.meter_variant_instantiation_tables)?;
     println!(
         "Deserialized {} out of {} modules",
         info.len(),

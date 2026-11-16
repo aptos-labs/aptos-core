@@ -7,6 +7,7 @@ use crate::{
     loader::{
         function::{Function, FunctionHandle, FunctionInstantiation},
         single_signature_loader::load_single_signatures_for_module,
+        size_estimate::module_size_estimate_in_bytes,
         type_loader::{convert_tok_to_type, convert_toks_to_types},
     },
     native_functions::NativeFunctions,
@@ -29,6 +30,7 @@ use move_core_types::{
 };
 use move_vm_metrics::{Timer, VM_TIMER};
 use move_vm_types::{
+    code::WithSizeEstimate,
     loaded_data::{
         runtime_types::{StructIdentifier, StructLayout, StructType, Type},
         struct_name_indexing::{StructNameIndex, StructNameIndexMap},
@@ -40,7 +42,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Debug,
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 // A Module is very similar to a binary Module but data is "transformed" to a representation
@@ -49,13 +51,13 @@ use std::{
 // so that any data needed for execution is immediately available
 #[derive(Clone, Debug)]
 pub struct Module {
-    id: ModuleId,
+    pub(crate) id: ModuleId,
 
     pub(crate) interned_id: InternedModuleId,
 
-    // size in bytes
+    // serialized size in bytes
     #[allow(dead_code)]
-    pub(crate) size: usize,
+    pub(crate) bcs_size: usize,
 
     // primitive pools
     pub(crate) module: Arc<CompiledModule>,
@@ -104,6 +106,10 @@ pub struct Module {
     // Friends of this module. Needed for re-entrancy visibility checks if lazy loading is enabled.
     // Particularly, if a callee has friend visibility, the caller's module must be in this set.
     pub(crate) friends: BTreeSet<ModuleId>,
+
+    // Estimated number of bytes this module (including its compiled representation) retains.
+    // Computed on first use, since only modules promoted to a long-living cache are asked.
+    pub(crate) size_estimate_in_bytes: OnceLock<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +122,7 @@ pub(crate) struct StructDef {
 pub(crate) struct StructInstantiation {
     pub(crate) field_count: u16,
     pub(crate) definition_struct_type: Arc<StructType>,
-    pub(crate) instantiation: Vec<Type>,
+    pub(crate) instantiation: Arc<[Type]>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,7 +130,7 @@ pub(crate) struct StructVariantInfo {
     pub(crate) field_count: u16,
     pub(crate) variant: VariantIndex,
     pub(crate) definition_struct_type: Arc<StructType>,
-    pub(crate) instantiation: Vec<Type>,
+    pub(crate) instantiation: Arc<[Type]>,
 }
 
 // A field handle. The offset is the only used information when operating on a field
@@ -141,7 +147,7 @@ pub(crate) struct FieldInstantiation {
     pub(crate) offset: usize,
     pub(crate) uninstantiated_field_ty: Type,
     pub(crate) definition_struct_type: Arc<StructType>,
-    pub(crate) instantiation: Vec<Type>,
+    pub(crate) instantiation: Arc<[Type]>,
 }
 
 // Information about to support both generic and non-generic variant fields.
@@ -149,15 +155,15 @@ pub(crate) struct FieldInstantiation {
 pub(crate) struct VariantFieldInfo {
     pub(crate) offset: usize,
     pub(crate) uninstantiated_field_ty: Type,
-    pub(crate) variants: Vec<VariantIndex>,
+    pub(crate) variants: Arc<[VariantIndex]>,
     pub(crate) definition_struct_type: Arc<StructType>,
-    pub(crate) instantiation: Vec<Type>,
+    pub(crate) instantiation: Arc<[Type]>,
 }
 
 impl Module {
     pub(crate) fn new(
         natives: &NativeFunctions,
-        size: usize,
+        bcs_size: usize,
         module: Arc<CompiledModule>,
         struct_name_index_map: &StructNameIndexMap,
         ty_pool: &InternedTypePool,
@@ -211,6 +217,7 @@ impl Module {
             signature_table.push(Arc::<[Type]>::from(tys));
             is_fully_instantiated_signature.push(is_fully_instantiated);
         }
+        let no_ty_args: Arc<[Type]> = Arc::from([]);
 
         for (idx, struct_def) in module.struct_defs().iter().enumerate() {
             let definition_struct_type =
@@ -228,7 +235,7 @@ impl Module {
             let struct_def = &structs[def];
             struct_instantiations.push(StructInstantiation {
                 field_count: struct_def.definition_struct_type.field_count(None),
-                instantiation: signature_table[struct_inst.type_parameters.0 as usize].to_vec(),
+                instantiation: signature_table[struct_inst.type_parameters.0 as usize].clone(),
                 definition_struct_type: struct_def.definition_struct_type.clone(),
             });
         }
@@ -242,7 +249,7 @@ impl Module {
                 field_count: definition_struct_type.field_count(Some(variant)),
                 variant,
                 definition_struct_type,
-                instantiation: vec![],
+                instantiation: no_ty_args.clone(),
             })
         }
 
@@ -253,7 +260,7 @@ impl Module {
                 variant: variant.variant,
                 definition_struct_type: variant.definition_struct_type.clone(),
                 instantiation: signature_table[struct_variant_inst.type_parameters.0 as usize]
-                    .to_vec(),
+                    .clone(),
             })
         }
 
@@ -327,7 +334,7 @@ impl Module {
             field_instantiations.push(FieldInstantiation {
                 offset,
                 uninstantiated_field_ty: uninstantiated_ty,
-                instantiation: signature_table[field_inst.type_parameters.0 as usize].to_vec(),
+                instantiation: signature_table[field_inst.type_parameters.0 as usize].clone(),
                 definition_struct_type: owner_struct_def.definition_struct_type.clone(),
             });
         }
@@ -336,7 +343,8 @@ impl Module {
             let def_idx = variant_handle.struct_index;
             let definition_struct_type = structs[def_idx.0 as usize].definition_struct_type.clone();
             let offset = variant_handle.field as usize;
-            let variants = variant_handle.variants.clone();
+            let variants = Arc::<[VariantIndex]>::from(variant_handle.variants.as_slice());
+            // Any listed variant determines the field type: the verifier ensures all are equal.
             let ty = definition_struct_type
                 .field_at(Some(variants[0]), offset)?
                 .1
@@ -346,35 +354,25 @@ impl Module {
                 variants,
                 definition_struct_type,
                 uninstantiated_field_ty: ty,
-                instantiation: vec![],
+                instantiation: no_ty_args.clone(),
             });
         }
 
         for variant_inst in module.variant_field_instantiations() {
             let variant_info = &variant_field_infos[variant_inst.handle.0 as usize];
-            let definition_struct_type = variant_info.definition_struct_type.clone();
-            let variants = variant_info.variants.clone();
-            let offset = variant_info.offset;
-            let instantiation = signature_table[variant_inst.type_parameters.0 as usize].to_vec();
-            // We can select one representative variant for finding the field type, all
-            // must have the same type as the verifier ensured.
-            let uninstantiated_ty = definition_struct_type
-                .field_at(Some(variants[0]), offset)?
-                .1
-                .clone();
             variant_field_instantiation_infos.push(VariantFieldInfo {
-                offset,
-                uninstantiated_field_ty: uninstantiated_ty,
-                variants,
-                definition_struct_type,
-                instantiation,
+                offset: variant_info.offset,
+                uninstantiated_field_ty: variant_info.uninstantiated_field_ty.clone(),
+                variants: variant_info.variants.clone(),
+                definition_struct_type: variant_info.definition_struct_type.clone(),
+                instantiation: signature_table[variant_inst.type_parameters.0 as usize].clone(),
             });
         }
 
         Ok(Self {
             id,
             interned_id,
-            size,
+            bcs_size,
             module,
             structs,
             struct_instantiations,
@@ -391,6 +389,7 @@ impl Module {
             struct_map,
             single_signature_token_map,
             friends,
+            size_estimate_in_bytes: OnceLock::new(),
         })
     }
 
@@ -413,7 +412,7 @@ impl Module {
         Self {
             id: module_id.clone(),
             interned_id: module_id_pool.intern(module_id),
-            size: 0,
+            bcs_size: 0,
             module: module_arc,
             structs: vec![],
             struct_instantiations: vec![],
@@ -430,6 +429,7 @@ impl Module {
             struct_map: HashMap::new(),
             single_signature_token_map: BTreeMap::new(),
             friends: BTreeSet::new(),
+            size_estimate_in_bytes: OnceLock::new(),
         }
     }
 
@@ -611,6 +611,14 @@ impl Module {
             })?
             .definition_struct_type
             .clone())
+    }
+}
+
+impl WithSizeEstimate for Module {
+    fn size_estimate_in_bytes(&self) -> usize {
+        *self
+            .size_estimate_in_bytes
+            .get_or_init(|| module_size_estimate_in_bytes(self))
     }
 }
 

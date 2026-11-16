@@ -109,7 +109,7 @@ impl LocalSinglePassStructLayoutCache {
 /// Per-allocation overhead: allocator metadata and size-class rounding, plus the reference counts
 /// of an `Arc` (not counted by `size_of` of the value behind it). Sizes of the values themselves
 /// are derived from `size_of` below, so they follow changes to the layout types automatically.
-const ALLOCATION_OVERHEAD_IN_BYTES: usize = 16;
+pub(crate) const ALLOCATION_OVERHEAD_IN_BYTES: usize = 16;
 
 // Invariant: the overhead covers at least the strong and weak counts of an `Arc` allocation.
 const _: () = assert!(ALLOCATION_OVERHEAD_IN_BYTES >= 2 * std::mem::size_of::<usize>());

@@ -23,6 +23,12 @@ impl<T: WithBytes> WithSize for T {
     }
 }
 
+/// Estimated number of bytes a value occupies in memory, used to bound the memory of caches.
+/// Unlike [WithSize], it is not used for gas charging and may change between versions.
+pub trait WithSizeEstimate {
+    fn size_estimate_in_bytes(&self) -> usize;
+}
+
 pub trait WithHash {
     fn hash(&self) -> &[u8; 32];
 }

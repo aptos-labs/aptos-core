@@ -158,6 +158,22 @@ impl BinaryComplexityMeter<'_> {
         self.meter_signature(struct_variant_inst.type_parameters)
     }
 
+    fn meter_struct_variant_instantiations(&self) -> PartialVMResult<()> {
+        let struct_variant_insts =
+            self.resolver
+                .struct_variant_instantiations()
+                .ok_or_else(|| {
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
+                        "Can't get enum type instantiations -- not a module.".to_string(),
+                    )
+                })?;
+
+        for struct_variant_inst in struct_variant_insts {
+            self.meter_signature(struct_variant_inst.type_parameters)?;
+        }
+        Ok(())
+    }
+
     fn meter_struct_def_instantiations(&self) -> PartialVMResult<()> {
         let struct_insts = self.resolver.struct_instantiations().ok_or_else(|| {
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
@@ -188,6 +204,22 @@ impl BinaryComplexityMeter<'_> {
         let field_inst = safe_get_table(variant_field_insts, variant_field_inst_idx.0)?;
 
         self.meter_signature(field_inst.type_parameters)
+    }
+
+    fn meter_variant_field_instantiations(&self) -> PartialVMResult<()> {
+        let variant_field_insts =
+            self.resolver
+                .variant_field_instantiations()
+                .ok_or_else(|| {
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
+                        "Can't get variant field instantiations -- not a module.".to_string(),
+                    )
+                })?;
+
+        for variant_field_inst in variant_field_insts {
+            self.meter_signature(variant_field_inst.type_parameters)?;
+        }
+        Ok(())
     }
 
     fn meter_field_instantiations(&self) -> PartialVMResult<()> {
@@ -394,7 +426,16 @@ impl BinaryComplexityMeter<'_> {
     }
 }
 
-pub fn check_module_complexity(module: &CompiledModule, budget: u64) -> PartialVMResult<u64> {
+/// Charges the module against `budget` and returns the amount used.
+///
+/// If `meter_variant_instantiation_tables` is set, every struct variant and variant field
+/// instantiation is charged for its type arguments, like the other instantiation tables.
+/// Otherwise, they are only charged when referenced from code.
+pub fn check_module_complexity(
+    module: &CompiledModule,
+    budget: u64,
+    meter_variant_instantiation_tables: bool,
+) -> PartialVMResult<u64> {
     let meter = BinaryComplexityMeter {
         resolver: BinaryIndexedView::Module(module),
         cached_signature_costs: RefCell::new(BTreeMap::new()),
@@ -405,6 +446,10 @@ pub fn check_module_complexity(module: &CompiledModule, budget: u64) -> PartialV
     meter.meter_function_instantiations()?;
     meter.meter_struct_def_instantiations()?;
     meter.meter_field_instantiations()?;
+    if meter_variant_instantiation_tables {
+        meter.meter_struct_variant_instantiations()?;
+        meter.meter_variant_field_instantiations()?;
+    }
 
     meter.meter_function_handles()?;
     meter.meter_struct_handles()?;

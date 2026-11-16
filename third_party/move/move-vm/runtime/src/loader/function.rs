@@ -946,8 +946,11 @@ impl Function {
 
         let return_tys = signature_table[handle.return_.0 as usize].to_vec();
         let local_tys = if let Some(code) = &def.code {
-            let mut local_tys = signature_table[handle.parameters.0 as usize].to_vec();
-            local_tys.extend_from_slice(&signature_table[code.locals.0 as usize]);
+            let param_tys = &signature_table[handle.parameters.0 as usize];
+            let declared_tys = &signature_table[code.locals.0 as usize];
+            let mut local_tys = Vec::with_capacity(param_tys.len() + declared_tys.len());
+            local_tys.extend_from_slice(param_tys);
+            local_tys.extend_from_slice(declared_tys);
             local_tys
         } else {
             vec![]
