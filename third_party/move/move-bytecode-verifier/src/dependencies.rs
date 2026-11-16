@@ -179,11 +179,12 @@ pub fn verify_module<'a>(
     if config.verify_nothing() {
         return Ok(());
     }
-    verify_module_impl(module, dependencies)
+    verify_module_impl(config, module, dependencies)
         .map_err(|e| e.finish(Location::Module(module.self_id())))
 }
 
 fn verify_module_impl<'a>(
+    config: &VerifierConfig,
     module: &CompiledModule,
     dependencies: impl IntoIterator<Item = &'a CompiledModule>,
 ) -> PartialVMResult<()> {
@@ -191,7 +192,7 @@ fn verify_module_impl<'a>(
 
     verify_imported_modules(context)?;
     verify_imported_structs(context)?;
-    verify_imported_functions(context)?;
+    verify_imported_functions(context, config.public_implies_persistent)?;
     verify_all_script_visibility_usage(context)
 }
 
@@ -203,10 +204,11 @@ pub fn verify_script<'a>(
     if config.verify_nothing() {
         return Ok(());
     }
-    verify_script_impl(script, dependencies).map_err(|e| e.finish(Location::Script))
+    verify_script_impl(config, script, dependencies).map_err(|e| e.finish(Location::Script))
 }
 
 pub fn verify_script_impl<'a>(
+    config: &VerifierConfig,
     script: &CompiledScript,
     dependencies: impl IntoIterator<Item = &'a CompiledModule>,
 ) -> PartialVMResult<()> {
@@ -214,7 +216,7 @@ pub fn verify_script_impl<'a>(
 
     verify_imported_modules(context)?;
     verify_imported_structs(context)?;
-    verify_imported_functions(context)?;
+    verify_imported_functions(context, config.public_implies_persistent)?;
     verify_all_script_visibility_usage(context)
 }
 
@@ -279,7 +281,10 @@ fn verify_imported_structs(context: &Context) -> PartialVMResult<()> {
     Ok(())
 }
 
-fn verify_imported_functions(context: &Context) -> PartialVMResult<()> {
+fn verify_imported_functions(
+    context: &Context,
+    public_implies_persistent: bool,
+) -> PartialVMResult<()> {
     let self_module = context.resolver.self_handle_idx();
     for (idx, function_handle) in context.resolver.function_handles().iter().enumerate() {
         if Some(function_handle.module) == self_module {
@@ -351,19 +356,15 @@ fn verify_imported_functions(context: &Context) -> PartialVMResult<()> {
                 .map_err(|e| e.at_index(IndexKind::FunctionHandle, idx as TableIndex))?;
 
                 // Compatible attributes.
-                let mut def_attrs = def_handle.attributes.as_slice();
                 let handle_attrs = function_handle.attributes.as_slice();
-                if !handle_attrs.is_empty() && def_attrs.is_empty() {
-                    // This is a function with no attributes, which can come from that
-                    // it's compiled for < Move 2.2. Synthesize the
-                    // `persistent` attribute from Public visibility, which we find
-                    // in the definition.
-                    if owner_module.function_def_at(*owner_def_idx).visibility == Visibility::Public
-                    {
-                        def_attrs = &[FunctionAttribute::Persistent]
-                    }
-                }
-                if !FunctionAttribute::is_compatible_with(handle_attrs, def_attrs) {
+                let def_attrs = def_handle.attributes.as_slice();
+                let def_visibility = owner_module.function_def_at(*owner_def_idx).visibility;
+                let is_linkable = if public_implies_persistent {
+                    FunctionAttribute::is_linkable_to(handle_attrs, def_attrs, def_visibility)
+                } else {
+                    is_linkable_to_legacy(handle_attrs, def_attrs, def_visibility)
+                };
+                if !is_linkable {
                     let def_view = FunctionHandleView::new(*owner_module, def_handle);
                     return Err(verification_error(
                         StatusCode::LINKER_ERROR,
@@ -386,6 +387,23 @@ fn verify_imported_functions(context: &Context) -> PartialVMResult<()> {
         }
     }
     Ok(())
+}
+
+// Linking rule used before `LinkPublicAsPersistent`.
+// TODO: remove once `LinkPublicAsPersistent` is enabled on mainnet.
+fn is_linkable_to_legacy(
+    imported: &[FunctionAttribute],
+    mut defined: &[FunctionAttribute],
+    defined_visibility: Visibility,
+) -> bool {
+    // A function with no attributes can come from code compiled for < Move 2.2. Synthesize the
+    // `persistent` attribute from public visibility.
+    if defined.is_empty() && defined_visibility == Visibility::Public {
+        defined = &[FunctionAttribute::Persistent];
+    }
+    imported
+        .iter()
+        .all(|attr| !attr.cannot_be_removed() || defined.contains(attr))
 }
 
 // The local view must be a subset of (or equal to) the defined set of abilities. Conceptually, the

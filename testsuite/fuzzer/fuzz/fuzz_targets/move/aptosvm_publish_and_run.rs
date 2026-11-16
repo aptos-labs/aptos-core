@@ -320,6 +320,7 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
     }
     drop(vm);
     RuntimeEnvironment::flush_verified_module_cache();
+    RuntimeEnvironment::flush_verified_script_cache();
     Ok(())
 }
 
