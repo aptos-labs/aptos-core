@@ -208,7 +208,7 @@ impl Module {
                 &signatures.0,
                 &struct_idxs,
             )?;
-            signature_table.push(tys);
+            signature_table.push(Arc::<[Type]>::from(tys));
             is_fully_instantiated_signature.push(is_fully_instantiated);
         }
 
@@ -228,7 +228,7 @@ impl Module {
             let struct_def = &structs[def];
             struct_instantiations.push(StructInstantiation {
                 field_count: struct_def.definition_struct_type.field_count(None),
-                instantiation: signature_table[struct_inst.type_parameters.0 as usize].clone(),
+                instantiation: signature_table[struct_inst.type_parameters.0 as usize].to_vec(),
                 definition_struct_type: struct_def.definition_struct_type.clone(),
             });
         }
@@ -253,7 +253,7 @@ impl Module {
                 variant: variant.variant,
                 definition_struct_type: variant.definition_struct_type.clone(),
                 instantiation: signature_table[struct_variant_inst.type_parameters.0 as usize]
-                    .clone(),
+                    .to_vec(),
             })
         }
 
@@ -289,7 +289,6 @@ impl Module {
         }
 
         for func_inst in module.function_instantiations() {
-            let handle = function_refs[func_inst.handle.0 as usize].clone();
             let idx = func_inst.type_parameters.0 as usize;
             let instantiation = signature_table[idx].clone();
             let ty_args_id = if is_fully_instantiated_signature[idx] {
@@ -298,7 +297,7 @@ impl Module {
                 None
             };
             function_instantiations.push(FunctionInstantiation {
-                handle,
+                handle: func_inst.handle,
                 instantiation,
                 ty_args_id,
             });
@@ -328,7 +327,7 @@ impl Module {
             field_instantiations.push(FieldInstantiation {
                 offset,
                 uninstantiated_field_ty: uninstantiated_ty,
-                instantiation: signature_table[field_inst.type_parameters.0 as usize].clone(),
+                instantiation: signature_table[field_inst.type_parameters.0 as usize].to_vec(),
                 definition_struct_type: owner_struct_def.definition_struct_type.clone(),
             });
         }
@@ -356,7 +355,7 @@ impl Module {
             let definition_struct_type = variant_info.definition_struct_type.clone();
             let variants = variant_info.variants.clone();
             let offset = variant_info.offset;
-            let instantiation = signature_table[variant_inst.type_parameters.0 as usize].clone();
+            let instantiation = signature_table[variant_inst.type_parameters.0 as usize].to_vec();
             // We can select one representative variant for finding the field type, all
             // must have the same type as the verifier ensured.
             let uninstantiated_ty = definition_struct_type
@@ -534,7 +533,7 @@ impl Module {
 
     #[cfg_attr(feature = "force-inline", inline(always))]
     pub(crate) fn function_instantiation_handle_at(&self, idx: u16) -> &FunctionHandle {
-        &self.function_instantiations[idx as usize].handle
+        self.function_at(self.function_instantiations[idx as usize].handle.0)
     }
 
     #[cfg_attr(feature = "force-inline", inline(always))]

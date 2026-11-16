@@ -19,7 +19,8 @@ use move_binary_format::{
     access::ModuleAccess,
     errors::{Location, PartialVMError, PartialVMResult, VMResult},
     file_format::{
-        CompiledModule, FunctionAttribute, FunctionDefinitionIndex, MemberCount, Visibility,
+        CompiledModule, FunctionAttribute, FunctionDefinitionIndex, FunctionHandleIndex,
+        MemberCount, Visibility,
     },
 };
 use move_core_types::{
@@ -909,7 +910,7 @@ impl Function {
         natives: &NativeFunctions,
         index: FunctionDefinitionIndex,
         module: &CompiledModule,
-        signature_table: &[Vec<Type>],
+        signature_table: &[Arc<[Type]>],
     ) -> PartialVMResult<Self> {
         let def = module.function_def_at(index);
         let handle = module.function_handle_at(def.function);
@@ -943,15 +944,15 @@ impl Function {
         };
         let ty_param_abilities = handle.type_parameters.clone();
 
-        let return_tys = signature_table[handle.return_.0 as usize].clone();
+        let return_tys = signature_table[handle.return_.0 as usize].to_vec();
         let local_tys = if let Some(code) = &def.code {
-            let mut local_tys = signature_table[handle.parameters.0 as usize].clone();
-            local_tys.extend(signature_table[code.locals.0 as usize].clone());
+            let mut local_tys = signature_table[handle.parameters.0 as usize].to_vec();
+            local_tys.extend_from_slice(&signature_table[code.locals.0 as usize]);
             local_tys
         } else {
             vec![]
         };
-        let param_tys = signature_table[handle.parameters.0 as usize].clone();
+        let param_tys = signature_table[handle.parameters.0 as usize].to_vec();
 
         Ok(Self {
             file_format_version: module.version(),
@@ -1060,11 +1061,12 @@ impl Function {
     }
 }
 
-// A function instantiation.
+// A function instantiation. Refers to its handle by index, and type arguments are shared so that
+// entries with the same signature do not each own a copy.
 #[derive(Clone, Debug)]
 pub(crate) struct FunctionInstantiation {
-    pub(crate) handle: FunctionHandle,
-    pub(crate) instantiation: Vec<Type>,
+    pub(crate) handle: FunctionHandleIndex,
+    pub(crate) instantiation: Arc<[Type]>,
     // Unique ID for type arg instantiation. If type arguments are non-generic, is set. For generic
     // type arguments kept not set.
     pub(crate) ty_args_id: Option<TypeVecId>,

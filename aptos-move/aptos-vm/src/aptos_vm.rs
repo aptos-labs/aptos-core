@@ -1679,8 +1679,7 @@ impl AptosVM {
         }
 
         for (module, blob) in modules.iter().zip(bundle.iter()) {
-            // TODO(Gas): Make budget configurable.
-            let budget = 2048 + blob.code().len() as u64 * 20;
+            let budget = move_binary_format::check_complexity::complexity_budget(blob.code().len());
             move_binary_format::check_complexity::check_module_complexity(module, budget)
                 .map_err(|err| err.finish(Location::Undefined))?;
         }
