@@ -1678,10 +1678,17 @@ impl AptosVM {
             )?;
         }
 
+        let meter_variant_instantiation_tables = self
+            .timed_features()
+            .is_enabled(TimedFeatureFlag::MeterVariantInstantiationTables);
         for (module, blob) in modules.iter().zip(bundle.iter()) {
             let budget = move_binary_format::check_complexity::complexity_budget(blob.code().len());
-            move_binary_format::check_complexity::check_module_complexity(module, budget)
-                .map_err(|err| err.finish(Location::Undefined))?;
+            move_binary_format::check_complexity::check_module_complexity(
+                module,
+                budget,
+                meter_variant_instantiation_tables,
+            )
+            .map_err(|err| err.finish(Location::Undefined))?;
         }
 
         self.validate_publish_request(
