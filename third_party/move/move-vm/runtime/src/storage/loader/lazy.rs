@@ -149,7 +149,7 @@ where
 
         let locally_verified_script = self
             .runtime_environment()
-            .build_locally_verified_script(deserialized_script)?;
+            .build_locally_verified_script(deserialized_script, serialized_script.len())?;
 
         let immediate_dependencies = locally_verified_script
             .immediate_dependencies_iter()

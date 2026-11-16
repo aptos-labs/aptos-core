@@ -85,21 +85,31 @@ impl Script {
             });
         }
 
+        // Many instantiations may use the same signature: convert and intern it once.
+        let mut ty_args_by_signature: Vec<Option<(Arc<[Type]>, Option<TypeVecId>)>> =
+            vec![None; script.signatures().len()];
         let mut function_instantiations = vec![];
         for func_inst in script.function_instantiations() {
-            let handle = function_refs[func_inst.handle.0 as usize].clone();
-            let (instantiation, is_fully_instantiated) = convert_toks_to_types(
-                BinaryIndexedView::Script(&script),
-                &script.signature_at(func_inst.type_parameters).0,
-                &struct_names,
-            )?;
-            let ty_args_id = if is_fully_instantiated {
-                Some(ty_pool.intern_ty_args(&instantiation)?)
-            } else {
-                None
+            let sig_idx = func_inst.type_parameters;
+            let cached = &mut ty_args_by_signature[sig_idx.0 as usize];
+            let (instantiation, ty_args_id) = match cached {
+                Some(ty_args) => ty_args.clone(),
+                None => {
+                    let (tys, is_fully_instantiated) = convert_toks_to_types(
+                        BinaryIndexedView::Script(&script),
+                        &script.signature_at(sig_idx).0,
+                        &struct_names,
+                    )?;
+                    let ty_args_id = if is_fully_instantiated {
+                        Some(ty_pool.intern_ty_args(&tys)?)
+                    } else {
+                        None
+                    };
+                    cached.insert((Arc::from(tys), ty_args_id)).clone()
+                },
             };
             function_instantiations.push(FunctionInstantiation {
-                handle,
+                handle: func_inst.handle,
                 instantiation,
                 ty_args_id,
             });
@@ -169,7 +179,7 @@ impl Script {
     }
 
     pub(crate) fn function_instantiation_handle_at(&self, idx: u16) -> &FunctionHandle {
-        &self.function_instantiations[idx as usize].handle
+        self.function_at(self.function_instantiations[idx as usize].handle.0)
     }
 
     pub(crate) fn function_instantiation_at(&self, idx: u16) -> (&[Type], Option<TypeVecId>) {
@@ -187,5 +197,99 @@ impl Deref for Script {
 
     fn deref(&self) -> &Self::Target {
         &self.script
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeEnvironment;
+    use move_binary_format::file_format::{
+        self, empty_script_with_dependencies, FunctionHandleIndex, IdentifierIndex,
+        ModuleHandleIndex, Signature, SignatureToken,
+    };
+    use move_core_types::{ability::AbilitySet, identifier::Identifier};
+
+    #[test]
+    fn instantiations_share_handles_and_type_arguments() {
+        let mut compiled_script = empty_script_with_dependencies(["m"]);
+        for name in ["f", "g"] {
+            compiled_script
+                .function_handles
+                .push(file_format::FunctionHandle {
+                    module: ModuleHandleIndex(0),
+                    name: IdentifierIndex(compiled_script.identifiers.len() as u16),
+                    parameters: SignatureIndex(0),
+                    return_: SignatureIndex(0),
+                    type_parameters: vec![AbilitySet::EMPTY],
+                    access_specifiers: None,
+                    attributes: vec![],
+                });
+            compiled_script
+                .identifiers
+                .push(Identifier::new(name).expect("function name is a valid identifier"));
+        }
+        compiled_script
+            .signatures
+            .push(Signature(vec![SignatureToken::U64]));
+        compiled_script
+            .signatures
+            .push(Signature(vec![SignatureToken::Bool]));
+        // Instantiations: f<u64>, g<u64>, f<bool>, g<bool>.
+        for sig_idx in [1, 2] {
+            for fun_idx in [0, 1] {
+                compiled_script
+                    .function_instantiations
+                    .push(file_format::FunctionInstantiation {
+                        handle: FunctionHandleIndex(fun_idx),
+                        type_parameters: SignatureIndex(sig_idx),
+                    });
+            }
+        }
+
+        let env = RuntimeEnvironment::new(vec![]);
+        let script = Script::new(
+            Arc::new(compiled_script),
+            env.struct_name_index_map(),
+            env.ty_pool(),
+            env.module_id_pool(),
+        )
+        .expect("script loads");
+
+        let insts = &script.function_instantiations;
+        assert!(Arc::ptr_eq(
+            &insts[0].instantiation,
+            &insts[1].instantiation
+        ));
+        assert!(Arc::ptr_eq(
+            &insts[2].instantiation,
+            &insts[3].instantiation
+        ));
+        assert!(!Arc::ptr_eq(
+            &insts[0].instantiation,
+            &insts[2].instantiation
+        ));
+        assert_eq!(insts[0].ty_args_id, insts[1].ty_args_id);
+        assert_ne!(insts[0].ty_args_id, insts[2].ty_args_id);
+
+        for (idx, (expected_name, expected_ty)) in [
+            ("f", Type::U64),
+            ("g", Type::U64),
+            ("f", Type::Bool),
+            ("g", Type::Bool),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let idx = idx as u16;
+            match script.function_instantiation_handle_at(idx) {
+                FunctionHandle::Remote { module, name } => {
+                    assert_eq!(module.name().as_str(), "m");
+                    assert_eq!(name.as_str(), expected_name);
+                },
+                FunctionHandle::Local(_) => panic!("scripts have no local functions"),
+            }
+            assert_eq!(script.function_instantiation_at(idx).0, &[expected_ty]);
+        }
     }
 }

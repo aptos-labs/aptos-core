@@ -1080,6 +1080,14 @@ name = "e2e-move-tests::e2e_move_tests$tests::randomness_test_and_abort::test_un
 note = "MonoMove does not support in-transaction code publishing (no `code::request_publish` native), so `0x1::code::publish_package` fails."
 
 [[test]]
+name = "e2e-move-tests::e2e_move_tests$tests::script_complexity::script_complexity_is_not_checked_before_activation::eager_loading"
+note = "MonoMove always runs the script complexity check."
+
+[[test]]
+name = "e2e-move-tests::e2e_move_tests$tests::script_complexity::script_complexity_is_not_checked_before_activation::lazy_loading"
+note = "MonoMove always runs the script complexity check."
+
+[[test]]
 name = "e2e-move-tests::e2e_move_tests$tests::scripts::test_script_with_object_parameter"
 note = "MonoMove does not support disabling features. ALLOW_SERIALIZED_SCRIPT_ARGS stays on."
 

@@ -91,6 +91,9 @@ pub struct VMConfig {
     /// When enabled, a storable closure records the serialized size of its captured layouts, so
     /// that it is priced by the bytes they serialize to.
     pub meter_closure_captured_layouts: bool,
+    /// When enabled, a script must fit the binary complexity budget for its size before it is
+    /// verified and loaded, like a module when it is published.
+    pub enable_script_complexity_check: bool,
 }
 
 impl Default for VMConfig {
@@ -133,6 +136,7 @@ impl VMConfig {
         revalidate_resolved_closures: true,
         meter_closure_ty_args: true,
         meter_closure_captured_layouts: true,
+        enable_script_complexity_check: true,
     };
 }
 
