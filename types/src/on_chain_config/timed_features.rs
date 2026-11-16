@@ -87,6 +87,9 @@ pub enum TimedFeatureFlag {
     /// Bounds the types the bytecode verifier constructs during type-safety checking by the
     /// runtime's type size limits, checked before the types are materialized.
     BoundVerifierConstructedTypes,
+
+    /// Checks scripts against the binary complexity budget before they are verified and loaded.
+    ScriptComplexityCheck,
 }
 
 /// Representation of features that are gated by the block timestamps.
@@ -122,6 +125,7 @@ impl TimedFeatureOverride {
             (Replay, UniformVariantFieldHandles) => Some(true),
             // TODO: we may want to remove this before merging, but keep it for replay run.
             (Replay, BoundVerifierConstructedTypes) => Some(true),
+            (Replay, ScriptComplexityCheck) => Some(true),
             // Add overrides for testing here.
             (Testing, EntryCompatibility) => Some(true),
 
@@ -156,7 +160,8 @@ impl TimedFeatureOverride {
                 | MeterPackClosureCapturedValues
                 | UniformVariantFieldHandles
                 | MeterClosureCapturedLayouts
-                | BoundVerifierConstructedTypes,
+                | BoundVerifierConstructedTypes
+                | ScriptComplexityCheck,
             ) => None,
         }
     }
@@ -407,6 +412,22 @@ impl TimedFeatureFlag {
                 .with_timezone(&Utc),
             (BoundVerifierConstructedTypes, MAINNET) => Los_Angeles
                 .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+
+            // Without a date, TESTING enables this from genesis. On a network where only some
+            // validators run a release with the check, they would then disagree on scripts over
+            // the budget.
+            (ScriptComplexityCheck, TESTING) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (ScriptComplexityCheck, TESTNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+            (ScriptComplexityCheck, MAINNET) => Los_Angeles
+                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 

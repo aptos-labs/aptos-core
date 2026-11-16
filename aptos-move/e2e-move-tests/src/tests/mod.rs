@@ -82,6 +82,7 @@ mod read_side_layout_dag;
 mod remote_state;
 mod resource_groups;
 mod rotate_auth_key;
+mod script_complexity;
 mod scripts;
 mod serialize_effects_determinism;
 mod sessions_with_delayed_fields;

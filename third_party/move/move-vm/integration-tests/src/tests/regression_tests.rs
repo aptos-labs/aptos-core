@@ -109,22 +109,8 @@ fn script_large_ty() {
     println!("Serialized len: {}", script.len());
     CompiledModule::deserialize(&module).unwrap();
 
-    let vm_config = VMConfig {
-        verifier_config,
-        paranoid_type_checks: true,
-        ..VMConfig::default_for_test()
-    };
-    let runtime_environment = RuntimeEnvironment::new_with_config(vec![], vm_config);
-    let mut storage = InMemoryStorage::new_with_runtime_environment(runtime_environment);
-
     let module_address = AccountAddress::from_hex_literal("0x42").unwrap();
     let module_identifier = Identifier::new("pwn").unwrap();
-
-    storage.add_module_bytes(
-        decompiled_module.self_addr(),
-        decompiled_module.self_name(),
-        module.into(),
-    );
 
     // constructs a type with about 25^3 nodes
     let num_type_args = 25;
@@ -137,8 +123,27 @@ fn script_large_ty() {
         struct_name,
     );
 
-    let status = execute_script_for_test(&storage, &script, &[input_ty], vec![])
-        .unwrap_err()
-        .major_status();
-    assert_eq!(status, StatusCode::TOO_MANY_TYPE_NODES);
+    let execute = |enable_script_complexity_check: bool| {
+        let vm_config = VMConfig {
+            verifier_config: verifier_config.clone(),
+            paranoid_type_checks: true,
+            enable_script_complexity_check,
+            ..VMConfig::default_for_test()
+        };
+        let runtime_environment = RuntimeEnvironment::new_with_config(vec![], vm_config);
+        let mut storage = InMemoryStorage::new_with_runtime_environment(runtime_environment);
+        storage.add_module_bytes(
+            decompiled_module.self_addr(),
+            decompiled_module.self_name(),
+            module.clone().into(),
+        );
+        execute_script_for_test(&storage, &script, std::slice::from_ref(&input_ty), vec![])
+            .unwrap_err()
+            .major_status()
+    };
+
+    // Each VecPack refers to the same large signature, so the script exceeds its complexity
+    // budget and is rejected before the type argument is instantiated.
+    assert_eq!(execute(true), StatusCode::PROGRAM_TOO_COMPLEX);
+    assert_eq!(execute(false), StatusCode::TOO_MANY_TYPE_NODES);
 }

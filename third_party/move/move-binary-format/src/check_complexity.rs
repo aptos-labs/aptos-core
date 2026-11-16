@@ -20,11 +20,26 @@ use std::{
 const COST_PER_TYPE_NODE: u64 = 8;
 const COST_PER_IDENT_BYTE: u64 = 1;
 
+/// Complexity every module or script may use, whatever its size.
+const BUDGET_BASE: u64 = 2048;
+/// Additional complexity a module or script may use for each byte of its serialized form.
+const BUDGET_PER_BYTE: u64 = 20;
+
+/// Returns the complexity budget of a module or script with the given serialized size.
+pub fn complexity_budget(binary_size: usize) -> u64 {
+    BUDGET_BASE.saturating_add((binary_size as u64).saturating_mul(BUDGET_PER_BYTE))
+}
+
 fn safe_get_table<T>(table: &[T], idx: TableIndex) -> PartialVMResult<&T> {
     table.get(idx as usize).ok_or_else(|| {
         PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
             .with_message("Index out of bounds while checking binary complexity.".to_string())
     })
+}
+
+/// Returns a table that only modules have: a script whose code refers to one is invalid.
+fn module_only_table<T>(table: Option<&[T]>) -> PartialVMResult<&[T]> {
+    table.ok_or_else(|| PartialVMError::new(StatusCode::INVALID_OPERATION_IN_SCRIPT))
 }
 
 struct BinaryComplexityMeter<'a> {
@@ -127,10 +142,7 @@ impl BinaryComplexityMeter<'_> {
         &self,
         struct_inst_idx: StructDefInstantiationIndex,
     ) -> PartialVMResult<()> {
-        let struct_insts = self.resolver.struct_instantiations().ok_or_else(|| {
-            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                .with_message("Can't get struct instantiations -- not a module.".to_string())
-        })?;
+        let struct_insts = module_only_table(self.resolver.struct_instantiations())?;
         let struct_inst = safe_get_table(struct_insts, struct_inst_idx.0)?;
 
         self.meter_signature(struct_inst.type_parameters)
@@ -141,13 +153,7 @@ impl BinaryComplexityMeter<'_> {
         struct_inst_idx: StructVariantInstantiationIndex,
     ) -> PartialVMResult<()> {
         let struct_variant_insts =
-            self.resolver
-                .struct_variant_instantiations()
-                .ok_or_else(|| {
-                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
-                        "Can't get enum type instantiation -- not a module.".to_string(),
-                    )
-                })?;
+            module_only_table(self.resolver.struct_variant_instantiations())?;
         let struct_variant_inst = safe_get_table(struct_variant_insts, struct_inst_idx.0)?;
         self.meter_signature(struct_variant_inst.type_parameters)
     }
@@ -168,10 +174,7 @@ impl BinaryComplexityMeter<'_> {
         &self,
         field_inst_idx: FieldInstantiationIndex,
     ) -> PartialVMResult<()> {
-        let field_insts = self.resolver.field_instantiations().ok_or_else(|| {
-            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                .with_message("Can't get field instantiations -- not a module.".to_string())
-        })?;
+        let field_insts = module_only_table(self.resolver.field_instantiations())?;
         let field_inst = safe_get_table(field_insts, field_inst_idx.0)?;
 
         self.meter_signature(field_inst.type_parameters)
@@ -181,14 +184,7 @@ impl BinaryComplexityMeter<'_> {
         &self,
         variant_field_inst_idx: VariantFieldInstantiationIndex,
     ) -> PartialVMResult<()> {
-        let variant_field_insts =
-            self.resolver
-                .variant_field_instantiations()
-                .ok_or_else(|| {
-                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
-                        "Can't get variant field instantiations -- not a module.".to_string(),
-                    )
-                })?;
+        let variant_field_insts = module_only_table(self.resolver.variant_field_instantiations())?;
         let field_inst = safe_get_table(variant_field_insts, variant_field_inst_idx.0)?;
 
         self.meter_signature(field_inst.type_parameters)
