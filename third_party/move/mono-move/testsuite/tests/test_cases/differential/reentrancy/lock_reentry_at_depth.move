@@ -2,7 +2,9 @@
 // and exceeds the call depth reports the reentrancy, through a closure call and through a
 // direct call. At depth 1022 that call is past V1's call-depth limit, and its large locals do
 // not fit in what remains of MonoMove's stack. Without the lock (`run_unlocked`) both VMs
-// overflow instead.
+// overflow instead. At depth 1022, changing the frame sizes can change whether `wide` fits.
+// The steps use `--perturb none` to keep that boundary fixed under `MONO_PERTURB` settings
+// that would otherwise randomize the layout or skip specializer passes.
 
 // RUN: publish
 module 0x66::deep_low {
@@ -77,23 +79,23 @@ module 0x66::deep_top {
 // CHECK-ERROR-PARITY
 
 // Depth 1022 without the lock: both VMs overflow.
-// RUN: execute 0x66::deep_top::run_unlocked --args 1022, true
+// RUN: execute 0x66::deep_top::run_unlocked --args 1022, true --perturb none
 // CHECK-V1-SUBSTR: status CALL_STACK_OVERFLOW
 // CHECK-V2: error: stack overflow
 // CHECK-ERROR-PARITY
 
-// RUN: execute 0x66::deep_top::run_unlocked --args 1022, false
+// RUN: execute 0x66::deep_top::run_unlocked --args 1022, false --perturb none
 // CHECK-V1-SUBSTR: status CALL_STACK_OVERFLOW
 // CHECK-V2: error: stack overflow
 // CHECK-ERROR-PARITY
 
 // Depth 1022 with the lock: the same calls report the reentrancy.
-// RUN: execute 0x66::deep_top::run --args 1022, true
+// RUN: execute 0x66::deep_top::run --args 1022, true --perturb none
 // CHECK-V1: error: VMError with status RUNTIME_DISPATCH_ERROR at location Module ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000066, name: Identifier("deep_mid") } and message Reentrancy disallowed: reentering `0000000000000000000000000000000000000000000000000000000000000066::deep_low` via function `wide` (module lock is active)
 // CHECK-V2: error: call: `0x66::deep_low::wide` re-enters its module while a module lock is active
 // CHECK-ERROR-PARITY
 
-// RUN: execute 0x66::deep_top::run --args 1022, false
+// RUN: execute 0x66::deep_top::run --args 1022, false --perturb none
 // CHECK-V1: error: VMError with status RUNTIME_DISPATCH_ERROR at location Module ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000066, name: Identifier("deep_mid") } and message Reentrancy disallowed: reentering `0000000000000000000000000000000000000000000000000000000000000066::deep_low` via function `wide` (module lock is active)
 // CHECK-V2: error: call: `0x66::deep_low::wide` re-enters its module while a module lock is active
 // CHECK-ERROR-PARITY

@@ -5,7 +5,7 @@
 
 use super::ssa_conversion::SsaConverter;
 use crate::stackless_exec_ir::{FunctionIR, ModuleIR};
-use mono_move_core::{Interner, PreparedModule, VMResult};
+use mono_move_core::{Interner, PerturbConfig, PreparedModule, VMResult};
 use move_binary_format::{access::ModuleAccess, file_format::FunctionDefinitionIndex};
 
 /// Convert an entire compiled module to stackless IR.
@@ -36,12 +36,22 @@ use move_binary_format::{access::ModuleAccess, file_format::FunctionDefinitionIn
 /// - **Reference safety**: a local is not copied while mutably borrowed, and
 ///   not moved or overwritten while borrowed at all; a reference to a local
 ///   comes only from a borrow of that local in this function.
-pub fn translate_module(module: PreparedModule, interner: &impl Interner) -> VMResult<ModuleIR> {
-    let functions = module
+///
+/// Fusion and slot allocation skip the passes `perturb` skips.
+pub fn translate_module(
+    module: PreparedModule,
+    interner: &impl Interner,
+    perturb: PerturbConfig,
+) -> VMResult<ModuleIR> {
+    // A `move` closure holds `perturb` by value (zero-sized without debug
+    // assertions) instead of a pointer to it.
+    let module_ref = &module;
+    let functions = module_ref
         .function_defs
         .iter()
         .enumerate()
-        .map(|(def_position, fdef)| {
+        .map(move |(def_position, fdef)| {
+            let module = module_ref;
             let Some(code) = fdef.code.as_ref() else {
                 return Ok(None);
             };
@@ -60,11 +70,13 @@ pub fn translate_module(module: PreparedModule, interner: &impl Interner) -> VMR
 
             // Pass: Bytecode -> Intra-Block SSA -> Fusion
             let converter = SsaConverter::new(local_types, &handle.type_parameters, interner);
-            let (ssa, witness) = converter.convert_function(&module, &code.code)?;
-            let ssa = ssa.with_fusion_passes()?.with_test_utils_passes(&module)?;
+            let (ssa, witness) = converter.convert_function(module, &code.code)?;
+            let ssa = ssa
+                .with_fusion_passes(perturb)?
+                .with_test_utils_passes(module)?;
 
             // Pass: Greedy Slot Allocation (consumes SSA, produces named-slot IR)
-            let alloc = super::slot_alloc::allocate_slots(ssa, &module)?;
+            let alloc = super::slot_alloc::allocate_slots(ssa, module, perturb)?;
 
             Ok(Some(FunctionIR {
                 name_idx,

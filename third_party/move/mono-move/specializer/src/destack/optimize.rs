@@ -11,18 +11,33 @@ use crate::stackless_exec_ir::{
     },
     BasicBlock, FunctionIR, HomeIndex, Instr, ModuleIR, NamedSlot,
 };
-use mono_move_core::PreparedModule;
+use mono_move_core::{OptPass, PerturbConfig, PreparedModule};
 use shared_dsa::{UnorderedMap, UnorderedSet};
 
-/// Optimize all functions in a module IR.
-pub fn optimize_module(module_ir: &mut ModuleIR) {
+/// Optimize all functions in a module IR, skipping the passes `perturb` skips.
+pub fn optimize_module(module_ir: &mut ModuleIR, perturb: PerturbConfig) {
     let ModuleIR { module, functions } = module_ir;
     for func in functions.iter_mut().flatten() {
-        eliminate_identity_moves(func, module);
-        copy_propagation(func, module);
-        eliminate_identity_moves(func, module);
-        dead_instruction_elimination(func);
-        renumber_slots(func);
+        if !perturb.skips(OptPass::IdentityMoves) {
+            eliminate_identity_moves(func, module);
+        }
+        if !perturb.skips(OptPass::CopyPropagation) {
+            copy_propagation(func, module);
+        }
+        if !perturb.skips(OptPass::IdentityMoves) {
+            eliminate_identity_moves(func, module);
+        }
+        let removable = if perturb.skips(OptPass::DeadInstructions) {
+            RemovableDefs::TransferOnly
+        } else {
+            RemovableDefs::All
+        };
+        dead_instruction_elimination(func, removable);
+        // When skipped, unused slots keep their types, which type discovery
+        // and lowering still process.
+        if !perturb.skips(OptPass::RenumberSlots) {
+            renumber_slots(func);
+        }
     }
 }
 
@@ -186,7 +201,13 @@ fn eliminate_identity_moves(func: &mut FunctionIR, module: &PreparedModule) {
 /// Deleting a *dead* Copy is sound for every type, including a heap-typed
 /// identity Copy kept by `eliminate_identity_moves`: a Copy's only effect
 /// is its dst slot, and dead means no instruction reads it.
-fn dead_instruction_elimination(func: &mut FunctionIR) {
+///
+/// Copy propagation can redirect a call argument to its source, leaving a Transfer
+/// binding unread. Even under `skip=dce`, this pass removes such dead writes so
+/// that every remaining Transfer binding has exactly one read. `removable` controls
+/// whether dead writes to Home slots are also removed. Retained instructions
+/// participate in the liveness scan.
+fn dead_instruction_elimination(func: &mut FunctionIR, removable: RemovableDefs) {
     let slots = DenseSlots::of(func);
     let live_at_some_end = live_at_some_block_end(func, slots);
     // For each slot, the last block whose backward scan encountered a retained definition.
@@ -201,7 +222,7 @@ fn dead_instruction_elimination(func: &mut FunctionIR) {
         for (i, instr) in block.instrs.iter().enumerate().rev() {
             let is_removable = match instr {
                 Instr::Copy { dst, src } | Instr::Move { dst, src }
-                    if !matches!(src, NamedSlot::Transfer(_)) =>
+                    if !matches!(src, NamedSlot::Transfer(_)) && removable.covers(*dst) =>
                 {
                     let may_be_read_after_block = slots.index(*dst).is_none_or(|index| {
                         live_at_some_end[index] && rewritten_below[index] != Some(block_id)
@@ -230,6 +251,29 @@ fn dead_instruction_elimination(func: &mut FunctionIR) {
             block
                 .instrs
                 .retain_indexed(|index, _| !dead_indices.contains(&index));
+        }
+    }
+}
+
+/// The destinations whose dead Copy/Move [`dead_instruction_elimination`]
+/// removes.
+#[derive(Clone, Copy)]
+enum RemovableDefs {
+    /// Every slot.
+    All,
+    /// Transfer slots only, when dead-instruction elimination is skipped.
+    TransferOnly,
+}
+
+impl RemovableDefs {
+    /// Whether a dead Copy/Move into `dst` is removed.
+    fn covers(self, dst: NamedSlot) -> bool {
+        match self {
+            RemovableDefs::All => true,
+            RemovableDefs::TransferOnly => match dst {
+                NamedSlot::Transfer(_) => true,
+                NamedSlot::Home(_) => false,
+            },
         }
     }
 }
