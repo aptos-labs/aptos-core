@@ -13,6 +13,7 @@ pub mod interner;
 pub mod memory;
 pub mod native;
 mod object_descriptor;
+pub mod perturb;
 mod prepared_module;
 pub mod root_pool;
 pub mod storage;
@@ -59,6 +60,10 @@ pub use object_descriptor::{
     DescriptorProvider, ObjectDescriptor, ObjectDescriptorInner, ObjectDescriptorTable,
     CLOSURE_DESCRIPTOR_ID, POINTER_VEC_DESCRIPTOR_ID, RESERVED_DESCRIPTOR_COUNT,
     TRIVIAL_DESCRIPTOR_ID,
+};
+pub use perturb::{
+    run_with_limit_rule, OptPass, PerturbCell, PerturbConfig, PerturbCounter, PerturbRng,
+    PerturbSpecError, PerturbStash, ResourceLimit,
 };
 pub use prepared_module::{
     intern_sig_token, intern_struct_tag, intern_type_tag, FieldDecl,

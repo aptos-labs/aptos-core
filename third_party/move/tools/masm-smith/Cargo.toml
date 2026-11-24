@@ -26,6 +26,7 @@ serde_json = { workspace = true }
 shared-dsa = { workspace = true }
 
 [dev-dependencies]
+mono-move-core = { workspace = true }
 move-transactional-test-matrix = { workspace = true }
 tempfile = { workspace = true }
 

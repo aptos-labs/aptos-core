@@ -1,40 +1,75 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Runs a test on V1 and on MonoMove (v2), and again on v2 with a small heap, and reports
-//! differences that are not in [`ALLOWED_DIVERGENCES`].
+//! Compares V1 with MonoMove (v2), and perturbed v2 runs with the normal v2 run. Reports
+//! unexpected differences subject to [`ALLOWED_DIVERGENCES`].
 //!
 //! Two comparisons, task by task:
 //!   - **cross-vm:** V1 and v2 must agree on success or failure, return values, resource writes,
 //!     and error details. Gas and GC counts are not compared.
-//!   - **small-heap:** v2 runs again with a heap of at most 16 KiB, which forces garbage
-//!     collection. Its output must match v2's normal run.
+//!   - **perturbed** compares v2's normal run with runs using a small heap, a perturbation spec,
+//!     or both. Drawn heaps are at most 16 KiB. Specs can poison frames or heap bytes, randomize
+//!     slot layout, force GC, skip specializer passes, or add object guards. [`compare_perturbed`]
+//!     defines which fields must agree.
 //!
 //! A comparison stops early where the runs may legitimately part ways: one side runs out of a
-//! resource, v2 lacks a feature listed in [`KNOWN_GAPS`], or the difference is allowed. An
-//! invariant-violation status, or v2 running out of memory where V1 succeeds, is always a
-//! finding.
+//! resource (for the perturbed arm, one its configuration can move), v2 lacks a feature listed in
+//! [`KNOWN_GAPS`] (for the perturbed arm, any feature gap only the perturbed run reports under a
+//! configuration that skips a pass), or the difference is allowed. An invariant-violation status,
+//! or v2 running out of memory where V1 succeeds, is always a finding. A perturbed finding under
+//! several knobs is run again under each knob alone, and a knob whose run alone is a finding at
+//! the same task is reported in its place.
+//!
+//! The configuration flags in an input (`--heap-size`, `--perturb`) are stripped before any run,
+//! so every run starts from the default configuration and the oracle alone chooses the perturbed
+//! ones. Each input's configuration is drawn from the hash of its text without those flags, with
+//! seven kinds of equal weight: a small heap (with `heap-guard` half of the time), `gc`,
+//! `poison=<seed>`, `layout=<seed>`, `skip=<pass>`, `heap=<seed>` (with `heap-dead` and with
+//! `heap-guard` each half of the time), or the combination
+//! `poison=<seed>,layout=<seed>,gc,heap=<seed>,heap-dead,heap-guard`.
 //!
 //! Environment:
-//!   - `MASM_SMITH_DIFF_FINDINGS=<dir>`: save up to [`SAMPLES_PER_SIGNATURE`] findings per
-//!     signature in `<dir>` and keep fuzzing. Unset, a finding panics.
+//!   - `MASM_SMITH_DIFF_FINDINGS=<dir>` saves up to [`SAMPLES_PER_SIGNATURE`] findings per
+//!     signature and continues fuzzing. Without it, a finding panics. For perturbed findings,
+//!     the saved source includes run flags for MonoMove's transactional runner. This target strips
+//!     those flags, so replay with the environment settings in the finding's record, such as
+//!     `MASM_SMITH_DIFF_PERTURB=layout=7`.
 //!   - `MASM_SMITH_DIFF_EXPECT=<signature>`: panic on that signature only, for test-case
 //!     reduction.
-//!   - `MASM_SMITH_DIFF_HEAP_SIZE=<bytes>`: fix the small heap's size, which is otherwise picked
-//!     from the text's hash.
+//!   - `MASM_SMITH_DIFF_PERTURB_RUNS=<n>` compares up to `n` distinct configurations against one
+//!     normal run. The default is 1. Zero disables perturbed runs.
+//!   - `MASM_SMITH_DIFF_HEAP_SIZE=<bytes>` fixes the perturbed heap size for all inputs, up to the
+//!     normal run's 4 MiB default.
+//!   - `MASM_SMITH_DIFF_PERTURB=<spec>` fixes the perturbation spec for all inputs. Setting both
+//!     a heap size and a spec applies them together. With either setting, `MASM_SMITH_DIFF_PERTURB_RUNS`
+//!     must be unset or 1.
+//!   - `MASM_SMITH_DIFF_SWEEP=<k>` skips V1 and compares normal v2 with `k` configurations.
+//!     Each seeds `poison`, `layout`, and `heap` separately and skips one pass. The passes cycle
+//!     from a hash-selected starting point. Any eight consecutive configurations cover all
+//!     combinations of `gc`, `heap-dead`, and `heap-guard`. The sweep also reports invariant
+//!     violations in normal v2. Leave `MASM_SMITH_DIFF_PERTURB_RUNS`, `MASM_SMITH_DIFF_HEAP_SIZE`,
+//!     and `MASM_SMITH_DIFF_PERTURB` unset.
 //!   - `MASM_SMITH_STATS=<file>`: append one JSON record per input, with each run's time.
+//!
+//! The normal run requires an unset or empty `MONO_PERTURB`. When debug assertions are disabled
+//! or `UPDATE_BASELINE`, `UPBL`, or `UB` requests a baseline update, the harness ignores explicit
+//! `--perturb` specs. In that case the oracle draws only small heaps, announces the restriction
+//! for drawn configurations, and rejects `MASM_SMITH_DIFF_PERTURB` and `MASM_SMITH_DIFF_SWEEP`.
 
 use crate::{
     mono_allowlist::{AllowedDivergence, ALLOWED_DIVERGENCES},
+    mono_perturb::{
+        self, Arm, Cut, Perturbation, Settings, SingleKnobs, TaskEnd, HEAP_SIZE_VAR, PERTURB_VAR,
+        RUNS_VAR, SWEEP_VAR,
+    },
     state_feedback, stats,
     vm_oracle::{self, GAS_BUDGET, INVARIANT_STATUS_NAMES, PRIMARY},
 };
 use masm_smith::{Config, MasmTest};
-use move_transactional_test_runner::{
-    framework::{BaselineTarget, UpdatePolicy},
-    vm_test_harness,
-};
-use serde_json::json;
+use mono_move_core::PerturbConfig;
+use mono_move_testsuite::perturb::{self, MONO_PERTURB};
+use move_transactional_test_runner::vm_test_harness;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -51,14 +86,8 @@ pub static GEN_CONFIG: LazyLock<Config> = LazyLock::new(|| Config {
 });
 
 const CROSS_VM: &str = "cross-vm";
-const SMALL_HEAP: &str = "small-heap";
-
-/// v2 heap sizes for the small-heap arm, in bytes. Below 32 KiB no region is pooled, so every
-/// collection frees the old space and ASan reports a stale pointer into it. The smallest sizes
-/// leave many runs out of heap, which only stops the comparison.
-const SMALL_HEAP_SIZES: [usize; 14] = [
-    64, 96, 128, 200, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384,
-];
+/// Signature label for invariant violations found in the sweep's unperturbed v2 run.
+const V2_ONLY: &str = "v2";
 
 /// Statuses for which v2 reports its own message and no sub-status, since it cannot reconstruct
 /// V1's.
@@ -112,8 +141,57 @@ static FINDINGS_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 static EXPECTED_SIGNATURE: LazyLock<Option<String>> =
     LazyLock::new(|| std::env::var("MASM_SMITH_DIFF_EXPECT").ok());
 
-static HEAP_SIZE: LazyLock<Option<usize>> =
-    LazyLock::new(|| vm_oracle::env_parse("MASM_SMITH_DIFF_HEAP_SIZE"));
+/// The perturbed arm the environment selects. Exits the process with a message on unusable
+/// settings.
+static ARM: LazyLock<Arm> = LazyLock::new(|| {
+    let settings = Settings {
+        heap_size: vm_oracle::env_parse(HEAP_SIZE_VAR),
+        perturb: std::env::var(PERTURB_VAR).ok(),
+        runs: vm_oracle::env_parse(RUNS_VAR),
+        sweep: vm_oracle::env_parse(SWEEP_VAR),
+        mono_perturb: std::env::var_os(MONO_PERTURB)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string_lossy().into_owned()),
+    };
+    match Arm::from_settings(&settings, cannot_perturb) {
+        Ok((arm, note)) => {
+            if let Some(note) = note {
+                eprintln!("mono_oracle: {note}");
+            }
+            arm
+        },
+        Err(message) => {
+            eprintln!("mono_oracle: {message}");
+            std::process::exit(1)
+        },
+    }
+});
+
+/// Checks the environment's settings, before the first input.
+pub fn init() {
+    LazyLock::force(&ARM);
+}
+
+/// Why MonoMove's transactional harness would ignore an explicit `--perturb` in this process, if
+/// it would. Asks the harness itself, under the environment the runners see.
+fn cannot_perturb() -> Option<String> {
+    if !PerturbConfig::AVAILABLE {
+        return Some(
+            "this binary is built without debug assertions, where MonoMove has no perturbations"
+                .to_owned(),
+        );
+    }
+    LazyLock::force(&PRIMARY);
+    match perturb::resolve(Some("gc")) {
+        Ok(config) if config.gc_before_alloc() => None,
+        Ok(_) => Some(
+            "MonoMove's transactional harness ignores --perturb in this process (it does while a \
+             baseline update is requested: unset UPDATE_BASELINE, UPBL and UB)"
+                .to_owned(),
+        ),
+        Err(err) => Some(format!("MonoMove's transactional harness refuses: {err:#}")),
+    }
+}
 
 /// Runs a generated test on both VMs and reports any finding.
 pub fn run_test(test: &MasmTest) {
@@ -135,9 +213,15 @@ pub fn run_source(text: &str, extension: &str) {
     run(text, extension, false);
 }
 
-/// Runs `text` on both VMs and under a small heap, and reports any finding. A V1 runner error is
-/// a finding only for a `generated` test.
+/// Strips input configuration flags before selecting runs. A sweep compares v2 runs only.
+/// Otherwise V1 supplies the reference, and a V1 runner error is a finding only for generated tests.
 fn run(text: &str, extension: &str, generated: bool) {
+    let text = &mono_perturb::source_without_config_flags(text);
+    let perturbations = ARM.perturbations(vm_oracle::text_hash("perturb", text));
+    if let Arm::Sweep(_) = &*ARM {
+        sweep(text, extension, generated, perturbations);
+        return;
+    }
     let (v1_result, v1_elapsed) =
         timed(|| run_on(Vm::V1, &vm_oracle::with_gas_budget(text), extension));
     let v1_output = match v1_result {
@@ -167,57 +251,200 @@ fn run(text: &str, extension: &str, generated: bool) {
     };
     let (v2_output, v2_elapsed) = timed(|| run_v2(&v2_text, extension));
     let v2_tasks = parse_tasks(&v2_output);
-    let heap_size = HEAP_SIZE.unwrap_or_else(|| {
-        let index = vm_oracle::text_hash("heap size", text) % SMALL_HEAP_SIZES.len() as u64;
-        SMALL_HEAP_SIZES[usize::try_from(index).expect("an index below the length fits")]
-    });
-    let (small_heap_output, small_heap_elapsed) = timed(|| {
-        run_v2(
-            &vm_oracle::with_run_flag(&v2_text, "--heap-size", heap_size),
-            extension,
-        )
-    });
-    let small_heap_tasks = parse_tasks(&small_heap_output);
+    let perturbed = run_perturbed(perturbations, &v2_text, extension, &v2_tasks);
     state_feedback::record("v1", &v1_output);
     state_feedback::record("v2", &v2_output);
-    state_feedback::record("v2 small heap", &small_heap_output);
 
     let cross_vm = compare_cross_vm(&v1_tasks, &v2_tasks, v1_out_of_gas);
-    let small_heap = compare_small_heap(&v2_tasks, &small_heap_tasks);
     write_stats(
-        &v1_tasks,
-        &v2_tasks,
-        &cross_vm,
-        heap_size,
-        &small_heap_tasks,
-        &small_heap,
-        &Elapsed {
-            v1: v1_elapsed,
-            v2: v2_elapsed,
-            small_heap: small_heap_elapsed,
+        Checked::CrossVm {
+            v1: &v1_tasks,
+            comparison: &cross_vm,
+            elapsed: v1_elapsed,
         },
+        &v2_tasks,
+        v2_elapsed,
+        &perturbed,
     );
     if let End::Finding { task, signature } = &cross_vm.end {
-        let detail = finding_detail(
-            signature,
-            *task,
+        let detail = finding_detail(signature, *task, &[
             ("V1", &v1_tasks, &v1_output),
             ("v2", &v2_tasks, &v2_output),
-        );
-        report(signature, &detail, text, extension);
+        ]);
+        report(signature, &detail, text, extension, None);
     }
-    if let End::Finding { task, signature } = &small_heap.end {
-        let detail = finding_detail(
-            signature,
-            *task,
-            ("v2", &v2_tasks, &v2_output),
-            (
-                &format!("v2 with a {heap_size}-byte heap (MASM_SMITH_DIFF_HEAP_SIZE={heap_size})"),
-                &small_heap_tasks,
-                &small_heap_output,
+    report_perturbed(&perturbed, (&v2_tasks, &v2_output), text, extension);
+}
+
+/// Runs `text` on v2 normally and under each of `perturbations`, with no V1 run, and reports any
+/// finding. A v2 runner error is a finding only for a `generated` test.
+fn sweep(text: &str, extension: &str, generated: bool, perturbations: Vec<Perturbation>) {
+    let (v2_result, v2_elapsed) = timed(|| run_on(Vm::V2, text, extension));
+    let v2_output = match v2_result {
+        Ok(output) => output,
+        Err(err) if generated => {
+            panic!("mono_oracle: the v2 runner returned an error: {err}\n--full--\n{text}")
+        },
+        Err(_) => return,
+    };
+    let v2_tasks = parse_tasks(&v2_output);
+    let invariant = check_invariant(&v2_tasks);
+    // Reported before the perturbed runs, which a timeout or a runner panic can cut short.
+    if let End::Finding { task, signature } = &invariant {
+        let detail = finding_detail(signature, *task, &[("v2", &v2_tasks, &v2_output)]);
+        report(signature, &detail, text, extension, None);
+    }
+    let perturbed = run_perturbed(perturbations, text, extension, &v2_tasks);
+    state_feedback::record("v2", &v2_output);
+    write_stats(
+        Checked::Invariant(&invariant),
+        &v2_tasks,
+        v2_elapsed,
+        &perturbed,
+    );
+    report_perturbed(&perturbed, (&v2_tasks, &v2_output), text, extension);
+}
+
+/// A run of v2 under a perturbed configuration, compared with the base run.
+struct PerturbedRun {
+    perturbation: Perturbation,
+    /// The source as run: the base run's, with the configuration's flags on its run directives.
+    text: String,
+    output: String,
+    tasks: Vec<Task>,
+    comparison: Comparison,
+    elapsed: Duration,
+}
+
+impl PerturbedRun {
+    /// Runs `v2_text` under `perturbation` and compares the output with the base run's `base`
+    /// tasks.
+    fn new(perturbation: Perturbation, v2_text: &str, extension: &str, base: &[Task]) -> Self {
+        let text = perturbation.apply(v2_text);
+        let (output, elapsed) = timed(|| run_v2(&text, extension));
+        let tasks = parse_tasks(&output);
+        let comparison = compare_perturbed(base, &tasks, &perturbation);
+        Self {
+            perturbation,
+            text,
+            output,
+            tasks,
+            comparison,
+            elapsed,
+        }
+    }
+
+    /// The task and signature of the run's finding, if it is one.
+    fn finding(&self) -> Option<(usize, &str)> {
+        match &self.comparison.end {
+            End::Finding { task, signature } => Some((*task, signature)),
+            End::Agreed | End::Cut { .. } | End::Allowed { .. } => None,
+        }
+    }
+}
+
+/// One configuration of the perturbed arm.
+struct PerturbedArm {
+    run: PerturbedRun,
+    /// After a finding under several knobs, the search for a knob whose run alone is a finding at
+    /// the same task.
+    search: Option<KnobSearch>,
+}
+
+/// The runs of each knob alone after a finding under several.
+struct KnobSearch {
+    result: SingleKnobs<PerturbedRun>,
+    elapsed: Duration,
+}
+
+impl PerturbedArm {
+    /// Reports the first single-knob finding at the original task, or the original run if none matched.
+    fn reported(&self) -> &PerturbedRun {
+        match self.search.as_ref().map(|search| &search.result) {
+            Some(SingleKnobs::Reproduce(single)) => single,
+            Some(SingleKnobs::FindOther(_) | SingleKnobs::FindNone) | None => &self.run,
+        }
+    }
+}
+
+/// Compares each perturbed run with `base`. For a finding under multiple knobs, tries each knob
+/// alone until one produces a finding at the same task.
+fn run_perturbed(
+    perturbations: Vec<Perturbation>,
+    v2_text: &str,
+    extension: &str,
+    base: &[Task],
+) -> Vec<PerturbedArm> {
+    perturbations
+        .into_iter()
+        .map(|perturbation| {
+            let run = PerturbedRun::new(perturbation, v2_text, extension, base);
+            let feedback = if run.perturbation.is_small_heap_only() {
+                "v2 small heap"
+            } else {
+                "v2 perturbed"
+            };
+            state_feedback::record(feedback, &run.output);
+            let search = run
+                .finding()
+                .filter(|_| run.perturbation.knob_count() > 1)
+                .map(|(task, _)| {
+                    let singles = run.perturbation.single_knobs().into_iter().map(|single| {
+                        let single = PerturbedRun::new(single, v2_text, extension, base);
+                        let task = single.finding().map(|(task, _)| task);
+                        (single, task)
+                    });
+                    let (result, elapsed) = timed(|| mono_perturb::narrow(task, singles));
+                    KnobSearch { result, elapsed }
+                });
+            PerturbedArm { run, search }
+        })
+        .collect()
+}
+
+/// Reports the findings of the perturbed arm, against the base run's tasks and output. `text` is
+/// the input's source.
+fn report_perturbed(
+    perturbed: &[PerturbedArm],
+    base: (&[Task], &str),
+    text: &str,
+    extension: &str,
+) {
+    for arm in perturbed {
+        let reported = arm.reported();
+        let Some((task, signature)) = reported.finding() else {
+            continue;
+        };
+        let combination = &arm.run.perturbation;
+        let heading = match arm.search.as_ref().map(|search| &search.result) {
+            None => signature.to_owned(),
+            Some(SingleKnobs::Reproduce(single)) => format!(
+                "{signature}\nfound under {combination}; {} alone finds one at the same task",
+                single.perturbation
             ),
-        );
-        report(signature, &detail, text, extension);
+            Some(SingleKnobs::FindNone) => {
+                format!("{signature}\nfound under {combination}; no single knob finds one alone")
+            },
+            Some(SingleKnobs::FindOther(other)) => {
+                let (other_task, other_signature) =
+                    other.finding().expect("the other knob's run is a finding");
+                format!(
+                    "{signature}\nfound under {combination}; no single knob finds one at task \
+                     {task} alone, but {} alone finds {other_signature} at task {other_task}",
+                    other.perturbation
+                )
+            },
+        };
+        let perturbation = &reported.perturbation;
+        let detail = finding_detail(&heading, task, &[
+            ("v2", base.0, base.1),
+            (
+                &format!("v2 with {perturbation} ({})", perturbation.env_setting()),
+                &reported.tasks,
+                &reported.output,
+            ),
+        ]);
+        report(signature, &detail, text, extension, Some(&reported.text));
     }
 }
 
@@ -243,22 +470,17 @@ fn run_v2(text: &str, extension: &str) -> String {
     })
 }
 
-/// The finding `signature` at `task` with both sides' outputs, each given as its name, tasks and
-/// whole output.
-fn finding_detail(
-    signature: &str,
-    task: usize,
-    left: (&str, &[Task], &str),
-    right: (&str, &[Task], &str),
-) -> String {
-    let mut detail = signature.to_owned();
-    for (name, tasks, _) in [left, right] {
+/// Formats the finding heading (including its signature), then each run's output for `task`,
+/// followed by each run's full output.
+fn finding_detail(heading: &str, task: usize, runs: &[(&str, &[Task], &str)]) -> String {
+    let mut detail = heading.to_owned();
+    for (name, tasks, _) in runs {
         let raw = tasks
             .get(task)
             .map_or("<missing>", |task| task.raw.as_str());
         detail.push_str(&format!("\n--{name}, task {task}--\n{raw}"));
     }
-    for (name, _, output) in [left, right] {
+    for (name, _, output) in runs {
         detail.push_str(&format!("\n--{name}, output--\n{output}"));
     }
     detail
@@ -282,18 +504,13 @@ impl fmt::Display for Vm {
 /// Runs `text` on `vm` under the primary config and returns the captured output, or the
 /// runner's error.
 fn run_on(vm: Vm, text: &str, extension: &str) -> Result<String, String> {
-    let (result, output) = vm_oracle::run_in_temp_file(text, extension, |source, exp_path| {
+    let (result, output) = vm_oracle::run_in_temp_file(text, extension, |source, baseline| {
         let config = PRIMARY.config.clone();
         match vm {
-            Vm::V1 => {
-                vm_test_harness::run_test_with_config(config, source).map_err(|err| err.to_string())
-            },
-            Vm::V2 => mono_move_testsuite::run_transactional_test(
-                config,
-                source,
-                &BaselineTarget::at(exp_path, UpdatePolicy::CreateOrUpdate),
-            )
-            .map_err(|err| err.to_string()),
+            Vm::V1 => vm_test_harness::run_test_with_config_and_baseline(config, source, baseline)
+                .map_err(|err| err.to_string()),
+            Vm::V2 => mono_move_testsuite::run_transactional_test(config, source, baseline)
+                .map_err(|err| err.to_string()),
         }
     });
     result
@@ -304,7 +521,8 @@ fn run_on(vm: Vm, text: &str, extension: &str) -> Result<String, String> {
 struct Task {
     /// All of the task's lines, header included.
     raw: String,
-    /// The header, without the gas budget `vm_oracle` adds and any heap size.
+    /// The header, without the gas budget `vm_oracle` adds and the flags that select a perturbed
+    /// configuration.
     header: String,
     /// First line of the task's directive in the source, 1-based.
     first_line: Option<usize>,
@@ -328,6 +546,15 @@ impl Task {
     fn is_exhausted(&self) -> bool {
         self.vm_status()
             .is_some_and(|status| EXHAUSTION_STATUSES.contains(&status))
+    }
+
+    fn end(&self) -> TaskEnd<'_> {
+        match &self.failure {
+            None => TaskEnd::Ok,
+            Some(Failure::Vm(error)) => TaskEnd::Status(&error.major_status),
+            Some(Failure::Gap(message)) => TaskEnd::Gap(message),
+            Some(Failure::Error(_)) => TaskEnd::Error,
+        }
     }
 }
 
@@ -460,7 +687,9 @@ fn parse_write(line: &str) -> Option<(&str, &str, &str, &str)> {
 
 /// Parses `task <n> lines <first>-<last>: <command>`.
 fn parse_header(line: &str) -> Task {
-    let header = without_heap_size(&line.replace(&format!(" --gas-budget {GAS_BUDGET}"), ""));
+    let header = mono_perturb::header_without_config_flags(
+        &line.replace(&format!(" --gas-budget {GAS_BUDGET}"), ""),
+    );
     let first_line = line
         .split_once(" lines ")
         .and_then(|(_, range)| range.split('-').next())
@@ -485,17 +714,6 @@ fn parse_header(line: &str) -> Task {
         failure: None,
         lines: Vec::new(),
         gc_count: None,
-    }
-}
-
-/// `header` without its `--heap-size` option.
-fn without_heap_size(header: &str) -> String {
-    match header.split_once(" --heap-size ") {
-        Some((before, after)) => match after.split_once(' ') {
-            Some((_, rest)) => format!("{before} {rest}"),
-            None => before.to_owned(),
-        },
-        None => header.to_owned(),
     }
 }
 
@@ -617,6 +835,16 @@ fn compare_cross_vm(v1: &[Task], v2: &[Task], v1_out_of_gas: Option<usize>) -> C
     }
 }
 
+/// Checks v2's normal run alone, for the sweep, which has no cross-vm comparison to catch
+/// invariant violations. An invariant-violation status at any task is a finding, with the
+/// signature `v2|<task kind>|missing|<status>|v2-invariant`.
+fn check_invariant(v2: &[Task]) -> End {
+    match v2.iter().position(|task| is_invariant(Some(task))) {
+        Some(task) => divergence_end(V2_ONLY, task, None, v2.get(task), "v2-invariant"),
+        None => End::Agreed,
+    }
+}
+
 /// Compares V1's and v2's tasks in order, up to the task where V1 ran out of gas, and ends at the
 /// first difference or cut.
 fn compare_tasks(v1: &[Task], v2: &[Task], v1_out_of_gas: Option<usize>) -> Comparison {
@@ -658,56 +886,59 @@ fn compare_tasks(v1: &[Task], v2: &[Task], v1_out_of_gas: Option<usize>) -> Comp
     }
 }
 
-/// Compares v2's small-heap run with its base run: they must match exactly, GC counts aside. A
-/// small-heap invariant-violation status is a finding at any task unless the base run reports the
-/// same status there, which makes it the cross-vm arm's finding.
-fn compare_small_heap(base: &[Task], small: &[Task]) -> Comparison {
+/// Compares normalized v2 tasks in order until the first difference or [`Perturbation::cut`].
+/// The comparison excludes the preamble, gas used, GC counts, VM error execution state, and
+/// injected gas-budget and configuration flags in task headers.
+///
+/// First checks every perturbed task for an invariant-violation status different from the base
+/// status at that task, including tasks beyond a cut. The cross-VM comparison or the sweep's
+/// [`check_invariant`] covers a violation already present in the base run.
+fn compare_perturbed(base: &[Task], perturbed: &[Task], perturbation: &Perturbation) -> Comparison {
+    let arm = perturbation.label();
     let new_invariant = |index: &usize| {
         let base_status = base.get(*index).and_then(Task::vm_status);
-        let small_status = small.get(*index).and_then(Task::vm_status);
-        is_invariant(small.get(*index)) && base_status != small_status
+        let perturbed_status = perturbed.get(*index).and_then(Task::vm_status);
+        is_invariant(perturbed.get(*index)) && base_status != perturbed_status
     };
-    if let Some(task) = (0..small.len()).find(new_invariant) {
+    if let Some(task) = (0..perturbed.len()).find(new_invariant) {
         return Comparison {
             compared: task,
             end: divergence_end(
-                SMALL_HEAP,
+                &arm,
                 task,
                 base.get(task),
-                small.get(task),
+                perturbed.get(task),
                 "v2-invariant",
             ),
         };
     }
-    for index in 0..base.len().max(small.len()) {
-        let (Some(left), Some(right)) = (base.get(index), small.get(index)) else {
+    for index in 0..base.len().max(perturbed.len()) {
+        let (Some(left), Some(right)) = (base.get(index), perturbed.get(index)) else {
             return Comparison {
                 compared: index,
                 end: divergence_end(
-                    SMALL_HEAP,
+                    &arm,
                     index,
                     base.get(index),
-                    small.get(index),
+                    perturbed.get(index),
                     "task count",
                 ),
             };
         };
-        if right.vm_status() == Some("MEMORY_LIMIT_EXCEEDED")
-            && left.vm_status() != Some("MEMORY_LIMIT_EXCEEDED")
-        {
+        if let Some(Cut { kind, reason }) = perturbation.cut(left.end(), right.end()) {
             return Comparison {
                 compared: index,
                 end: End::Cut {
                     task: index,
-                    kind: "heap exhausted",
-                    reason: String::new(),
+                    kind,
+                    reason,
                 },
             };
         }
         if let Some(field) = same_vm_difference(left, right) {
             return Comparison {
                 compared: index,
-                end: divergence_end(SMALL_HEAP, index, Some(left), Some(right), field),
+                end: divergence_end(&arm, index, Some(left), Some(right), field),
             };
         }
     }
@@ -749,8 +980,10 @@ fn outcome_difference(left: &Task, right: &Task, cross_vm: bool) -> Option<&'sta
 }
 
 /// Ends a comparison at a difference in `field`, as allowed or as a finding. The signature is
-/// `arm|task kind|left status|right status|field`, where left and right are V1 and v2, or v2's
-/// base and small-heap runs.
+/// `arm|task kind|left status|right status|field`. The arm is `cross-vm` with V1 on the left and
+/// v2 on the right, `v2` for the sweep's check of v2 alone with `missing` on the left, or a
+/// perturbed configuration's label (such as `small-heap`, `poison,layout,gc` or `skip=dce`) with
+/// v2's base run on the left and its perturbed run on the right.
 fn divergence_end(
     arm: &str,
     task: usize,
@@ -904,8 +1137,11 @@ fn mask(text: &str) -> String {
     masked.chars().take(MAX_KEY_LEN).collect()
 }
 
-/// Records or raises the finding `signature`, as the environment selects.
-fn report(signature: &str, detail: &str, text: &str, extension: &str) {
+/// Records or raises the finding `signature`, as the environment selects. `text` is the source
+/// without configuration flags, as the base run ran it. `perturbed`, for a perturbed finding, is
+/// the source with the configuration's flags on its run directives, saved next to the source as
+/// `<name>.<sample>.perturbed.<extension>`.
+fn report(signature: &str, detail: &str, text: &str, extension: &str, perturbed: Option<&str>) {
     if let Some(expected) = EXPECTED_SIGNATURE.as_ref() {
         if expected == signature {
             panic!("mono_oracle: {detail}\n--full--\n{text}");
@@ -916,24 +1152,25 @@ fn report(signature: &str, detail: &str, text: &str, extension: &str) {
         panic!("mono_oracle: {detail}\n--full--\n{text}");
     };
     let name = format!("{:016x}", vm_oracle::text_hash("finding", signature));
-    // Both files are complete under private names before a sample is claimed, so a fuzzer that
+    // Every file is complete under a private name before a sample is claimed, so a fuzzer that
     // dies midway leaves no empty record behind.
-    let stage = |extension: &str, contents: &str| {
-        let path = dir.join(format!(".{name}.{}.{extension}", std::process::id()));
+    let stage = |suffix: &str, contents: &str| {
+        let path = dir.join(format!(".{name}.{}.{suffix}", std::process::id()));
         std::fs::write(&path, contents).expect("stage the finding");
-        path
+        (path, suffix.to_owned())
     };
-    let staged_record = stage("txt", &format!("{detail}\n--source--\n{text}"));
-    let staged_source = stage(extension, text);
+    let (staged_record, _) = stage("txt", &format!("{detail}\n--source--\n{text}"));
+    let staged_sources: Vec<_> = std::iter::once(stage(extension, text))
+        .chain(perturbed.map(|perturbed| stage(&format!("perturbed.{extension}"), perturbed)))
+        .collect();
     for sample in 0..SAMPLES_PER_SIGNATURE {
         // Linking fails when the name exists, so each sample is claimed by one fuzzer.
         match std::fs::hard_link(&staged_record, dir.join(format!("{name}.{sample}.txt"))) {
             Ok(()) => {
-                std::fs::rename(
-                    &staged_source,
-                    dir.join(format!("{name}.{sample}.{extension}")),
-                )
-                .expect("publish the finding's source");
+                for (staged, suffix) in &staged_sources {
+                    std::fs::rename(staged, dir.join(format!("{name}.{sample}.{suffix}")))
+                        .expect("publish the finding's source");
+                }
                 break;
             },
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
@@ -944,69 +1181,137 @@ fn report(signature: &str, detail: &str, text: &str, extension: &str) {
         }
     }
     let _ = std::fs::remove_file(&staged_record);
-    let _ = std::fs::remove_file(&staged_source);
+    for (staged, _) in &staged_sources {
+        let _ = std::fs::remove_file(staged);
+    }
 }
 
-/// Wall-clock time of each run of an input.
-struct Elapsed {
-    v1: Duration,
-    v2: Duration,
-    small_heap: Duration,
+/// What an input's stats record shows besides v2's runs.
+enum Checked<'a> {
+    /// The cross-vm comparison, with V1's tasks and run time.
+    CrossVm {
+        v1: &'a [Task],
+        comparison: &'a Comparison,
+        elapsed: Duration,
+    },
+    /// The corpus sweep's check of v2's normal run alone (see [`check_invariant`]).
+    Invariant(&'a End),
 }
 
-/// Appends the stats record of an input to the `MASM_SMITH_STATS` file, if set.
-fn write_stats(
-    v1: &[Task],
-    v2: &[Task],
-    cross_vm: &Comparison,
-    heap_size: usize,
-    small_heap_tasks: &[Task],
-    small_heap: &Comparison,
-    elapsed: &Elapsed,
-) {
+/// Appends the stats record of an input to the `MASM_SMITH_STATS` file, if set. Its `end`,
+/// `task` and `detail` describe the cross-vm comparison, or in the sweep the check of v2's normal
+/// run alone.
+fn write_stats(checked: Checked, v2: &[Task], v2_elapsed: Duration, perturbed: &[PerturbedArm]) {
     let Some(path) = stats::STATS_PATH.as_ref() else {
         return;
     };
-    let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-    let statuses = |tasks: &[Task]| {
-        tasks
-            .iter()
-            .map(|task| status_key(Some(task)))
-            .collect::<Vec<_>>()
+    let perturbed_json: Vec<Value> = perturbed.iter().map(arm_json).collect();
+    let record = match checked {
+        Checked::CrossVm {
+            v1,
+            comparison,
+            elapsed,
+        } => {
+            let (end, task, detail) = end_json(&comparison.end);
+            // The first small-heap-only run is also recorded under `small_heap`.
+            let small_heap = perturbed
+                .iter()
+                .zip(&perturbed_json)
+                .find(|(arm, _)| arm.run.perturbation.is_small_heap_only());
+            json!({
+                "mode": "diff",
+                "tasks": v1.len(),
+                "compared": comparison.compared,
+                "end": end,
+                "task": task,
+                "detail": detail,
+                "gc_counts": gc_counts(v2),
+                "v1": statuses(v1),
+                "v2": statuses(v2),
+                "small_heap": small_heap.map(|(_, json)| json),
+                "perturbed": perturbed_json,
+                "micros": {
+                    "v1": micros(elapsed),
+                    "v2": micros(v2_elapsed),
+                    "small_heap": small_heap.map(|(arm, _)| micros(arm.run.elapsed)),
+                },
+            })
+        },
+        Checked::Invariant(invariant) => {
+            let (end, task, detail) = end_json(invariant);
+            json!({
+                "mode": "sweep",
+                "tasks": v2.len(),
+                "end": end,
+                "task": task,
+                "detail": detail,
+                "gc_counts": gc_counts(v2),
+                "v2": statuses(v2),
+                "perturbed": perturbed_json,
+                "micros": { "v2": micros(v2_elapsed) },
+            })
+        },
     };
-    let gc_counts = |tasks: &[Task]| {
-        tasks
-            .iter()
-            .filter_map(|task| task.gc_count)
-            .collect::<Vec<_>>()
-    };
-    let (end, task, detail) = end_json(&cross_vm.end);
-    let (small_heap_end, small_heap_task, small_heap_detail) = end_json(&small_heap.end);
-    let record = json!({
-        "tasks": v1.len(),
-        "compared": cross_vm.compared,
+    stats::append_stats(path, &record);
+}
+
+/// Records one perturbed run. `kind` omits seeds and heap size, as in the finding signature.
+/// For a multi-knob finding, `single_knob` records the search time in `micros` and its outcome.
+///
+/// - `same task` identifies the first knob that produced a finding at the original task. Its
+///   finding replaces the original, even if the signatures differ.
+/// - `other task` identifies the first knob that produced a finding elsewhere. None produced a
+///   finding at the original task, so the original finding stands.
+/// - `none` means no knob produced a finding on its own.
+fn arm_json(arm: &PerturbedArm) -> Value {
+    let run = &arm.run;
+    let (end, task, detail) = end_json(&run.comparison.end);
+    let mut json = json!({
+        "kind": run.perturbation.label(),
+        "spec": run.perturbation.spec(),
+        "heap_size": run.perturbation.heap_size,
+        "compared": run.comparison.compared,
         "end": end,
         "task": task,
         "detail": detail,
-        "gc_counts": gc_counts(v2),
-        "v1": statuses(v1),
-        "v2": statuses(v2),
-        "small_heap": {
-            "heap_size": heap_size,
-            "compared": small_heap.compared,
-            "end": small_heap_end,
-            "task": small_heap_task,
-            "detail": small_heap_detail,
-            "gc_counts": gc_counts(small_heap_tasks),
-            "statuses": statuses(small_heap_tasks),
-        },
-        "micros": {
-            "v1": micros(elapsed.v1),
-            "v2": micros(elapsed.v2),
-            "small_heap": micros(elapsed.small_heap),
-        },
+        "gc_counts": gc_counts(&run.tasks),
+        "statuses": statuses(&run.tasks),
+        "micros": micros(run.elapsed),
     });
-    stats::append_stats(path, &record);
+    if let Some(search) = &arm.search {
+        let (outcome, single) = match &search.result {
+            SingleKnobs::Reproduce(single) => ("same task", Some(single)),
+            SingleKnobs::FindOther(single) => ("other task", Some(single)),
+            SingleKnobs::FindNone => ("none", None),
+        };
+        json["single_knob"] = json!({
+            "outcome": outcome,
+            "knob": single.map(|single| {
+                let (_, task, detail) = end_json(&single.comparison.end);
+                json!({
+                    "kind": single.perturbation.label(),
+                    "spec": single.perturbation.spec(),
+                    "heap_size": single.perturbation.heap_size,
+                    "task": task,
+                    "detail": detail,
+                })
+            }),
+            "micros": micros(search.elapsed),
+        });
+    }
+    json
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn statuses(tasks: &[Task]) -> Vec<String> {
+    tasks.iter().map(|task| status_key(Some(task))).collect()
+}
+
+fn gc_counts(tasks: &[Task]) -> Vec<u64> {
+    tasks.iter().filter_map(|task| task.gc_count).collect()
 }
 
 /// How a comparison ended, as the stats record shows it: the kind of end, its task, and its detail.

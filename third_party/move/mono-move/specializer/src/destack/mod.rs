@@ -12,7 +12,9 @@ mod test_utils;
 mod translate;
 
 use crate::{gas, stackless_exec_ir::ModuleIR};
-use mono_move_core::{ExecutionErrorKind, Interner, IntoExecutionError, PreparedModule, VMResult};
+use mono_move_core::{
+    ExecutionErrorKind, Interner, IntoExecutionError, PerturbConfig, PreparedModule, VMResult,
+};
 use move_binary_format::CompiledModule;
 use thiserror::Error;
 
@@ -29,13 +31,18 @@ impl IntoExecutionError for VerificationError {
     }
 }
 
-/// Verify, convert, and optimize a compiled module into stackless execution IR.
-pub fn destack(module: CompiledModule, interner: &impl Interner) -> VMResult<ModuleIR> {
+/// Verify, convert, and optimize a compiled module into stackless execution IR,
+/// skipping the passes `perturb` skips.
+pub fn destack(
+    module: CompiledModule,
+    interner: &impl Interner,
+    perturb: PerturbConfig,
+) -> VMResult<ModuleIR> {
     move_bytecode_verifier::verify_module(&module).map_err(VerificationError)?;
 
     let module = PreparedModule::build(module, interner)?;
-    let mut module_ir = translate::translate_module(module, interner)?;
-    optimize::optimize_module(&mut module_ir);
+    let mut module_ir = translate::translate_module(module, interner, perturb)?;
+    optimize::optimize_module(&mut module_ir, perturb);
 
     // Gas instrumentation: emit a per-block cost formula for each function.
     // TODO(metering): could be hoisted before optimization, at the cost of

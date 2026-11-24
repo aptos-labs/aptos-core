@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use mono_move_core::PerturbConfig;
 use mono_move_global_context::GlobalContext;
 use move_binary_format::{access::ModuleAccess, CompiledModule};
 use specializer::destack;
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
 
-    let module_ir = destack(module, &guard)?;
+    let module_ir = destack(module, &guard, PerturbConfig::NONE)?;
 
     if args.verbose {
         print_stats(&module_ir);

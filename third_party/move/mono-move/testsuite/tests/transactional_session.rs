@@ -7,12 +7,12 @@
 //! the call succeeds.
 
 use bytes::Bytes;
-use mono_move_core::{ErrorLocation, VMInternalError};
+use mono_move_core::{ErrorLocation, PerturbConfig, VMInternalError};
 use mono_move_loader::LoaderError;
 use mono_move_output::v1_error::describe_or_fallback;
 use mono_move_testsuite::{
-    compile_move_script, compile_move_source, function_def_index, ArgumentError, PublishError,
-    RunError, RunOutcome, TransactionalSession,
+    compile_move_script, compile_move_source, function_def_index, perturb, ArgumentError,
+    PublishError, RunError, RunOutcome, TransactionalSession,
 };
 use move_binary_format::{
     compatibility::Compatibility, errors::Location, file_format::FunctionDefinitionIndex,
@@ -58,7 +58,12 @@ const BUMP_THEN_ABORT_SCRIPT: &str =
     "script { fun main(addr: address) { 0x42::m::bump(addr); abort 9 } }";
 
 fn session() -> TransactionalSession {
-    TransactionalSession::new(&TestRunConfig::default().vm_config)
+    TransactionalSession::new(&TestRunConfig::default().vm_config, harness_perturb())
+}
+
+/// The configuration `MONO_PERTURB` sets for the whole test run.
+fn harness_perturb() -> PerturbConfig {
+    perturb::resolve(None).unwrap()
 }
 
 fn compiled(source: &str) -> CompiledModule {
@@ -118,7 +123,26 @@ fn run(
     args: &[Vec<u8>],
 ) -> Result<RunOutcome, RunError> {
     session
-        .run(&module(), function, &[], signers, args, None)
+        .run(
+            &module(),
+            function,
+            &[],
+            signers,
+            args,
+            None,
+            harness_perturb(),
+        )
+        .map(|report| report.outcome)
+}
+
+fn run_script(
+    session: &mut TransactionalSession,
+    script_bytes: &[u8],
+    signers: &[AccountAddress],
+    args: &[Vec<u8>],
+) -> Result<RunOutcome, RunError> {
+    session
+        .run_script(script_bytes, &[], signers, args, None, harness_perturb())
         .map(|report| report.outcome)
 }
 
@@ -262,13 +286,10 @@ fn a_signer_on_an_address_parameter_is_undecodable() {
 #[test]
 fn a_successful_script_commits_its_writes_for_later_runs() {
     let (mut session, _) = session_with(COUNTER);
-    session
-        .run_script(&script(INIT_SCRIPT), &[], &[ADDRESS], &[], None)
-        .expect("the init script runs");
+    run_script(&mut session, &script(INIT_SCRIPT), &[ADDRESS], &[]).expect("the init script runs");
     assert_eq!(read_counter(&mut session), 1);
 
-    session
-        .run_script(&script(BUMP_SCRIPT), &[], &[], &[address_arg()], None)
+    run_script(&mut session, &script(BUMP_SCRIPT), &[], &[address_arg()])
         .expect("the bump script runs");
     assert_eq!(read_counter(&mut session), 2);
 }
@@ -280,16 +301,10 @@ fn a_script_abort_is_located_at_the_script_and_discards_its_writes() {
     let (mut session, _) = session_with(COUNTER);
     run(&mut session, ident_str!("init"), &[ADDRESS], &[]).expect("`init` runs");
 
-    let outcome = session
-        .run_script(
-            &script(BUMP_THEN_ABORT_SCRIPT),
-            &[],
-            &[],
-            &[address_arg()],
-            None,
-        )
-        .expect("an abort is an outcome, not an error")
-        .outcome;
+    let outcome = run_script(&mut session, &script(BUMP_THEN_ABORT_SCRIPT), &[], &[
+        address_arg(),
+    ])
+    .expect("an abort is an outcome, not an error");
     match outcome {
         RunOutcome::Aborted {
             code,
@@ -324,9 +339,7 @@ fn vm_status(error: RunError) -> StatusCode {
 fn an_undeserializable_script_fails_at_the_script() {
     let mut session = session();
     let error = vm_error(
-        session
-            .run_script(&[0xFF, 0x00], &[], &[], &[], None)
-            .expect_err("garbage is not a script"),
+        run_script(&mut session, &[0xFF, 0x00], &[], &[]).expect_err("garbage is not a script"),
     );
     assert_eq!(
         describe_or_fallback(&error).status,
@@ -339,10 +352,9 @@ fn an_undeserializable_script_fails_at_the_script() {
 fn scripts_are_verified_under_the_session_vm_config() {
     let mut vm_config = TestRunConfig::default().vm_config;
     vm_config.verifier_config.max_function_parameters = Some(0);
-    let mut session = TransactionalSession::new(&vm_config);
+    let mut session = TransactionalSession::new(&vm_config, harness_perturb());
     let error = vm_error(
-        session
-            .run_script(&script(BUMP_SCRIPT), &[], &[], &[address_arg()], None)
+        run_script(&mut session, &script(BUMP_SCRIPT), &[], &[address_arg()])
             .expect_err("one parameter exceeds the limit"),
     );
     assert_eq!(
@@ -360,8 +372,7 @@ fn scripts_are_verified_under_the_session_vm_config() {
 #[test]
 fn a_script_whose_module_is_unpublished_fails_to_link() {
     let mut session = session();
-    let error = session
-        .run_script(&script(BUMP_SCRIPT), &[], &[], &[address_arg()], None)
+    let error = run_script(&mut session, &script(BUMP_SCRIPT), &[], &[address_arg()])
         .expect_err("nothing is published");
     assert_eq!(vm_status(error), StatusCode::LINKER_ERROR);
 }
@@ -370,8 +381,7 @@ fn a_script_whose_module_is_unpublished_fails_to_link() {
 #[test]
 fn a_script_naming_a_missing_function_fails_verification() {
     let (mut session, _) = session_with(ORIGINAL);
-    let error = session
-        .run_script(&script(BUMP_SCRIPT), &[], &[], &[address_arg()], None)
+    let error = run_script(&mut session, &script(BUMP_SCRIPT), &[], &[address_arg()])
         .expect_err("`bump` is not in the published module");
     assert_eq!(vm_status(error), StatusCode::LOOKUP_FAILED);
 }

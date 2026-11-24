@@ -16,10 +16,10 @@ use legacy_move_compiler::unit_test::{NamedOrBytecodeModule, TestCase, TestPlan}
 pub use module_provider::{InMemoryModuleProvider, ModuleProviderError};
 use mono_move_core::{
     native::NativeExtensions,
-    nominal_tag,
+    nominal_tag, run_with_limit_rule,
     storage::resource_provider::InMemoryStorageKey,
     types::{is_signer_or_signer_immut_ref, EMPTY_TYPE_LIST},
-    ExecutionErrorKind, Function, GasMeter, VMInternalError,
+    ExecutionErrorKind, Function, GasMeter, PerturbConfig, ResourceLimit, VMInternalError,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoaderError, LoadingPolicy, LoweringPolicy};
@@ -29,7 +29,7 @@ use mono_move_natives::{
 };
 use mono_move_output::{
     to_contract_events,
-    v1_error::{describe, v1_vm_error, MonoFailure, V1Equivalent},
+    v1_error::{describe, resource_limit, v1_vm_error, MonoFailure, V1Equivalent},
     v1_return_bcs,
 };
 use mono_move_runtime::{
@@ -53,7 +53,7 @@ use std::{
     collections::HashMap,
     panic::{self, AssertUnwindSafe},
     ptr::NonNull,
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
     time::Instant,
 };
 
@@ -66,12 +66,23 @@ const SESSION_COUNTER: u8 = 0;
 /// Builds [`MonoMoveBackend`]s.
 pub struct MonoMoveBackendFactory {
     gas_budget: u64,
+    perturb: PerturbConfig,
 }
 
 impl MonoMoveBackendFactory {
-    /// `gas_budget` bounds each test, in MonoMove's gas units.
+    /// `gas_budget` bounds each test, in MonoMove's gas units. Tests run
+    /// without perturbation.
     pub fn new(gas_budget: u64) -> Self {
-        Self { gas_budget }
+        Self {
+            gas_budget,
+            perturb: PerturbConfig::NONE,
+        }
+    }
+
+    /// Sets the perturbations for every test. [`run_with_limit_rule`] may retry a
+    /// test unperturbed if it reaches a resource limit.
+    pub fn with_perturb(self, perturb: PerturbConfig) -> Self {
+        Self { perturb, ..self }
     }
 }
 
@@ -101,8 +112,11 @@ impl UnitTestBackendFactory for MonoMoveBackendFactory {
             })
             .collect();
         let num_workers = config.num_threads.max(1);
+        let mut ctx = GlobalContext::with_num_execution_workers(num_workers);
+        ctx.set_perturb_config(self.perturb);
         Ok(Box::new(MonoMoveBackend {
-            ctx: GlobalContext::with_num_execution_workers(num_workers),
+            ctx,
+            unperturbed_ctx: OnceLock::new(),
             num_workers,
             module_provider,
             genesis,
@@ -120,6 +134,8 @@ type Resources = HashMap<(AccountAddress, StructTag), Bytes>;
 /// is shared across threads and tests.
 pub struct MonoMoveBackend {
     ctx: GlobalContext,
+    /// Context initialized on the first unperturbed retry and reused for later retries.
+    unperturbed_ctx: OnceLock<GlobalContext>,
     num_workers: usize,
     module_provider: InMemoryModuleProvider,
     genesis: Resources,
@@ -134,25 +150,56 @@ impl UnitTestBackend for MonoMoveBackend {
     }
 
     fn execute(&self, module_id: &ModuleId, test: &TestCase) -> TestExecution {
-        // At most `num_workers` runner threads call in at once.
-        let Some(guard) =
-            (0..self.num_workers).find_map(|worker_id| self.ctx.try_execution_context(worker_id))
-        else {
-            return backend_error("no free execution worker".to_string());
-        };
-        panic::catch_unwind(AssertUnwindSafe(|| self.run(&guard, module_id, test))).unwrap_or_else(
-            |payload| backend_error(format!("panicked: {}", panic_message(&*payload))),
+        // A run leaves nothing behind but its returned execution, so repeating
+        // it is safe.
+        run_with_limit_rule(
+            self.ctx.perturb_config(),
+            |config| {
+                let ctx = if config == self.ctx.perturb_config() {
+                    &self.ctx
+                } else {
+                    self.unperturbed_ctx
+                        .get_or_init(|| GlobalContext::with_num_execution_workers(self.num_workers))
+                };
+                self.execute_on(ctx, module_id, test)
+            },
+            |attempt| attempt.resource_limit,
         )
+        .execution
+    }
+}
+
+/// A test's execution, and the resource limit it failed at, if any.
+struct Attempt {
+    execution: TestExecution,
+    resource_limit: Option<ResourceLimit>,
+}
+
+impl From<TestExecution> for Attempt {
+    /// An execution that did not fail at a resource limit.
+    fn from(execution: TestExecution) -> Self {
+        Self {
+            execution,
+            resource_limit: None,
+        }
     }
 }
 
 impl MonoMoveBackend {
-    fn run(
-        &self,
-        guard: &ExecutionGuard<'_>,
-        module_id: &ModuleId,
-        test: &TestCase,
-    ) -> TestExecution {
+    /// Runs `test` on a free worker of `ctx`.
+    fn execute_on(&self, ctx: &GlobalContext, module_id: &ModuleId, test: &TestCase) -> Attempt {
+        // At most `num_workers` runner threads call in at once.
+        let Some(guard) =
+            (0..self.num_workers).find_map(|worker_id| ctx.try_execution_context(worker_id))
+        else {
+            return backend_error("no free execution worker".to_string()).into();
+        };
+        panic::catch_unwind(AssertUnwindSafe(|| self.run(&guard, module_id, test))).unwrap_or_else(
+            |payload| backend_error(format!("panicked: {}", panic_message(&*payload))).into(),
+        )
+    }
+
+    fn run(&self, guard: &ExecutionGuard<'_>, module_id: &ModuleId, test: &TestCase) -> Attempt {
         let natives = &*NATIVES;
         let loader = Loader::new_with_policy(
             guard,
@@ -179,7 +226,7 @@ impl MonoMoveBackend {
         .with_extensions(unit_test_extensions());
 
         let Ok(function_name) = IdentStr::new(&test.test_name) else {
-            return backend_error(format!("invalid test name `{}`", test.test_name));
+            return backend_error(format!("invalid test name `{}`", test.test_name)).into();
         };
         let module = guard
             .intern_address_name(module_id.address(), module_id.name())
@@ -194,6 +241,17 @@ impl MonoMoveBackend {
             Err(err) => Outcome::Error(err),
         };
         let elapsed = start.elapsed();
+        // Use the backend's original configuration here, even during an unperturbed
+        // retry. If it can move a limit, the rule needs the limit from both attempts.
+        let limit = match &outcome {
+            Outcome::Error(err) if ResourceLimit::any_moved_by(self.ctx.perturb_config()) => {
+                resource_limit(err)
+            },
+            Outcome::Error(_)
+            | Outcome::Returned(_)
+            | Outcome::Failed(..)
+            | Outcome::BackendError(_) => None,
+        };
         let gas_used = self.gas_budget.saturating_sub(interpreter.gas_balance());
 
         // Return the interpreter's buffers before classifying the outcome.
@@ -206,20 +264,22 @@ impl MonoMoveBackend {
                     return TestExecution::Unsupported {
                         reason: err.to_string(),
                     }
+                    .into()
                 },
                 Classification::Diverged => {
                     return TestExecution::Diverged {
                         reason: err.to_string(),
                     }
+                    .into()
                 },
-                Classification::BackendError => return backend_error(err.to_string()),
+                Classification::BackendError => return backend_error(err.to_string()).into(),
                 Classification::Ran => {
                     let (error, v1_exact_error) =
                         v1_vm_error(MonoFailure::Error(&err), self.report_stacktrace_on_abort);
                     (Err(error), v1_exact_error)
                 },
             },
-            Outcome::BackendError(message) => return backend_error(message),
+            Outcome::BackendError(message) => return backend_error(message).into(),
         };
         let effects = match finished {
             // Effects of a failed run are never compared.
@@ -238,21 +298,27 @@ impl MonoMoveBackend {
                             )
                             | None => backend_error(format!("failed to collect effects: {err:#}")),
                         }
+                        .into()
                     },
                 }
             },
             Ok(_) => None,
-            Err(err) => return backend_error(format!("failed to finish the session: {err}")),
+            Err(err) => {
+                return backend_error(format!("failed to finish the session: {err}")).into()
+            },
         };
 
-        TestExecution::Ran(TestRun {
-            result,
-            v1_exact_error,
-            effects,
-            storage_dump: None,
-            gas_used,
-            elapsed,
-        })
+        Attempt {
+            execution: TestExecution::Ran(TestRun {
+                result,
+                v1_exact_error,
+                effects,
+                storage_dump: None,
+                gas_used,
+                elapsed,
+            }),
+            resource_limit: limit,
+        }
     }
 
     /// Places `test`'s arguments and calls `function`.

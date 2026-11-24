@@ -12,7 +12,7 @@ use crate::stackless_exec_ir::{
     instr_utils::{for_each_value_use, is_commutative},
     BasicBlock, BinaryOp, FieldPath, Instr, InstrSeq, SsaSlot,
 };
-use mono_move_core::{types::InternedType, VMResult};
+use mono_move_core::{types::InternedType, OptPass, PerturbConfig, VMResult};
 use shared_dsa::UnorderedMap;
 
 /// Intermediate SSA representation of a single function, before slot allocation.
@@ -26,23 +26,34 @@ pub(crate) struct SSAFunction {
 }
 
 impl SSAFunction {
-    /// Run all instruction fusion passes; they precede slot allocation, so
-    /// fused-away value IDs never receive frame slots.
-    pub(crate) fn with_fusion_passes(mut self) -> VMResult<Self> {
+    /// Run the instruction fusion passes that `perturb` does not skip. They
+    /// precede slot allocation, so fused-away value IDs never receive frame
+    /// slots.
+    pub(crate) fn with_fusion_passes(mut self, perturb: PerturbConfig) -> VMResult<Self> {
         // TODO(perf): right now, we have each different fusion operation to be a separate pass.
         // This is easier to reason about, but we could make it more efficient by
         // combining the passes.
         for block in &mut self.blocks {
             // Collapse depth-N inline-field chains first, on the raw borrow chain.
-            fuse_field_chains(&mut block.instrs)?;
-            block.instrs.fuse_pairs(try_fuse_field_access)?;
+            if !perturb.skips(OptPass::FuseFieldChain) {
+                fuse_field_chains(&mut block.instrs)?;
+            }
+            if !perturb.skips(OptPass::FuseField) {
+                block.instrs.fuse_pairs(try_fuse_field_access)?;
+            }
             // Consumes ReadField/WriteField produced above, maintain this
             // ordering between fusion passes.
-            block.instrs.fuse_pairs(try_fuse_local_field_access)?;
-            block.instrs.fuse_pairs(try_fuse_immediate_binop)?;
+            if !perturb.skips(OptPass::FuseLocalField) {
+                block.instrs.fuse_pairs(try_fuse_local_field_access)?;
+            }
+            if !perturb.skips(OptPass::FuseImmediate) {
+                block.instrs.fuse_pairs(try_fuse_immediate_binop)?;
+            }
             // Must run after try_fuse_immediate_binop so that BinaryOpImm is
             // available for the BrCmpImm variant.
-            block.instrs.fuse_pairs(try_fuse_compare_branch)?;
+            if !perturb.skips(OptPass::FuseCompareBranch) {
+                block.instrs.fuse_pairs(try_fuse_compare_branch)?;
+            }
         }
         Ok(self)
     }

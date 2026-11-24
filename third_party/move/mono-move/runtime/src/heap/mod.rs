@@ -20,6 +20,7 @@ use crate::{
         write_descriptor, write_enum_tag, write_forwarding, write_object_header, write_ptr,
         write_u64, MemoryRegion,
     },
+    poison::{self, HeapGuard},
     types::{
         DEFAULT_HEAP_SIZE, FORWARDED_MARKER, META_SAVED_FP_OFFSET, META_SAVED_FUNC_PTR_OFFSET,
         VEC_DATA_OFFSET, VEC_LENGTH_OFFSET,
@@ -29,10 +30,10 @@ use mono_move_core::{
     align_max, checked_align_max,
     native::{NativeABI, NativeExtensions},
     types::InternedType,
-    DescriptorId, DescriptorProvider, FrameOffset, Function, ObjectDescriptorInner, ReadPin,
-    RootPool, VMInternalError, VMResult, CAPTURED_DATA_VALUES_OFFSET,
-    CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE, ENUM_DATA_OFFSET, ENUM_TAG_OFFSET,
-    FRAME_METADATA_SIZE, MAX_ALIGN, OBJECT_HEADER_SIZE,
+    DescriptorId, DescriptorProvider, FrameOffset, Function, ObjectDescriptorInner, PerturbCell,
+    PerturbConfig, PerturbCounter, PerturbStash, ReadPin, RootPool, VMInternalError, VMResult,
+    CAPTURED_DATA_VALUES_OFFSET, CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE,
+    ENUM_DATA_OFFSET, ENUM_TAG_OFFSET, FRAME_METADATA_SIZE, MAX_ALIGN, OBJECT_HEADER_SIZE,
 };
 use mono_move_global_context::ExecutionGuard;
 use std::{cell::RefCell, ptr::NonNull};
@@ -219,6 +220,23 @@ pub struct Heap {
     pub(crate) bump_ptr: *mut u8,
     /// Number of times the GC has run. Exposed for tests / diagnostics.
     pub(crate) gc_count: usize,
+    /// Allocation and collection use this configuration. [`Self::set_perturb`] also
+    /// initializes `object_guard` when guards are enabled.
+    perturb: PerturbConfig,
+    /// Guard pattern written after each object when `heap-guard` is enabled.
+    object_guard: PerturbCell<HeapGuard>,
+    /// Stream counter shared by poison fills for new objects (`heap`) and dead bytes (`heap-dead`).
+    pub(crate) poison_fills: PerturbCounter,
+    /// Requested object capacity in bytes, excluding guards. When set, guard
+    /// bytes have their own room in the backing buffer. With `None`, each object
+    /// and its guard must fit in the buffer's remaining space.
+    pub(crate) logical_capacity: PerturbCell<Option<usize>>,
+    /// Under `heap-guard`, the number of objects in the buffer, each followed
+    /// by one guard.
+    pub(crate) guarded_objects: PerturbCell<usize>,
+    /// Evacuated semispace retained under `gc`. Its used bytes are scrubbed
+    /// before the next collection reuses it as to-space.
+    pub(crate) spare_space: PerturbStash<MemoryRegion>,
 }
 
 impl Heap {
@@ -229,15 +247,62 @@ impl Heap {
 
     /// Creates a heap over `buffer`, with nothing allocated yet.
     ///
-    /// The buffer is adopted as is and may hold a dead session's bytes.
-    /// `heap_alloc` zeroes every object over its full aligned size before
-    /// returning it, so no allocation can observe them.
+    /// The buffer may contain bytes from a previous session. `heap_alloc`
+    /// initializes each object's full aligned size before returning it.
     pub(crate) fn from_region(buffer: MemoryRegion) -> Self {
         Self {
             bump_ptr: buffer.as_ptr(),
             buffer,
             gc_count: 0,
+            perturb: PerturbConfig::NONE,
+            object_guard: PerturbCell::default(),
+            poison_fills: PerturbCounter::ZERO,
+            logical_capacity: PerturbCell::new(None),
+            guarded_objects: PerturbCell::new(0),
+            spare_space: PerturbStash::EMPTY,
         }
+    }
+
+    /// The perturbations the heap runs under.
+    #[inline(always)]
+    pub(crate) fn perturb(&self) -> PerturbConfig {
+        self.perturb
+    }
+
+    /// Sets the perturbations the heap runs under, and under `heap-guard` the
+    /// guard that follows every object.
+    #[inline(always)]
+    pub(crate) fn set_perturb(&mut self, perturb: PerturbConfig) {
+        self.perturb = perturb;
+        if perturb.heap_guard() {
+            self.object_guard.set(HeapGuard::new(perturb));
+        }
+    }
+
+    /// The guard that follows every object. Read only under `heap-guard`,
+    /// where [`Self::set_perturb`] built it.
+    #[inline(always)]
+    fn object_guard(&self) -> HeapGuard {
+        let guard = self.object_guard.get();
+        debug_assert!(guard.size() != 0, "the guard is set with `heap-guard`");
+        guard
+    }
+
+    /// Creates a guarded heap with `logical_capacity` bytes available for objects.
+    /// Each object occupies at least 16 bytes and needs at most 24 guard bytes,
+    /// so a buffer of 5/2 times the requested capacity covers both. Panics if
+    /// the buffer size calculation overflows `usize`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn with_guard_room(guard: &ExecutionGuard<'_>, logical_capacity: usize) -> Self {
+        let physical_size = logical_capacity
+            .checked_mul(5)
+            .map(|room| room.div_ceil(2))
+            .and_then(checked_align_max)
+            .expect("heap guard: the buffer size with room for guards overflows usize");
+        let mut heap = Self::from_region(guard.take_region(physical_size));
+        heap.logical_capacity.set(Some(logical_capacity));
+        heap
     }
 
     /// Gives up the backing buffer, discarding everything allocated in it.
@@ -263,6 +328,15 @@ impl Heap {
     pub(crate) fn reset(&mut self) {
         self.bump_ptr = self.buffer.as_ptr();
         self.gc_count = 0;
+        self.guarded_objects.set(0);
+    }
+
+    /// Returns the `heap` seed (zero if absent) and advances the shared poison
+    /// counter, using its previous value as the stream for this `heap-dead` fill.
+    fn next_dead_fill_pattern(&mut self) -> (u64, u64) {
+        let seed = self.perturb.heap_seed().unwrap_or(0);
+        let stream = self.poison_fills.advance();
+        (seed, stream)
     }
 
     /// Bump-allocates one object of `total_size` bytes (header + payload), stamps the header with
@@ -360,9 +434,9 @@ impl AllocationError {
     }
 }
 
-/// Runs allocation function; on [`AllocationError::OutOfHeapMemory`] runs GC
-/// once and retries again. If allocation fails on retry, returns a runtime
-/// error.
+/// Attempts the allocation, collecting and retrying once on
+/// [`AllocationError::OutOfHeapMemory`]. A failed retry returns a runtime error.
+/// Under `gc`, the `*_or_gc` helpers also collect before the first attempt.
 pub(crate) fn alloc_or_gc(
     heap: &mut Heap,
     guard: &ExecutionGuard<'_>,
@@ -373,6 +447,9 @@ pub(crate) fn alloc_or_gc(
     top_frame: TopFrame<'_>,
     try_alloc: impl Fn(&mut Heap) -> AllocationResult<*mut u8>,
 ) -> VMResult<*mut u8> {
+    if heap.perturb.gc_before_alloc() {
+        gc_collect(heap, guard, rws, extra_roots, extensions, fp, top_frame)?;
+    }
     match try_alloc(heap) {
         Ok(ptr) => Ok(ptr),
         Err(AllocationError::OutOfHeapMemory { .. }) => {
@@ -402,6 +479,9 @@ pub(crate) unsafe fn deep_copy_or_gc(
 ) -> VMResult<NonNull<u8>> {
     // SAFETY: `root` is a live object (this function's contract).
     let root_guard = unsafe { extra_roots.root_object(root.as_ptr()) };
+    if heap.perturb.gc_before_alloc() {
+        gc_collect(heap, guard, rws, extra_roots, extensions, fp, top_frame)?;
+    }
     // SAFETY: the rooted object is live, so its (possibly relocated) pointer is
     // non-null.
     match unsafe { heap.try_deep_copy(guard, NonNull::new_unchecked(root_guard.ptr())) } {
@@ -449,6 +529,9 @@ pub(crate) unsafe fn deep_copy_batch_or_gc(
         .iter()
         .map(|&src| unsafe { extra_roots.root_object(src.as_ptr()) })
         .collect::<Vec<_>>();
+    if heap.perturb.gc_before_alloc() {
+        gc_collect(heap, guard, rws, extra_roots, extensions, fp, top_frame)?;
+    }
 
     // First attempt. On out-of-memory, the partial copies are unrooted garbage;
     // drop them, GC (which relocates the rooted sources), and retry the whole
@@ -503,6 +586,17 @@ pub(crate) unsafe fn deserialize_or_gc(
     frame_ptr: *mut u8,
     top_frame: TopFrame<'_>,
 ) -> VMResult<()> {
+    if heap.perturb.gc_before_alloc() {
+        gc_collect(
+            heap,
+            guard,
+            rws,
+            extra_roots,
+            extensions,
+            frame_ptr,
+            top_frame,
+        )?;
+    }
     // SAFETY: forwarded from this function's contract.
     match unsafe { crate::value_conv::bcs::deserialize(guard, heap, ty, bytes, dst) } {
         Ok(()) => Ok(()),
@@ -532,6 +626,8 @@ pub(crate) struct RootScanner<'a> {
     heap: &'a Heap,
     /// Bump cursor in to-space. Advances during relocation.
     free_ptr: *mut u8,
+    /// Under `heap-guard`, the number of objects copied to to-space so far.
+    guarded_copies: PerturbCell<usize>,
 }
 
 impl<'a> RootScanner<'a> {
@@ -539,7 +635,11 @@ impl<'a> RootScanner<'a> {
     /// `RootScanner` handed in by [`gc_collect`].
     #[cfg(test)]
     pub(crate) fn for_test(heap: &'a Heap, free_ptr: *mut u8) -> RootScanner<'a> {
-        RootScanner { heap, free_ptr }
+        RootScanner {
+            heap,
+            free_ptr,
+            guarded_copies: PerturbCell::new(0),
+        }
     }
 
     /// Current to-space bump cursor.
@@ -558,7 +658,27 @@ impl<'a> RootScanner<'a> {
         if ptr.is_null() || !is_heap_ptr(self.heap, ptr) {
             return None;
         }
+        if self.heap.perturb.heap_guard() {
+            return Some(self.relocate_guarded(ptr));
+        }
         Some(gc_copy_object(ptr, &mut self.free_ptr))
+    }
+
+    /// [`Self::relocate`] under `heap-guard`, for an in-heap `ptr`: writes the
+    /// guard after the copy when the object was not already forwarded.
+    #[cold]
+    #[inline(never)]
+    fn relocate_guarded(&mut self, ptr: *mut u8) -> *mut u8 {
+        let copy_start = self.free_ptr;
+        let new_ptr = gc_copy_object(ptr, &mut self.free_ptr);
+        if self.free_ptr != copy_start {
+            // SAFETY: to-space has room for the guard: it holds at least what
+            // from-space used, where a guard followed the object.
+            self.free_ptr = unsafe { self.heap.object_guard().write(self.free_ptr) };
+            // At most one copy per object of from-space: no overflow.
+            self.guarded_copies.set(self.guarded_copies.get() + 1);
+        }
+        new_ptr
     }
 }
 
@@ -577,12 +697,22 @@ impl<'a> RootScanner<'a> {
 /// Returns [`AllocationError::OutOfHeapMemory`] when the heap is full
 /// so the caller can trigger GC and retry.
 ///
-/// # Invariants
+/// # Contract
 ///
-/// Each object's region is zeroed before it is returned. The GC and deep-copy
-/// copy the full object image, including inter-field padding and alignment
-/// gaps. Zeroing makes those bytes reproducibly zero, so the copied image is
-/// deterministic rather than arbitrary heap contents.
+/// Callers may rely on the header and must initialize payload bytes before
+/// reading them. Higher-level allocators provide these additional guarantees.
+///
+/// - [`alloc_vec`]: the length is 0.
+/// - [`alloc_vec_no_gc`]: the length is `len`.
+/// - [`alloc_enum_no_gc`]: the tag is `tag`.
+/// - [`alloc_obj`] for a closure: `captured_data_ptr` is null.
+/// - The natives' `new_vector`: the length is `count` and every element byte
+///   is zero.
+///
+/// Garbage collection and deep copying include all bytes of the aligned object,
+/// even padding, inactive variant bytes, and unused vector capacity. Zero-filling
+/// gives these bytes deterministic contents. Under `heap`, a poison fill can
+/// expose accidental reads of those bytes.
 pub(crate) fn heap_alloc(
     heap: &mut Heap,
     total_size: usize,
@@ -604,36 +734,193 @@ pub(crate) fn heap_alloc(
         }));
     }
 
+    if heap.perturb.heap_guard() {
+        return heap_alloc_guarded(heap, aligned_size, descriptor_id);
+    }
     if !heap.buffer.contains_range(heap.bump_ptr, aligned_size) {
         return Err(AllocationError::OutOfHeapMemory {
             requested: aligned_size,
         });
     }
 
-    unsafe {
-        let header_start = heap.bump_ptr;
-        heap.bump_ptr = header_start.add(aligned_size);
-        // TODO(perf): this O(size) memset is redundant for `EnumNew` /
-        // `PackVariant`, which immediately overwrite the tag and every field of
-        // the active variant. A pack-aware non-zeroing path could skip it (a
-        // material win for large/wide-variant enums). It is not a drop-in
-        // change: `gc_copy_object` / `deep_copy` copy the full object image
-        // including dead-variant tail and inter-field padding, which is
-        // deterministically zero today because this memset is the sole
-        // initializer (the backing buffer is uninitialized). Skipping it leaves
-        // those bytes uninitialized. A raw byte copy of them is fine in
-        // principle, but compilers (e.g. LLVM) may lower a small copy to a
-        // typed integer load/store, and reading uninitialized bytes as a typed
-        // value is UB, not merely a stale read.
-        // Prefer zeroing only the tail/padding the active variant does not
-        // write (still skipping the large active body), or audit that no
-        // byte-image consumer (state commit / hashing) depends on those bytes
-        // first.
-        std::ptr::write_bytes(header_start, 0, aligned_size);
-        let obj_ptr = header_start.add(OBJECT_HEADER_SIZE);
-        write_object_header(obj_ptr, descriptor_id, aligned_size as u32);
-        Ok(obj_ptr)
+    if let Some(seed) = heap.perturb.heap_seed() {
+        // SAFETY: the check above keeps the object in the buffer. The aligned
+        // size is `MAX_ALIGN`-aligned (`checked_align_max` produced it), at
+        // most `MAX_SINGLE_ALLOCATION_SIZE` (checked above), and at least
+        // `OBJECT_HEADER_SIZE` (the `debug_assert!` above).
+        Ok(unsafe { heap_alloc_poisoned(heap, aligned_size, descriptor_id, seed) })
+    } else {
+        unsafe {
+            let header_start = heap.bump_ptr;
+            heap.bump_ptr = header_start.add(aligned_size);
+            // TODO(perf): this O(size) memset is redundant for `EnumNew` /
+            // `PackVariant`, which immediately overwrite the tag and every field of
+            // the active variant. A pack-aware non-zeroing path could skip it (a
+            // material win for large/wide-variant enums). It is not a drop-in
+            // change: `gc_copy_object` / `deep_copy` copy the full object image
+            // including dead-variant tail and inter-field padding, which is
+            // deterministically zero today because this memset is the sole
+            // initializer (the backing buffer is uninitialized). Skipping it leaves
+            // those bytes uninitialized. A raw byte copy of them is fine in
+            // principle, but compilers (e.g. LLVM) may lower a small copy to a
+            // typed integer load/store, and reading uninitialized bytes as a typed
+            // value is UB, not merely a stale read.
+            // Prefer zeroing only the tail/padding the active variant does not
+            // write (still skipping the large active body), or audit that no
+            // byte-image consumer (state commit / hashing) depends on those bytes
+            // first.
+            std::ptr::write_bytes(header_start, 0, aligned_size);
+            let obj_ptr = header_start.add(OBJECT_HEADER_SIZE);
+            write_object_header(obj_ptr, descriptor_id, aligned_size as u32);
+            Ok(obj_ptr)
+        }
     }
+}
+
+/// Allocates an object under `heap`. Zeroes the header, fills the payload with
+/// poison, writes the header fields, and returns the payload pointer. The fill
+/// uses `seed`, the heap's poison counter as its stream, and offsets relative
+/// to the payload pointer.
+///
+/// # Safety
+///
+/// The buffer must hold `aligned_size` bytes from the bump pointer, and
+/// `aligned_size` must be `MAX_ALIGN`-aligned, at least [`OBJECT_HEADER_SIZE`]
+/// and at most [`MAX_SINGLE_ALLOCATION_SIZE`].
+#[cold]
+#[inline(never)]
+unsafe fn heap_alloc_poisoned(
+    heap: &mut Heap,
+    aligned_size: usize,
+    descriptor_id: DescriptorId,
+    seed: u64,
+) -> *mut u8 {
+    let stream = heap.poison_fills.advance();
+    let header_start = heap.bump_ptr;
+    // SAFETY: the object lies in the buffer (this function's contract), which
+    // the heap owns and no reference borrows. The subtraction cannot
+    // underflow: the size covers the header.
+    unsafe {
+        heap.bump_ptr = header_start.add(aligned_size);
+        std::ptr::write_bytes(header_start, 0, OBJECT_HEADER_SIZE);
+        let obj_ptr = header_start.add(OBJECT_HEADER_SIZE);
+        poison::fill_range(obj_ptr, 0, aligned_size - OBJECT_HEADER_SIZE, seed, stream);
+        write_object_header(obj_ptr, descriptor_id, aligned_size as u32);
+        obj_ptr
+    }
+}
+
+// A guard is a whole number of 8-byte words, so it keeps the bump pointer
+// `MAX_ALIGN`-aligned.
+const _: () = assert!(8 % MAX_ALIGN == 0);
+
+/// The smallest object under `heap-guard`: a header and one 8-byte word, which
+/// holds the forwarding pointer once a collection copies the object.
+/// [`Heap::with_guard_room`] sizes the room for guards from this minimum.
+const MIN_GUARDED_OBJECT_SIZE: usize = OBJECT_HEADER_SIZE + 8;
+
+/// Allocates and initializes the object as [`heap_alloc`] does, then appends a
+/// guard outside its recorded size. `aligned_size` must be `MAX_ALIGN`-aligned
+/// and within the single-allocation limit. This limit excludes the guard.
+///
+/// When a logical capacity is set, only aligned object bytes count toward it.
+/// This preserves the allocation and collection thresholds of an unguarded heap.
+/// [`Heap::with_guard_room`] reserves space for all guards, so running out of
+/// physical space first is an invariant violation. Without a logical capacity,
+/// the buffer must have room for both the object and its guard.
+#[cold]
+#[inline(never)]
+fn heap_alloc_guarded(
+    heap: &mut Heap,
+    aligned_size: usize,
+    descriptor_id: DescriptorId,
+) -> AllocationResult<*mut u8> {
+    if aligned_size < MIN_GUARDED_OBJECT_SIZE {
+        return Err(AllocationError::from(RuntimeError::InvariantViolation(
+            RuntimeInvariantViolation::Unreachable(format!(
+                "heap guard: an object of {aligned_size} bytes is smaller than \
+                 {MIN_GUARDED_OBJECT_SIZE}"
+            )),
+        )));
+    }
+    let guard = heap.object_guard();
+    // Within the single-allocation limit plus at most 24 bytes: no overflow.
+    let fits_buffer = heap
+        .buffer
+        .contains_range(heap.bump_ptr, aligned_size + guard.size());
+    match heap.logical_capacity.get() {
+        Some(logical_capacity) => {
+            let guard_bytes = heap.guarded_objects.get().checked_mul(guard.size());
+            let Some(logical_used) =
+                guard_bytes.and_then(|guard_bytes| heap.used().checked_sub(guard_bytes))
+            else {
+                return Err(guard_accounting_violation(heap, aligned_size));
+            };
+            if logical_used
+                .checked_add(aligned_size)
+                .is_none_or(|end| end > logical_capacity)
+            {
+                return Err(AllocationError::OutOfHeapMemory {
+                    requested: aligned_size,
+                });
+            }
+            if !fits_buffer {
+                return Err(guard_accounting_violation(heap, aligned_size));
+            }
+        },
+        None => {
+            if !fits_buffer {
+                return Err(AllocationError::OutOfHeapMemory {
+                    requested: aligned_size,
+                });
+            }
+        },
+    }
+    let obj_ptr = if let Some(seed) = heap.perturb.heap_seed() {
+        // SAFETY: the checks above keep the object in the buffer. The aligned
+        // size is at least `MIN_GUARDED_OBJECT_SIZE` (checked above), so at
+        // least `OBJECT_HEADER_SIZE`, and it is `MAX_ALIGN`-aligned and at most
+        // `MAX_SINGLE_ALLOCATION_SIZE` (this function's precondition, which
+        // `heap_alloc` checks before calling it).
+        unsafe { heap_alloc_poisoned(heap, aligned_size, descriptor_id, seed) }
+    } else {
+        // SAFETY: the checks above keep the object and its guard in the buffer,
+        // which the heap owns and no reference borrows. The aligned size is at
+        // least `MIN_GUARDED_OBJECT_SIZE` (checked above), so it covers the
+        // header. It is `MAX_ALIGN`-aligned and at most
+        // `MAX_SINGLE_ALLOCATION_SIZE` (this function's precondition), so the
+        // bump pointer stays aligned and the size fits a `u32`.
+        unsafe {
+            let header_start = heap.bump_ptr;
+            heap.bump_ptr = header_start.add(aligned_size);
+            std::ptr::write_bytes(header_start, 0, aligned_size);
+            let obj_ptr = header_start.add(OBJECT_HEADER_SIZE);
+            write_object_header(obj_ptr, descriptor_id, aligned_size as u32);
+            obj_ptr
+        }
+    };
+    // SAFETY: the check above covered the guard after the object.
+    heap.bump_ptr = unsafe { guard.write(heap.bump_ptr) };
+    // At most one object per 16 bytes of buffer: no overflow.
+    heap.guarded_objects.set(heap.guarded_objects.get() + 1);
+    Ok(obj_ptr)
+}
+
+/// Reports inconsistent guard accounting. Object bytes within logical capacity
+/// must fit with their guards, and total guard bytes cannot exceed heap usage.
+#[cold]
+#[inline(never)]
+fn guard_accounting_violation(heap: &Heap, aligned_size: usize) -> AllocationError {
+    AllocationError::from(RuntimeError::InvariantViolation(
+        RuntimeInvariantViolation::Unreachable(format!(
+            "heap guard accounting: no room for an object of {aligned_size} bytes and its guard \
+             ({} bytes used by {} objects, logical capacity {:?}, buffer of {} bytes)",
+            heap.used(),
+            heap.guarded_objects.get(),
+            heap.logical_capacity.get(),
+            heap.capacity()
+        )),
+    ))
 }
 
 /// Reserve `total_size` bytes (object header + payload) on the heap, running a
@@ -662,7 +949,8 @@ fn alloc_sized(
     )
 }
 
-/// Allocate a new vector object on the heap.
+/// Allocate a new vector object on the heap, with length 0. Its element bytes
+/// must be written before they are read.
 ///
 /// `capacity_in_elems` is the number of elements the vector can hold
 /// before needing to grow — *not* a byte size. Total bytes allocated
@@ -681,18 +969,35 @@ pub(crate) fn alloc_vec(
     capacity_in_elems: u64,
 ) -> VMResult<*mut u8> {
     let total_size = vec_alloc_size(capacity_in_elems, elem_size)?;
-    // `length` defaults to 0 via heap_alloc's zero-init.
-    alloc_sized(
-        heap,
-        guard,
-        rws,
-        extra_roots,
-        extensions,
-        fp,
-        top_frame,
-        total_size,
-        descriptor_id,
-    )
+    if heap.perturb.heap_seed().is_some() {
+        let vec_ptr = alloc_sized(
+            heap,
+            guard,
+            rws,
+            extra_roots,
+            extensions,
+            fp,
+            top_frame,
+            total_size,
+            descriptor_id,
+        )?;
+        // SAFETY: the allocation stores the vector length at this offset.
+        unsafe { write_u64(vec_ptr, VEC_LENGTH_OFFSET, 0) };
+        Ok(vec_ptr)
+    } else {
+        // `length` defaults to 0 via heap_alloc's zero-init.
+        alloc_sized(
+            heap,
+            guard,
+            rws,
+            extra_roots,
+            extensions,
+            fp,
+            top_frame,
+            total_size,
+            descriptor_id,
+        )
+    }
 }
 
 /// Total allocation size of a vector object holding `capacity_in_elems`
@@ -736,8 +1041,9 @@ pub(crate) fn alloc_enum_no_gc(
     Ok(obj_ptr)
 }
 
-/// Allocate a new zeroed heap object (struct or enum). Size comes from the
-/// descriptor at `descriptor_id`.
+/// Allocate a new heap object (struct, enum, or closure). Size comes from the
+/// descriptor at `descriptor_id`. A closure's `captured_data_ptr` is null. The
+/// rest of the payload must be written before it is read.
 pub(crate) fn alloc_obj(
     heap: &mut Heap,
     guard: &ExecutionGuard<'_>,
@@ -769,17 +1075,45 @@ pub(crate) fn alloc_obj(
         },
     };
     let total_size = OBJECT_HEADER_SIZE + payload_size;
-    alloc_sized(
-        heap,
-        guard,
-        rws,
-        extra_roots,
-        extensions,
-        fp,
-        top_frame,
-        total_size,
-        descriptor_id,
-    )
+    if heap.perturb.heap_seed().is_some() {
+        let obj_ptr = alloc_sized(
+            heap,
+            guard,
+            rws,
+            extra_roots,
+            extensions,
+            fp,
+            top_frame,
+            total_size,
+            descriptor_id,
+        )?;
+        match desc.inner() {
+            // The GC and deep copy trace `captured_data_ptr`. Initialize it to null
+            // until captured data is installed. It stays null for captureless closures.
+            ObjectDescriptorInner::Closure => {
+                // SAFETY: a closure object holds the pointer at this offset.
+                unsafe { write_ptr(obj_ptr, CLOSURE_CAPTURED_DATA_PTR_OFFSET, std::ptr::null()) }
+            },
+            ObjectDescriptorInner::Struct { .. }
+            | ObjectDescriptorInner::Enum { .. }
+            | ObjectDescriptorInner::Trivial
+            | ObjectDescriptorInner::Vector { .. }
+            | ObjectDescriptorInner::CapturedData { .. } => {},
+        }
+        Ok(obj_ptr)
+    } else {
+        alloc_sized(
+            heap,
+            guard,
+            rws,
+            extra_roots,
+            extensions,
+            fp,
+            top_frame,
+            total_size,
+            descriptor_id,
+        )
+    }
 }
 
 /// Allocate a closure's captured-data object. The values-region `values_size`
@@ -818,7 +1152,9 @@ pub(crate) fn alloc_captured_data(
 /// # Safety
 ///
 /// `old` is null or a live vector of `elem_size`-byte elements. Rooting keeps
-/// it live across the allocation's GC, so its contents survive the copy.
+/// it live across the allocation's GC, so its contents survive the copy. No
+/// reference borrows `old`'s element storage (its elements and unused
+/// capacity).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn realloc_vec(
     heap: &mut Heap,
@@ -875,7 +1211,125 @@ pub(crate) unsafe fn realloc_vec(
     }
     // SAFETY: `new_ptr` is a freshly allocated vector.
     unsafe { write_u64(new_ptr, VEC_LENGTH_OFFSET, old_len) };
+    if heap.perturb.heap_dead() {
+        // SAFETY: the rooted source is null or a live vector of
+        // `elem_size`-byte elements whose element storage no reference borrows
+        // (this function's contract). The root gives its address after any
+        // collection in `alloc_vec`, and a live object's header is valid.
+        unsafe { poison_abandoned_vector(heap, guard, old_handle.ptr(), elem_size) };
+    }
     Ok(new_ptr)
+}
+
+/// Poisons the old buffer after vector growth. Skips null pointers and vectors
+/// outside the session heap. Within the buffer, `heap-dead` poisons unused
+/// capacity and the non-pointer bytes of the first `length` elements.
+///
+/// A dead frame slot can still root the old buffer until the slot is cleared.
+/// Preserve its header, length, and element pointers so that the collector
+/// traces the same objects with and without `heap-dead`.
+///
+/// # Safety
+///
+/// `vec_ptr` must be null or point to a live vector of `elem_size`-byte
+/// elements whose header is valid, and nothing may borrow its element storage
+/// (its elements and unused capacity).
+#[cold]
+#[inline(never)]
+unsafe fn poison_abandoned_vector(
+    heap: &mut Heap,
+    descriptors: &ExecutionGuard<'_>,
+    vec_ptr: *mut u8,
+    elem_size: u32,
+) {
+    if vec_ptr.is_null() || !is_heap_ptr(heap, vec_ptr) {
+        return;
+    }
+    // SAFETY: a live vector's header records its descriptor and its total
+    // size, which covers the header and the length.
+    let (data_size, len, descriptor_id) = unsafe {
+        (
+            read_obj_size(vec_ptr) as usize - OBJECT_HEADER_SIZE,
+            read_vec_len(vec_ptr) as usize,
+            DescriptorId(read_descriptor(vec_ptr)),
+        )
+    };
+    let pointer_offsets = match descriptors
+        .descriptor(descriptor_id)
+        .map(|desc| desc.inner())
+    {
+        Some(ObjectDescriptorInner::Vector {
+            elem_pointer_offsets,
+            ..
+        }) => elem_pointer_offsets.as_slice(),
+        Some(
+            ObjectDescriptorInner::Trivial
+            | ObjectDescriptorInner::Struct { .. }
+            | ObjectDescriptorInner::Enum { .. }
+            | ObjectDescriptorInner::Closure
+            | ObjectDescriptorInner::CapturedData { .. },
+        )
+        | None => &[][..],
+    };
+    let (seed, stream) = heap.next_dead_fill_pattern();
+    let elem_size = elem_size as usize;
+    // The elements lie in the vector, whose size the allocation bounded, so
+    // these offsets do not overflow.
+    let live_end = if pointer_offsets.is_empty() {
+        VEC_DATA_OFFSET
+    } else {
+        for index in 0..len {
+            let elem_start = VEC_DATA_OFFSET + index * elem_size;
+            let mut cursor = elem_start;
+            // Pointer offsets are sorted and 8 bytes apart at least.
+            for &offset in pointer_offsets {
+                let pointer_start = elem_start + offset as usize;
+                // SAFETY: the bytes lie in element `index` of the vector, which
+                // is in `heap`'s buffer (checked above), so they are writable
+                // memory of that allocation. Nothing borrows them (this
+                // function's contract).
+                unsafe { poison::fill_range(vec_ptr, cursor, pointer_start, seed, stream) };
+                cursor = pointer_start + 8;
+            }
+            // SAFETY: the bytes lie in element `index` of the vector, which is
+            // in `heap`'s buffer (checked above), so they are writable memory
+            // of that allocation. Nothing borrows them (this function's
+            // contract).
+            unsafe { poison::fill_range(vec_ptr, cursor, elem_start + elem_size, seed, stream) };
+        }
+        VEC_DATA_OFFSET + len * elem_size
+    };
+    // SAFETY: the rest of the data region is the vector's element storage, in
+    // `heap`'s buffer (checked above), so it is writable memory of that
+    // allocation. Nothing borrows it (this function's contract).
+    unsafe { poison::fill_range(vec_ptr, live_end, data_size, seed, stream) };
+}
+
+/// For `heap-dead`, overwrites elements `[first, first + count)` of the vector
+/// at `vec_ptr`, `elem_size` bytes each, with poison. The elements must lie
+/// past the vector's length.
+///
+/// # Safety
+///
+/// `vec_ptr` must point to a live vector whose capacity covers the elements,
+/// and nothing may borrow them.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn poison_dead_elements(
+    heap: &mut Heap,
+    vec_ptr: *mut u8,
+    first: u64,
+    count: u64,
+    elem_size: u32,
+) {
+    let elem_size = elem_size as usize;
+    // The elements lie in the vector's capacity, which the allocation bounded,
+    // so these products and sums do not overflow.
+    let start = VEC_DATA_OFFSET + first as usize * elem_size;
+    let end = start + count as usize * elem_size;
+    let (seed, stream) = heap.next_dead_fill_pattern();
+    // SAFETY: the elements lie in the vector (this function's contract).
+    unsafe { poison::fill_range(vec_ptr, start, end, seed, stream) };
 }
 
 /// Grow a vector to at least `required_cap_in_elems` elements, accessed through
@@ -978,9 +1432,21 @@ pub(crate) fn gc_collect(
     frame_ptr: *mut u8,
     top_frame: TopFrame<'_>,
 ) -> VMResult<()> {
+    if poison::checks_roots(heap.perturb) {
+        // SAFETY: the frames are the ones the collection below walks, under
+        // the same assumptions.
+        unsafe { check_frame_roots_unpoisoned(frame_ptr, top_frame) }?;
+    }
+    if heap.perturb.heap_guard() {
+        check_heap_guards(heap)?;
+    }
     heap.gc_count += 1;
 
-    let to_space = guard.take_region(heap.capacity());
+    let to_space = if heap.perturb.gc_before_alloc() {
+        take_spare_space(heap, guard)
+    } else {
+        guard.take_region(heap.capacity())
+    };
     // `free_ptr` is a raw bump cursor — it points at the start of the
     // next *header* reservation, advancing by each object's total size.
     // Treating it as a raw cursor (rather than as an "object pointer"
@@ -991,6 +1457,7 @@ pub(crate) fn gc_collect(
     let mut scanner = RootScanner {
         heap,
         free_ptr: to_space.as_ptr(),
+        guarded_copies: PerturbCell::new(0),
     };
 
     // Phase 1a: scan roots from the call stack. The top frame is either a
@@ -1074,9 +1541,95 @@ pub(crate) fn gc_collect(
     // Phase 3: swap — adopt to-space and park from-space for the next
     // collection. The bump cursor semantics match `free_ptr` directly (both
     // are raw header-start cursors).
-    let RootScanner { free_ptr, .. } = scanner;
-    guard.return_region(std::mem::replace(&mut heap.buffer, to_space));
+    let RootScanner {
+        free_ptr,
+        guarded_copies,
+        ..
+    } = scanner;
+    // The count describes to-space, which is about to become the buffer.
+    heap.guarded_objects = guarded_copies;
+    if heap.perturb.gc_before_alloc() {
+        // Scrub from-space, so that a read through a pointer the collection
+        // missed or failed to update returns poison instead of the old value.
+        //
+        // SAFETY: `[buffer start, bump_ptr)` lies in from-space, which the
+        // heap owns and no reference borrows.
+        unsafe { std::ptr::write_bytes(heap.buffer.as_ptr(), poison::SCRUB_BYTE, heap.used()) };
+        // Reuse from-space as the next to-space. Taking a fresh region from the
+        // pool would fill the entire region in debug builds on each forced GC.
+        heap.spare_space
+            .put(std::mem::replace(&mut heap.buffer, to_space));
+    } else {
+        guard.return_region(std::mem::replace(&mut heap.buffer, to_space));
+    }
     heap.bump_ptr = free_ptr;
+    Ok(())
+}
+
+/// Under `gc`, the to-space of a collection of `heap`: the space the previous
+/// collection evacuated, if it has the buffer's size, else a region from
+/// `guard`.
+#[cold]
+#[inline(never)]
+fn take_spare_space(heap: &mut Heap, guard: &ExecutionGuard<'_>) -> MemoryRegion {
+    let capacity = heap.capacity();
+    match heap.spare_space.take() {
+        Some(spare) if spare.len() == capacity => spare,
+        Some(_) | None => guard.take_region(capacity),
+    }
+}
+
+/// Checks each allocated object's guard up to the bump pointer. Before using
+/// an object's recorded size to locate its guard, checks that the size is at
+/// least `MIN_GUARDED_OBJECT_SIZE`, is `MAX_ALIGN`-aligned, and leaves the
+/// whole guard inside the used portion of the buffer.
+#[cold]
+#[inline(never)]
+pub(crate) fn check_heap_guards(heap: &Heap) -> VMResult<()> {
+    let guard = heap.object_guard();
+    let start = heap.buffer.as_ptr();
+    let used = heap.used();
+    let mut offset = 0usize;
+    while offset < used {
+        if used - offset < OBJECT_HEADER_SIZE {
+            invariant_violation!(Unreachable(format!(
+                "heap walk: no room for an object header at buffer offset {offset}"
+            )));
+        }
+        // SAFETY: at least `OBJECT_HEADER_SIZE` bytes remain before the bump
+        // pointer (checked above), so the size field lies in the buffer, in
+        // bytes an allocation or a collection wrote. `offset` is a multiple of
+        // 8, since each step is a checked `MAX_ALIGN`-aligned size plus a guard
+        // of whole words, so the read is aligned. A damaged size can pass the
+        // checks, so these bytes need not be a real object header.
+        let obj_size = unsafe { read_obj_size(start.add(offset + OBJECT_HEADER_SIZE)) } as usize;
+        let guard_end = offset
+            .checked_add(obj_size)
+            .and_then(|end| end.checked_add(guard.size()));
+        let Some(guard_end) = guard_end.filter(|end| {
+            obj_size >= MIN_GUARDED_OBJECT_SIZE && obj_size == align_max(obj_size) && *end <= used
+        }) else {
+            invariant_violation!(Unreachable(format!(
+                "heap walk: object at buffer offset {offset} has an invalid size {obj_size}"
+            )));
+        };
+        // SAFETY: the guard lies below the bump pointer (checked above).
+        let found =
+            unsafe { std::slice::from_raw_parts(start.add(offset + obj_size), guard.size()) };
+        if let Some(index) = found
+            .iter()
+            .zip(guard.bytes())
+            .position(|(byte, expected)| byte != expected)
+        {
+            invariant_violation!(Unreachable(format!(
+                "heap guard after the object at buffer offset {offset} (size {obj_size}) changed \
+                 at guard byte {index}: {:#04x}, expected {:#04x}",
+                found[index],
+                guard.bytes()[index]
+            )));
+        }
+        offset = guard_end;
+    }
     Ok(())
 }
 
@@ -1114,6 +1667,9 @@ fn gc_scan_to_space<P: DescriptorProvider + ?Sized>(
             gc_scan_object(provider, scanner, obj_ptr, DescriptorId(descriptor_id))?;
 
             scan_ptr = scan_ptr.add(obj_size);
+            if scanner.heap.perturb.heap_guard() {
+                scan_ptr = scan_ptr.add(scanner.heap.object_guard().size());
+            }
         }
     }
     Ok(())
@@ -1145,6 +1701,7 @@ pub(crate) fn evacuate_session_roots<P: DescriptorProvider + ?Sized>(
     let mut scanner = RootScanner {
         heap,
         free_ptr: to_space.as_ptr(),
+        guarded_copies: PerturbCell::new(0),
     };
 
     rws.scan(&mut scanner);
@@ -1168,6 +1725,12 @@ pub(crate) fn evacuate_session_roots<P: DescriptorProvider + ?Sized>(
         bump_ptr: free_ptr,
         buffer: to_space,
         gc_count: 0,
+        perturb: heap.perturb,
+        object_guard: heap.object_guard,
+        poison_fills: heap.poison_fills,
+        logical_capacity: PerturbCell::new(None),
+        guarded_objects: scanner.guarded_copies,
+        spare_space: PerturbStash::EMPTY,
     })
 }
 
@@ -1209,6 +1772,66 @@ unsafe fn gc_scan_frame_roots(scanner: &mut RootScanner<'_>, fp: *mut u8, offset
                 write_ptr(fp, offset, new_ptr);
             }
         }
+    }
+}
+
+/// Rejects a poison-marked pointer in any frame slot that [`gc_collect`] will
+/// scan. The mark can come from an unwritten slot or a read of poisoned or
+/// scrubbed memory. Checking before relocation leaves the heap and its roots
+/// intact on this error.
+///
+/// # Safety
+///
+/// The assumptions of [`gc_collect`]: `frame_ptr` and `top_frame` describe
+/// the live top frame, and every frame below it is reachable through saved
+/// metadata.
+#[cold]
+#[inline(never)]
+unsafe fn check_frame_roots_unpoisoned(
+    frame_ptr: *mut u8,
+    top_frame: TopFrame<'_>,
+) -> VMResult<()> {
+    let check = |fp: *mut u8, offsets: &[FrameOffset]| -> VMResult<()> {
+        for &offset in offsets {
+            // SAFETY: `gc_scan_frame_roots` reads exactly these slots with the
+            // same aligned `read_ptr`, under the same contract.
+            let value = unsafe { read_ptr(fp, offset) } as u64;
+            if poison::is_poison(value) {
+                invariant_violation!(Unreachable(format!(
+                    "GC root at frame offset {} holds the poison value {value:#018x}",
+                    offset.0
+                )));
+            }
+        }
+        Ok(())
+    };
+    match top_frame {
+        TopFrame::Function { func, pc } => {
+            // SAFETY: func is valid (this function's contract).
+            let top_func = unsafe { func.as_ref() };
+            check(frame_ptr, &top_func.frame_layout.heap_ptr_offsets)?;
+            if let Some(sp_layout) = top_func.safe_point_layout_at(pc) {
+                check(frame_ptr, &sp_layout.heap_ptr_offsets)?;
+            }
+        },
+        TopFrame::Native(abi) => check(frame_ptr, abi.heap_ptr_offsets())?,
+    }
+    let mut fp = frame_ptr;
+    loop {
+        // SAFETY: the same metadata walk as `gc_collect`'s: each frame's
+        // metadata sits below it and was written by the call protocol.
+        let meta = unsafe { fp.sub(FRAME_METADATA_SIZE) };
+        let saved_func_ptr =
+            unsafe { read_ptr(meta, META_SAVED_FUNC_PTR_OFFSET) } as *const Function;
+        if saved_func_ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: reads the same metadata, written by the call protocol.
+        fp = unsafe { read_ptr(meta, META_SAVED_FP_OFFSET) };
+        // SAFETY: non-null (checked above), and saved functions outlive their
+        // frames.
+        let caller_func = unsafe { &*saved_func_ptr };
+        check(fp, &caller_func.frame_layout.heap_ptr_offsets)?;
     }
 }
 
@@ -1416,6 +2039,39 @@ mod tests {
             .expect("worker 0 arena is free in a fresh context")
     }
 
+    /// Runs `body` with the frame pointer and top frame of a native frame
+    /// without pointer slots, on a stack whose zeroed metadata (a null saved
+    /// function) ends the walk of caller frames.
+    fn with_empty_native_frame<R>(body: impl FnOnce(*mut u8, TopFrame<'_>) -> R) -> R {
+        let mut stack = [0u64; 4];
+        let frame_ptr = stack
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(FRAME_METADATA_SIZE);
+        let abi = NativeABI::new(vec![], vec![], vec![], vec![], vec![]).expect("an empty ABI");
+        body(frame_ptr, TopFrame::Native(&abi))
+    }
+
+    /// Collects `heap` with `roots` and the frame of [`with_empty_native_frame`]
+    /// as its only roots.
+    fn collect_with_roots(
+        heap: &mut Heap,
+        guard: &ExecutionGuard<'_>,
+        roots: &RootPool,
+    ) -> VMResult<()> {
+        with_empty_native_frame(|frame_ptr, top_frame| {
+            gc_collect(
+                heap,
+                guard,
+                &mut ResourceReadWriteSet::new(),
+                roots,
+                &NativeExtensions::new(),
+                frame_ptr,
+                top_frame,
+            )
+        })
+    }
+
     fn test_key() -> InMemoryStorageKey {
         InMemoryStorageKey::Resource {
             address: AccountAddress::ONE,
@@ -1441,6 +2097,263 @@ mod tests {
         assert_eq!(region.as_ptr(), base);
         assert_eq!(region.len(), DEFAULT_HEAP_SIZE);
         guard.return_region(region);
+    }
+
+    #[test]
+    fn collection_under_gc_scrubs_evacuated_space() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = test_guard(&ctx);
+        let mut heap = Heap::from_region(guard.take_region(1 << 15));
+        heap.set_perturb(PerturbConfig::parse("gc").expect("the spec is well formed"));
+        for _ in 0..4 {
+            heap.alloc_object(OBJECT_HEADER_SIZE + 8, TRIVIAL_DESCRIPTOR_ID)
+                .expect("heap has room for a small object");
+        }
+        let from_space = heap.buffer.as_ptr();
+        let used = heap.used();
+
+        collect_with_roots(&mut heap, &guard, &RootPool::new()).expect("the collection succeeds");
+        assert_eq!(heap.gc_count, 1);
+        assert_eq!(heap.used(), 0, "nothing was live");
+
+        // SAFETY: the evacuated region is the heap's spare, allocated and
+        // unborrowed, and `used` bytes of it were written by the allocations.
+        let evacuated = unsafe { std::slice::from_raw_parts(from_space, used) };
+        assert!(evacuated.iter().all(|byte| *byte == 0xA5));
+    }
+
+    #[test]
+    fn collections_under_gc_alternate_between_two_buffers() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        const SIZE: usize = 1 << 15;
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = test_guard(&ctx);
+        let mut heap = Heap::from_region(guard.take_region(SIZE));
+        heap.set_perturb(PerturbConfig::parse("gc").expect("the spec is well formed"));
+        let mut buffers = vec![heap.buffer.as_ptr()];
+        for _ in 0..3 {
+            heap.alloc_object(OBJECT_HEADER_SIZE + 8, TRIVIAL_DESCRIPTOR_ID)
+                .expect("heap has room for a small object");
+            collect_with_roots(&mut heap, &guard, &RootPool::new())
+                .expect("the collection succeeds");
+            buffers.push(heap.buffer.as_ptr());
+        }
+        assert_ne!(buffers[0], buffers[1]);
+        assert_eq!(buffers[2], buffers[0]);
+        assert_eq!(buffers[3], buffers[1]);
+
+        // Neither buffer went back to the pool, which would hand it out again.
+        let other = guard.take_region(SIZE);
+        assert!(!buffers.contains(&other.as_ptr()), "the pool held a buffer");
+        guard.return_region(other);
+    }
+
+    #[test]
+    fn heap_poisoning_fills_the_payload_of_new_objects() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        const PAYLOAD: usize = 24;
+        let payload_words = |heap: &mut Heap| -> Vec<u64> {
+            let obj = heap
+                .alloc_object(OBJECT_HEADER_SIZE + PAYLOAD, TRIVIAL_DESCRIPTOR_ID)
+                .expect("heap has room for a small object")
+                .as_ptr();
+            // SAFETY: the object was just allocated with a 24-byte payload,
+            // behind its header.
+            unsafe {
+                assert_eq!(read_descriptor(obj), TRIVIAL_DESCRIPTOR_ID.0);
+                assert_eq!(read_obj_size(obj) as usize, OBJECT_HEADER_SIZE + PAYLOAD);
+                (0..PAYLOAD / 8)
+                    .map(|index| read_u64(obj, index * 8))
+                    .collect()
+            }
+        };
+
+        let mut plain = Heap::new(4096);
+        assert_eq!(payload_words(&mut plain), [0; PAYLOAD / 8]);
+        let mut poisoned = Heap::new(4096);
+        poisoned.set_perturb(PerturbConfig::parse("heap=5").expect("the spec is well formed"));
+        let first = payload_words(&mut poisoned);
+        let second = payload_words(&mut poisoned);
+        assert!(
+            first
+                .iter()
+                .chain(&second)
+                .all(|word| poison::is_poison(*word)),
+            "{first:x?} {second:x?}"
+        );
+        assert_ne!(first, second, "each allocation has its own stream");
+    }
+
+    #[test]
+    fn heap_dead_growth_poisons_the_old_buffer_behind_its_header() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        const LEN: u64 = 3;
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = test_guard(&ctx);
+        let grow = |perturb: PerturbConfig| -> (u32, u32, u64, Vec<u64>, Vec<u64>) {
+            let mut heap = Heap::new(4096);
+            heap.set_perturb(perturb);
+            let old = alloc_vec_no_gc(&mut heap, TRIVIAL_DESCRIPTOR_ID, 8, LEN)
+                .expect("heap has room for the vector");
+            for index in 0..LEN {
+                // SAFETY: the vector holds `LEN` 8-byte elements.
+                unsafe { write_u64(old, VEC_DATA_OFFSET + index as usize * 8, 100 + index) };
+            }
+            let new = with_empty_native_frame(|frame_ptr, top_frame| {
+                // SAFETY: `old` is a live vector of 8-byte elements, and no
+                // reference borrows its element storage.
+                unsafe {
+                    realloc_vec(
+                        &mut heap,
+                        &guard,
+                        &mut ResourceReadWriteSet::new(),
+                        &RootPool::new(),
+                        &NativeExtensions::new(),
+                        frame_ptr,
+                        top_frame,
+                        old,
+                        TRIVIAL_DESCRIPTOR_ID,
+                        8,
+                        LEN + 1,
+                    )
+                }
+            })
+            .expect("the growth succeeds");
+            assert_eq!(heap.gc_count, 0, "the heap has room, so nothing moved");
+            // SAFETY: both vectors are live in `heap`. The old one keeps its
+            // header and its 8-byte-aligned data region.
+            unsafe {
+                let old_capacity = (read_obj_size(old) as usize - OBJECT_HEADER_SIZE - 8) / 8;
+                let old_words = (0..old_capacity)
+                    .map(|index| read_u64(old, VEC_DATA_OFFSET + index * 8))
+                    .collect();
+                let new_words = (0..LEN as usize)
+                    .map(|index| read_u64(new, VEC_DATA_OFFSET + index * 8))
+                    .collect();
+                assert_eq!(read_vec_len(new), LEN);
+                (
+                    read_descriptor(old),
+                    read_obj_size(old),
+                    read_vec_len(old),
+                    old_words,
+                    new_words,
+                )
+            }
+        };
+
+        let (descriptor, size, len, old_words, new_words) = grow(PerturbConfig::NONE);
+        let expected_size = align_max(OBJECT_HEADER_SIZE + 8 + LEN as usize * 8) as u32;
+        assert_eq!(
+            (descriptor, size, len),
+            (TRIVIAL_DESCRIPTOR_ID.0, expected_size, LEN)
+        );
+        assert_eq!(old_words, [100, 101, 102]);
+        assert_eq!(new_words, [100, 101, 102]);
+
+        let heap_dead = PerturbConfig::parse("heap-dead").expect("the spec is well formed");
+        let (descriptor, size, len, old_words, new_words) = grow(heap_dead);
+        assert_eq!(
+            (descriptor, size, len),
+            (TRIVIAL_DESCRIPTOR_ID.0, expected_size, LEN)
+        );
+        assert!(
+            old_words.iter().all(|word| poison::is_poison(*word)),
+            "{old_words:x?}"
+        );
+        assert_eq!(new_words, [100, 101, 102]);
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn heap_guard_follows_every_object_and_is_checked() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = test_guard(&ctx);
+        let mut heap = Heap::from_region(guard.take_region(1 << 15));
+        heap.set_perturb(
+            PerturbConfig::parse("heap=4,heap-guard").expect("the spec is well formed"),
+        );
+        let heap_guard = HeapGuard::new(heap.perturb);
+        assert!([8, 16, 24].contains(&heap_guard.size()));
+
+        let payloads = [8usize, 24, 40];
+        let objects = payloads.map(|payload| {
+            heap.alloc_object(OBJECT_HEADER_SIZE + payload, TRIVIAL_DESCRIPTOR_ID)
+                .expect("heap has room for a small object")
+                .as_ptr()
+        });
+        for (index, payload) in payloads.into_iter().enumerate() {
+            // SAFETY: each object was just allocated with this payload and is
+            // followed by its guard, inside the heap.
+            unsafe {
+                assert_eq!(
+                    read_obj_size(objects[index]) as usize,
+                    OBJECT_HEADER_SIZE + payload
+                );
+                let guard_bytes =
+                    std::slice::from_raw_parts(objects[index].add(payload), heap_guard.size());
+                assert_eq!(guard_bytes, heap_guard.bytes());
+            }
+            if let Some(next) = objects.get(index + 1) {
+                let distance = *next as usize - objects[index] as usize;
+                assert_eq!(distance, OBJECT_HEADER_SIZE + payload + heap_guard.size());
+            }
+        }
+        check_heap_guards(&heap).expect("every guard is intact");
+
+        // An object of a header alone cannot hold a forwarding pointer, and
+        // the room made for guards assumes 16 bytes at least.
+        let Err(AllocationError::RuntimeError(RuntimeError::InvariantViolation(
+            RuntimeInvariantViolation::Unreachable(message),
+        ))) = heap_alloc(&mut heap, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID)
+        else {
+            panic!("an 8-byte object is not an invariant violation");
+        };
+        assert!(message.contains("smaller than 16"), "{message}");
+
+        // Only the second object stays live, through a root.
+        let roots = RootPool::new();
+        // SAFETY: the object is live in `heap`.
+        let live = unsafe { roots.root_object(objects[1]) };
+        collect_with_roots(&mut heap, &guard, &roots).expect("the collection succeeds");
+        assert_eq!(heap.used(), OBJECT_HEADER_SIZE + 24 + heap_guard.size());
+        check_heap_guards(&heap).expect("the copy has its guard");
+
+        // SAFETY: the guard of the live copy lies in the heap.
+        unsafe { *live.ptr().add(24 + 1) ^= 0xFF };
+        let err = check_heap_guards(&heap).expect_err("the guard changed");
+        let Some(RuntimeError::InvariantViolation(RuntimeInvariantViolation::Unreachable(message))) =
+            err.downcast_ref::<RuntimeError>()
+        else {
+            panic!("not an invariant violation: {err:?}");
+        };
+        assert!(
+            message.starts_with(
+                "heap guard after the object at buffer offset 0 (size 32) changed at guard byte 1:"
+            ),
+            "{message}"
+        );
+
+        // A collection checks the guards before it moves anything: it fails
+        // and leaves the heap and the root as they were.
+        let (buffer, used, root, gc_count) =
+            (heap.buffer.as_ptr(), heap.used(), live.ptr(), heap.gc_count);
+        collect_with_roots(&mut heap, &guard, &roots).expect_err("the guard changed");
+        assert_eq!(
+            (heap.buffer.as_ptr(), heap.used(), live.ptr(), heap.gc_count),
+            (buffer, used, root, gc_count)
+        );
     }
 
     #[test]

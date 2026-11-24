@@ -5,6 +5,7 @@
 
 use crate::{
     compile::{compile, SourceKind},
+    perturb,
     resource_provider::{storage_resource_provider, storage_with_default_features_for_test},
     InMemoryModuleProvider,
 };
@@ -57,6 +58,11 @@ pub struct MonoRunner<'guard> {
 }
 
 impl<'guard> MonoRunner<'guard> {
+    /// The loaded entry function, lowered.
+    pub fn function(&self) -> &'guard Function {
+        self.function
+    }
+
     /// Number of garbage collections the most recent [`run`](Self::run) ran.
     pub fn gc_count(&self) -> usize {
         self.gc_count
@@ -266,7 +272,8 @@ pub fn with_loaded_module<R>(
     body: impl FnOnce(&ExecutionGuard, &ModuleIR) -> R,
 ) -> Result<R> {
     let modules = compile(source, SourceKind::Move)?;
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    ctx.set_perturb_config(perturb::resolve(None)?);
     let guard = ctx
         .try_execution_context(0)
         .ok_or_else(|| anyhow!("failed to acquire execution guard 0"))?;
@@ -286,9 +293,10 @@ pub fn with_loaded_module<R>(
     Ok(body(&guard, module_ir))
 }
 
-/// Compile/assemble `source`, build a fresh [`GlobalContext`] + module
-/// provider, then load `address::module_name::function_name` and hand a
-/// [`MonoRunner`] to `body`.
+/// Compiles or assembles `source` and loads `address::module_name::function_name`
+/// in a fresh [`GlobalContext`] with its own module provider. Passes a
+/// [`MonoRunner`] to `body`. Like [`with_loaded_module`], this uses the harness's
+/// `MONO_PERTURB` default.
 pub fn with_loaded_mono_function<R>(
     source: &str,
     kind: SourceKind,
@@ -298,7 +306,8 @@ pub fn with_loaded_mono_function<R>(
     body: impl FnOnce(&mut MonoRunner<'_>) -> R,
 ) -> Result<R> {
     let modules = compile(source, kind)?;
-    let ctx = GlobalContext::with_num_execution_workers(1);
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    ctx.set_perturb_config(perturb::resolve(None)?);
     let guard = ctx
         .try_execution_context(0)
         .ok_or_else(|| anyhow!("failed to acquire execution guard 0"))?;

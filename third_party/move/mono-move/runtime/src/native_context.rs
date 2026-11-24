@@ -11,7 +11,8 @@ use crate::{
     global_storage::{EntryPtr, ResourceReadWriteSet},
     heap::{
         alloc_obj, alloc_or_gc, alloc_vec, deep_copy_batch_or_gc, deep_copy_or_gc,
-        deserialize_or_gc, heap_alloc, is_heap_ptr, realloc_vec, Heap, TopFrame,
+        deserialize_or_gc, heap_alloc, is_heap_ptr, poison_dead_elements, realloc_vec, Heap,
+        TopFrame,
     },
     interpreter::{frame_module, saved_return_pc, walk_callers},
     memory::{
@@ -721,6 +722,20 @@ impl NativeContext for ProductionNativeContext<'_> {
             elem_size,
             count,
         )?;
+        if heap.perturb().heap_seed().is_some() {
+            // Under `heap`, the allocation leaves poison in the elements, so
+            // write the zeros `new_vector` promises.
+            //
+            // SAFETY: `ptr` is a fresh vector with room for `count` elements of
+            // `elem_size` bytes, a product the allocation checked for overflow.
+            unsafe {
+                std::ptr::write_bytes(
+                    ptr.add(VEC_DATA_OFFSET),
+                    0,
+                    count as usize * elem_size as usize,
+                )
+            };
+        }
         // `heap_alloc` zeroes the whole object, so every element slot holds a
         // null pointer: the vector is traceable at its full length before a
         // single element has been written.
@@ -958,6 +973,15 @@ impl NativeContext for ProductionNativeContext<'_> {
             );
             write_u64(from_ptr, VEC_LENGTH_OFFSET, from_len - length);
             write_u64(to_ptr, VEC_LENGTH_OFFSET, to_len + length);
+        }
+        if self.guard.perturb().heap_dead() {
+            // SAFETY: distinct fields, reborrowed exclusively (the aliasing
+            // rule). The source's last `length` slots lie in its capacity, and
+            // closing the gap moved their elements down.
+            unsafe {
+                let heap = &mut **self.heap.get();
+                poison_dead_elements(heap, from_ptr, from_len - length, length, elem_size as u32);
+            }
         }
         Ok(true)
     }

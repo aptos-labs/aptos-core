@@ -28,7 +28,7 @@
 //! in `--print(...)`. Unknown tokens or an empty section list cause the
 //! test to fail at parse time.
 //!
-//! ## `// RUN: execute <addr>::<module>::<func> [--args <v1>, <v2>, ...] [--heap-size <n>] [--commit]`
+//! ## `// RUN: execute <addr>::<module>::<func> [--args <v1>, <v2>, ...] [--heap-size <n>] [--perturb <spec>] [--commit]`
 //!
 //! Invokes `<func>` in the given module on both VMs. Arguments are
 //! comma-separated decimal literals, parsed according to the function's
@@ -40,6 +40,13 @@
 //! `--heap-size <n>` sets the MonoMove heap to `n` bytes (default otherwise).
 //! A small heap forces garbage collection under allocation pressure. The V1
 //! VM has no heap-size knob and ignores it.
+//!
+//! A step may specify `--perturb <spec>` once to override `MONO_PERTURB` for
+//! MonoMove. `--perturb none` disables perturbation for that step. For example,
+//! `--perturb poison,gc` poisons frame bytes and collects before allocations
+//! that can trigger GC. V1 ignores this option. Builds without debug assertions
+//! and baseline updates execute the step unperturbed. See
+//! [`mono_move_core::PerturbConfig::parse`] for the spec grammar.
 //!
 //! `--commit` makes the step a transaction whose global-storage writes are
 //! part of its output and outlive it. On success, the output gains a
@@ -160,6 +167,9 @@ pub enum Step {
         /// default. A small heap forces GC under allocation pressure. Has no
         /// effect on the V1 VM.
         heap_size: Option<usize>,
+        /// MonoMove perturbation spec (`--perturb`), unparsed. `None` uses the
+        /// `MONO_PERTURB` default. Has no effect on the V1 VM.
+        perturb: Option<String>,
         /// Whether the step's writes are rendered and committed
         /// (`--commit`).
         commit: bool,
@@ -289,6 +299,7 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
 
     let mut args = vec![];
     let mut heap_size = None;
+    let mut perturb = None;
     let mut commit = false;
     // Each modifier is `--<flag> <value>`. Split on the ` --` boundary (not bare
     // `--`) so a value containing `--` is not shredded, and match the flag name
@@ -314,6 +325,15 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
                             .parse::<usize>()
                             .map_err(|err| anyhow!("invalid --heap-size {:?}: {}", value, err))?,
                     );
+                },
+                "perturb" => {
+                    if value.is_empty() {
+                        bail!("--perturb needs a spec");
+                    }
+                    if perturb.is_some() {
+                        bail!("--perturb appears more than once");
+                    }
+                    perturb = Some(value.to_string());
                 },
                 "commit" => {
                     if !value.is_empty() {
@@ -344,6 +364,7 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
         function_name,
         args,
         heap_size,
+        perturb,
         commit,
         checks: vec![],
     })
@@ -357,5 +378,26 @@ fn attach_check(steps: &mut [Step], check: Check) -> anyhow::Result<()> {
             Ok(())
         },
         _ => bail!("CHECK directive must follow // RUN: execute"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_step_takes_one_perturbation_spec() {
+        let step =
+            parse_execute_step("0x42::m::f --perturb poison,gc").expect("one `--perturb` parses");
+        let Step::Execute { perturb, .. } = step else {
+            panic!("an execute step");
+        };
+        assert_eq!(perturb.as_deref(), Some("poison,gc"));
+
+        let err = parse_execute_step("0x42::m::f --perturb gc --perturb poison")
+            .expect_err("a second `--perturb` is rejected");
+        assert!(err.to_string().contains("more than once"), "{err}");
+        let err = parse_execute_step("0x42::m::f --perturb").expect_err("`--perturb` needs a spec");
+        assert!(err.to_string().contains("needs a spec"), "{err}");
     }
 }

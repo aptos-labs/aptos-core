@@ -552,8 +552,11 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
 
         // TODO(metering): placeholder cost model, as for modules.
         let cost = script_code.len() as u64;
-        let module_ir =
-            specializer::destack(script_into_module(script, SCRIPT_MAIN.as_str()), self.guard)?;
+        let module_ir = specializer::destack(
+            script_into_module(script, SCRIPT_MAIN.as_str()),
+            self.guard,
+            self.guard.perturb(),
+        )?;
         self.check_natives_do_not_shadow(&module_ir)?;
         let module = LoadedModule::new(module_ir, cost, self.guard)
             .map_err(|e| VMInternalError::new(LoaderError::GlobalContext(e)))?;
@@ -661,6 +664,7 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
             self.guard,
             descriptors,
             self.natives,
+            self.guard.perturb(),
         )? {
             LoweringOutcome::Built(f) => f,
             // TODO(cleanup, completeness): drop this arm, together with
@@ -855,7 +859,7 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
         // TODO(cleanup):
         //   This can run verification twice because destack runs it and we verified before.
         //   Destack should take a hook so we can add more things to verify.
-        let module_ir = specializer::destack(compiled_module, self.guard)?;
+        let module_ir = specializer::destack(compiled_module, self.guard, self.guard.perturb())?;
         self.check_natives_do_not_shadow(&module_ir)?;
         Ok((module_ir, cost))
     }

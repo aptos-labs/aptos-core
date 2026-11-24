@@ -8,6 +8,7 @@ pub mod engine;
 pub mod extensions;
 pub mod matcher;
 pub mod parser;
+pub mod perturb;
 pub mod print_sections;
 pub mod programs;
 pub mod resource_provider;
