@@ -13,7 +13,7 @@ use crate::{
     },
     matcher::check_output,
     parser::{Check, PrintSection, Step},
-    print_sections,
+    perturb, print_sections,
     resource_provider::{features_blob, storage_resource_provider},
     transactional_session::{decode_signer, resource_changes},
     InMemoryModuleProvider,
@@ -39,14 +39,15 @@ use aptos_types::{
 use aptos_vm::natives::aptos_natives;
 use aptos_vm_types::resolver::StateStorageView;
 use mono_move_core::{
-    native::NativeExtensions, types::InternedType, BytecodeOffset, VMInternalError, VMResult,
+    native::NativeExtensions, run_with_limit_rule, types::InternedType, BytecodeOffset,
+    PerturbConfig, ResourceLimit, VMInternalError, VMResult,
 };
 use mono_move_global_context::{struct_info_at, ExecutionGuard, GlobalContext};
 use mono_move_loader::LoaderError;
 use mono_move_natives::EventStore;
 use mono_move_output::{
     to_contract_events_from_store,
-    v1_error::{self, V1Equivalent, V1ErrorInfo},
+    v1_error::{self, resource_limit, V1Equivalent, V1ErrorInfo},
     v1_return_bcs,
 };
 use move_binary_format::{
@@ -388,7 +389,14 @@ pub unsafe fn finalize_events_v2(
 /// rendered snapshot is verified against (or written to with `UPBL=1`) a
 /// `.exp` baseline alongside `test_path`.
 pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow::Result<()> {
+    // Validate the process-wide default before running any steps.
+    perturb::resolve(None)?;
     let mut ctx = GlobalContext::with_num_execution_workers(1);
+    // Printing has a context of its own, made on the first print and never
+    // perturbed, so what a step prints does not depend on how earlier steps
+    // ran. It is dropped only when a step replaces a module an earlier step
+    // published, so prints keep the descriptor ids earlier prints assigned.
+    let mut print_ctx = None;
 
     let runtime_env = RuntimeEnvironment::new(v1_native_table());
     let mut storage = InMemoryStorage::new_with_runtime_environment(runtime_env);
@@ -431,6 +439,14 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                 }
                 // Discard cached MonoMove code so later calls see republished modules.
                 ctx.maintenance_context().reset_arena_pool();
+                // A later print must not lower against types an earlier print
+                // loaded from a module this step replaced.
+                if modules
+                    .iter()
+                    .any(|module| published.contains_key(&module.self_id()))
+                {
+                    print_ctx = None;
+                }
 
                 if !print.is_empty() {
                     if matches!(kind, SourceKind::Masm) && print.contains(&PrintSection::Bytecode) {
@@ -439,9 +455,10 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                              the bytecode is the input"
                         );
                     }
-                    let guard = ctx
+                    let guard = print_ctx
+                        .get_or_insert_with(|| GlobalContext::with_num_execution_workers(1))
                         .try_execution_context(0)
-                        .expect("the previous step dropped its execution guard");
+                        .expect("the harness holds no other print guard");
                     snapshot.push_str(&print_sections::render(&guard, &modules, &print)?);
                 }
                 published.extend(modules.into_iter().map(|module| (module.self_id(), module)));
@@ -453,9 +470,12 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                 type_args,
                 args,
                 heap_size,
+                perturb: perturb_spec,
                 commit,
                 checks,
             } => {
+                let step_perturb = perturb::resolve(perturb_spec.as_deref())?;
+
                 // Run only the VMs the checks require. A V2-only step can call
                 // natives such as `aggregator_v2`, whose extension is absent
                 // from the V1 harness.
@@ -492,20 +512,29 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
 
                 let v2 = needs_v2
                     .then(|| {
-                        let guard = ctx
-                            .try_execution_context(0)
-                            .expect("the previous step dropped its execution guard");
-                        execute_function_v2(
-                            &guard,
-                            &module_provider,
-                            &storage,
-                            &address,
-                            &module_name,
-                            &function_name,
-                            &type_args,
-                            call.as_ref(),
-                            heap_size,
-                            commit,
+                        // Both attempts see the same storage. The harness commits writes only
+                        // after checking the selected result.
+                        run_with_limit_rule(
+                            step_perturb,
+                            |config| {
+                                ctx.set_perturb_config(config);
+                                let guard = ctx
+                                    .try_execution_context(0)
+                                    .expect("the harness holds no other execution guard");
+                                execute_function_v2(
+                                    &guard,
+                                    &module_provider,
+                                    &storage,
+                                    &address,
+                                    &module_name,
+                                    &function_name,
+                                    &type_args,
+                                    call.as_ref(),
+                                    heap_size,
+                                    commit,
+                                )
+                            },
+                            |v2| v2.as_ref().ok().and_then(|v2| v2.resource_limit),
                         )
                     })
                     .transpose()?;
@@ -520,7 +549,20 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                     Some(v1) => (v1.output, v1.changes),
                     None => (Output::success(String::new()), v2_changes),
                 };
+                let (checks, v2_must_not_fail) = applicable_checks(checks, step_perturb);
                 check_output(&checks, &v1_output, &v2_output, v2_gc_count)?;
+                // Like `CHECK-GC-COUNT`, require that V2 started executing.
+                if v2_must_not_fail && (v2_failed(&v2_output) || v2_gc_count.is_none()) {
+                    bail!(
+                        "execute {}::{}::{}: CHECK-GC-COUNT, its only V2 check, does not apply \
+                         under perturbation `{}`, and the V2 run failed: {}",
+                        address.to_hex_literal(),
+                        module_name,
+                        function_name,
+                        step_perturb,
+                        v2_output.display,
+                    );
+                }
                 if let Some(changes) = changes {
                     storage
                         .apply(changes)
@@ -536,6 +578,35 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
     }
 
     Ok(())
+}
+
+/// Filters the step's checks and returns whether V2 must complete without a VM
+/// error. Forced GC and skipped passes can change collection counts, so they
+/// disable `CHECK-GC-COUNT`. If that removes the last V2 check, the harness
+/// still requires success or a Move abort.
+fn applicable_checks(checks: Vec<Check>, perturb: PerturbConfig) -> (Vec<Check>, bool) {
+    if !perturb.gc_before_alloc() && !ResourceLimit::Heap.changed_by(perturb) {
+        return (checks, false);
+    }
+    let checks_v2 = |check: &Check| match check {
+        Check::V2(..) | Check::GcCount(..) | Check::ErrorParity => true,
+        Check::V1(..) => false,
+    };
+    let checked_v2 = checks.iter().any(checks_v2);
+    let applicable: Vec<Check> = checks
+        .into_iter()
+        .filter(|check| !matches!(check, Check::GcCount(..)))
+        .collect();
+    let still_checks_v2 = applicable.iter().any(checks_v2);
+    (applicable, checked_v2 && !still_checks_v2)
+}
+
+/// Whether a V2 run ended in a VM error.
+fn v2_failed(v2: &Output) -> bool {
+    match v2.parity {
+        ParityOutcome::Comparable(_) | ParityOutcome::Unmappable => true,
+        ParityOutcome::Aborted | ParityOutcome::NoFailure => false,
+    }
 }
 
 /// Native table for the V1 VM. This includes both the real Aptos production
@@ -961,6 +1032,8 @@ struct V2Output {
     changes: Option<ChangeSet>,
     /// Absent if MonoMove failed to load or prepare the call.
     gc_count: Option<usize>,
+    /// The resource limit the run failed at, if any.
+    resource_limit: Option<ResourceLimit>,
 }
 
 /// Runs the function on MonoMove. An unsupported return type fails the test
@@ -998,16 +1071,16 @@ fn execute_function_v2(
         // Setup failure (loading, lowering). `{:#}` renders the whole chain;
         // the typed VM error, when there is one, is the source.
         Err(err) => {
+            let vm_error = err.downcast_ref::<VMInternalError>();
             return Ok(V2Output {
                 output: Output {
                     display: format!("error: {:#}", err),
-                    parity: err
-                        .downcast_ref::<VMInternalError>()
-                        .map_or(ParityOutcome::Unmappable, describe_v2_error_as_v1),
+                    parity: vm_error.map_or(ParityOutcome::Unmappable, describe_v2_error_as_v1),
                 },
                 changes: None,
                 gc_count: None,
-            })
+                resource_limit: vm_error.and_then(resource_limit),
+            });
         },
     };
     let Some(call) = call else {
@@ -1015,6 +1088,7 @@ fn execute_function_v2(
             output: loaded_despite_type_arg_count(),
             changes: None,
             gc_count: None,
+            resource_limit: None,
         });
     };
 
@@ -1050,6 +1124,10 @@ fn execute_function_v2(
         },
     );
     let gc_count = runner.gc_count();
+    let limit = match &result {
+        RunResult::Error(err) => resource_limit(err),
+        RunResult::Success(_) | RunResult::Aborted { .. } => None,
+    };
 
     let (output, changes) = match result {
         RunResult::Success((return_values, events)) => {
@@ -1107,6 +1185,7 @@ fn execute_function_v2(
         output,
         changes,
         gc_count,
+        resource_limit: limit,
     })
 }
 
@@ -1302,7 +1381,7 @@ fn render_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse;
+    use crate::parser::{parse, MatchKind};
 
     /// Publishes `functions` in `0x42::args` and returns the error from running `steps`.
     fn test_error(functions: &str, steps: &str) -> String {
@@ -1478,5 +1557,69 @@ mod tests {
             "{}",
             message
         );
+    }
+
+    fn kinds(checks: &[Check]) -> Vec<&'static str> {
+        checks
+            .iter()
+            .map(|check| match check {
+                Check::V1(..) => "v1",
+                Check::V2(..) => "v2",
+                Check::GcCount(..) => "gc-count",
+                Check::ErrorParity => "error-parity",
+            })
+            .collect()
+    }
+
+    fn only_gc_count_for_v2() -> Vec<Check> {
+        vec![
+            Check::V1("results: 1".to_string(), MatchKind::Exact),
+            Check::GcCount(2),
+        ]
+    }
+
+    fn v2_and_gc_count() -> Vec<Check> {
+        vec![
+            Check::V2("results: 1".to_string(), MatchKind::Exact),
+            Check::GcCount(2),
+        ]
+    }
+
+    #[test]
+    fn gc_count_is_dropped_where_the_count_changes() {
+        let (checks, v2_must_not_fail) =
+            applicable_checks(only_gc_count_for_v2(), PerturbConfig::NONE);
+        assert_eq!(kinds(&checks), ["v1", "gc-count"]);
+        assert!(!v2_must_not_fail);
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        let parsed = |spec| PerturbConfig::parse(spec).expect("the spec parses");
+        for spec in ["poison", "layout=1"] {
+            let (checks, v2_must_not_fail) =
+                applicable_checks(only_gc_count_for_v2(), parsed(spec));
+            assert_eq!(kinds(&checks), ["v1", "gc-count"], "{spec}");
+            assert!(!v2_must_not_fail, "{spec}");
+        }
+        for spec in ["gc", "skip=dce", "poison,gc"] {
+            let (checks, v2_must_not_fail) =
+                applicable_checks(only_gc_count_for_v2(), parsed(spec));
+            assert_eq!(kinds(&checks), ["v1"], "{spec}");
+            assert!(v2_must_not_fail, "{spec}");
+            let (checks, v2_must_not_fail) = applicable_checks(v2_and_gc_count(), parsed(spec));
+            assert_eq!(kinds(&checks), ["v2"], "{spec}");
+            assert!(!v2_must_not_fail, "{spec}");
+        }
+    }
+
+    #[test]
+    fn only_vm_errors_are_v2_failures() {
+        let unmappable = Output {
+            display: "error: invariant violation".to_string(),
+            parity: ParityOutcome::Unmappable,
+        };
+        assert!(v2_failed(&unmappable));
+        assert!(!v2_failed(&Output::aborted("aborted: code 1".to_string())));
+        assert!(!v2_failed(&Output::success("results: 1".to_string())));
     }
 }

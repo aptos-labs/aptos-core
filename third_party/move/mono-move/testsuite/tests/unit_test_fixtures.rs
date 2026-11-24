@@ -9,6 +9,7 @@ mod common;
 use aptos_framework::extended_checks;
 use aptos_types::on_chain_config::aptos_test_feature_flags_genesis;
 use legacy_move_compiler::unit_test::TestPlan;
+use mono_move_testsuite::perturb;
 use mono_move_unit_test_backend::MonoMoveBackendFactory;
 use move_package::{BuildConfig, CompilerConfig};
 use move_unit_test::{
@@ -65,7 +66,7 @@ fn run(filter: &str, backends: Backends<'_>, allow_inconclusive: bool) -> (bool,
 
 #[test]
 fn fixtures_pass_on_mono_move() {
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = common::mono_backend(u64::MAX);
     for module in PASSING_MODULES {
         let (ok, output) = run(module, Backends::Single(&mono), false);
         assert!(ok, "{output}");
@@ -77,7 +78,7 @@ fn fixtures_pass_on_mono_move() {
 #[test]
 fn fixtures_agree_with_v1() {
     let v1 = common::v1_backend();
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = common::mono_backend(u64::MAX);
     for module in PASSING_MODULES {
         let (ok, output) = run(
             module,
@@ -93,7 +94,7 @@ fn fixtures_agree_with_v1() {
 
 #[test]
 fn unsupported_test_fails_the_run_unless_allowed() {
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = common::mono_backend(u64::MAX);
     let (ok, output) = run("gaps", Backends::Single(&mono), false);
     assert!(!ok, "{output}");
     assert!(
@@ -111,7 +112,7 @@ fn unsupported_test_fails_the_run_unless_allowed() {
 #[test]
 fn closure_writes_compare() {
     let v1 = common::v1_backend();
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = common::mono_backend(u64::MAX);
     let (ok, output) = run(
         "closures",
         Backends::Differential {
@@ -138,7 +139,7 @@ fn closure_writes_compare() {
 #[test]
 fn nondeterministic_test_is_incomparable() {
     let v1 = common::v1_backend();
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = common::mono_backend(u64::MAX);
     let backends = Backends::Differential {
         reference: &v1,
         candidate: &mono,
@@ -160,11 +161,32 @@ fn nondeterministic_test_is_incomparable() {
 
 #[test]
 fn exhausted_gas_times_out() {
-    let mono = MonoMoveBackendFactory::new(100_000);
+    let mono = common::mono_backend(100_000);
     let (ok, output) = run("spin", Backends::Single(&mono), false);
     assert!(!ok, "{output}");
     assert!(
         output.contains("TIMEOUT") && output.contains("spin::forever"),
         "{output}"
     );
+}
+
+/// Randomized frames can shift the overflow between the mutually recursive
+/// functions. Both runs overflow, so the backend must report the unperturbed
+/// location and agree with V1. Builds without debug assertions ignore the layout.
+#[test]
+fn stack_overflow_under_a_randomized_layout_agrees_with_v1() {
+    let v1 = common::v1_backend();
+    for seed in 1..=8 {
+        let layout = perturb::resolve(Some(&format!("layout={seed}"))).expect("the spec resolves");
+        let mono = MonoMoveBackendFactory::new(u64::MAX).with_perturb(layout);
+        let (ok, output) = run(
+            "unbounded_recursion",
+            Backends::Differential {
+                reference: &v1,
+                candidate: &mono,
+            },
+            false,
+        );
+        assert!(ok, "layout={seed}: {output}");
+    }
 }

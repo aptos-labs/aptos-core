@@ -11,6 +11,12 @@ use std::path::PathBuf;
 use walkdir::WalkDir;
 
 fn main() {
+    // One error for the whole run, rather than one per test, when
+    // `MONO_PERTURB` does not parse or is refused.
+    if let Err(err) = mono_move_testsuite::perturb::resolve(None) {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    }
     let files: Vec<(String, SourceKind)> = WalkDir::new("tests/test_cases/differential")
         .follow_links(false)
         .min_depth(1)

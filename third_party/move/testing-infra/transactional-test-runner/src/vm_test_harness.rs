@@ -130,6 +130,10 @@ pub struct AdapterExecuteArgs {
     /// pressure. V1 ignores this option.
     #[clap(long)]
     pub heap_size: Option<usize>,
+    /// Runs MonoMove under this perturbation spec (for example `poison,gc`), in place of the
+    /// harness default. V1 ignores this option.
+    #[clap(long)]
+    pub perturb: Option<String>,
 }
 
 fn move_test_debug() -> bool {

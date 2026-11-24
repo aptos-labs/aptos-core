@@ -6,7 +6,10 @@
 //   cross       511           13105 (MonoMove)   13106
 //   big         928           929 (V1)           1024
 //   direct      1022          1023 (MonoMove)
-// Depths between the two edges are where the VMs disagree and are checked per VM.
+// Depths between the two edges are where the VMs disagree and are checked per VM. The steps
+// on both sides of MonoMove's edge (26211 and 26212, 21843 and 21844, 13105 and 13106, 928
+// and 929) depend on the exact depth at which MonoMove's stack overflows. `layout` and
+// skipped passes change frame sizes, so these steps run with `--perturb none`.
 
 // RUN: publish
 module 0x66::trampoline {
@@ -54,12 +57,12 @@ module 0x66::depth {
 // RUN: execute 0x66::depth::direct_let --args 1023
 // CHECK: results: 1023
 
-// RUN: execute 0x66::depth::direct_let --args 26212
+// RUN: execute 0x66::depth::direct_let --args 26212 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2-SUBSTR: stack overflow
 // CHECK-ERROR-PARITY
 
-// RUN: execute 0x66::depth::direct_let --args 26211
+// RUN: execute 0x66::depth::direct_let --args 26211 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2: results: 26211
 
@@ -73,31 +76,31 @@ module 0x66::depth {
 // RUN: execute 0x66::depth::closure --args 1023
 // CHECK: results: 1023
 
-// RUN: execute 0x66::depth::closure --args 21844
+// RUN: execute 0x66::depth::closure --args 21844 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2-SUBSTR: stack overflow
 // CHECK-ERROR-PARITY
 
-// RUN: execute 0x66::depth::closure --args 21843
+// RUN: execute 0x66::depth::closure --args 21843 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2: results: 21843
 
 // RUN: execute 0x66::depth::cross --args 511
 // CHECK: results: 511
 
-// RUN: execute 0x66::depth::cross --args 13106
+// RUN: execute 0x66::depth::cross --args 13106 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2-SUBSTR: stack overflow
 // CHECK-ERROR-PARITY
 
-// RUN: execute 0x66::depth::cross --args 13105
+// RUN: execute 0x66::depth::cross --args 13105 --perturb none
 // CHECK-V1-SUBSTR: CALL_STACK_OVERFLOW
 // CHECK-V2: results: 13105
 
-// RUN: execute 0x66::depth::big --args 928
+// RUN: execute 0x66::depth::big --args 928 --perturb none
 // CHECK: results: 928
 
-// RUN: execute 0x66::depth::big --args 929
+// RUN: execute 0x66::depth::big --args 929 --perturb none
 // CHECK-V1: results: 929
 // CHECK-V2: error: stack overflow
 

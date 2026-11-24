@@ -2,7 +2,8 @@
 // copied and called across collections. In `struct_field` and `enum_field` a helper builds the
 // closure from a vector argument, so once it returns only the closure refers to the captured
 // vector. In `vector_of_structs` each call checks that the closure still has its own item's
-// vector.
+// vector. This step uses `--perturb none` on its 1432-byte heap because skipping a pass
+// can change how much space the closures and their copies need.
 
 // RUN: publish
 module 0x42::cif {
@@ -87,7 +88,7 @@ module 0x42::cif {
 // With a heap of 1432 bytes, besides the forced collection, the build loop collects once (at
 // the last closure's captured data) and each read iteration after the first collects twice,
 // once per closure copy.
-// RUN: execute 0x42::cif::vector_of_structs --args 10 --heap-size 1432
+// RUN: execute 0x42::cif::vector_of_structs --args 10 --heap-size 1432 --perturb none
 // CHECK: results: 1045
 // CHECK-GC-COUNT: 20
 
