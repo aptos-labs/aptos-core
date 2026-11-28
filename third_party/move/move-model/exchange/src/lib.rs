@@ -79,6 +79,7 @@ pub use dump::dump_ast_module;
 pub mod select;
 pub use select::{module_closure, select_modules};
 pub mod check;
+pub mod overlay;
 pub mod roots;
 
 use serde::{Deserialize, Serialize};

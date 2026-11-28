@@ -198,13 +198,18 @@ fn move_stdlib_prover_tests() {
 
 /// Verify `path_to_pkg` with the Verex verifier (`prove --lean`) and compare
 /// its messages against the `.exp` baseline next to `test_file`. Fails with
-/// the resolver's standard message when `VEREX_ROOT` (or `VEREX_MOVE_EXE`) is
-/// unset or invalid.
+/// the resolver's standard message when `VEREX_ROOT` is unset or invalid, or
+/// when `APTOS_CORE_ROOT` disagrees with this checkout.
 pub fn run_lean_prover_for_pkg_with_baseline(test_file: &str, path_to_pkg: impl Into<String>) {
+    move_prover::verex::package().unwrap_or_else(|err| panic!("{err:#}"));
     move_prover::verex::runner().unwrap_or_else(|err| panic!("{err:#}"));
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let aptos_core_root = move_prover::verex::aptos_core_root_for_workspace(&workspace_root)
+        .unwrap_or_else(|err| panic!("{err:#}"));
     let pkg_path = path_in_crate(path_to_pkg);
     let mut options = ProverOptions::default_for_test();
     options.lean = true;
+    options.aptos_core_root = Some(aptos_core_root);
     prove_against_baseline(test_file, &pkg_path, options, "Verex verifier");
 }
 

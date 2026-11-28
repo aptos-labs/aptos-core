@@ -53,6 +53,8 @@ pub struct Runner {
     pub env: Vec<(String, String)>,
 }
 
+pub use move_model_exchange::roots::aptos_core_root_for_workspace;
+
 /// The verifier's Lean package (`$VEREX_ROOT/verex-move`).
 pub fn package() -> Result<PathBuf> {
     Ok(roots::verex_root()?.join("verex-move"))
@@ -329,6 +331,9 @@ pub struct Settings {
     /// Verify every function automatically, its authored proof and `pragma
     /// verify = manual` ignored: whether a proof is still needed.
     pub ignore_proofs: bool,
+    /// When set, pass `APTOS_CORE_ROOT` to the child `verex-move` process so it
+    /// resolves overlay proofs against this `aptos-core` checkout.
+    pub aptos_core_root: Option<PathBuf>,
 }
 
 /// Resolves how to run the verifier.
@@ -504,6 +509,9 @@ pub fn verify(
         .arg(source)
         .arg("--export")
         .arg(export.path());
+    if let Some(aptos_core_root) = &settings.aptos_core_root {
+        command.env(roots::APTOS_CORE_ROOT_ENV, aptos_core_root);
+    }
     if let Some(filter) = filter {
         command.arg("--filter").arg(filter);
     }

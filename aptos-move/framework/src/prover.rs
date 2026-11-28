@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{LineWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 use tempfile::TempDir;
@@ -150,10 +150,18 @@ pub struct ProverOptions {
     pub heartbeats: Option<u64>,
 
     /// With `--lean`, verify every function automatically, ignoring its
-    /// authored proof (`foo.proof.lean`) and `pragma verify = manual`:
-    /// whether a proof is still needed. Ignored by the Boogie backend.
+    /// authored proof (`foo.proof.lean`, resolved from `$VEREX_ROOT/overlay/aptos-core/`
+    /// for overlayed `aptos-core` directories or beside the source otherwise)
+    /// and `pragma verify = manual`: whether a proof is still needed.
+    /// Ignored by the Boogie backend.
     #[clap(long)]
     pub ignore_proofs: bool,
+
+    /// Internal: `APTOS_CORE_ROOT` passed to the child `verex-move` process by
+    /// workspace tests so overlay proofs resolve against this checkout.
+    #[clap(skip)]
+    #[serde(skip)]
+    pub aptos_core_root: Option<PathBuf>,
 }
 
 impl ProverOptions {
@@ -252,6 +260,7 @@ impl ProverOptions {
         let settings = move_prover::verex::Settings {
             heartbeats: self.heartbeats,
             ignore_proofs: self.ignore_proofs,
+            aptos_core_root: self.aptos_core_root.clone(),
         };
         let mut options = self.convert_options(package_path)?;
         if for_test {
