@@ -151,8 +151,9 @@ pub struct Options {
     #[serde(skip)]
     pub heartbeats: Option<u64>,
     /// With `--lean`, verifies every function automatically, ignoring its
-    /// authored proof (`foo.proof.lean`) and `pragma verify = manual`:
-    /// whether a proof is still needed.
+    /// authored proof (`foo.proof.lean`, resolved from `$VEREX_ROOT/overlay/aptos-core/`
+    /// for overlayed `aptos-core` directories or beside the source otherwise)
+    /// and `pragma verify = manual`: whether a proof is still needed.
     #[arg(long)]
     #[serde(skip)]
     pub ignore_proofs: bool,
