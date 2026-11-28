@@ -60,8 +60,7 @@ fn aptos_core_workspace_root() -> PathBuf {
 fn init_lean_roots() -> anyhow::Result<&'static LeanRoots> {
     LEAN_ROOTS.get_or_try_init(|| {
         let verex_root = roots::verex_root()?;
-        let aptos_core_root =
-            roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
+        let aptos_core_root = roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
         // SAFETY: called from `main()` before `libtest_mimic::run` spawns
         // worker threads.
         unsafe {
@@ -77,8 +76,7 @@ fn init_lean_roots() -> anyhow::Result<&'static LeanRoots> {
 fn lean_roots() -> anyhow::Result<&'static LeanRoots> {
     LEAN_ROOTS.get_or_try_init(|| {
         let verex_root = roots::verex_root()?;
-        let aptos_core_root =
-            roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
+        let aptos_core_root = roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
         Ok(LeanRoots {
             verex_root,
             aptos_core_root,

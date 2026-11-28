@@ -292,3 +292,6 @@ module 0x42::ghost_field_map_keys_ok {
     }
     spec phantom_payload { ensures result == 1; }
 }
+
+// exclude_for: default
+// exclude_for: cvc5

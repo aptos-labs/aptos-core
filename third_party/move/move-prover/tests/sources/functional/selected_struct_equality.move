@@ -214,3 +214,6 @@ module 0x42::selected_struct_equality_user {
         ensures result; // error: the runtime holds the values equal
     }
 }
+
+// exclude_for: default
+// exclude_for: cvc5

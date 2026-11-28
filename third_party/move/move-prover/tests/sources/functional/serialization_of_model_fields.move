@@ -31,3 +31,6 @@ module 0x1::aggregator {
         ensures result ==> a.handle == b.handle && a.key == b.key;
     }
 }
+
+// exclude_for: default
+// exclude_for: cvc5

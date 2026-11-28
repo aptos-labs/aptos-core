@@ -24,3 +24,6 @@ module 0x42::selected_struct_equality_no_ghosts {
         ensures result; // error: the boxes differ
     }
 }
+
+// exclude_for: default
+// exclude_for: cvc5

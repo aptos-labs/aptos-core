@@ -79,11 +79,16 @@ impl LeanBaseline {
 
 /// Ensures `overlay_dir` and its `.overlay` marker file exist.
 pub fn ensure_overlay_marker(overlay_dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(overlay_dir)
-        .with_context(|| format!("failed to create overlay directory {}", overlay_dir.display()))?;
+    fs::create_dir_all(overlay_dir).with_context(|| {
+        format!(
+            "failed to create overlay directory {}",
+            overlay_dir.display()
+        )
+    })?;
     let marker = overlay_dir.join(OVERLAY_MARKER);
     OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&marker)
         .with_context(|| format!("failed to create overlay marker {}", marker.display()))?;
@@ -105,17 +110,10 @@ pub fn resolve_lean_baseline(
             aptos_core_root.display()
         )
     })?;
-    let canonical_verex_root = fs::canonicalize(verex_root).with_context(|| {
-        format!(
-            "failed to canonicalize verex root {}",
-            verex_root.display()
-        )
-    })?;
+    let canonical_verex_root = fs::canonicalize(verex_root)
+        .with_context(|| format!("failed to canonicalize verex root {}", verex_root.display()))?;
     if !source_path.is_file() {
-        bail!(
-            "expected a Move source file, got {}",
-            source_path.display()
-        );
+        bail!("expected a Move source file, got {}", source_path.display());
     }
     let raw_parent = match source_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -127,12 +125,9 @@ pub fn resolve_lean_baseline(
             raw_parent.display()
         )
     })?;
-    let file_name = source_path.file_name().with_context(|| {
-        format!(
-            "Move source {} has no file name",
-            source_path.display()
-        )
-    })?;
+    let file_name = source_path
+        .file_name()
+        .with_context(|| format!("Move source {} has no file name", source_path.display()))?;
     let baseline_name = Path::new(file_name).with_extension(LEAN_EXP_EXT);
     let beside_source = source_dir.join(&baseline_name);
 
@@ -265,8 +260,14 @@ mod tests {
     #[test]
     fn overlayed_dir_reads_overlay_and_missing_means_missing() {
         let fx = Fixture::new("overlayed-read");
-        let present = fx.write_aptos("third_party/move/move-prover/tests/sources/functional/a.move", "module 0x1::a {}");
-        let clean = fx.write_aptos("third_party/move/move-prover/tests/sources/functional/b.move", "module 0x1::b {}");
+        let present = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/a.move",
+            "module 0x1::a {}",
+        );
+        let clean = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/b.move",
+            "module 0x1::b {}",
+        );
         let expected_present = fx.write_overlay(
             "third_party/move/move-prover/tests/sources/functional/a.lean_exp",
             "overlay diagnostic\n",
@@ -274,7 +275,10 @@ mod tests {
 
         let res_present = resolve_lean_baseline(&present, &fx.aptos, &fx.verex, false).unwrap();
         assert_eq!(res_present.path, expected_present);
-        assert_eq!(fs::read_to_string(&res_present.path).unwrap(), "overlay diagnostic\n");
+        assert_eq!(
+            fs::read_to_string(&res_present.path).unwrap(),
+            "overlay diagnostic\n"
+        );
         assert_eq!(
             res_present.overlay_dir.as_deref(),
             Some(expected_present.parent().unwrap())
@@ -385,7 +389,10 @@ mod tests {
         // Write mode targets the overlay even before the directory is overlayed.
         let write_target = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, true).unwrap();
         assert_eq!(write_target.path, overlay_exp_a);
-        assert_eq!(write_target.overlay_dir.as_deref(), Some(overlay_dir.as_path()));
+        assert_eq!(
+            write_target.overlay_dir.as_deref(),
+            Some(overlay_dir.as_path())
+        );
 
         write_target
             .update_with(false, |p| apply_baseline_write(p, "new error\n"))
@@ -393,7 +400,10 @@ mod tests {
 
         assert!(overlay_exp_a.is_file());
         assert_eq!(fs::read_to_string(&overlay_exp_a).unwrap(), "new error\n");
-        assert!(overlay_marker.is_file(), "first write must create .overlay marker");
+        assert!(
+            overlay_marker.is_file(),
+            "first write must create .overlay marker"
+        );
         assert!(
             !aptos_exp_a.exists(),
             "write must never create a baseline in aptos-core"
@@ -424,7 +434,10 @@ mod tests {
         remove_target
             .update_with(true, |p| apply_baseline_write(p, ""))
             .unwrap();
-        assert!(!overlay_exp_a.exists(), "now-clean baseline should be removed");
+        assert!(
+            !overlay_exp_a.exists(),
+            "now-clean baseline should be removed"
+        );
         assert!(
             overlay_marker.is_file(),
             ".overlay marker must stay after removing the last baseline"
@@ -432,8 +445,7 @@ mod tests {
         assert!(overlay_dir.is_dir());
 
         // Directory remains authoritative after the last baseline is removed.
-        let read_after_remove =
-            resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, false).unwrap();
+        let read_after_remove = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, false).unwrap();
         assert_eq!(read_after_remove.path, overlay_exp_a);
         assert!(!read_after_remove.path.exists());
     }

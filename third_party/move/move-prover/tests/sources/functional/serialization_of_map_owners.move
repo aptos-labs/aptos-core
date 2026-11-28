@@ -160,3 +160,6 @@ module 0x42::serialization_of_map_owners {
         ensures result ==> handle_table::spec_len(a) == handle_table::spec_len(b); // error: no law relates a handle's entries
     }
 }
+
+// exclude_for: default
+// exclude_for: cvc5

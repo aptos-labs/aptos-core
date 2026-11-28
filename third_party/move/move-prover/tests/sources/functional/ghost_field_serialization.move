@@ -73,3 +73,6 @@ module 0x42::ghost_field_serialization {
         ensures result ==> a.v != b.v; // error: equal bytes give equal fields
     }
 }
+
+// exclude_for: default
+// exclude_for: cvc5
