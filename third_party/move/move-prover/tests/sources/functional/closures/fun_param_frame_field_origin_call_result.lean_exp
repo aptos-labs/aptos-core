@@ -1,3 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/closures/.verex/fun_param_frame_field_origin_call_result.move.lean:71:5: error: frames.outside: stored function writes resource `0x42::fun_param_frame_field_origin_call_result::S` which is not declared in `modifies_of` for field `f`
-tests/sources/functional/closures/.verex/fun_param_frame_field_origin_call_result.move.lean:86:5: error: frames.outside: stored function writes resource `0x42::fun_param_frame_field_origin_call_result::S` which is not declared in `modifies_of` for field `f`

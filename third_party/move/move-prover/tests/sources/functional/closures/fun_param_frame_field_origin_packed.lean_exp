@@ -1,4 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/closures/fun_param_frame_field_origin_packed.move:55:10: error: frames.unestablished: cannot establish what stored function `f` may modify: it is lent mutably, and what is stored through that reference is not visible here
-tests/sources/functional/closures/fun_param_frame_field_origin_packed.move:65:10: error: frames.unestablished: cannot establish what stored function `f` may modify: it is lent mutably, and what is stored through that reference is not visible here
-tests/sources/functional/closures/fun_param_frame_field_origin_packed.move:74:10: error: frames.unestablished: cannot establish what stored function `f` may modify: it is lent mutably, and what is stored through that reference is not visible here

@@ -1,5 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/restrictions.move:50:17: error: VIR-SEMANTIC-TARGET: specification call target `f2` does not resolve to a declared function or specification function
-tests/sources/functional/restrictions.move:50:25: error: VIR-SEMANTIC-TARGET: specification call target `f2` does not resolve to a declared function or specification function
-tests/sources/functional/restrictions.move:51:17: error: VIR-SEMANTIC-TARGET: specification call target `f4` does not resolve to a declared function or specification function
-tests/sources/functional/restrictions.move:51:25: error: VIR-SEMANTIC-TARGET: specification call target `f4` does not resolve to a declared function or specification function

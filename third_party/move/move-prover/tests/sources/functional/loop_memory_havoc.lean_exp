@@ -1,3 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/loop_memory_havoc.move:305:9: error: frames.outside: returned function may modify resource `0x42::loop_memory_havoc::Counter`, while a function's result declares no `modifies_of`, so an invocation of `result` is taken to leave global memory unchanged
-tests/sources/functional/loop_memory_havoc.move:472:9: error: frames.outside: returned function may modify resource `0x42::loop_memory_havoc::Counter`, while a function's result declares no `modifies_of`, so an invocation of `result` is taken to leave global memory unchanged

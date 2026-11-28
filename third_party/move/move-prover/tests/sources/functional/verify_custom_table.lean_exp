@@ -1,3 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/verify_custom_table.move:228:17: error: VIR-SEMANTIC-TYPE: in fun create_and_insert_fail2: equality primitive operand types differ
-tests/sources/functional/verify_custom_table.move:210:17: error: VIR-SEMANTIC-TYPE: in fun create_and_insert_fail_due_to_typed_key_encoding: equality primitive operand types differ

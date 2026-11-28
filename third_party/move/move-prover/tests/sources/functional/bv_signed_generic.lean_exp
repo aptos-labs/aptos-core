@@ -1,2 +1,0 @@
-Move prover returns: exiting with verification errors
-tests/sources/functional/bv_signed_generic.move:161:9: error: `int2bv` at a type parameter has no width
