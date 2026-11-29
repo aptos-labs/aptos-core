@@ -127,8 +127,7 @@ spec aptos_framework::staking_contract {
 
         ensures result_1 == total_active_stake;
         ensures result_2 == accumulated_rewards;
-        // TODO: This property causes timeout
-        // ensures result_3 == accumulated_rewards * staking_contract.commission_percentage / 100;
+        ensures result_3 == accumulated_rewards * staking_contract.commission_percentage / 100;
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -295,6 +294,18 @@ spec aptos_framework::staking_contract {
         aborts_if account_addr != staker && account_addr != operator
             && account_addr != spec_beneficiary_for_operator(operator);
         include ContractExistsAbortsIf { staker };
+        let contract = simple_map::spec_get(global<Store>(staker).staking_contracts, operator);
+        let pool = global<stake::StakePool>(contract.pool_address);
+        let total_active = coin::value(pool.active) + coin::value(pool.pending_active);
+        let commission = (total_active - contract.principal) * contract.commission_percentage / 100;
+        let post post_contract = simple_map::spec_get(global<Store>(staker).staking_contracts, operator);
+        let post post_pool = global<stake::StakePool>(contract.pool_address);
+        // The commission, capped by the active stake, leaves the pool's active stake and the principal is reset to
+        // the active stake net of the commission.
+        ensures contract.commission_percentage != 0 ==> post_contract.principal == total_active - commission;
+        ensures contract.commission_percentage != 0 ==>
+            post_pool.active.value == pool.active.value - aptos_std::math64::min(commission, pool.active.value);
+        ensures contract.commission_percentage == 0 ==> post_contract == contract;
     }
 
     spec request_commission_internal(
@@ -321,6 +332,18 @@ spec aptos_framework::staking_contract {
         let staking_contract = simple_map::spec_get(staking_contracts, operator);
         include ContractExistsAbortsIf { staker: staker_address };
         include GetStakingContractAmountsAbortsIf;
+        let pool = global<stake::StakePool>(staking_contract.pool_address);
+        let total_active = coin::value(pool.active) + coin::value(pool.pending_active);
+        let commission = (total_active - staking_contract.principal) * staking_contract.commission_percentage / 100;
+        let staker_rewards = total_active - staking_contract.principal - commission;
+        let active_after_commission = pool.active.value - aptos_std::math64::min(commission, pool.active.value);
+        let unlocked = aptos_std::math64::min(staker_rewards, active_after_commission);
+        let post post_contract = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator);
+        let post post_pool = global<stake::StakePool>(staking_contract.pool_address);
+        // The commission and then the staker's rewards, each capped by the remaining active stake, are unlocked.
+        // Uncapped, the principal is unchanged.
+        ensures staker_rewards != 0 ==> post_pool.active.value == active_after_commission - unlocked;
+        ensures staker_rewards != 0 ==> post_contract.principal == total_active - commission - unlocked;
     }
 
     /// Unless the amount is zero, the staking_contract must exist for the staker/operator pair.

@@ -10,8 +10,8 @@ spec aptos_framework::aptos_coin {
     /// Requirement: The APT coin may only be created exactly once.
     /// Criticality: Medium
     /// Implementation: The initialization function may only be called once.
-    /// Enforcement: Enforced through the [https://github.com/aptos-labs/aptos-core/blob/main/aptos-move/framework/aptos-framework/sources/coin.move](coin)
-    /// module, which has been audited.
+    /// Enforcement: Formally verified via [high-level-req-2](initialize) that initialization aborts if the coin
+    /// already exists.
     ///
     /// No.: 3
     /// Requirement: The abilities to mint Aptos tokens should be transferable, duplicatable, and destroyable.
@@ -42,6 +42,7 @@ spec aptos_framework::aptos_coin {
         aborts_if !string::spec_internal_check_utf8(b"Aptos Coin");
         aborts_if !string::spec_internal_check_utf8(b"APT");
         aborts_if exists<MintCapStore>(addr);
+        /// [high-level-req-2]
         aborts_if exists<coin::CoinInfo<AptosCoin>>(addr);
         modifies global<coin::CoinInfo<AptosCoin>>(addr);
         modifies global<MintCapStore>(addr);
