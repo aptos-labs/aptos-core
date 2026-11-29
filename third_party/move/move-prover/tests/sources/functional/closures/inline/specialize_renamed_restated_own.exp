@@ -1,0 +1,34 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:64:9
+   │
+64 │         ensures result == spec_fold<u64, u64>(|acc, e| acc + e + m, v, 1, len(v)); // error: starts at 0
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:57: plain_wrong
+   =         m = <redacted>
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:58: plain_wrong
+   =         s = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:15: each_ref
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:57: plain_wrong
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:16: each_ref
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:17: each_ref
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:21: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:22: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:23: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:24: each_ref
+   =     enter loop, variable(s) s, i havocked and reassigned
+   =         s = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:22: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:23: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:24: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:18: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:57: plain_wrong
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_restated_own.move:64: plain_wrong (spec)

@@ -1,0 +1,67 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/folds_of_frame_lemma.move:89:9
+   │
+89 │         ensures self.sum == old(self).sum; // error: the closure writes `sum`
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:84: add_all_wrong
+   =         self = <redacted>
+   =         keys = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:91: add_all_wrong (spec)
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:14: for_each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:91: add_all_wrong (spec)
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:15: for_each
+   =         remaining = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:19: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:20: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:21: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:22: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:23: for_each
+   =     enter loop, variable(s) self, v, remaining havocked and reassigned
+   =         self = <redacted>
+   =         v = <redacted>
+   =         remaining = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:20: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:21: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:22: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:23: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:16: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:28: for_each
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:84: add_all_wrong
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:89: add_all_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/folds_of_frame_lemma.move:125:9
+    │
+125 │         ensures self.sum == old(self).sum; // error: the closure writes `sum`
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:120: add_all_ref_wrong
+    =         self = <redacted>
+    =         keys = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:31: for_each_ref
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:127: add_all_ref_wrong (spec)
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:32: for_each_ref
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:33: for_each_ref
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:37: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:38: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:39: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:40: for_each_ref
+    =     enter loop, variable(s) self, i havocked and reassigned
+    =         self = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:38: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:39: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:40: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:34: for_each_ref
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:120: add_all_ref_wrong
+    =         self = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_frame_lemma.move:125: add_all_ref_wrong (spec)

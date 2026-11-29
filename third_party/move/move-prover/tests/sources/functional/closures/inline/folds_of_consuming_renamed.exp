@@ -1,0 +1,125 @@
+Move prover returns: exiting with verification errors
+warning: Unused value of parameter `w`. Consider removing the parameter, or prefixing with an underscore (e.g., `_w`), or binding to `_`
+    ┌─ tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:166:44
+    │
+166 │     fun sum_restated_other(v: vector<u64>, w: vector<u64>): u64 {
+    │                                            ^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:88:9
+   │
+88 │         ensures len(v) == 1 ==> result == v[0] * 2 + w[0]; // error: `w` is doubled
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:81: one_read_exchanged
+   =         w = <redacted>
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:82: one_read_exchanged
+   =         s = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:40: reverse_with
+   =         w = <redacted>
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:81: one_read_exchanged
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:41: reverse_with
+   =         remaining = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:42: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:46: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:47: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:48: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:49: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:50: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:51: reverse_with
+   =     enter loop, variable(s) s, v, remaining havocked and reassigned
+   =         s = <redacted>
+   =         v = <redacted>
+   =         remaining = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:47: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:48: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:49: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:50: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:51: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:43: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:56: reverse_with
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:81: one_read_exchanged
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:88: one_read_exchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:173:9
+    │
+173 │ ╭         ensures len(w) == len(v) ==>
+174 │ │             result == spec_fold_idx<u64>(|acc, j| acc + w[len(w) - 1 - j], 0, len(v)); // error: the loop sums `v`
+    │ ╰──────────────────────────────────────────────────────────────────────────────────────^
+    │
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:166: sum_restated_other
+    =         v = <redacted>
+    =         w = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:167: sum_restated_other
+    =         s = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:135: each_reverse
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:166: sum_restated_other
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:136: each_reverse
+    =         remaining = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:140: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:141: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:142: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:143: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:144: each_reverse
+    =     enter loop, variable(s) s, v, remaining havocked and reassigned
+    =         s = <redacted>
+    =         v = <redacted>
+    =         remaining = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:141: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:142: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:143: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:144: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:137: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:149: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:166: sum_restated_other
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:173: sum_restated_other (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:254:9
+    │
+254 │         ensures len(v1) == 1 ==> result == v2[0] * 2 + v1[0]; // error: `v1` is doubled
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:247: b_both_consumed_exchanged
+    =         v1 = <redacted>
+    =         v2 = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:248: b_both_consumed_exchanged
+    =         s = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:207: zip_reverse
+    =         v1 = <redacted>
+    =         v2 = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:247: b_both_consumed_exchanged
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:208: zip_reverse
+    =         remaining = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:209: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:213: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:214: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:215: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:216: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:217: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:218: zip_reverse
+    =     enter loop, variable(s) s, v1, v2, remaining havocked and reassigned
+    =         s = <redacted>
+    =         v1 = <redacted>
+    =         v2 = <redacted>
+    =         remaining = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:214: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:215: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:216: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:217: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:218: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:210: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:223: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:224: zip_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:247: b_both_consumed_exchanged
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_renamed.move:254: b_both_consumed_exchanged (spec)

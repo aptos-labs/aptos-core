@@ -60,7 +60,7 @@ use move_model::{
     exp_rewriter::{ExpRewriter, ExpRewriterFunctions, RewriteTarget as ExpRewriteTarget},
     lambda_specialization::LambdaSpecialization,
     model::{
-        FunId, FunctionEnv, GlobalEnv, Loc, NodeId, Parameter, QualifiedId, SpecFunId,
+        FunId, FunctionEnv, GlobalEnv, Loc, NodeId, Parameter, QualifiedId, SpecFunId, StructId,
         TypeParameter, TypeParameterKind,
     },
     pragmas::{ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP, WEIGHT_PROP},
@@ -72,7 +72,7 @@ use move_model::{
 };
 use num::BigInt;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     iter,
@@ -6533,22 +6533,30 @@ type SpecFunSpecKey = (QualifiedId<SpecFunId>, Vec<Type>, Vec<(usize, Symbol)>);
 /// A globally unified spec function specialization: within one inliner run,
 /// requests for the same spec function, instantiation, and spec-equivalent
 /// lambdas (see `ExpData::is_spec_equivalent`) at the same argument positions
-/// share one specialized function. This makes occurrences from different
-/// contexts definitionally equal — e.g. a `spec_fold(f, ..)` loop invariant
-/// expanded with a lambda argument, and a lemma or caller spec restating that
-/// lambda literally, resolve to the same specialization, which is what makes
-/// facts about the expansion provable outside of it.
+/// share one specialized function; the names of the lambdas' free variables
+/// do not matter, except for a variable which can hold a function value (see
+/// `free_atom_renaming`). This makes occurrences from
+/// different contexts definitionally equal — e.g. a `spec_fold(f, ..)` loop
+/// invariant expanded with a lambda argument, and a lemma or caller spec
+/// restating that lambda literally, resolve to the same specialization, which
+/// is what makes facts about the expansion provable outside of it.
 struct SpecFunUnifierEntry {
     target: QualifiedId<SpecFunId>,
     inst: Vec<Type>,
     bindings: Vec<(usize, Exp)>,
     /// The shared specialization, or `None` if specializing this key failed
-    /// (an error has been reported). Spec-equivalent requests from any
-    /// context then fail without a new attempt or a repeated error.
+    /// (an error has been reported). Requests for spec-equivalent lambdas,
+    /// free variables included, then fail from any context without a new
+    /// attempt or a repeated error; a request which is equivalent only up
+    /// to the names of free variables is attempted on its own.
     spec: Option<SpecFunSpecialization>,
     /// A single-capture or shared-capture induction step needs this fold
     /// unthrottled. Ordinary specification references impose no preference.
     requires_unweighted_fold: bool,
+    /// The free variables of `bindings` and the lambdas with those variables
+    /// renamed canonically (see `canonicalize_free_atoms`), computed when a
+    /// request is first compared against this entry up to renaming.
+    canonical: OnceCell<(Vec<(FreeAtom, Type)>, Vec<Exp>)>,
 }
 
 /// A context argument of a specialized spec function: a free variable of the
@@ -6558,7 +6566,10 @@ struct SpecFunUnifierEntry {
 /// would collide with a retained parameter, a binder in the spec function's
 /// body, or another context parameter, in which case it is freshened. `temp`
 /// is set if the variable is a parameter of the enclosing function referenced
-/// as a temporary.
+/// as a temporary. A request which shares a specialization up to the names
+/// of free variables gets its own copy of the context arguments: `sym`,
+/// `temp` and `caller_ty` then describe the request's variable, while
+/// `param_sym` and `ty` stay those of the shared declaration.
 #[derive(Clone)]
 struct CtxArg {
     sym: Symbol,
@@ -6636,7 +6647,9 @@ impl SpecFunSpecialization {
         ctx_values: &BTreeMap<Symbol, Exp>,
     ) -> Exp {
         for ctx in &self.ctx_args {
-            if let Some(value) = ctx_values.get(&ctx.sym) {
+            // Supplied values are keyed by local symbols; a parameter
+            // temporary is never one of them, whatever its name.
+            if let Some(value) = ctx_values.get(&ctx.sym).filter(|_| ctx.temp.is_none()) {
                 retained_args.push(value.clone());
                 continue;
             }
@@ -6791,26 +6804,102 @@ impl<'env, 'unifier> SpecFunSpecializer<'env, 'unifier> {
         // from another context, making both contexts refer to the same
         // specialized function.
         let env: &GlobalEnv = self.env;
-        if let Some(entry) = self.unifier.iter_mut().find(|e| {
+        // An entry matches if its lambdas are spec-equivalent to the
+        // requested ones, or become so under a renaming of their free
+        // variables; the latter yields the renaming. Neither which request
+        // was seen first nor what either asks of the fold's unfolding
+        // decides whether two requests share, so a loop and a restatement
+        // of its fold meet in every processing order.
+        let enclosing_params = &self.enclosing_params;
+        let fold_request = self.bp_context == BpContext::FoldTransformer;
+        let weight_fold = self.weight_fold;
+        let same_target = |e: &SpecFunUnifierEntry| {
             e.target == qid
                 && e.inst == inst
                 && e.bindings.len() == bindings.len()
                 && e.bindings
                     .iter()
                     .zip(&bindings)
-                    .all(|((pos1, lambda1), (pos2, lambda2))| {
-                        pos1 == pos2 && lambda1.as_ref().is_spec_equivalent(env, lambda2.as_ref())
+                    .all(|((pos1, _), (pos2, _))| pos1 == pos2)
+        };
+        let exact = self.unifier.iter().position(|e| {
+            same_target(e)
+                && e.bindings
+                    .iter()
+                    .zip(&bindings)
+                    .all(|((_, lambda1), (_, lambda2))| {
+                        lambda1.as_ref().is_spec_equivalent(env, lambda2.as_ref())
                     })
-        }) {
-            let Some(spec) = entry.spec.clone() else {
+        });
+        let found = exact.map(|index| (index, None)).or_else(|| {
+            let mut request_canonical = None;
+            self.unifier.iter().enumerate().find_map(|(index, e)| {
+                // A specialization which failed reported its error where it
+                // was requested; a request which differs in its variables is
+                // attempted, and reported, on its own.
+                let spec = e.spec.as_ref().filter(|_| same_target(e))?;
+                let entry_canonical = e
+                    .canonical
+                    .get_or_init(|| canonicalize_free_atoms(env, &e.bindings));
+                let canonical = request_canonical
+                    .get_or_insert_with(|| canonicalize_free_atoms(env, &bindings));
+                // Every context parameter must get the request's variable. A
+                // parameter without one is not expected, as the parameters
+                // are the free variables the renaming is computed from; the
+                // entry then does not match, and the request is specialized
+                // on its own.
+                free_atom_renaming(env, entry_canonical, canonical, enclosing_params)
+                    .filter(|renaming| {
+                        spec.ctx_args.iter().all(|ctx| {
+                            let atom = ctx.temp.map_or(FreeAtom::Local(ctx.sym), FreeAtom::Temp);
+                            renaming.iter().any(|(a, ..)| *a == atom)
+                        })
+                    })
+                    .map(|renaming| (index, Some(renaming)))
+            })
+        });
+        if let Some((index, renaming)) = found {
+            let entry = &mut self.unifier[index];
+            let Some(mut spec) = entry.spec.clone() else {
                 // Specializing this key failed before; the error has already
                 // been reported.
                 return None;
             };
+            if let Some(renaming) = renaming {
+                // The function is the same one; this request supplies its
+                // own variables for the context parameters.
+                for ctx in spec.ctx_args.iter_mut() {
+                    let entry_atom = match ctx.temp {
+                        Some(idx) => FreeAtom::Temp(idx),
+                        None => FreeAtom::Local(ctx.sym),
+                    };
+                    let Some((_, atom, ty)) = renaming.iter().find(|(a, ..)| *a == entry_atom)
+                    else {
+                        unreachable!("an entry is matched only if every parameter has one");
+                    };
+                    match atom {
+                        FreeAtom::Local(sym) => {
+                            ctx.sym = *sym;
+                            ctx.temp = None;
+                        },
+                        FreeAtom::Temp(idx) => {
+                            // `free_atom_renaming` admits resolved
+                            // temporaries only.
+                            ctx.sym = self.enclosing_params[*idx].0;
+                            ctx.temp = Some(*idx);
+                        },
+                    }
+                    ctx.caller_ty = ty.clone();
+                }
+            }
             // Induction steps win over the generated throttle in either
-            // processing order. Ordinary spec references have no preference.
-            entry.requires_unweighted_fold |=
-                self.bp_context == BpContext::FoldTransformer && !self.weight_fold;
+            // processing order, also when the requests differ in the names
+            // of free variables. Ordinary spec references have no preference.
+            // One declaration carries one weight, and a restatement serves
+            // loops of both preferences only if they are one declaration, so
+            // the weight of a function which restates nothing can change
+            // with a fold elsewhere (see `inline_fun_specs.md`).
+            entry.requires_unweighted_fold |= fold_request && !weight_fold;
             let weight = self.env.symbol_pool().make(WEIGHT_PROP);
             let decl = self.env.get_spec_fun(spec.qid);
             let mut properties = decl.spec.borrow_mut();
@@ -7033,6 +7122,7 @@ impl<'env, 'unifier> SpecFunSpecializer<'env, 'unifier> {
             spec: Some(specialization.clone()),
             requires_unweighted_fold: self.bp_context == BpContext::FoldTransformer
                 && !self.weight_fold,
+            canonical: OnceCell::new(),
         });
         if let Some(key) = &cache_key {
             self.cache.insert(key.clone(), specialization.clone());
@@ -7355,6 +7445,170 @@ impl ExpRewriterFunctions for SpecFunBodyRewriter<'_, '_, '_, '_> {
         }
         None
     }
+}
+
+/// A free variable of lambda material: a local of the enclosing scope, or a
+/// parameter of the enclosing function referenced as a temporary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreeAtom {
+    Local(Symbol),
+    Temp(TempIndex),
+}
+
+/// Returns the free atoms of the given lambdas in order of first occurrence,
+/// with the type of that occurrence, and copies of the lambdas in which the
+/// i-th atom is renamed to the i-th canonical symbol.
+///
+/// Each copy renames its lambda consistently: one atom, one symbol. If the
+/// copies of two lambda lists are spec-equivalent, then so are the lists
+/// under the positional correspondence of their atoms, whatever the order
+/// the atoms were found in; the soundness of sharing rests on that and on
+/// the corresponding atoms having the same type (see `free_atom_renaming`).
+/// The order matters for completeness only: lists which are equivalent up to
+/// renaming are recognized when their free occurrences come in the same
+/// order, which holds as far as the comparison follows the structure of the
+/// expressions (it looks through reference operations and binder names,
+/// neither of which moves a free occurrence).
+fn canonicalize_free_atoms(
+    env: &GlobalEnv,
+    bindings: &[(usize, Exp)],
+) -> (Vec<(FreeAtom, Type)>, Vec<Exp>) {
+    // No source identifier contains `$`, and no other generator of symbols
+    // uses these two prefixes, so they clash with no variable in a lambda.
+    const TEMP_PREFIX: &str = "$free_temp$";
+    struct TempsAsLocals<'a> {
+        env: &'a GlobalEnv,
+    }
+    impl ExpRewriterFunctions for TempsAsLocals<'_> {
+        fn rewrite_temporary(&mut self, id: NodeId, idx: TempIndex) -> Option<Exp> {
+            let sym = self
+                .env
+                .symbol_pool()
+                .make(&format!("{}{}", TEMP_PREFIX, idx));
+            Some(ExpData::LocalVar(id, sym).into_exp())
+        }
+    }
+    let pool = env.symbol_pool();
+    let locals_only: Vec<Exp> = bindings
+        .iter()
+        .map(|(_, lambda)| TempsAsLocals { env }.rewrite_exp(lambda.clone()))
+        .collect();
+    let mut atoms = vec![];
+    let mut renames = BTreeMap::new();
+    for lambda in &locals_only {
+        for (sym, ty) in lambda.free_vars_with_types(env) {
+            if renames.contains_key(&sym) {
+                continue;
+            }
+            let atom = match pool
+                .string(sym)
+                .strip_prefix(TEMP_PREFIX)
+                .and_then(|idx| idx.parse().ok())
+            {
+                Some(idx) => FreeAtom::Temp(idx),
+                None => FreeAtom::Local(sym),
+            };
+            renames.insert(sym, pool.make(&format!("$free_atom${}", atoms.len())));
+            atoms.push((atom, ty));
+        }
+    }
+    let canonical = locals_only
+        .iter()
+        .map(|lambda| rename_free_vars(lambda, &renames))
+        .collect();
+    (atoms, canonical)
+}
+
+/// Relates the lambdas of a requested specialization to those of an existing
+/// one which differ only in the names of their free variables. The
+/// specialized function takes the value of each free variable as a context
+/// parameter, so its definition does not depend on what the variable is
+/// called where the lambda was written: both sides denote the same function,
+/// each applied to its own arguments, and sharing it assumes nothing about
+/// those arguments. This is what lets a lemma or a caller condition restate
+/// the transformer of a consuming fold, whose read of the consumed input is a
+/// context parameter with a generated name (see
+/// `abstract_fold_anchored_values`) that no specification can write.
+///
+/// Returns, for each free variable of the existing lambdas, the request's
+/// variable in the same place and its type there, or `None` if the lambdas
+/// do not correspond. The correspondence is one to one, since both lists
+/// hold distinct variables, and type preserving, which is checked here pair
+/// by pair: the comparison of the renamed lambdas compares the types of free
+/// variables only where it follows the expressions, and an inline spec block
+/// in a lambda body is compared by names alone.
+fn free_atom_renaming(
+    env: &GlobalEnv,
+    (entry_atoms, entry_canonical): &(Vec<(FreeAtom, Type)>, Vec<Exp>),
+    (atoms, canonical): &(Vec<(FreeAtom, Type)>, Vec<Exp>),
+    enclosing_params: &[Parameter],
+) -> Option<Vec<(FreeAtom, FreeAtom, Type)>> {
+    // A temporary of the request which names no parameter of its context is
+    // reported where the request is specialized on its own.
+    let resolved = |(atom, _): &(FreeAtom, Type)| match atom {
+        FreeAtom::Local(_) => true,
+        FreeAtom::Temp(idx) => *idx < enclosing_params.len(),
+    };
+    // The request's variable is passed for a context parameter typed from
+    // the existing lambdas' variable.
+    let retyped = entry_atoms
+        .iter()
+        .zip(atoms)
+        .any(|((_, ty1), (_, ty2))| ty1.skip_reference() != ty2.skip_reference());
+    // A variable which can hold a function value keeps its identity. This
+    // is a precaution: the value is passed as a context argument like any
+    // other, and no program is known to go wrong without the rule; no
+    // restatement needs such a renaming (see `inline_fun_specs.md`).
+    let renames_function = entry_atoms
+        .iter()
+        .zip(atoms)
+        .any(|((a1, _), (a2, ty))| a1 != a2 && type_holds_function(env, ty));
+    if entry_atoms.len() != atoms.len()
+        || !atoms.iter().all(resolved)
+        || retyped
+        || renames_function
+        || !entry_canonical
+            .iter()
+            .zip(canonical)
+            .all(|(e1, e2)| e1.as_ref().is_spec_equivalent(env, e2.as_ref()))
+    {
+        return None;
+    }
+    Some(
+        entry_atoms
+            .iter()
+            .zip(atoms)
+            .map(|((entry_atom, _), (atom, ty))| (*entry_atom, *atom, ty.clone()))
+            .collect(),
+    )
+}
+
+/// Whether a value of type `ty` can hold a function value: the type is a
+/// function type, or reaches one through references, vectors, tuples, type
+/// arguments, or the fields of a struct or of any variant of an enum, at any
+/// depth. A type parameter of the context is opaque and holds none.
+fn type_holds_function(env: &GlobalEnv, ty: &Type) -> bool {
+    fn holds(env: &GlobalEnv, ty: &Type, seen: &mut BTreeSet<QualifiedId<StructId>>) -> bool {
+        match ty {
+            Type::Fun(..) => true,
+            Type::Tuple(tys) => tys.iter().any(|ty| holds(env, ty, seen)),
+            Type::Vector(ty) | Type::Reference(_, ty) | Type::TypeDomain(ty) => {
+                holds(env, ty, seen)
+            },
+            Type::Struct(mid, sid, inst) => {
+                // A field typed by a type parameter is covered by the type
+                // arguments, so each declaration is looked at once.
+                inst.iter().any(|ty| holds(env, ty, seen))
+                    || (seen.insert(mid.qualified(*sid))
+                        && env
+                            .get_struct(mid.qualified(*sid))
+                            .get_fields()
+                            .any(|field| holds(env, &field.get_type(), seen)))
+            },
+            _ => false,
+        }
+    }
+    holds(env, ty, &mut BTreeSet::new())
 }
 
 /// Renames free occurrences of local variables in `exp` (including
@@ -8074,6 +8328,370 @@ mod tests {
         );
     }
 
+    /// The lambda `|x| x + <free>..`, with one free occurrence per atom.
+    fn lambda_over(env: &GlobalEnv, free: &[(FreeAtom, Type)]) -> Vec<(usize, Exp)> {
+        let u64_ty = Type::new_prim(PrimitiveType::U64);
+        let node = |ty: &Type| env.new_node(Loc::default(), ty.clone());
+        let x = env.symbol_pool().make("x");
+        let mut body = ExpData::LocalVar(node(&u64_ty), x).into_exp();
+        for (atom, ty) in free {
+            let occurrence = match atom {
+                FreeAtom::Local(sym) => ExpData::LocalVar(node(ty), *sym),
+                FreeAtom::Temp(idx) => ExpData::Temporary(node(ty), *idx),
+            };
+            body = ExpData::Call(node(&u64_ty), Operation::Add, vec![
+                body,
+                occurrence.into_exp(),
+            ])
+            .into_exp();
+        }
+        let fun_ty = Type::Fun(
+            Box::new(u64_ty.clone()),
+            Box::new(u64_ty.clone()),
+            AbilitySet::EMPTY,
+        );
+        let lambda = ExpData::Lambda(
+            node(&fun_ty),
+            Pattern::Var(node(&u64_ty), x),
+            body,
+            LambdaCaptureKind::Default,
+            None,
+        );
+        vec![(0, lambda.into_exp())]
+    }
+
+    #[test]
+    fn free_atom_renaming_is_one_to_one_and_typed() {
+        let env = GlobalEnv::new();
+        let pool = env.symbol_pool();
+        let [a, b, c] = ["a", "b", "c"].map(|s| FreeAtom::Local(pool.make(s)));
+        let u64_ty = Type::new_prim(PrimitiveType::U64);
+        let bool_ty = Type::new_prim(PrimitiveType::Bool);
+        let fun_ty = Type::Fun(
+            Box::new(u64_ty.clone()),
+            Box::new(u64_ty.clone()),
+            AbilitySet::EMPTY,
+        );
+        let params = [Parameter(pool.make("p"), u64_ty.clone(), Loc::default())];
+        let renaming =
+            |entry: &[(FreeAtom, Type)], request: &[(FreeAtom, Type)], params: &[Parameter]| {
+                free_atom_renaming(
+                    &env,
+                    &canonicalize_free_atoms(&env, &lambda_over(&env, entry)),
+                    &canonicalize_free_atoms(&env, &lambda_over(&env, request)),
+                    params,
+                )
+                .map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(from, to, _)| (from, to))
+                        .collect::<Vec<_>>()
+                })
+            };
+        let u = |atom: FreeAtom| (atom, u64_ty.clone());
+        // Names do not matter, places do.
+        assert_eq!(renaming(&[u(a)], &[u(b)], &[]), Some(vec![(a, b)]));
+        assert_eq!(
+            renaming(&[u(a), u(b)], &[u(b), u(a)], &[]),
+            Some(vec![(a, b), (b, a)])
+        );
+        // One variable does not stand for two, nor two for one.
+        assert_eq!(renaming(&[u(a), u(b)], &[u(c), u(c)], &[]), None);
+        assert_eq!(renaming(&[u(c), u(c)], &[u(a), u(b)], &[]), None);
+        // A variable of another type is another variable.
+        assert_eq!(renaming(&[u(a)], &[(b, bool_ty.clone())], &[]), None);
+        // A parameter temporary and a local may stand in the same place, if
+        // the temporary names a parameter of the requesting context.
+        let t0 = FreeAtom::Temp(0);
+        assert_eq!(renaming(&[u(a)], &[u(t0)], &params), Some(vec![(a, t0)]));
+        assert_eq!(renaming(&[u(t0)], &[u(a)], &[]), Some(vec![(t0, a)]));
+        assert_eq!(renaming(&[u(a)], &[u(t0)], &[]), None);
+        // A variable which can hold a function value is never renamed, but
+        // matches itself (see `renaming_follows_binders_types_and_places`
+        // for a function value inside a struct).
+        let fun_ref_ty = Type::Reference(ReferenceKind::Immutable, Box::new(fun_ty.clone()));
+        let fun_vec_ty = Type::Vector(Box::new(fun_ty.clone()));
+        for ty in [fun_ty, fun_ref_ty, fun_vec_ty] {
+            assert_eq!(renaming(&[(a, ty.clone())], &[(b, ty.clone())], &[]), None);
+            assert_eq!(
+                renaming(&[(a, ty.clone())], &[(a, ty.clone())], &[]),
+                Some(vec![(a, a)])
+            );
+        }
+    }
+
+    /// The lambdas written in the named function or spec function of the
+    /// first module, in order, each at the position of its occurrence, and
+    /// the parameters of that function.
+    fn lambdas_written_in(env: &GlobalEnv, name: &str) -> (Vec<(usize, Exp)>, Vec<Parameter>) {
+        let module = env.get_modules().next().expect("module");
+        let sym = env.symbol_pool().make(name);
+        let (body, params) = match module.find_function(sym) {
+            Some(fun) => (fun.get_def().cloned(), fun.get_parameters()),
+            None => {
+                let (_, decl) = module
+                    .get_spec_funs()
+                    .find(|(_, decl)| decl.name == sym)
+                    .unwrap_or_else(|| panic!("no function `{}`", name));
+                (decl.body.clone(), decl.params.clone())
+            },
+        };
+        let mut lambdas = vec![];
+        body.expect("body").visit_pre_order(&mut |e| {
+            if matches!(e, ExpData::Lambda(..)) {
+                lambdas.push((lambdas.len(), e.clone().into_exp()));
+            }
+            true
+        });
+        assert!(!lambdas.is_empty(), "no lambda in `{}`", name);
+        (lambdas, params)
+    }
+
+    #[test]
+    fn renaming_follows_binders_types_and_places() {
+        let dir = tempfile::tempdir().expect("temporary source directory");
+        let source = dir.path().join("renaming.move");
+        std::fs::write(
+            &source,
+            r#"
+            module 0x42::test {
+                enum Opt has drop { None, Some { a: u64 } }
+                struct Plain has drop { n: u64 }
+                struct Holder has drop { f: |u64| u64 has drop }
+                struct Outer has drop { inner: Holder }
+                enum Either has drop { Value { n: u64 }, Function { h: Holder } }
+                struct Box<T> has drop { x: T }
+
+                fun apply(f: |u64| u64, x: u64): u64 { f(x) }
+                fun apply2(f: |u64| u64, g: |u64| u64, x: u64): u64 { g(f(x)) }
+                fun apply_opt(f: |Opt| u64, o: Opt): u64 { f(o) }
+                spec fun holds(f: |u64| bool): bool { result_of<f>(0) }
+
+                fun param_free(a: u64): u64 { apply(|x| x + a, 1) }
+                fun param_exchanged(pad: u64, x: u64): u64 { apply(|a| a + x, pad) }
+                fun param_bound(pad: u64, a: u64): u64 { apply(|a| a + a, pad + a) }
+
+                fun let_free(a: u64): u64 { apply(|x| { let t = x; t + a }, 1) }
+                fun let_exchanged(pad: u64, t: u64): u64 { apply(|x| { let a = x; a + t }, pad) }
+                fun let_bound(pad: u64, a: u64): u64 { apply(|x| { let a = x; a + a }, pad + a) }
+
+                fun match_free(a: u64): u64 {
+                    apply_opt(|o| match (o) { Opt::Some { a: y } => y + a, Opt::None => 0 }, Opt::None)
+                }
+                fun match_exchanged(pad: u64, y: u64): u64 {
+                    apply_opt(|o| match (o) { Opt::Some { a } => a + y, Opt::None => 0 }, Opt::None)
+                        + pad
+                }
+                fun match_bound(pad: u64, a: u64): u64 {
+                    apply_opt(|o| match (o) { Opt::Some { a } => a + a, Opt::None => 0 }, Opt::None)
+                        + pad + a
+                }
+
+                spec fun quant_free(a: u64): bool { holds(|x| exists i in 0..x: i == a) }
+                spec fun quant_exchanged(pad: u64, i: u64): bool {
+                    pad == 0 && holds(|x| exists a in 0..x: a == i)
+                }
+                spec fun quant_bound(pad: u64, a: u64): bool {
+                    pad == a && holds(|x| exists a in 0..x: a == a)
+                }
+
+                fun block_number(a: u64): u64 { apply(|x| { spec { assert a == a; }; x }, 1) }
+                fun block_other_number(pad: u64, b: u64): u64 {
+                    apply(|x| { spec { assert b == b; }; x }, pad)
+                }
+                fun block_flag(pad: u64, b: bool): u64 {
+                    apply(|x| { spec { assert b == b; }; x }, pad)
+                }
+
+                fun two_places_one(a: u64): u64 { apply2(|x| x + a, |y| y + a, 1) }
+                fun two_places_other_one(pad: u64, b: u64): u64 {
+                    apply2(|x| x + b, |y| y + b, pad)
+                }
+                fun two_places_two(b: u64, c: u64): u64 { apply2(|x| x + b, |y| y + c, 1) }
+
+                fun types(
+                    _plain: Plain,
+                    _holder: Holder,
+                    _outer: Outer,
+                    _holders: vector<Holder>,
+                    _boxed_plain: Box<Plain>,
+                    _boxed_fun: Box<|u64| u64 has drop>,
+                    _either: &Either,
+                    _opt: Opt,
+                ) {}
+            }
+        "#,
+        )
+        .expect("write source");
+        let env = crate::run_checker(crate::Options {
+            compile_verify_code: true,
+            sources: vec![source.to_string_lossy().into_owned()],
+            ..crate::Options::default()
+        })
+        .expect("build model");
+        assert!(!env.has_errors());
+        let name = |params: &[Parameter], atom: FreeAtom| {
+            let sym = match atom {
+                FreeAtom::Local(sym) => sym,
+                FreeAtom::Temp(idx) => params[idx].0,
+            };
+            env.symbol_pool().string(sym).to_string()
+        };
+        let renaming = |entry: &str, request: &str| {
+            let (entry_lambdas, entry_params) = lambdas_written_in(&env, entry);
+            let (lambdas, params) = lambdas_written_in(&env, request);
+            free_atom_renaming(
+                &env,
+                &canonicalize_free_atoms(&env, &entry_lambdas),
+                &canonicalize_free_atoms(&env, &lambdas),
+                &params,
+            )
+            .map(|pairs| {
+                pairs
+                    .into_iter()
+                    .map(|(from, to, _)| (name(&entry_params, from), name(&params, to)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let pair = |from: &str, to: &str| Some(vec![(from.to_string(), to.to_string())]);
+        // A binder of one side may be called like the free variable of the
+        // other: the free variables still correspond. A lambda in which that
+        // name is bound in both places has no free variable to correspond.
+        assert_eq!(renaming("param_free", "param_exchanged"), pair("a", "x"));
+        assert_eq!(renaming("param_free", "param_bound"), None);
+        assert_eq!(renaming("param_bound", "param_free"), None);
+        assert_eq!(renaming("let_free", "let_exchanged"), pair("a", "t"));
+        assert_eq!(renaming("let_free", "let_bound"), None);
+        assert_eq!(renaming("match_free", "match_exchanged"), pair("a", "y"));
+        assert_eq!(renaming("match_free", "match_bound"), None);
+        assert_eq!(renaming("quant_free", "quant_exchanged"), pair("a", "i"));
+        assert_eq!(renaming("quant_free", "quant_bound"), None);
+        // An inline spec block is compared by names, which the renaming
+        // makes equal: the types of the variables are compared on their own.
+        assert_eq!(
+            renaming("block_number", "block_other_number"),
+            pair("a", "b")
+        );
+        assert_eq!(renaming("block_number", "block_flag"), None);
+        assert_eq!(renaming("block_flag", "block_number"), None);
+        // One variable in two lambdas is one variable.
+        assert_eq!(
+            renaming("two_places_one", "two_places_other_one"),
+            pair("a", "b")
+        );
+        assert_eq!(renaming("two_places_one", "two_places_two"), None);
+        assert_eq!(renaming("two_places_two", "two_places_one"), None);
+
+        // A function value in a field, at any depth, counts.
+        let params = env
+            .get_modules()
+            .next()
+            .expect("module")
+            .find_function(env.symbol_pool().make("types"))
+            .expect("function")
+            .get_parameters();
+        assert_eq!(
+            params
+                .iter()
+                .map(|Parameter(_, ty, _)| type_holds_function(&env, ty))
+                .collect::<Vec<_>>(),
+            vec![false, true, true, true, false, true, true, false]
+        );
+        let [a, b] = ["a", "b"].map(|s| FreeAtom::Local(env.symbol_pool().make(s)));
+        let synthetic = |entry: FreeAtom, request: FreeAtom, ty: &Type| {
+            free_atom_renaming(
+                &env,
+                &canonicalize_free_atoms(&env, &lambda_over(&env, &[(entry, ty.clone())])),
+                &canonicalize_free_atoms(&env, &lambda_over(&env, &[(request, ty.clone())])),
+                &[],
+            )
+            .is_some()
+        };
+        let Parameter(_, plain_ty, _) = &params[0];
+        let Parameter(_, holder_ty, _) = &params[1];
+        assert!(synthetic(a, b, plain_ty));
+        assert!(!synthetic(a, b, holder_ty));
+        assert!(synthetic(a, a, holder_ty));
+    }
+
+    #[test]
+    fn failed_specialization_is_shared_only_by_equal_lambdas() {
+        let dir = tempfile::tempdir().expect("temporary source directory");
+        let source = dir.path().join("fold.move");
+        std::fs::write(
+            &source,
+            r#"
+            module 0x42::test {
+                spec fun opaque_fold(f: |u64, u64| u64, init: u64, end: u64): u64;
+                spec fun forwarding_fold(f: |u64, u64| u64, init: u64, end: u64): u64 {
+                    opaque_fold(f, init, end)
+                }
+            }
+        "#,
+        )
+        .expect("write source");
+        let mut env = crate::run_checker(crate::Options {
+            compile_verify_code: true,
+            sources: vec![source.to_string_lossy().into_owned()],
+            ..crate::Options::default()
+        })
+        .expect("build model");
+        assert!(!env.has_errors());
+        let qid = {
+            let module = env.get_modules().next().expect("module");
+            let forwarding = env.symbol_pool().make("forwarding_fold");
+            let (id, _) = module
+                .get_spec_funs()
+                .find(|(_, decl)| decl.name == forwarding)
+                .expect("fold declaration");
+            module.get_id().qualified(*id)
+        };
+        let ty = Type::new_prim(PrimitiveType::U64);
+        let fun_ty = env.get_spec_fun(qid).params[0].1.clone();
+        let [capture, acc, index] = ["capture", "acc", "index"].map(|s| env.symbol_pool().make(s));
+        let transformer_reading = |env: &GlobalEnv, free: &str| {
+            let node = || env.new_node(Loc::default(), ty.clone());
+            let old_capture = ExpData::Call(node(), Operation::Old, vec![ExpData::LocalVar(
+                node(),
+                capture,
+            )
+            .into_exp()]);
+            let value = ExpData::Call(node(), Operation::Add, vec![
+                old_capture.into_exp(),
+                ExpData::LocalVar(node(), env.symbol_pool().make(free)).into_exp(),
+            ])
+            .into_exp();
+            build_fold_transformer(env, &Loc::default(), &fun_ty, acc, &[index], &[(
+                capture, value,
+            )])
+            .expect("transformer")
+        };
+        let mut unifier = vec![];
+        let mut attempt = |env: &mut GlobalEnv, free: &str| {
+            let transformer = transformer_reading(env, free);
+            let failed = SpecFunSpecializer::new(env, None, &mut unifier)
+                .specialize(&Loc::default(), qid, vec![], vec![(0, transformer)], None)
+                .is_none();
+            assert!(failed, "the forwarded call has no body to specialize");
+            unifier.len()
+        };
+        let first = attempt(&mut env, "k");
+        assert!(first > 0);
+        // The same lambda shares the failure: no new attempt.
+        assert_eq!(attempt(&mut env, "k"), first);
+        // A lambda which differs in a free variable's name is attempted on
+        // its own, and its failure is registered on its own.
+        assert!(attempt(&mut env, "m") > first);
+    }
+
+    /// Pins how requests which share a fold settle its unfolding: a fold
+    /// transformer which wants the generated throttle (`Some(true)`), one
+    /// whose induction step needs the fold unthrottled (`Some(false)`), and
+    /// a specification reference (`None`). With `renamed`, each request
+    /// calls the free variable by a name of its own, as the loops of
+    /// unrelated functions and a lemma do. In every order the requests share
+    /// one specialization, and it is throttled only if no request needs
+    /// otherwise.
     #[test]
     fn fold_specialization_weight_is_order_independent() {
         for order in [
@@ -8081,10 +8699,14 @@ mod tests {
             [Some(false), None, Some(true)],
             [None, Some(true), Some(false)],
             [None, Some(false), Some(true)],
+            [Some(true), Some(false), None],
+            [Some(false), Some(true), None],
             [None, Some(true), None],
             [Some(true), None, None],
         ] {
-            for explicit_weight in [false, true] {
+            for (explicit_weight, renamed) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let dir = tempfile::tempdir().expect("temporary source directory");
                 let source = dir.path().join("fold.move");
                 std::fs::write(
@@ -8121,20 +8743,36 @@ mod tests {
                 let fun_ty = env.get_spec_fun(qid).params[0].1.clone();
                 let [capture, acc, index] =
                     ["capture", "acc", "index"].map(|s| env.symbol_pool().make(s));
-                let value = ExpData::Call(
-                    env.new_node(Loc::default(), ty.clone()),
-                    Operation::Old,
-                    vec![ExpData::LocalVar(env.new_node(Loc::default(), ty), capture).into_exp()],
-                )
-                .into_exp();
-                let transformer =
-                    build_fold_transformer(&env, &Loc::default(), &fun_ty, acc, &[index], &[(
+                // The capture's update reads a free variable, which each
+                // request calls by a name of its own when `renamed`: sharing
+                // and the resulting weight must not depend on the names.
+                let transformer_reading = |env: &GlobalEnv, free: &str| {
+                    let node = || env.new_node(Loc::default(), ty.clone());
+                    let old_capture =
+                        ExpData::Call(node(), Operation::Old, vec![ExpData::LocalVar(
+                            node(),
+                            capture,
+                        )
+                        .into_exp()]);
+                    let value = ExpData::Call(node(), Operation::Add, vec![
+                        old_capture.into_exp(),
+                        ExpData::LocalVar(node(), env.symbol_pool().make(free)).into_exp(),
+                    ])
+                    .into_exp();
+                    build_fold_transformer(env, &Loc::default(), &fun_ty, acc, &[index], &[(
                         capture, value,
                     )])
-                    .expect("transformer");
+                    .expect("transformer")
+                };
                 let mut unifier = vec![];
                 let mut shared = None;
-                for weighted in order {
+                for (request, weighted) in order.into_iter().enumerate() {
+                    let free = if renamed {
+                        format!("free{}", request)
+                    } else {
+                        "free".to_string()
+                    };
+                    let transformer = transformer_reading(&env, &free);
                     let mut specializer = SpecFunSpecializer::new(&mut env, None, &mut unifier);
                     if let Some(weighted) = weighted {
                         specializer.bp_context = BpContext::FoldTransformer;

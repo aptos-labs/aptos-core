@@ -718,7 +718,9 @@ The specialized function is generated and thus unnameable from source, which wou
 make the facts established by the expansion (e.g. `result == spec_fold$N(v, 0,
 len(v))` at loop exit) inexpressible in the caller's own spec: relating them to a
 user-defined recursion (`spec_sum`) requires induction, which is out of SMT scope.
-Two mechanisms close this gap:
+Two mechanisms close this gap, literal lambda arguments and unification. The
+items after them describe how unification treats the names of free variables,
+lengths, and the weight of a shared fold:
 
 1. **Literal lambda arguments**: a spec function taking a function parameter can be
    called with a *literal lambda* in any specification (a condition, a lemma, a
@@ -729,12 +731,7 @@ Two mechanisms close this gap:
    (`ExpData::is_spec_equivalent`: alpha-equivalence which treats reference
    operations as transparent and disregards the instantiation of
    arithmetic/relational operators, since one side stems from code with concrete
-   integer types and the other from a spec context widened to `num`). Free
-   variables and enclosing-function parameters must agree in symbol resp.
-   index *and* in reference-stripped type: they become the typed context
-   parameters of the shared specialization, so like-named captures of
-   different types (e.g. `bool` vs `u64`) denote different specializations
-   (see `specialize_ctx_arg_types.move`). Attached
+   integer types and the other from a spec context widened to `num`). Attached
    lambda specs are part of the lambda's identity — they must both be absent, or
    correspond condition by condition (same kinds, spec-equivalent expressions) —
    since behavioral predicates resolve to the attached spec when present and to
@@ -742,7 +739,85 @@ Two mechanisms close this gap:
    definition would depend on which occurrence is processed first.
    Type instantiations of the *call* must agree exactly; since spec-mode number
    inference widens to `num`, the spec side pins them with explicit type arguments,
-   e.g. `spec_fold<u64, u64>(|acc, e| acc + e, v, 0, n)`.
+   e.g. `spec_fold<u64, u64>(|acc, e| acc + e, v, 0, n)`. The bespoke
+   multi-capture recursion (`generate_multi_capture_recursion`) matches
+   transformer material exactly and takes no part in the renaming below.
+3. **Names of free variables**: free variables and enclosing-function
+   parameters become the typed context parameters of the shared
+   specialization, so their *names* are not part of its identity. Two lambdas
+   unify if they are spec-equivalent under a one-to-one renaming of their free
+   variables, and each call site passes its own variables
+   (`free_atom_renaming`). This is what lets a lemma restate the transformer
+   of a consuming fold, whose read of the consumed input is a context
+   parameter with a generated name: the lemma writes a vector of its own in
+   that place (see `folds_of_consuming_restated.move`,
+   `folds_of_consuming_renamed.move`, `specialize_renamed_free_vars.move`).
+   The rules:
+   - The variables in the same place must have the same reference-stripped
+     type. This is checked variable by variable, since the comparison of the
+     lambdas does not look at types inside an inline spec block of a lambda
+     body (`specialize_ctx_arg_types.move`, `specialize_renamed_types.move`).
+   - A local of one context and a parameter of the enclosing function of
+     another may stand in the same place.
+   - What corresponds is decided by where a variable is bound, not by its
+     name (`specialize_renamed_binders.move`).
+   - One variable in two places does not match two variables. This is a limit
+     of the matching, not of soundness, and keeps sharing an equivalence.
+   - A variable which can hold a function value is never renamed: one whose
+     type is a function type, or reaches one through references, vectors,
+     tuples, type arguments, or the fields of a struct or enum. A type
+     parameter of the context is opaque and does not count. This is a
+     precaution, pinned by unit tests only (see below).
+   - A request which reads a temporary naming no parameter of its context
+     shares only with exactly equivalent lambdas.
+   - A failed specialization is shared only with requests for the very same
+     lambdas.
+   - An exactly equivalent specialization is preferred over one which is
+     equivalent up to renaming.
+
+   Whether two requests share does not depend on the order in which they are
+   processed, nor on what either asks of the fold's unfolding.
+
+   The function-value rule is a precaution because no program is known to
+   reach a wrong result without it. A function-typed free variable of lambda
+   material is a function parameter of the enclosing function, inline or
+   not, or a local holding a function value. The specialization takes it as
+   a context parameter like any other value, and each call site passes its
+   own, so the declaration does not depend on what a context calls it.
+   `specialize_renamed_fun_param.move` has inline wrappers and non-inline
+   functions which call their function parameter differently. With the rule
+   switched off, each of its seven functions has the same result as with
+   the rule: the four true claims verify and the three false ones fail. No
+   Move-level test is known whose result the rule changes.
+4. **Lengths in a restatement**: the restatement must be spec-equivalent in
+   everything but the names, so it writes a length the way the fold has it.
+   A length which a loop invariant states with the `std::vector` function
+   stays that function (see `sum_restated_length` in
+   `folds_of_frame_lemma.move`): `std::vector::for_each_reverse` states
+   its fold over
+   `length(old(self))`, so a restatement of a fold of `std::vector::for_each`
+   writes `std::vector::length(rev)`; the builtin `len(rev)` is a different
+   operation and does not unify. A length which the code of the lambda takes
+   with `std::vector::length` reads as the builtin in the fold: its
+   restatement writes `len(u)`, and `std::vector::length(u)` does not unify
+   (see `narrow_with_lemma` in `specialize_renamed_free_vars.move`).
+5. **Weight of a shared fold**: a fold transformer either wants the generated
+   throttle (a capture projected out of a multi-capture lambda) or needs the
+   fold unthrottled (the induction step of a single-capture fold); a
+   specification reference has no preference. One declaration carries one
+   weight, so all requests which share a specialization settle it together:
+   as for equal lambdas, the fold is throttled only if some request wants the
+   throttle and none needs it unthrottled, in every processing order. Folds
+   of opposite preference are one declaration because a restatement can
+   serve loops of both preferences only then; kept apart, it would be bound
+   to whichever was specialized first, and a postcondition restating its own
+   loop's fold could miss it (`specialize_renamed_restated_own.move`). The
+   consequence reaches functions which restate nothing: the projected fold
+   of a multi-capture loop is left unthrottled when a single-capture loop
+   elsewhere has the same transformer up to the names of free variables, and
+   a fold which only specifications refer to is throttled when such a
+   multi-capture loop exists. Either can make a proof time out which passed
+   before. What holds does not change, only what the solver instantiates.
 
 ## What Symbolic Callers Can Verify
 

@@ -1,0 +1,79 @@
+Move prover returns: exiting with verification errors
+warning: Unused value of parameter `w`. Consider removing the parameter, or prefixing with an underscore (e.g., `_w`), or binding to `_`
+   ┌─ tests/sources/functional/closures/inline/folds_of_consuming_restated.move:70:39
+   │
+70 │     fun sum_all_other(v: vector<u64>, w: vector<u64>): u64 {
+   │                                       ^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/folds_of_consuming_restated.move:77:9
+   │
+77 │         ensures len(w) == len(v) ==> result == spec_sum_back(w, len(w)); // error: the loop sums `v`
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:70: sum_all_other
+   =         v = <redacted>
+   =         w = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:79: sum_all_other (spec)
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:71: sum_all_other
+   =         sum = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:20: each_reverse
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:79: sum_all_other (spec)
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:21: each_reverse
+   =         remaining = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:25: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:26: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:27: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:28: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:29: each_reverse
+   =     enter loop, variable(s) sum, v, remaining havocked and reassigned
+   =         sum = <redacted>
+   =         v = <redacted>
+   =         remaining = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:26: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:27: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:28: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:29: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:22: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:34: each_reverse
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:70: sum_all_other
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:77: sum_all_other (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/folds_of_consuming_restated.move:100:9
+    │
+100 │         ensures len(v) == 2 ==> result == v[0] * 10 + v[1]; // error expected
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:93: digits_other_fold
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:102: digits_other_fold (spec)
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:94: digits_other_fold
+    =         digits = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:20: each_reverse
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:102: digits_other_fold (spec)
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:21: each_reverse
+    =         remaining = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:25: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:26: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:27: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:28: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:29: each_reverse
+    =     enter loop, variable(s) digits, v, remaining havocked and reassigned
+    =         digits = <redacted>
+    =         v = <redacted>
+    =         remaining = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:26: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:27: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:28: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:29: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:22: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:34: each_reverse
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:93: digits_other_fold
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/folds_of_consuming_restated.move:100: digits_other_fold (spec)

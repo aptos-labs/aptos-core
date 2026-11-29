@@ -1,0 +1,103 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:63:9
+   │
+63 │         ensures len(v) == 1 ==> result == v[0] * 2; // error: the forwarded function triples
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:58: tripled_wrong
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:16: fold
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:17: fold
+   =         acc = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:18: fold
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:19: fold
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:23: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:24: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:25: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:26: fold
+   =     enter loop, variable(s) acc, i havocked and reassigned
+   =         acc = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:24: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:25: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:26: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:20: fold
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:16: fold
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:63: tripled_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:105:9
+    │
+105 │         ensures len(v) == 1 ==> result == pad + result_of<h>(v[0]) + pad; // error: `m` is added
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:100: fold_using_wrong
+    =         h = <redacted>
+    =         v = <redacted>
+    =         pad = <redacted>
+    =         m = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:78: fold
+    =         v = <redacted>
+    =         init = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:79: fold
+    =         acc = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:80: fold
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:81: fold
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:85: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:86: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:87: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:88: fold
+    =     enter loop, variable(s) acc, i havocked and reassigned
+    =         acc = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:86: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:87: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:88: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:82: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:78: fold
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:105: fold_using_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:134:9
+    │
+134 │         ensures len(v) == 1 ==> result == result_of<h1>(v[0]) + m; // error: the fold applies `h2`
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:123: fold_second_wrong
+    =         h1 = <redacted>
+    =         h2 = <redacted>
+    =         v = <redacted>
+    =         m = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:78: fold
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:79: fold
+    =         acc = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:80: fold
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:81: fold
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:85: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:86: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:87: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:88: fold
+    =     enter loop, variable(s) acc, i havocked and reassigned
+    =         acc = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:86: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:87: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:88: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:82: fold
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:78: fold
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_fun_param.move:134: fold_second_wrong (spec)

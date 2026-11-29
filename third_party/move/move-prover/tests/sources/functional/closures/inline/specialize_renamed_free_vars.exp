@@ -1,0 +1,109 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:63:9
+   │
+63 │         ensures result == 0 || result == a; // error: the replacement is `b`
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:57: mark_exchanged
+   =         v = <redacted>
+   =         a = <redacted>
+   =         b = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:65: mark_exchanged (spec)
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:58: mark_exchanged
+   =         s = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:11: each_ref
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:65: mark_exchanged (spec)
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:12: each_ref
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:13: each_ref
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:17: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+   =     enter loop, variable(s) s, i havocked and reassigned
+   =         s = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:14: each_ref
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:57: mark_exchanged
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:63: mark_exchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:104:9
+    │
+104 │         ensures result == 0 || (exists j in 0..len(v): result <= v[j]); // error: `b` may exceed every element
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:98: mark_not_clamp
+    =         v = <redacted>
+    =         a = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:106: mark_not_clamp (spec)
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:99: mark_not_clamp
+    =         s = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:11: each_ref
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:106: mark_not_clamp (spec)
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:12: each_ref
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:13: each_ref
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:17: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+    =     enter loop, variable(s) s, i havocked and reassigned
+    =         s = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:14: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:98: mark_not_clamp
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:104: mark_not_clamp (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:170:9
+    │
+170 │         ensures result == init || result == a; // error: the replacement is `b`
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:164: mark_generic_exchanged
+    =         v = <redacted>
+    =         a = <redacted>
+    =         b = <redacted>
+    =         init = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:172: mark_generic_exchanged (spec)
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:165: mark_generic_exchanged
+    =         s = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:11: each_ref
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:172: mark_generic_exchanged (spec)
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:12: each_ref
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:13: each_ref
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:17: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+    =     enter loop, variable(s) s, i havocked and reassigned
+    =         s = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:18: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:19: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:20: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:14: each_ref
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:164: mark_generic_exchanged
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/specialize_renamed_free_vars.move:170: mark_generic_exchanged (spec)
