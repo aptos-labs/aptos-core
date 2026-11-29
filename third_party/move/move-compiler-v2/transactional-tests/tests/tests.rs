@@ -10,7 +10,10 @@ use libtest_mimic::{Arguments, Trial};
 use move_compiler_v2::logging;
 use move_transactional_test_matrix::{CompilerV2Payload, MatrixConfig, VmBackend, COMPILER_V2};
 use move_transactional_test_runner::vm_test_harness;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 fn run(
@@ -28,6 +31,24 @@ fn run(
     )
 }
 
+/// Whether the `verex-rust-move` driver compiler-v2 runs for a `.rs` source
+/// exists. Its default location under `VEREX_ROOT` and the overriding variable
+/// are the ones the compiler's Rust adapter reads.
+fn rust_driver_available() -> bool {
+    std::env::var_os("VEREX_RUST_MOVE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            move_compiler_v2::verex::verex_root()
+                .ok()
+                .map(|root| root.join("verex-rust-move/.lake/build/bin/verex-rust-move"))
+        })
+        .is_some_and(|path| path.exists())
+}
+
+/// Every baseline of a Verex or Rust test which is not a negative one must
+/// record a compilation that worked: a recorded failure is a result nobody
+/// meant to keep.
 fn positive_verex_baselines_are_clean() -> Result<(), String> {
     const FAILURE_MARKERS: &[&str] = &[
         "warning:",
@@ -38,10 +59,9 @@ fn positive_verex_baselines_are_clean() -> Result<(), String> {
         "exiting with bytecode verification errors",
     ];
     let mut failures = vec![];
-    for entry in WalkDir::new("tests/verex")
-        .min_depth(1)
+    for entry in ["tests/verex", "tests/verex-rust"]
         .into_iter()
-        .flatten()
+        .flat_map(|root| WalkDir::new(root).min_depth(1).into_iter().flatten())
     {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -73,6 +93,7 @@ fn positive_verex_baselines_are_clean() -> Result<(), String> {
 
 fn main() {
     let has_verex_root = move_compiler_v2::verex::verex_root_is_set();
+    let has_rust_driver = rust_driver_available();
     // The test runs from the corpus root, so each identity is a valid relative
     // source path.
     let identities = COMPILER_V2.sources(Path::new("."));
@@ -90,11 +111,15 @@ fn main() {
                     if requires_lean && !has_verex_root {
                         ignored_lean = true;
                     }
+                    let requires_rust_driver = identity.ends_with(".rs");
                     let identity = identity.clone();
                     Trial::test(prompt, move || {
                         run(&identity, config).map_err(|err| format!("{:?}", err).into())
                     })
-                    .with_ignored_flag(requires_lean && !has_verex_root)
+                    .with_ignored_flag(
+                        (requires_lean && !has_verex_root)
+                            || (requires_rust_driver && !has_rust_driver),
+                    )
                 })
                 .collect_vec()
         })

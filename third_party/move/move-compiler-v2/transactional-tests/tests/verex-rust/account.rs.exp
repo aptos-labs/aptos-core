@@ -1,0 +1,43 @@
+processed 15 tasks
+task 1 lines 6-62:  publish [/// Balances under an address, with entry functions.]
+task 2 lines 64-64:  run 0x42::account::is_published --args @0x42
+return values: false
+task 3 lines 66-66:  run 0x42::account::publish --signers 0x42 --args 100u64
+task 4 lines 68-68:  run 0x42::account::is_published --args @0x42
+return values: true
+task 5 lines 70-70:  run 0x42::account::balance_of --args @0x42
+return values: 100
+task 6 lines 72-72:  run 0x42::account::deposit --args @0x42 50u64
+task 7 lines 74-74:  run 0x42::account::balance_of --args @0x42
+return values: 150
+task 8 lines 76-76:  run 0x42::account::withdraw --args @0x42 30u64
+task 9 lines 78-78:  run 0x42::account::balance_of --args @0x42
+return values: 120
+task 10 lines 80-80:  run 0x42::account::withdraw --args @0x42 1000u64
+Error: Function execution failed with VMError: {
+    major_status: ABORTED,
+    sub_status: Some(1),
+    location: 0x42::account,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(5), 14)],
+}
+task 11 lines 82-82:  run 0x42::account::deposit --args @0x42 18446744073709551615u64
+Error: Function execution failed with VMError: {
+    major_status: ARITHMETIC_ERROR,
+    sub_status: None,
+    location: 0x42::account,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(3), 9)],
+}
+task 12 lines 84-84:  run 0x42::account::publish --signers 0x42 --args 7u64
+Error: Function execution failed with VMError: {
+    major_status: RESOURCE_ALREADY_EXISTS,
+    sub_status: None,
+    location: 0x42::account,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(0), 6)],
+}
+task 13 lines 86-86:  run 0x42::account::remove --args @0x42
+return values: 120
+task 14 lines 88-88:  run 0x42::account::is_published --args @0x42
+return values: false

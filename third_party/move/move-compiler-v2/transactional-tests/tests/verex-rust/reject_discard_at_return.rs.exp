@@ -1,0 +1,17 @@
+processed 2 tasks
+task 1 lines 6-36:  publish [//! A receipt still held where the function returns.]
+Error: compilation errors:
+ warning: This assignment/binding to the left-hand-side variable `receipt` is unused. Consider removing this assignment/binding, or prefixing the left-hand-side variable with an underscore (e.g., `_receipt`), or renaming to `_`
+   ┌─ TEMPFILE:27:23
+   │
+27 │         let receipt = take(amount);
+   │                       ^^^^^^^^^^^^
+
+error: local `receipt` of type `Receipt` does not have the `drop` ability
+   ┌─ TEMPFILE:27:23
+   │
+27 │         let receipt = take(amount);
+   │                       ^^^^^^^^^^^^ implicitly dropped here since it is no longer used
+
+
+exiting with Verex stackless-bytecode checks failed

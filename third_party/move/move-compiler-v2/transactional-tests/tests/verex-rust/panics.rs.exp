@@ -1,0 +1,22 @@
+processed 6 tasks
+task 1 lines 6-23:  publish [//! A panic is an abort with Move's unspecified abort code. Until XIR carries]
+task 2 lines 25-25:  run 0x42::panics::checked --args 7u64
+return values: 7
+task 3 lines 27-27:  run 0x42::panics::checked --args 0u64
+Error: Function execution failed with VMError: {
+    major_status: ABORTED,
+    sub_status: Some(14566554180833181696),
+    location: 0x42::panics,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(0), 7)],
+}
+task 4 lines 29-29:  run 0x42::panics::refused --args 7u64
+return values: 7
+task 5 lines 31-31:  run 0x42::panics::refused --args 0u64
+Error: Function execution failed with VMError: {
+    major_status: ABORTED,
+    sub_status: Some(14566554180833181696),
+    location: 0x42::panics,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(1), 5)],
+}

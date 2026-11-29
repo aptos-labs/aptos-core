@@ -1,0 +1,6 @@
+processed 4 tasks
+task 1 lines 6-56:  publish [/// Methods of trait implementations on the MoveVM: a trait of the module]
+task 2 lines 58-58:  run 0x42::traits::cloned_before_change --args 3u64 4u64
+return values: 110
+task 3 lines 60-60:  run 0x42::traits::measured_both --args 5u64 6u64
+return values: 12

@@ -26,6 +26,46 @@ pub use compiler_v2::{CompilerV2Payload, COMPILER_V2};
 const TESTS_DIR: &str = "tests";
 pub use move_vm::{MoveVmPayload, MOVE_VM};
 
+/// An extension of a corpus's test sources, and where it holds.
+///
+/// An extension a corpus shares with its own code needs the subtree: a `.rs`
+/// source is a test only where the corpus says Rust tests live, so that the
+/// suite's own `tests/tests.rs` is not taken for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceExtension {
+    /// The extension, without the dot.
+    pub extension: &'static str,
+    /// A path fragment of the source's identity, in the `/`-separated form
+    /// filters use, which a file of this extension must contain; [`None`]
+    /// admits the whole corpus.
+    pub within: Option<&'static str>,
+}
+
+impl SourceExtension {
+    /// An extension admitted anywhere in the corpus.
+    pub const fn anywhere(extension: &'static str) -> Self {
+        Self {
+            extension,
+            within: None,
+        }
+    }
+
+    /// An extension admitted only under a subtree of the corpus.
+    pub const fn within(extension: &'static str, fragment: &'static str) -> Self {
+        Self {
+            extension,
+            within: Some(fragment),
+        }
+    }
+
+    fn admits(&self, identity: &str, extension: &str) -> bool {
+        extension == self.extension
+            && self
+                .within
+                .is_none_or(|fragment| identity.contains(fragment))
+    }
+}
+
 /// VM implementation used to execute a transactional test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmBackend {
@@ -53,8 +93,8 @@ pub struct Corpus<P: 'static> {
     pub name: &'static str,
     /// Workspace-relative directory holding the [`TESTS_DIR`] tree.
     pub root: &'static str,
-    /// Extensions of files treated as test sources, without the dot.
-    pub source_extensions: &'static [&'static str],
+    /// Extensions of files treated as test sources.
+    pub source_extensions: &'static [SourceExtension],
     pub configs: &'static [MatrixConfig<P>],
     /// Path fragments identifying sources that need a per-config baseline.
     pub separate_baseline: &'static [&'static str],
@@ -227,25 +267,24 @@ impl<P> Corpus<P> {
             .min_depth(1)
             .into_iter()
             .flatten()
-            .filter(|entry| {
-                entry.file_type().is_file()
-                    && entry.path().extension().is_some_and(|extension| {
-                        self.source_extensions
-                            .iter()
-                            .any(|candidate| extension == *candidate)
-                    })
-            })
-            .map(|entry| {
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| {
                 let path = entry
                     .path()
                     .strip_prefix(corpus_dir)
                     .expect("walked path starts at the corpus directory");
                 // Identities are `/`-separated so that filters written with `/`
                 // match on every platform.
-                path.components()
+                let identity = path
+                    .components()
                     .map(|component| component.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
-                    .join("/")
+                    .join("/");
+                let extension = path.extension()?.to_str()?;
+                self.source_extensions
+                    .iter()
+                    .any(|candidate| candidate.admits(&identity, extension))
+                    .then_some(identity)
             })
             .collect::<Vec<_>>();
         identities.sort_unstable();

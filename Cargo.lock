@@ -14260,6 +14260,7 @@ dependencies = [
  "once_cell",
  "regex",
  "smallvec",
+ "syn 1.0.109",
  "tempfile",
  "tera",
  "termcolor",

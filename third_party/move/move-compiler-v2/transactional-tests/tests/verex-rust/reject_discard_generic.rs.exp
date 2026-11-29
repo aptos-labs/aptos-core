@@ -1,0 +1,11 @@
+processed 2 tasks
+task 1 lines 6-39:  publish [//! A generic function that discards its `T`, called at a linear type.]
+Error: compilation errors:
+ error: type argument 1 of this call cannot be discarded, and `dropped` has `drop` of that type parameter: it discards a value of it, or its declaration states the `mv::Droppable` bound. `Receipt` is linear, which a declaration is where it derives `Linear` or holds a linear field, and a linear value is consumed by destructuring it in its own module, moved into storage, passed on or returned, never discarded (VIR-RUST-MOVE-DROP)
+   ┌─ TEMPFILE:30:9
+   │
+30 │         dropped(take(amount), amount)
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+
+exiting with Verex elaboration errors

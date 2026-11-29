@@ -1,0 +1,18 @@
+processed 10 tasks
+task 1 lines 6-93:  publish [/// A field without `copy` moved out of a variant of an enum matched by value:]
+task 2 lines 95-95:  run 0x42::enum_moves::empty_total
+return values: 0
+task 3 lines 97-97:  run 0x42::enum_moves::round_total --args 7u64
+return values: 7
+task 4 lines 99-99:  run 0x42::enum_moves::pair_total --args 3u64 4u64
+return values: 7
+task 5 lines 101-101:  run 0x42::enum_moves::pair_first --args 3u64 4u64
+return values: 3
+task 6 lines 103-103:  run 0x42::enum_moves::round_first --args 5u64
+return values: 0
+task 7 lines 105-105:  run 0x42::enum_moves::built_total --args 6u64
+return values: 6
+task 8 lines 107-107:  run 0x42::enum_moves::just_or --args 8u64 9u64
+return values: 8
+task 9 lines 109-109:  run 0x42::enum_moves::nothing_or --args 9u64
+return values: 9

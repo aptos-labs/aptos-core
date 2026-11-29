@@ -1,0 +1,11 @@
+processed 2 tasks
+task 1 lines 6-36:  publish [//! A receipt bound to a wildcard, which discards it at once.]
+Error: compilation errors:
+ error: local `_2` of type `Receipt` does not have the `drop` ability
+   ┌─ TEMPFILE:27:17
+   │
+27 │         let _ = take(amount);
+   │                 ^^^^^^^^^^^^ implicitly dropped here since it is no longer used
+
+
+exiting with Verex stackless-bytecode checks failed

@@ -1,0 +1,59 @@
+{"version": 9,
+ "structs": [],
+ "schema": "move-xir-module",
+ "module": {"name": "client", "dialect": "stackless", "address": "0x42"},
+ "functions":
+ [{"visibility": "public",
+   "type_parameters": [],
+   "spec": {"requires": [], "modifies": [], "ensures": [], "aborts_if": []},
+   "source_map":
+   {"span": {"start": 914, "end": 958},
+    "blocks":
+    [{"term": {"start": 1078, "end": 1078},
+      "instrs":
+      [{"start": 992, "end": 1002},
+       {"start": 992, "end": 1002},
+       {"start": 1025, "end": 1048},
+       {"start": 1025, "end": 1048},
+       {"start": 1064, "end": 1071},
+       {"start": 1064, "end": 1071},
+       {"start": 1058, "end": 1072},
+       {"start": 1058, "end": 1072}]}]},
+   "returns": ["u64"],
+   "params": 2,
+   "name": "total",
+   "loops": [],
+   "locals":
+   ["u64",
+    "u64",
+    "u64",
+    {"struct": 0},
+    {"struct": 0},
+    {"ref": {"struct": 0}},
+    {"struct": 0},
+    {"struct": 0},
+    {"ref": {"struct": 0}},
+    "u64"],
+   "local_names":
+   ["start", "amount", "_0", "counter", "raised", "_5", null, null, null, null],
+   "is_native": false,
+   "is_entry": false,
+   "entry": 0,
+   "blocks":
+   [{"term": {"ret": [2]},
+     "instrs":
+     [{"call": [[6], {"function": 1}, [0]]},
+      {"assign": [3, 6]},
+      {"call": [[7], {"function": 2}, [3, 1]]},
+      {"assign": [4, 7]},
+      {"call": [[8], "borrow_loc", [4]]},
+      {"assign": [5, 8]},
+      {"call": [[9], {"function": 3}, [5]]},
+      {"assign": [2, 9]}]}],
+   "acquires": []}],
+ "external_structs":
+ [{"name": "Counter", "module": "counter", "address": "0x42"}],
+ "external_functions":
+ [{"module": "counter", "function": "new", "address": "0x42"},
+  {"module": "counter", "function": "bumped", "address": "0x42"},
+  {"module": "counter", "function": "value", "address": "0x42"}]}

@@ -1,0 +1,6 @@
+processed 3 tasks
+task 1 lines 6-18:  publish --syntax=move [module user::opaque {]
+task 2 lines 20-52:  publish [//! The `store` half of a binding claiming abilities the Move struct does not]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE1`: `reject_external_store_ability::Vault` has the `key` ability, but its field `held` of type `0x43::opaque::Opaque` does not have the `store` ability

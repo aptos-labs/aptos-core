@@ -1,0 +1,5 @@
+processed 2 tasks
+task 1 lines 6-29:  publish [//! A binding stating a parameter type the Move function does not take: its]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE`: function `size`, block 0, instruction 2: Function(2): operand 0 (l2) is `0x1::string::String`, expected `&0x1::string::String`

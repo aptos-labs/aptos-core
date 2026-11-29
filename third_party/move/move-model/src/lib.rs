@@ -85,6 +85,40 @@ pub fn run_model_builder_in_compiler_mode(
     compile_test_code: bool,
     compile_verify_code: bool,
 ) -> anyhow::Result<GlobalEnv> {
+    run_model_builder_in_compiler_mode_with_xir_roots(
+        source,
+        source_deps,
+        deps,
+        skip_attribute_checks,
+        known_attributes,
+        language_version,
+        compile_test_code,
+        compile_verify_code,
+        &BTreeSet::new(),
+    )
+}
+
+/// Build the move model for compiler v2, with additional modules as roots of
+/// the dependency closure.
+///
+/// A compilation may hold sources that are not Move: an XIR module names the
+/// Move modules it calls into and reads types of, and none of them is reached
+/// from the Move abstract syntax, which such a source never enters. The
+/// modules it names are therefore given here, and each is a root of the
+/// closure beside the Move targets, so that it and what it depends on are
+/// kept in the model exactly as if a Move target had used them.
+#[allow(clippy::too_many_arguments)]
+pub fn run_model_builder_in_compiler_mode_with_xir_roots(
+    source: PackageInfo,
+    source_deps: PackageInfo,
+    deps: Vec<PackageInfo>,
+    skip_attribute_checks: bool,
+    known_attributes: &BTreeSet<String>,
+    language_version: LanguageVersion,
+    compile_test_code: bool,
+    compile_verify_code: bool,
+    xir_module_roots: &BTreeSet<(AccountAddress, String)>,
+) -> anyhow::Result<GlobalEnv> {
     let to_package_paths = |PackageInfo {
                                 sources,
                                 address_map,
@@ -93,7 +127,7 @@ pub fn run_model_builder_in_compiler_mode(
         paths: sources,
         named_address_map: address_map,
     };
-    run_model_builder_with_options_and_compilation_flags(
+    run_model_builder_with_options_and_compilation_flags_and_xir_roots(
         vec![to_package_paths(source)],
         vec![to_package_paths(source_deps)],
         deps.into_iter().map(to_package_paths).collect(),
@@ -107,6 +141,7 @@ pub fn run_model_builder_in_compiler_mode(
             .set_keep_testing_functions(compile_test_code)
             .set_language_version(language_version.into()),
         known_attributes,
+        xir_module_roots,
     )
 }
 
@@ -121,6 +156,33 @@ pub fn run_model_builder_with_options_and_compilation_flags<
     options: ModelBuilderOptions,
     flags: Flags,
     known_attributes: &BTreeSet<String>,
+) -> anyhow::Result<GlobalEnv> {
+    run_model_builder_with_options_and_compilation_flags_and_xir_roots(
+        move_sources_targets,
+        move_sources_deps,
+        deps,
+        options,
+        flags,
+        known_attributes,
+        &BTreeSet::new(),
+    )
+}
+
+/// Build the move model with custom compilation flags and custom options, and
+/// with `xir_module_roots` as roots of the dependency closure beside the Move
+/// targets (`run_model_builder_in_compiler_mode_with_xir_roots`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_model_builder_with_options_and_compilation_flags_and_xir_roots<
+    Paths: Into<MoveSymbol> + Clone + Debug,
+    NamedAddress: Into<MoveSymbol> + Clone + Debug,
+>(
+    move_sources_targets: Vec<PackagePaths<Paths, NamedAddress>>,
+    move_sources_deps: Vec<PackagePaths<Paths, NamedAddress>>,
+    deps: Vec<PackagePaths<Paths, NamedAddress>>,
+    options: ModelBuilderOptions,
+    flags: Flags,
+    known_attributes: &BTreeSet<String>,
+    xir_module_roots: &BTreeSet<(AccountAddress, String)>,
 ) -> anyhow::Result<GlobalEnv> {
     let mut env = GlobalEnv::new();
     env.set_language_version(options.language_version);
@@ -270,6 +332,13 @@ pub fn run_model_builder_with_options_and_compilation_flags<
     for (_, mident, mdef) in &expansion_ast.modules {
         let src_file_hash = mdef.loc.file_hash();
         if !dep_files.contains(&src_file_hash) {
+            collect_related_modules_recursive(mident, &expansion_ast.modules, &mut visited_modules);
+        }
+        // A module an XIR source names externally is a root of its own: no
+        // Move abstract syntax reaches it, since an XIR source is not a Move
+        // input, and the XIR import resolves its external functions and
+        // structs against the model.
+        if is_xir_module_root(mident, xir_module_roots) {
             collect_related_modules_recursive(mident, &expansion_ast.modules, &mut visited_modules);
         }
         for implicit_module in &mut implicit_modules {
@@ -535,6 +604,19 @@ impl<'a> ImplicitModuleDeps<'a> {
             collect_related_modules_recursive(mident, modules, &mut self.dep_closure);
         }
     }
+}
+
+/// Whether this module is one an XIR source of the compilation names
+/// externally, by its numeric address and its name.
+fn is_xir_module_root(
+    mident: &ModuleIdent_,
+    xir_module_roots: &BTreeSet<(AccountAddress, String)>,
+) -> bool {
+    !xir_module_roots.is_empty()
+        && xir_module_roots.contains(&(
+            mident.address.into_addr_bytes().into_inner(),
+            mident.module.0.value.to_string(),
+        ))
 }
 
 fn collect_related_modules_recursive<'a>(

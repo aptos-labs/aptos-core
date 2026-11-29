@@ -1,0 +1,36 @@
+// Copyright © Aptos Foundation
+// SPDX-License-Identifier: Apache-2.0
+
+//# init --addresses reject_discard_ignored=0x42
+
+//# publish
+
+//! A receipt bound to a wildcard, which discards it at once.
+//!
+//! A type deriving `Linear` has no `drop` in Move, so a value of
+//! it is consumed by destructuring it in its own module, moved into storage,
+//! passed on or returned, and never left behind. rustc cannot refuse a
+//! discard; the baseline records the stage that does.
+
+pub mod reject_discard_ignored {
+    use mv::Linear;
+
+    #[derive(Linear)]
+    pub struct Receipt {
+        amount: u64,
+    }
+
+    fn take(amount: u64) -> Receipt {
+        Receipt { amount }
+    }
+
+    fn settle(receipt: Receipt) -> u64 {
+        let Receipt { amount } = receipt;
+        amount
+    }
+
+    pub fn ignored(amount: u64) -> u64 {
+        let _ = take(amount);
+        amount
+    }
+}

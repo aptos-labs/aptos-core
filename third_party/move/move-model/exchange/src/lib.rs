@@ -94,8 +94,10 @@ pub const XIR_SCHEMA: &str = "move-xir-module";
 /// version 4 transports source spans for declarations and stackless code;
 /// version 5 adds user-facing local names; version 6 adds the external struct
 /// table; version 7 adds struct visibility; version 8 adds function types and
-/// the closure operations.
-pub const XIR_VERSION: u64 = 8;
+/// the closure operations; version 9 adds the `package` function visibility,
+/// which is Move's `public(package)`: a reader of an earlier version does not
+/// know the value, so a module carrying it is a module of this version.
+pub const XIR_VERSION: u64 = 9;
 
 /// Index of a local of a function (a `LocalIndex` in move-model terms).
 /// Parameters come first.
@@ -334,6 +336,10 @@ pub enum XirVisibility {
     Private,
     Public,
     Friend,
+    /// Move's `public(package)`: reachable from the modules of the declaring
+    /// package, which the compiler declares as friends of it. Added in
+    /// version 9 of the deployable wrapper ([`XIR_VERSION`]).
+    Package,
 }
 
 /// A Move integer width, as carried by the width-annotated operations.
@@ -1292,5 +1298,70 @@ mod tests {
         }))
         .unwrap();
         assert!(module.check_version().is_ok());
+    }
+
+    #[test]
+    fn xir_v9_and_package_visibility_round_trip() {
+        assert_eq!(XIR_VERSION, 9);
+        assert_eq!(
+            serde_json::to_value(XirVisibility::Package).unwrap(),
+            json!("package")
+        );
+        let back_vis: XirVisibility = serde_json::from_value(json!("package")).unwrap();
+        assert_eq!(back_vis, XirVisibility::Package);
+
+        let doc = json!({
+            "schema": XIR_SCHEMA,
+            "version": 9,
+            "module": {
+                "address": "0x42",
+                "name": "pkg_vis",
+                "dialect": "stackless"
+            },
+            "structs": [{
+                "name": "Item",
+                "visibility": "package",
+                "abilities": ["copy", "drop"],
+                "type_parameters": [],
+                "fields": [{"name": "v", "ty": "u64"}]
+            }],
+            "functions": [{
+                "name": "step",
+                "type_parameters": [],
+                "visibility": "package",
+                "is_entry": false,
+                "acquires": [],
+                "params": 1,
+                "locals": ["u64"],
+                "returns": ["u64"],
+                "blocks": [{
+                    "instrs": [],
+                    "term": {"ret": [0]}
+                }],
+                "entry": 0,
+                "loops": [],
+                "spec": {
+                    "requires": [],
+                    "aborts_if": [],
+                    "ensures": [],
+                    "modifies": []
+                }
+            }]
+        });
+        let module: XirModule = serde_json::from_value(doc).unwrap();
+        assert!(module.check_version().is_ok());
+        assert_eq!(module.structs[0].visibility, XirVisibility::Package);
+        assert_eq!(module.functions[0].visibility, XirVisibility::Package);
+
+        let serialized = serde_json::to_value(&module).unwrap();
+        assert_eq!(serialized["version"], json!(9));
+        assert_eq!(serialized["structs"][0]["visibility"], json!("package"));
+        assert_eq!(serialized["functions"][0]["visibility"], json!("package"));
+        let round_tripped: XirModule = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_tripped, module);
+
+        let mut future = module;
+        future.version = 10;
+        assert!(future.check_version().is_err());
     }
 }

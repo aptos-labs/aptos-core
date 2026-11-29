@@ -1,0 +1,6 @@
+processed 3 tasks
+task 1 lines 6-11:  publish --syntax=move [module user::holder {]
+task 2 lines 13-38:  publish [//! A binding of a generic Move function written without the ability bound the]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE1`: function `forgotten`, block 0, instruction 2: FunctionInst(2, [Struct(0)]): type argument 0 `0x42::reject_external_ability_bound::Receipt` of function `holder::forget` does not have the `drop` ability, which the declaration requires of it

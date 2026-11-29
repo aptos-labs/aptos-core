@@ -1,0 +1,22 @@
+processed 12 tasks
+task 1 lines 6-102:  publish [/// Enums on the MoveVM: each kind of variant constructed and matched by]
+task 2 lines 104-104:  run 0x42::enums::idle_total
+return values: 0
+task 3 lines 106-106:  run 0x42::enums::transfer_total --args 9u64
+return values: 9
+task 4 lines 108-108:  run 0x42::enums::split_total --args 4u64 5u64
+return values: 9
+task 5 lines 110-110:  run 0x42::enums::transferred_transfer --args 7u64
+return values: 7
+task 6 lines 112-112:  run 0x42::enums::transferred_split --args 4u64 5u64
+return values: 0
+task 7 lines 114-114:  run 0x42::enums::bumped_transfer --args 9u64
+return values: 10
+task 8 lines 116-116:  run 0x42::enums::bumped_split --args 4u64 5u64
+return values: 11
+task 9 lines 118-118:  run 0x42::enums::bumped_idle
+return values: 0
+task 10 lines 120-120:  run 0x42::enums::low_weight
+return values: 1
+task 11 lines 122-122:  run 0x42::enums::high_weight
+return values: 2
