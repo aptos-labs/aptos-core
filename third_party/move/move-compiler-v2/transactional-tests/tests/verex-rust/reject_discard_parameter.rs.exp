@@ -1,16 +1,16 @@
 processed 2 tasks
-task 1 lines 6-35:  publish [//! A parameter of a linear type the function never consumes.]
+task 1 lines 9-38:  publish [//! A parameter of a linear type the function never consumes.]
 Error: compilation errors:
  warning: Unused value of parameter `receipt`. Consider removing the parameter, or prefixing with an underscore (e.g., `_receipt`), or binding to `_`
-   ┌─ TEMPFILE:26:5
+   ┌─ TEMPFILE:29:5
    │
-26 │     pub fn unused(receipt: Receipt, amount: u64) -> u64 {
+29 │     pub fn unused(receipt: Receipt, amount: u64) -> u64 {
    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: local `receipt` of type `Receipt` does not have the `drop` ability
-   ┌─ TEMPFILE:27:9
+   ┌─ TEMPFILE:30:9
    │
-27 │         amount
+30 │         amount
    │         ^^^^^^ implicitly dropped here since it is no longer used
 
 

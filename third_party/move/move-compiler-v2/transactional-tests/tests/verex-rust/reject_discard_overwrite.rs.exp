@@ -1,16 +1,16 @@
 processed 2 tasks
-task 1 lines 6-37:  publish [//! A local overwritten while it holds a receipt.]
+task 1 lines 9-40:  publish [//! A local overwritten while it holds a receipt.]
 Error: compilation errors:
  warning: This assignment/binding to the left-hand-side variable `receipt` is unused. Consider removing this assignment/binding, or prefixing the left-hand-side variable with an underscore (e.g., `_receipt`), or renaming to `_`
-   ┌─ TEMPFILE:27:27
+   ┌─ TEMPFILE:30:27
    │
-27 │         let mut receipt = take(amount);
+30 │         let mut receipt = take(amount);
    │                           ^^^^^^^^^^^^
 
 error: local `receipt` of type `Receipt` does not have the `drop` ability
-   ┌─ TEMPFILE:27:27
+   ┌─ TEMPFILE:30:27
    │
-27 │         let mut receipt = take(amount);
+30 │         let mut receipt = take(amount);
    │                           ^^^^^^^^^^^^ implicitly dropped here since it is no longer used
 
 

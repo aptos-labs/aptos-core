@@ -1,23 +1,23 @@
 processed 13 tasks
-task 1 lines 6-132:  publish [/// Calling already published Move modules.]
-task 2 lines 134-134:  run 0x42::externals::size --args x"6d6f7665"
+task 1 lines 9-135:  publish [/// Calling already published Move modules.]
+task 2 lines 137-137:  run 0x42::externals::size --args x"6d6f7665"
 return values: 4
-task 3 lines 136-136:  run 0x42::externals::joined --args x"6d6f7665" x"766d"
+task 3 lines 139-139:  run 0x42::externals::joined --args x"6d6f7665" x"766d"
 return values: 6
-task 4 lines 138-138:  run 0x42::externals::serialized_size --args 7u64
+task 4 lines 141-141:  run 0x42::externals::serialized_size --args 7u64
 return values: 8
-task 5 lines 140-140:  run 0x42::externals::digest_size --args x"6d6f7665"
+task 5 lines 143-143:  run 0x42::externals::digest_size --args x"6d6f7665"
 return values: 32
-task 6 lines 142-142:  run 0x42::externals::digest_byte --args x"6d6f7665" 0u64
+task 6 lines 145-145:  run 0x42::externals::digest_byte --args x"6d6f7665" 0u64
 return values: 184
-task 7 lines 144-144:  run 0x42::externals::appended --args 3u64 4u64
+task 7 lines 147-147:  run 0x42::externals::appended --args 3u64 4u64
 return values: 2
-task 8 lines 146-146:  run 0x42::externals::reversed_head --args 3u64 4u64
+task 8 lines 149-149:  run 0x42::externals::reversed_head --args 3u64 4u64
 return values: 4
-task 9 lines 148-148:  run 0x42::externals::holds --args 3u64 4u64 4u64
+task 9 lines 151-151:  run 0x42::externals::holds --args 3u64 4u64 4u64
 return values: true
-task 10 lines 150-150:  run 0x42::externals::holds --args 3u64 4u64 5u64
+task 10 lines 153-153:  run 0x42::externals::holds --args 3u64 4u64 5u64
 return values: false
-task 11 lines 152-152:  run 0x42::externals::publish --signers 0x42 --args x"6d6f7665"
-task 12 lines 154-154:  run 0x42::externals::stored_size --args @0x42
+task 11 lines 155-155:  run 0x42::externals::publish --signers 0x42 --args x"6d6f7665"
+task 12 lines 157-157:  run 0x42::externals::stored_size --args @0x42
 return values: 4

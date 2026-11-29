@@ -1,11 +1,11 @@
 processed 2 tasks
-task 1 lines 6-19:  publish [//! A named address the build does not state, which the driver reports on the]
+task 1 lines 9-22:  publish [//! A named address the build does not state, which the driver reports on the]
 Error: compilation errors:
  error: the module `string` is published at the named address `framework`, which this build does not state; the driver takes it as `--named-address framework=<hex>` (VIR-RUST-MOVE-EXTERNAL)
-  ┌─ TEMPFILE:9:1
-  │
-9 │ #[mv::external(framework)]
-  │ ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   ┌─ TEMPFILE:12:1
+   │
+12 │ #[mv::external(framework)]
+   │ ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 exiting with Verex elaboration errors

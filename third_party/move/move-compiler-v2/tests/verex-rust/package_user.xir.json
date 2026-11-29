@@ -7,14 +7,14 @@
    "type_parameters": [],
    "spec": {"requires": [], "modifies": [], "ensures": [], "aborts_if": []},
    "source_map":
-   {"span": {"start": 405, "end": 436},
+   {"span": {"start": 581, "end": 612},
     "blocks":
-    [{"term": {"start": 502, "end": 502},
+    [{"term": {"start": 678, "end": 678},
       "instrs":
-      [{"start": 468, "end": 495},
-       {"start": 468, "end": 495},
-       {"start": 447, "end": 496},
-       {"start": 447, "end": 496}]}]},
+      [{"start": 644, "end": 671},
+       {"start": 644, "end": 671},
+       {"start": 623, "end": 672},
+       {"start": 623, "end": 672}]}]},
    "returns": ["u64"],
    "params": 1,
    "name": "twice",

@@ -1,14 +1,14 @@
 processed 2 tasks
-task 1 lines 6-47:  publish [//! A field of a destructured value the pattern ignores. `Pair` holds linear]
+task 1 lines 9-50:  publish [//! A field of a destructured value the pattern ignores. `Pair` holds linear]
 Error: compilation errors:
  error: local `_held_right` of type `Receipt` does not have the `drop` ability
-   ┌─ TEMPFILE:33:20
+   ┌─ TEMPFILE:36:20
    │  
-33 │           let held = Pair {
+36 │           let held = Pair {
    │ ╭────────────────────^
-34 │ │             left: take(amount),
-35 │ │             right: take(amount + 1),
-36 │ │         };
+37 │ │             left: take(amount),
+38 │ │             right: take(amount + 1),
+39 │ │         };
    │ ╰─────────^ implicitly dropped here since it is no longer used
 
 

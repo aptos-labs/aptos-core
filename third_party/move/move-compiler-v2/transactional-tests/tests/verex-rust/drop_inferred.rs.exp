@@ -1,6 +1,6 @@
 processed 4 tasks
-task 1 lines 6-63:  publish [//! A generic function whose type parameter's `drop` is inferred, published]
-task 2 lines 65-65:  run 0x42::drop_inferred::first_of --args 4u64 6u64
+task 1 lines 9-66:  publish [//! A generic function whose type parameter's `drop` is inferred, published]
+task 2 lines 68-68:  run 0x42::drop_inferred::first_of --args 4u64 6u64
 return values: 4
-task 3 lines 67-67:  run 0x42::drop_inferred::settle_passed --args 7u64
+task 3 lines 70-70:  run 0x42::drop_inferred::settle_passed --args 7u64
 return values: 7

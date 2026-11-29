@@ -1,6 +1,6 @@
 processed 3 tasks
-task 1 lines 6-19:  publish --syntax=move [module user::hidden {]
-task 2 lines 21-35:  publish [//! A function of the declared Move module that is private. Move reaches a]
+task 1 lines 9-22:  publish --syntax=move [module user::hidden {]
+task 2 lines 24-38:  publish [//! A function of the declared Move module that is private. Move reaches a]
 Error: compilation errors:
  
 loading XIR from `TEMPFILE1`: function `hidden`, block 0, instruction 0: Function(1): function `0x43::hidden::inner` is private to module `0x43::hidden`

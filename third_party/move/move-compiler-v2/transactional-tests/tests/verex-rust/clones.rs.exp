@@ -1,12 +1,12 @@
 processed 7 tasks
-task 1 lines 6-88:  publish [/// Move's `copy` is Rust's `clone`: a value whose type has the ability is]
-task 2 lines 90-90:  run 0x42::clones::independent_copies
+task 1 lines 9-91:  publish [/// Move's `copy` is Rust's `clone`: a value whose type has the ability is]
+task 2 lines 93-93:  run 0x42::clones::independent_copies
 return values: 532
-task 3 lines 92-92:  run 0x42::clones::original_after_copy
+task 3 lines 95-95:  run 0x42::clones::original_after_copy
 return values: 72
-task 4 lines 94-94:  run 0x42::clones::copied_vector
+task 4 lines 97-97:  run 0x42::clones::copied_vector
 return values: 32
-task 5 lines 96-96:  run 0x42::clones::copied_text --args x"6d6f7665" x"766d"
+task 5 lines 99-99:  run 0x42::clones::copied_text --args x"6d6f7665" x"766d"
 return values: 64
-task 6 lines 98-98:  run 0x42::clones::copied_primitive --args 3u64
+task 6 lines 101-101:  run 0x42::clones::copied_primitive --args 3u64
 return values: 33

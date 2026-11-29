@@ -1,19 +1,19 @@
 processed 11 tasks
-task 1 lines 6-106:  publish [//! Moving a field without `copy` out of an owned value, run on the MoveVM: a]
-task 2 lines 108-108:  run 0x42::destructuring::sum --args 3u64 4u64
+task 1 lines 9-109:  publish [//! Moving a field without `copy` out of an owned value, run on the MoveVM: a]
+task 2 lines 111-111:  run 0x42::destructuring::sum --args 3u64 4u64
 return values: 7
-task 3 lines 110-110:  run 0x42::destructuring::first_then_second --args 3u64 4u64
+task 3 lines 113-113:  run 0x42::destructuring::first_then_second --args 3u64 4u64
 return values: 304
-task 4 lines 112-112:  run 0x42::destructuring::nested --args 5u64
+task 4 lines 115-115:  run 0x42::destructuring::nested --args 5u64
 return values: 5
-task 5 lines 114-114:  run 0x42::destructuring::conditional --args 5u64 true
+task 5 lines 117-117:  run 0x42::destructuring::conditional --args 5u64 true
 return values: 5
-task 6 lines 116-116:  run 0x42::destructuring::conditional --args 5u64 false
+task 6 lines 119-119:  run 0x42::destructuring::conditional --args 5u64 false
 return values: 7
-task 7 lines 118-118:  run 0x42::destructuring::generic_number --args 3u64 4u64
+task 7 lines 121-121:  run 0x42::destructuring::generic_number --args 3u64 4u64
 return values: 3
-task 8 lines 120-120:  run 0x42::destructuring::generic_leaf --args 9u64
+task 8 lines 123-123:  run 0x42::destructuring::generic_leaf --args 9u64
 return values: 9
-task 9 lines 122-122:  run 0x42::destructuring::publish --signers 0x42 --args 11u64
-task 10 lines 124-124:  run 0x42::destructuring::take --args @0x42
+task 9 lines 125-125:  run 0x42::destructuring::publish --signers 0x42 --args 11u64
+task 10 lines 127-127:  run 0x42::destructuring::take --args @0x42
 return values: 11

@@ -1,16 +1,16 @@
 processed 10 tasks
-task 1 lines 6-51:  publish [//! Checked arithmetic, comparisons, and a call between the module's own]
-task 2 lines 53-53:  run 0x42::scalars::sum --args 8u64 2u64
+task 1 lines 9-54:  publish [//! Checked arithmetic, comparisons, and a call between the module's own]
+task 2 lines 56-56:  run 0x42::scalars::sum --args 8u64 2u64
 return values: 10
-task 3 lines 55-55:  run 0x42::scalars::quotient --args 81u64 9u64
+task 3 lines 58-58:  run 0x42::scalars::quotient --args 81u64 9u64
 return values: 9
-task 4 lines 57-57:  run 0x42::scalars::ordered --args 1u64 2u64
+task 4 lines 60-60:  run 0x42::scalars::ordered --args 1u64 2u64
 return values: true
-task 5 lines 59-59:  run 0x42::scalars::masked --args 12u32 10u32
+task 5 lines 62-62:  run 0x42::scalars::masked --args 12u32 10u32
 return values: 14
-task 6 lines 61-61:  run 0x42::scalars::through_call --args 8u64 2u64
+task 6 lines 64-64:  run 0x42::scalars::through_call --args 8u64 2u64
 return values: 4
-task 7 lines 63-63:  run 0x42::scalars::sum --args 18446744073709551615u64 1u64
+task 7 lines 66-66:  run 0x42::scalars::sum --args 18446744073709551615u64 1u64
 Error: Function execution failed with VMError: {
     major_status: ARITHMETIC_ERROR,
     sub_status: None,
@@ -18,7 +18,7 @@ Error: Function execution failed with VMError: {
     indices: [],
     offsets: [(FunctionDefinitionIndex(8), 2)],
 }
-task 8 lines 65-65:  run 0x42::scalars::quotient --args 9u64 0u64
+task 8 lines 68-68:  run 0x42::scalars::quotient --args 9u64 0u64
 Error: Function execution failed with VMError: {
     major_status: ARITHMETIC_ERROR,
     sub_status: None,
@@ -26,7 +26,7 @@ Error: Function execution failed with VMError: {
     indices: [],
     offsets: [(FunctionDefinitionIndex(6), 2)],
 }
-task 9 lines 67-67:  run 0x42::scalars::narrowed --args 256u64
+task 9 lines 70-70:  run 0x42::scalars::narrowed --args 256u64
 Error: Function execution failed with VMError: {
     major_status: ARITHMETIC_ERROR,
     sub_status: None,

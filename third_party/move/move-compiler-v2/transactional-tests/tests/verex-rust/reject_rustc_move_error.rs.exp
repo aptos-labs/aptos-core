@@ -1,23 +1,23 @@
 processed 3 tasks
-task 1 lines 6-18:  publish --syntax=move [module user::opaque {]
-task 2 lines 20-47:  publish [//! A Rust contract that rustc itself rejects with a move error (`E0382`):]
+task 1 lines 9-21:  publish --syntax=move [module user::opaque {]
+task 2 lines 23-50:  publish [//! A Rust contract that rustc itself rejects with a move error (`E0382`):]
 Error: compilation errors:
  
 `verex-rust-move` failed on `TEMPFILE1`:
 Rust exporter failed:
 error[E0382]: use of moved value: `first`
-  --> TEMPFILE1:40:32
+  --> TEMPFILE1:43:32
    |
-38 |         let first = crate::opaque::make(value);
+41 |         let first = crate::opaque::make(value);
    |             ----- move occurs because `first` has type `opaque::Opaque`, which does not implement the `Copy` trait
-39 |         let second = first;
+42 |         let second = first;
    |                      ----- value moved here
-40 |         crate::opaque::consume(first) + crate::opaque::consume(second)
+43 |         crate::opaque::consume(first) + crate::opaque::consume(second)
    |                                ^^^^^ value used here after move
    |
 help: consider cloning the value if the performance cost is acceptable
    |
-39 |         let second = first.clone();
+42 |         let second = first.clone();
    |                           ++++++++
 
 error: aborting due to 1 previous error

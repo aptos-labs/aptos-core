@@ -1,20 +1,20 @@
 processed 5 tasks
-task 1 lines 6-18:  publish --syntax=move [module user::opaque {]
-task 2 lines 20-43:  publish [//! Matching binding control: `user::opaque::Opaque` has no Move abilities, and]
-task 3 lines 45-45:  run 0x42::reject_external_extra_abilities::passthrough --args 7u64
+task 1 lines 9-21:  publish --syntax=move [module user::opaque {]
+task 2 lines 23-46:  publish [//! Matching binding control: `user::opaque::Opaque` has no Move abilities, and]
+task 3 lines 48-48:  run 0x42::reject_external_extra_abilities::passthrough --args 7u64
 return values: 7
-task 4 lines 47-79:  publish [//! A struct declared in Rust with abilities the Move struct does not have:]
+task 4 lines 50-82:  publish [//! A struct declared in Rust with abilities the Move struct does not have:]
 Error: compilation errors:
  error: local `_4` of type `0x43::opaque::Opaque` does not have the `copy` ability
-   ┌─ TEMPFILE2:67:22
+   ┌─ TEMPFILE2:70:22
    │
-67 │         let second = first.clone();
+70 │         let second = first.clone();
    │                      ^^^^^^^^^^^^^ reference content copied here
 
 error: local `_held` of type `0x43::opaque::Opaque` does not have the `drop` ability
-   ┌─ TEMPFILE2:72:21
+   ┌─ TEMPFILE2:75:21
    │
-72 │         let _held = crate::opaque::make(value);
+75 │         let _held = crate::opaque::make(value);
    │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ implicitly dropped here since it is no longer used
 
 

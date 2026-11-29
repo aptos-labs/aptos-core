@@ -1,4 +1,4 @@
 processed 3 tasks
-task 1 lines 6-21:  publish [/// `pub(crate)` is Move's `public(package)`. Within one module it needs]
-task 2 lines 23-23:  run 0x42::package_visibility::twice --args 7u64
+task 1 lines 9-24:  publish [/// `pub(crate)` is Move's `public(package)`. Within one module it needs]
+task 2 lines 26-26:  run 0x42::package_visibility::twice --args 7u64
 return values: 9

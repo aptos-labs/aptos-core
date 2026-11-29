@@ -1,8 +1,8 @@
 processed 5 tasks
-task 1 lines 6-50:  publish [/// The comparison operators of the primitives inside an instance, on the]
-task 2 lines 52-52:  run 0x42::comparisons::largest --args 3u64 7u64
+task 1 lines 9-53:  publish [/// The comparison operators of the primitives inside an instance, on the]
+task 2 lines 55-55:  run 0x42::comparisons::largest --args 3u64 7u64
 return values: 7
-task 3 lines 54-54:  run 0x42::comparisons::equal --args 4u64 4u64
+task 3 lines 57-57:  run 0x42::comparisons::equal --args 4u64 4u64
 return values: true
-task 4 lines 56-56:  run 0x42::comparisons::points --args 9u64 true
+task 4 lines 59-59:  run 0x42::comparisons::points --args 9u64 true
 return values: false

@@ -1,8 +1,8 @@
 processed 4 tasks
-task 1 lines 6-41:  publish [//! Inherent methods: a function of an inherent `impl` of a struct of the]
-task 2 lines 43-43:  run 0x42::methods::bumped --args 7u64 5u64
+task 1 lines 9-44:  publish [//! Inherent methods: a function of an inherent `impl` of a struct of the]
+task 2 lines 46-46:  run 0x42::methods::bumped --args 7u64 5u64
 return values: 12
-task 3 lines 45-45:  run 0x42::methods::bumped --args 18446744073709551615u64 1u64
+task 3 lines 48-48:  run 0x42::methods::bumped --args 18446744073709551615u64 1u64
 Error: Function execution failed with VMError: {
     major_status: ARITHMETIC_ERROR,
     sub_status: None,

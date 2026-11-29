@@ -1,26 +1,26 @@
 processed 25 tasks
-task 1 lines 6-122:  publish [/// `Vec<T>` as Move's `vector<T>`: its methods are calls of the Move standard]
-task 2 lines 124-124:  run 0x42::vectors::length
+task 1 lines 9-125:  publish [/// `Vec<T>` as Move's `vector<T>`: its methods are calls of the Move standard]
+task 2 lines 127-127:  run 0x42::vectors::length
 return values: 3
-task 3 lines 126-126:  run 0x42::vectors::element --args 1u64
+task 3 lines 129-129:  run 0x42::vectors::element --args 1u64
 return values: 20
-task 4 lines 128-128:  run 0x42::vectors::total
+task 4 lines 131-131:  run 0x42::vectors::total
 return values: 60
-task 5 lines 130-130:  run 0x42::vectors::overwritten --args 2u64 99u64
+task 5 lines 133-133:  run 0x42::vectors::overwritten --args 2u64 99u64
 return values: 99
-task 6 lines 132-132:  run 0x42::vectors::bumped --args 0u64
+task 6 lines 135-135:  run 0x42::vectors::bumped --args 0u64
 return values: 11
-task 7 lines 134-134:  run 0x42::vectors::empty_is_empty
+task 7 lines 137-137:  run 0x42::vectors::empty_is_empty
 return values: true
-task 8 lines 136-136:  run 0x42::vectors::three_is_empty
+task 8 lines 139-139:  run 0x42::vectors::three_is_empty
 return values: false
-task 9 lines 138-138:  run 0x42::vectors::removed --args 0u64
+task 9 lines 141-141:  run 0x42::vectors::removed --args 0u64
 return values: 10
-task 10 lines 140-140:  run 0x42::vectors::after_remove --args 0u64 0u64
+task 10 lines 143-143:  run 0x42::vectors::after_remove --args 0u64 0u64
 return values: 20
-task 11 lines 142-142:  run 0x42::vectors::after_remove --args 1u64 1u64
+task 11 lines 145-145:  run 0x42::vectors::after_remove --args 1u64 1u64
 return values: 30
-task 12 lines 144-144:  run 0x42::vectors::removed --args 3u64
+task 12 lines 147-147:  run 0x42::vectors::removed --args 3u64
 Error: Function execution failed with VMError: {
     major_status: ABORTED,
     sub_status: Some(131072),
@@ -28,11 +28,11 @@ Error: Function execution failed with VMError: {
     indices: [],
     offsets: [(FunctionDefinitionIndex(2), 11)],
 }
-task 13 lines 146-146:  run 0x42::vectors::swap_removed --args 0u64
+task 13 lines 149-149:  run 0x42::vectors::swap_removed --args 0u64
 return values: 10
-task 14 lines 148-148:  run 0x42::vectors::after_swap_remove --args 0u64 0u64
+task 14 lines 151-151:  run 0x42::vectors::after_swap_remove --args 0u64 0u64
 return values: 30
-task 15 lines 150-150:  run 0x42::vectors::swap_removed --args 3u64
+task 15 lines 153-153:  run 0x42::vectors::swap_removed --args 3u64
 Error: Function execution failed with VMError: {
     major_status: VECTOR_OPERATION_ERROR,
     sub_status: Some(1),
@@ -40,9 +40,9 @@ Error: Function execution failed with VMError: {
     indices: [],
     offsets: [(FunctionDefinitionIndex(16), 13)],
 }
-task 16 lines 152-152:  run 0x42::vectors::point_sum
+task 16 lines 155-155:  run 0x42::vectors::point_sum
 return values: 11
-task 17 lines 154-154:  run 0x42::vectors::element --args 3u64
+task 17 lines 157-157:  run 0x42::vectors::element --args 3u64
 Error: Function execution failed with VMError: {
     major_status: VECTOR_OPERATION_ERROR,
     sub_status: Some(1),
@@ -50,16 +50,16 @@ Error: Function execution failed with VMError: {
     indices: [],
     offsets: [(FunctionDefinitionIndex(5), 4)],
 }
-task 18 lines 156-156:  run 0x42::vectors::publish --signers 0x42
-task 19 lines 158-158:  run 0x42::vectors::recorded --args @0x42
+task 18 lines 159-159:  run 0x42::vectors::publish --signers 0x42
+task 19 lines 161-161:  run 0x42::vectors::recorded --args @0x42
 return values: 0
-task 20 lines 160-160:  run 0x42::vectors::record --args @0x42 7u64
-task 21 lines 162-162:  run 0x42::vectors::record --args @0x42 8u64
-task 22 lines 164-164:  run 0x42::vectors::recorded --args @0x42
+task 20 lines 163-163:  run 0x42::vectors::record --args @0x42 7u64
+task 21 lines 165-165:  run 0x42::vectors::record --args @0x42 8u64
+task 22 lines 167-167:  run 0x42::vectors::recorded --args @0x42
 return values: 2
-task 23 lines 166-166:  run 0x42::vectors::recorded_at --args @0x42 1u64
+task 23 lines 169-169:  run 0x42::vectors::recorded_at --args @0x42 1u64
 return values: 8
-task 24 lines 168-168:  run 0x42::vectors::recorded_at --args @0x42 2u64
+task 24 lines 171-171:  run 0x42::vectors::recorded_at --args @0x42 2u64
 Error: Function execution failed with VMError: {
     major_status: VECTOR_OPERATION_ERROR,
     sub_status: Some(1),

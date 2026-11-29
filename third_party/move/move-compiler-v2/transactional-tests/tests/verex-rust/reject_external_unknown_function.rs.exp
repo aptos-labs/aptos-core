@@ -1,5 +1,5 @@
 processed 2 tasks
-task 1 lines 6-22:  publish [//! A function the declared Move module does not have.]
+task 1 lines 9-25:  publish [//! A function the declared Move module does not have.]
 Error: compilation errors:
  
 loading XIR from `TEMPFILE`: external module `0x1::string` has no function `length_of_it`

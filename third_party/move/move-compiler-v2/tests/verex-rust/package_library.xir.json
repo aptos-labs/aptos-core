@@ -7,14 +7,14 @@
    "type_parameters": [],
    "spec": {"requires": [], "modifies": [], "ensures": [], "aborts_if": []},
    "source_map":
-   {"span": {"start": 319, "end": 356},
+   {"span": {"start": 495, "end": 532},
     "blocks":
-    [{"term": {"start": 382, "end": 382},
+    [{"term": {"start": 558, "end": 558},
       "instrs":
-      [{"start": 367, "end": 376},
-       {"start": 367, "end": 376},
-       {"start": 367, "end": 376},
-       {"start": 367, "end": 376}]}]},
+      [{"start": 543, "end": 552},
+       {"start": 543, "end": 552},
+       {"start": 543, "end": 552},
+       {"start": 543, "end": 552}]}]},
    "returns": ["u64"],
    "params": 1,
    "name": "step",
