@@ -13995,6 +13995,7 @@ dependencies = [
  "clap 4.6.7",
  "codespan-reporting",
  "colored",
+ "fs2",
  "itertools 0.15.0",
  "legacy-move-compiler",
  "libtest-mimic",
