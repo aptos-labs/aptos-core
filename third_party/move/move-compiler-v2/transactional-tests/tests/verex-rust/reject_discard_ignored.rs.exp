@@ -1,11 +1,11 @@
 processed 2 tasks
 task 1 lines 9-39:  publish [//! A receipt bound to a wildcard, which discards it at once.]
 Error: compilation errors:
- error: local `_2` of type `Receipt` does not have the `drop` ability
+ error: a value of a type without Move's `drop` is discarded here: `Receipt` is linear, which a declaration is where it derives `Linear` or holds a linear field, and a linear value is consumed by destructuring it in its own module, moved into storage, passed on or returned, never discarded (VIR-RUST-MOVE-DROP)
    ┌─ TEMPFILE:30:17
    │
 30 │         let _ = take(amount);
-   │                 ^^^^^^^^^^^^ implicitly dropped here since it is no longer used
+   │                 ^^^^^^^^^^^^
 
 
-exiting with Verex stackless-bytecode checks failed
+exiting with Verex elaboration errors
