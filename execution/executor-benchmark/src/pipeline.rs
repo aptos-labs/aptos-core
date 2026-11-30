@@ -7,6 +7,7 @@ use crate::{
     ledger_update_stage::{CommitProcessing, LedgerUpdateStage},
     measurements::{EventMeasurements, OverallMeasuring},
     metrics::NUM_TXNS,
+    order_verifier::OrderIndexVerifier,
     position_verifier::PositionIndexVerifier,
     transaction_executor::BENCHMARKS_BLOCK_EXECUTOR_ONCHAIN_CONFIG,
     OverallMeasurement, TransactionCommitter, TransactionExecutor,
@@ -70,6 +71,11 @@ pub struct PipelineConfig {
     /// `--enable-trading-native`.
     pub verify_positions_each_block: bool,
     pub position_verifier: Option<Arc<PositionIndexVerifier>>,
+    /// After each block commits, check the in-memory order index and its
+    /// books against a replay of the committed write sets. Needs
+    /// `--enable-trading-native`.
+    pub verify_orders_each_block: bool,
+    pub order_verifier: Option<Arc<OrderIndexVerifier>>,
 }
 
 pub struct Pipeline<V> {
@@ -317,6 +323,7 @@ where
         let target_version_clone = target_version.clone();
 
         let position_verifier = config.position_verifier.clone();
+        let order_verifier = config.order_verifier.clone();
         if !config.skip_commit {
             let commit_thread = std::thread::Builder::new()
                 .name("txn_committer".to_string())
@@ -328,6 +335,7 @@ where
                         start_version,
                         commit_receiver,
                         position_verifier,
+                        order_verifier,
                     );
                     let final_version = committer.run();
 

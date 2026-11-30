@@ -2,7 +2,8 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    metrics::NUM_TXNS, pipeline::CommitBlockMessage, position_verifier::PositionIndexVerifier,
+    metrics::NUM_TXNS, order_verifier::OrderIndexVerifier, pipeline::CommitBlockMessage,
+    position_verifier::PositionIndexVerifier,
 };
 use aptos_crypto::hash::HashValue;
 use aptos_db::metrics::API_LATENCY_SECONDS;
@@ -54,6 +55,7 @@ pub struct TransactionCommitter<V> {
     start_version: Version,
     block_receiver: mpsc::Receiver<CommitBlockMessage>,
     position_verifier: Option<Arc<PositionIndexVerifier>>,
+    order_verifier: Option<Arc<OrderIndexVerifier>>,
 }
 
 impl<V> TransactionCommitter<V>
@@ -65,12 +67,14 @@ where
         start_version: Version,
         block_receiver: mpsc::Receiver<CommitBlockMessage>,
         position_verifier: Option<Arc<PositionIndexVerifier>>,
+        order_verifier: Option<Arc<OrderIndexVerifier>>,
     ) -> Self {
         Self {
             executor,
             start_version,
             block_receiver,
             position_verifier,
+            order_verifier,
         }
     }
 
@@ -101,6 +105,9 @@ where
             self.executor.pre_commit_block(block_id).unwrap();
             self.executor.commit_ledger(ledger_info_with_sigs).unwrap();
             if let Some(verifier) = &self.position_verifier {
+                verifier.check_block(&output.execution_output);
+            }
+            if let Some(verifier) = &self.order_verifier {
                 verifier.check_block(&output.execution_output);
             }
 

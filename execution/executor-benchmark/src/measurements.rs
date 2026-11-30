@@ -137,6 +137,10 @@ struct ExecutionTimeMeasurement {
     position_fold_total: f64,
     /// Native-position KV + JMT commit, inside the commit stage.
     position_commit_total: f64,
+    /// Native-order base fold, inside the execution stage.
+    order_fold_total: f64,
+    /// Native-order KV + JMT commit, inside the commit stage.
+    order_commit_total: f64,
 }
 
 impl ExecutionTimeMeasurement {
@@ -173,6 +177,12 @@ impl ExecutionTimeMeasurement {
         let position_commit_total = STORAGE_OTHER_TIMERS
             .with_label_values(&["commit_native_position"])
             .get_sample_sum();
+        let order_fold_total = STORAGE_OTHER_TIMERS
+            .with_label_values(&["advance_order_base"])
+            .get_sample_sum();
+        let order_commit_total = STORAGE_OTHER_TIMERS
+            .with_label_values(&["commit_native_order"])
+            .get_sample_sum();
 
         Self {
             output_size,
@@ -187,6 +197,8 @@ impl ExecutionTimeMeasurement {
             commit_total_time: commit_total,
             position_fold_total,
             position_commit_total,
+            order_fold_total,
+            order_commit_total,
         }
     }
 
@@ -212,6 +224,8 @@ impl ExecutionTimeMeasurement {
             commit_total_time: end.commit_total_time - self.commit_total_time,
             position_fold_total: end.position_fold_total - self.position_fold_total,
             position_commit_total: end.position_commit_total - self.position_commit_total,
+            order_fold_total: end.order_fold_total - self.order_fold_total,
+            order_commit_total: end.order_commit_total - self.order_commit_total,
         }
     }
 }
@@ -450,6 +464,22 @@ impl OverallMeasurement {
                 self.prefix,
                 self.delta_execution.position_commit_total / self.delta_execution.commit_total_time,
                 num_txns / self.delta_execution.position_commit_total
+            );
+        }
+        if self.delta_execution.order_fold_total > 0.0 {
+            info!(
+                "{} fraction of execution {:.4} in advance_order_base (component TPS: {:.1})",
+                self.prefix,
+                self.delta_execution.order_fold_total / self.delta_execution.execution_total_time,
+                num_txns / self.delta_execution.order_fold_total
+            );
+        }
+        if self.delta_execution.order_commit_total > 0.0 {
+            info!(
+                "{} fraction of commit {:.4} in commit_native_order (component TPS: {:.1})",
+                self.prefix,
+                self.delta_execution.order_commit_total / self.delta_execution.commit_total_time,
+                num_txns / self.delta_execution.order_commit_total
             );
         }
     }
