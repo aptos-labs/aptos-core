@@ -68,7 +68,7 @@ jobs:
       queue: max
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
           # Nothing here runs git against the remote, and cargo authenticates

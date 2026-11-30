@@ -21,17 +21,21 @@ jobs:
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
         with:
+          persist-credentials: false
           ref: ${{ github.event.inputs.branch }}
 
       - name: Determine next version and update aptos-node/Cargo.toml
-        uses: actions/github-script@v6
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
         id: determine-version
+        env:
+          INPUT_BRANCH: ${{ github.event.inputs.branch }}
+          OVERRIDE_VERSION: ${{ github.event.inputs.override-version }}
         with:
           script: |
-            const branch = "${{ github.event.inputs.branch }}".trim();
-            const overrideVersion = "${{ github.event.inputs.override-version }}".trim();
+            const branch = (process.env.INPUT_BRANCH || "").trim();
+            const overrideVersion = (process.env.OVERRIDE_VERSION || "").trim();
 
             // Read Cargo.toml
             const fs = require("fs");
@@ -86,7 +90,7 @@ jobs:
             core.setOutput("releaseBranch", branch);
             core.setOutput("currentVersion", currentVersion);
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Update Cargo.lock
         run: |
@@ -94,7 +98,7 @@ jobs:
 
       - name: Create Pull Request
         id: create-pr
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
         with:
           token: ${{ secrets.APTOS_BOT_PAT }}
           branch: update-version-${{ github.run_id }}

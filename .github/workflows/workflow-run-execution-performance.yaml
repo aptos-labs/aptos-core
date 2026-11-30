@@ -116,9 +116,10 @@ jobs:
       run_execution_performance_test: ${{ inputs.IGNORE_TARGET_DETERMINATION || github.event_name == 'workflow_dispatch' || steps.determine_test_targets.outputs.run_execution_performance_test == 'true' }}
     steps:
       # The legacy dependency selector still needs the actual tested revision.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: ${{ !inputs.IGNORE_TARGET_DETERMINATION && github.event_name != 'workflow_dispatch' }}
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA }}
           fetch-depth: 0
       - name: Run the test target determinator
@@ -148,8 +149,9 @@ jobs:
         env:
           SELECTION_RESULT: ${{ needs.test-target-determinator.result }}
         run: test "$SELECTION_RESULT" = success
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA }}
         if: ${{ inputs.IGNORE_TARGET_DETERMINATION || needs.test-target-determinator.outputs.run_execution_performance_test == 'true' }}
 
@@ -160,7 +162,13 @@ jobs:
 
       - name: Run single node execution benchmark in performance build mode
         shell: bash
-        run: TABULATE_INSTALL=lib-only pip install tabulate && FLOW="${{ inputs.FLOW }}" SOURCE="${{ inputs.SOURCE }}" RUNNER_NAME="${{ inputs.RUNNER_NAME }}" SKIP_MOVE_E2E="${{ inputs.SKIP_MOVE_E2E && '1' || '' }}" NUMBER_OF_EXECUTION_THREADS="${{ inputs.NUMBER_OF_EXECUTION_THREADS }}" testsuite/single_node_performance.py
+        env:
+          FLOW: ${{ inputs.FLOW }}
+          SOURCE: ${{ inputs.SOURCE }}
+          RUNNER_NAME: ${{ inputs.RUNNER_NAME }}
+          SKIP_MOVE_E2E: ${{ inputs.SKIP_MOVE_E2E && '1' || '' }}
+          NUMBER_OF_EXECUTION_THREADS: ${{ inputs.NUMBER_OF_EXECUTION_THREADS }}
+        run: TABULATE_INSTALL=lib-only pip install tabulate && testsuite/single_node_performance.py
         if: ${{ (inputs.IGNORE_TARGET_DETERMINATION || needs.test-target-determinator.outputs.run_execution_performance_test == 'true') }}
 
       - run: echo "Skipping single node execution performance! Unrelated changes detected."

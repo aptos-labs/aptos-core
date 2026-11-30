@@ -43,8 +43,9 @@ jobs:
     runs-on: runs-on,cpu=64,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
 
       # Install Move Prover tools, matching the rust-unit-tests job.
@@ -89,7 +90,7 @@ jobs:
 
       - name: Upload unit test results
         if: "!cancelled()"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mono-move-parity-unit-results
           path: unit-results.json
@@ -121,13 +122,14 @@ jobs:
       )
     runs-on: runs-on,cpu=64,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
       - name: Build aptos-node
         run: cargo build --locked --package=aptos-node --features=failpoints,smoke-test --release
       - name: Save aptos-node binary to cache
-        uses: runs-on/cache/save@v4
+        uses: runs-on/cache/save@a5f51d6f3fece787d03b7b4e981c82538a0654ed # v4
         with:
           path: target/release/aptos-node
           key: mono-move-parity-aptos-node-${{ github.run_id }}
@@ -141,8 +143,9 @@ jobs:
       )
     runs-on: runs-on,cpu=64,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
       - name: Build smoke test archive and helper binaries
         run: |
@@ -151,7 +154,7 @@ jobs:
           # test binary uses the release aptos-node binary instead of building a debug one.
           LOCAL_SWARM_NODE_RELEASE=1 cargo nextest archive --locked --release --package smoke-test --archive-file smoke-test-archive.tar.zst
       - name: Save smoke test artifacts to cache
-        uses: runs-on/cache/save@v4
+        uses: runs-on/cache/save@a5f51d6f3fece787d03b7b4e981c82538a0654ed # v4
         with:
           path: |
             target/release/aptos
@@ -168,22 +171,23 @@ jobs:
       matrix:
         partition: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
 
       - name: Run postgres database
         run: docker run --detach -p 5432:5432 cimg/postgres:14.2
 
       - name: Restore aptos-node binary from cache
-        uses: runs-on/cache/restore@v4
+        uses: runs-on/cache/restore@a5f51d6f3fece787d03b7b4e981c82538a0654ed # v4
         with:
           path: target/release/aptos-node
           key: mono-move-parity-aptos-node-${{ github.run_id }}
           fail-on-cache-miss: true
 
       - name: Restore smoke test archive and helper binaries from cache
-        uses: runs-on/cache/restore@v4
+        uses: runs-on/cache/restore@a5f51d6f3fece787d03b7b4e981c82538a0654ed # v4
         with:
           path: |
             target/release/aptos
@@ -223,7 +227,7 @@ jobs:
       # test that started passing from one that landed in another partition.
       - name: Upload smoke test results
         if: "!cancelled()"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mono-move-parity-smoke-results-${{ matrix.partition }}
           path: smoke-results-${{ matrix.partition }}.json
@@ -231,7 +235,7 @@ jobs:
 
       - name: Upload smoke test logs for failed and flaky tests
         if: "!cancelled()"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mono-move-parity-smoke-logs-${{ matrix.partition }}
           include-hidden-files: true
@@ -246,11 +250,12 @@ jobs:
     needs: smoke-tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA || github.event.pull_request.head.sha || github.sha }}
       - name: Download every partition's results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: mono-move-parity-smoke-results-*
           path: smoke-results
