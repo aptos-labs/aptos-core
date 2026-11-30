@@ -125,8 +125,8 @@ struct StorageOpt {
     #[clap(long)]
     enable_indexer_grpc: bool,
 
-    /// Attach native-position storage on open. Pair with the
-    /// `native-position-set` / `native-position-delete` workloads.
+    /// Attach trading-native storage (positions, orders, collateral) on
+    /// open. Pair with the `native-position-*` / `native-order-*` workloads.
     #[clap(long)]
     enable_trading_native: bool,
 }
@@ -164,6 +164,11 @@ pub struct PipelineOpt {
     /// a replay of the committed write sets and log a few entries.
     #[clap(long)]
     verify_positions_each_block: bool,
+
+    /// After each block commits, check the in-memory order index and each
+    /// market's book against a replay of the committed write sets.
+    #[clap(long)]
+    verify_orders_each_block: bool,
     /// Skip commit stage - i.e. create executed blocks in memory, but never commit them.
     /// Useful when commit is the bottleneck, to see throughput of the rest of the pipeline.
     #[clap(long)]
@@ -211,6 +216,7 @@ impl PipelineOpt {
             wait_for_indexer_grpc: enable_indexer_grpc,
             onchain_config_from_features: self.onchain_config_from_features,
             verify_positions_each_block: self.verify_positions_each_block,
+            verify_orders_each_block: self.verify_orders_each_block,
             ..Default::default()
         }
     }
