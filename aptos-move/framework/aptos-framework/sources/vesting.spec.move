@@ -37,7 +37,8 @@ spec aptos_framework::vesting {
     /// Implementation: The end of the vesting cliff is stored under VestingContract.vesting_schedule.start_timestamp_secs.
     /// The vest function always checks that timestamp::now_seconds is greater or equal to the end of the vesting cliff
     /// period.
-    /// Enforcement: Audited the check for the end of vesting cliff: [https://github.com/aptos-labs/aptos-core/blob/main/aptos-move/framework/aptos-framework/sources/vesting.move#L566](vest) module.
+    /// Enforcement: Formally verified via [high-level-req-4](vest) that before the cliff ends or before the next period
+    /// completes, vest leaves the vesting schedule and the remaining grant unchanged.
     ///
     /// No.: 5
     /// Requirement: In order to retrieve the total accumulated rewards that have not been distributed, the accumulated
@@ -64,8 +65,8 @@ spec aptos_framework::vesting {
     /// Criticality: High
     /// Implementation: When vesting, the last_completed_period is checked against the next period to vest. This allows
     /// to unlock vested tokens for the next period since last vested, in case they didn't call vest for some periods.
-    /// Enforcement: Audited that vesting doesn't skip periods, but gradually increments to allow shareholders to
-    /// retrieve all the vested tokens.
+    /// Enforcement: Formally verified via [high-level-req-7](vest) that each vest advances last_vested_period by exactly
+    /// one once a period is due, so no period is skipped.
     ///
     /// No.: 8
     /// Requirement: Actions such as obtaining a list of shareholders, calculating accrued rewards, distributing
@@ -91,7 +92,9 @@ spec aptos_framework::vesting {
     /// Implementation: The create_vesting_contract function ensures that the withdrawal_address is not a reserved
     /// address, that it is registered for apt, that the list of shareholders is non-empty, and that the amount of
     /// shareholders matches the amount of buy_ins.
-    /// Enforcement: Formally verified via [high-level-req-10](create_vesting_contract).
+    /// Enforcement: Audited that create_vesting_contract performs these checks. Its
+    /// [high-level-req-10](create_vesting_contract) spec is not verified: the grant pool built by the shareholder loop
+    /// is not tracked, so the pool's shareholder limit cannot be established for the new contract.
     ///
     /// No.: 11
     /// Requirement: Creating a vesting contract account should require the signer (admin) to own an admin store and should
@@ -105,10 +108,10 @@ spec aptos_framework::vesting {
     /// </high-level-req>
     spec module {
         pragma verify = true;
-        pragma aborts_if_is_partial;
         // property 2: The vesting pool should not exceed a maximum of 30 shareholders.
         /// [high-level-spec-2]
-        invariant forall a: address where exists<VestingContract>(a):
+        // Explicit trigger: an inferred one matches every address term.
+        invariant forall a: address {exists<VestingContract>(a)} where exists<VestingContract>(a):
             global<VestingContract>(a).grant_pool.shareholders_limit <= MAXIMUM_SHAREHOLDERS;
     }
 
@@ -154,6 +157,7 @@ spec aptos_framework::vesting {
     }
 
     spec total_accumulated_rewards(vesting_contract_address: address): u64 {
+        pragma aborts_if_is_partial;
         include TotalAccumulatedRewardsAbortsIf;
     }
 
@@ -186,6 +190,7 @@ spec aptos_framework::vesting {
     }
 
     spec accumulated_rewards(vesting_contract_address: address, shareholder_or_beneficiary: address): u64 {
+        pragma aborts_if_is_partial;
         // Partial: the result and the aborts of converting the shares to an amount are not specified.
         include TotalAccumulatedRewardsAbortsIf;
     }
@@ -215,6 +220,7 @@ spec aptos_framework::vesting {
     }
 
     spec create_vesting_contract {
+        pragma aborts_if_is_partial;
         // TODO: Data invariant does not hold.
         pragma verify = false;
         /// [high-level-req-10]
@@ -228,6 +234,7 @@ spec aptos_framework::vesting {
     }
 
     spec unlock_rewards(contract_address: address) {
+        pragma aborts_if_is_partial;
         include UnlockRewardsAbortsIf;
     }
 
@@ -239,24 +246,33 @@ spec aptos_framework::vesting {
     }
 
     spec unlock_rewards_many(contract_addresses: vector<address>) {
-        // TODO: Calls `unlock_rewards` in loop.
-        pragma verify = false;
+        pragma aborts_if_is_partial;
         aborts_if len(contract_addresses) == 0;
     }
 
     spec vest(contract_address: address) {
-        // TODO: Calls `staking_contract::distribute` which is not verified.
-        pragma verify = false;
+        pragma aborts_if_is_partial;
         include UnlockRewardsAbortsIf;
+        let pre = global<VestingContract>(contract_address);
+        let post post_vc = global<VestingContract>(contract_address);
+        let schedule = pre.vesting_schedule;
+        let now = timestamp::spec_now_seconds();
+        let not_due = schedule.start_timestamp_secs > now
+            || (now - schedule.start_timestamp_secs) / schedule.period_duration < schedule.last_vested_period + 1;
+        /// [high-level-req-4]
+        ensures not_due ==> post_vc.vesting_schedule == schedule && post_vc.remaining_grant == pre.remaining_grant;
+        /// [high-level-req-7]
+        ensures !not_due ==> post_vc.vesting_schedule.last_vested_period == schedule.last_vested_period + 1;
+        ensures post_vc.remaining_grant <= pre.remaining_grant;
     }
 
     spec vest_many(contract_addresses: vector<address>) {
-        // TODO: Calls `vest` in loop.
-        pragma verify = false;
+        pragma aborts_if_is_partial;
         aborts_if len(contract_addresses) == 0;
     }
 
     spec distribute(contract_address: address) {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of the distribution loops and of depositing the coins are not specified.
         include ActiveVestingContractAbortsIf;
 
@@ -265,21 +281,25 @@ spec aptos_framework::vesting {
     }
 
     spec distribute_many(contract_addresses: vector<address>) {
-        // TODO: Calls `distribute` in loop.
-        pragma verify = false;
+        pragma aborts_if_is_partial;
         aborts_if len(contract_addresses) == 0;
     }
 
     spec terminate_vesting_contract(admin: &signer, contract_address: address) {
-        // TODO: Calls `staking_contract::distribute` which is not verified.
-        pragma verify = false;
+        pragma aborts_if_is_partial;
+        // Partial: the aborts of the distribution loop, of reading the stake and of unlocking it are not specified.
         include ActiveVestingContractAbortsIf;
 
         let vesting_contract = global<VestingContract>(contract_address);
         include WithdrawStakeAbortsIf { vesting_contract };
+        aborts_if signer::address_of(admin) != vesting_contract.admin;
+        let post post_vesting_contract = global<VestingContract>(contract_address);
+        ensures post_vesting_contract.state == VESTING_POOL_TERMINATED;
+        ensures post_vesting_contract.remaining_grant == 0;
     }
 
     spec admin_withdraw(admin: &signer, contract_address: address) {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of the distribution loop and of moving the coins to the withdrawal address are not
         // specified.
         let vesting_contract = global<VestingContract>(contract_address);
@@ -295,6 +315,7 @@ spec aptos_framework::vesting {
         new_operator: address,
         commission_percentage: u64,
     ) {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of the distribution loop and of paying the commission are not specified.
         include VerifyAdminAbortsIf;
 
@@ -308,7 +329,7 @@ spec aptos_framework::vesting {
         aborts_if simple_map::spec_contains_key(staking_contracts, new_operator);
 
         let staking_contract = simple_map::spec_get(staking_contracts, old_operator);
-        include DistributeInternalAbortsIf { staker: acc, operator: old_operator, staking_contract };
+        include staking_contract::DistributeInternalAbortsIf { staker: acc, operator: old_operator, staking_contract };
 
         let post post_vesting_contract = global<VestingContract>(contract_address);
         ensures post_vesting_contract.staking.operator == new_operator;
@@ -320,6 +341,7 @@ spec aptos_framework::vesting {
         contract_address: address,
         new_commission_percentage: u64,
     ) {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of distributing the unlocked stake and of paying the commission are not specified.
         include VerifyAdminAbortsIf;
         aborts_if new_commission_percentage > 100;
@@ -339,7 +361,6 @@ spec aptos_framework::vesting {
         contract_address: address,
         new_voter: address,
     ) {
-        pragma verify_duration_estimate = 300;
         include VerifyAdminAbortsIf;
 
         let vesting_contract = global<VestingContract>(contract_address);
@@ -375,8 +396,8 @@ spec aptos_framework::vesting {
         shareholder: address,
         new_beneficiary: address,
     ) {
-        pragma verify_duration_estimate = 300;
         aborts_if !account::spec_exists_at(new_beneficiary);
+        aborts_if !exists<coin::CoinInfo<AptosCoin>>(@aptos_framework);
         include VerifyAdminAbortsIf;
         let post vesting_contract = global<VestingContract>(contract_address);
         ensures simple_map::spec_contains_key(vesting_contract.beneficiaries,shareholder);
@@ -428,7 +449,6 @@ spec aptos_framework::vesting {
 
     spec get_vesting_account_signer(admin: &signer, contract_address: address): signer {
         pragma opaque;
-        pragma aborts_if_is_partial = false;
         include VerifyAdminAbortsIf;
         ensures signer::address_of(result)
             == global<VestingContract>(contract_address).signer_cap.account;
@@ -439,13 +459,10 @@ spec aptos_framework::vesting {
         ensures signer::address_of(result) == vesting_contract.signer_cap.account;
     }
 
-    spec fun spec_get_vesting_account_signer(vesting_contract: VestingContract): signer;
-
     spec create_vesting_contract_account(
         admin: &signer,
         contract_creation_seed: vector<u8>,
     ): (signer, SignerCapability) {
-        pragma verify_duration_estimate = 300;
         let admin_addr = signer::address_of(admin);
         let admin_store = global<AdminStore>(admin_addr);
         let seed = bcs::to_bytes(admin_addr);
@@ -473,7 +490,6 @@ spec aptos_framework::vesting {
     }
 
     spec verify_admin(admin: &signer, vesting_contract: &VestingContract) {
-        pragma verify_duration_estimate = 120;
         /// [high-level-req-9]
         aborts_if signer::address_of(admin) != vesting_contract.admin;
     }
@@ -485,11 +501,11 @@ spec aptos_framework::vesting {
 
     spec assert_active_vesting_contract(contract_address: address) {
         pragma opaque;
-        pragma aborts_if_is_partial = false;
         include ActiveVestingContractAbortsIf;
     }
 
     spec unlock_stake(vesting_contract: &VestingContract, amount: u64) {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of the distribution loop, of paying the commission and of unlocking the stake are not
         // specified.
         include UnlockStakeAbortsIf;
@@ -507,10 +523,11 @@ spec aptos_framework::vesting {
         // verify staking_contract::distribute_internal()
         let store = global<staking_contract::Store>(acc);
         let staking_contract = simple_map::spec_get(store.staking_contracts, operator);
-        include amount != 0 ==> DistributeInternalAbortsIf { staker: acc, operator, staking_contract };
+        include amount != 0 ==> staking_contract::DistributeInternalAbortsIf { staker: acc, operator, staking_contract };
     }
 
     spec withdraw_stake(vesting_contract: &VestingContract, contract_address: address): Coin<AptosCoin> {
+        pragma aborts_if_is_partial;
         // Partial: the aborts of the distribution loop and of withdrawing the coins are not specified.
         include WithdrawStakeAbortsIf;
     }
@@ -525,36 +542,7 @@ spec aptos_framework::vesting {
         // verify staking_contract::distribute_internal()
         let store = global<staking_contract::Store>(contract_address);
         let staking_contract = simple_map::spec_get(store.staking_contracts, operator);
-        include DistributeInternalAbortsIf { staker: contract_address, operator, staking_contract };
-    }
-
-    spec schema DistributeInternalAbortsIf {
-        staker: address;    // The verification below does not contain the loop in staking_contract::update_distribution_pool().
-        operator: address;
-        staking_contract: staking_contract::StakingContract;
-
-        let pool_address = staking_contract.pool_address;
-        aborts_if !exists<stake::StakePool>(pool_address);
-        let stake_pool = global<stake::StakePool>(pool_address);
-        let inactive = stake_pool.inactive.value;
-        let pending_inactive = stake_pool.pending_inactive.value;
-        aborts_if inactive + pending_inactive > MAX_U64;
-
-        // verify stake::withdraw_with_cap()
-        let total_potential_withdrawable = inactive + pending_inactive;
-        let pool_address_1 = staking_contract.owner_cap.pool_address;
-        aborts_if !exists<stake::StakePool>(pool_address_1);
-        let stake_pool_1 = global<stake::StakePool>(pool_address_1);
-        aborts_if !exists<stake::ValidatorSet>(@aptos_framework);
-        let validator_set = global<stake::ValidatorSet>(@aptos_framework);
-        let inactive_state = !stake::spec_contains(validator_set.pending_active, pool_address_1)
-            && !stake::spec_contains(validator_set.active_validators, pool_address_1)
-            && !stake::spec_contains(validator_set.pending_inactive, pool_address_1);
-        let inactive_1 = stake_pool_1.inactive.value;
-        let pending_inactive_1 = stake_pool_1.pending_inactive.value;
-        let new_inactive_1 = inactive_1 + pending_inactive_1;
-        aborts_if inactive_state && timestamp::spec_now_seconds() >= stake_pool_1.locked_until_secs
-            && inactive_1 + pending_inactive_1 > MAX_U64;
+        include staking_contract::DistributeInternalAbortsIf { staker: contract_address, operator, staking_contract };
     }
 
     spec get_beneficiary(contract: &VestingContract, shareholder: address): address {
@@ -567,8 +555,11 @@ spec aptos_framework::vesting {
         admin: signer;
         aborts_if !exists<VestingContract>(contract_address);
         let vesting_contract = global<VestingContract>(contract_address);
-        // aborts_if !exists<VestingAccountManagement>(contract_address) ==> exists<VestingAccountManagement>(vesting_contract.signer_cap.account);
         aborts_if signer::address_of(admin) != vesting_contract.admin;
+        // A missing role store is created at the account of the signer capability.
+        let cap_account = vesting_contract.signer_cap.account;
+        aborts_if !exists<VestingAccountManagement>(contract_address)
+            && (exists<VestingAccountManagement>(cap_account) || cap_account != contract_address);
     }
 
     spec schema VerifyAdminAbortsIf {

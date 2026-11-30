@@ -1,0 +1,534 @@
+// Copyright (c) Aptos Foundation
+// Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+
+//! Overlay resolution for Verex `.lean_exp` baselines.
+//!
+//! Expectations for Move sources inside `$APTOS_CORE_ROOT` live under
+//! `$VEREX_ROOT/overlay/aptos-core/`, mirroring paths relative to
+//! `$APTOS_CORE_ROOT`.
+//!
+//! Lookup rule (by directory):
+//! - Let `D` be the directory of the Move source relative to `$APTOS_CORE_ROOT`
+//!   (checked by canonicalized path components).
+//! - If `$VEREX_ROOT/overlay/aptos-core/D` exists as a directory, the overlay
+//!   is **authoritative** for `D`:
+//!   - a stale `<stem>.lean_exp` beside the source in `aptos-core` is an error
+//!     naming both the stale file and its overlay destination, never read;
+//!   - the baseline path is `$VEREX_ROOT/overlay/aptos-core/D/<stem>.lean_exp`
+//!     (missing means "expect no errors").
+//! - Otherwise (non-overlayed directory, or source outside `$APTOS_CORE_ROOT`),
+//!   reads use `<source_dir>/<stem>.lean_exp` beside the source as before.
+//! - Every write (`UB=1` / `UPBL=1` / `UPDATE_BASELINE=1`) for a source inside
+//!   `$APTOS_CORE_ROOT` targets the overlay, creating the overlay directory
+//!   with its `.overlay` marker on first write and preserving `.overlay` when
+//!   removing a now-clean baseline.
+
+use anyhow::{bail, Context, Result};
+use std::{
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+};
+
+/// Relative path of the `aptos-core` mirror inside `$VEREX_ROOT`.
+pub const OVERLAY_APTOS_CORE_REL: &str = "overlay/aptos-core";
+
+/// Marker file keeping an overlayed directory tracked in git when it holds no
+/// `.lean_exp` or `.proof.lean` files.
+pub const OVERLAY_MARKER: &str = ".overlay";
+
+/// Extension of Verex Move Prover baseline files.
+pub const LEAN_EXP_EXT: &str = "lean_exp";
+
+/// Resolved `.lean_exp` baseline target for a Move source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeanBaseline {
+    /// Filesystem path of the `.lean_exp` file to read or update.
+    pub path: PathBuf,
+    /// Overlay directory under `$VEREX_ROOT/overlay/aptos-core/` when `path`
+    /// lives in the overlay (`None` for non-overlayed reads and sources outside
+    /// `$APTOS_CORE_ROOT`).
+    pub overlay_dir: Option<PathBuf>,
+}
+
+impl LeanBaseline {
+    /// Runs `apply` to write or remove an updated baseline file, maintaining
+    /// the directory's `.overlay` marker whenever the target is in the overlay:
+    /// - writing a non-empty baseline creates the overlay directory and its
+    ///   `.overlay` marker (making the directory authoritative from then on);
+    /// - removing a now-clean baseline (or updating inside an already-overlayed
+    ///   directory) keeps `.overlay` present so git never drops the directory.
+    pub fn update_with(
+        &self,
+        is_empty: bool,
+        apply: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let existed = self.path.exists();
+        let should_mark = self
+            .overlay_dir
+            .as_ref()
+            .is_some_and(|dir| !is_empty || existed || dir.is_dir());
+        apply(&self.path)?;
+        if should_mark {
+            if let Some(dir) = &self.overlay_dir {
+                ensure_overlay_marker(dir)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ensures `overlay_dir` and its `.overlay` marker file exist.
+pub fn ensure_overlay_marker(overlay_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(overlay_dir).with_context(|| {
+        format!(
+            "failed to create overlay directory {}",
+            overlay_dir.display()
+        )
+    })?;
+    let marker = overlay_dir.join(OVERLAY_MARKER);
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&marker)
+        .with_context(|| format!("failed to create overlay marker {}", marker.display()))?;
+    Ok(marker)
+}
+
+/// Resolves the `.lean_exp` baseline path for `source_path`.
+///
+/// This is the single Rust lookup function for Verex `.lean_exp` baselines.
+pub fn resolve_lean_baseline(
+    source_path: &Path,
+    aptos_core_root: &Path,
+    verex_root: &Path,
+    update_baseline: bool,
+) -> Result<LeanBaseline> {
+    let canonical_aptos_root = fs::canonicalize(aptos_core_root).with_context(|| {
+        format!(
+            "failed to canonicalize aptos-core root {}",
+            aptos_core_root.display()
+        )
+    })?;
+    let canonical_verex_root = fs::canonicalize(verex_root)
+        .with_context(|| format!("failed to canonicalize verex root {}", verex_root.display()))?;
+    if !source_path.is_file() {
+        bail!("expected a Move source file, got {}", source_path.display());
+    }
+    let raw_parent = match source_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let source_dir = fs::canonicalize(raw_parent).with_context(|| {
+        format!(
+            "failed to canonicalize Move source directory {}",
+            raw_parent.display()
+        )
+    })?;
+    let file_name = source_path
+        .file_name()
+        .with_context(|| format!("Move source {} has no file name", source_path.display()))?;
+    let baseline_name = Path::new(file_name).with_extension(LEAN_EXP_EXT);
+    let beside_source = source_dir.join(&baseline_name);
+
+    // Component-boundary check: Path::strip_prefix compares path components,
+    // never bare string prefixes.
+    let Ok(rel_dir) = source_dir.strip_prefix(&canonical_aptos_root) else {
+        return Ok(LeanBaseline {
+            path: beside_source,
+            overlay_dir: None,
+        });
+    };
+
+    let overlay_rel_dir = Path::new(OVERLAY_APTOS_CORE_REL).join(rel_dir);
+    let overlay_dir = canonical_verex_root.join(&overlay_rel_dir);
+    let overlay_file = overlay_dir.join(&baseline_name);
+    let overlay_rel_file = overlay_rel_dir.join(&baseline_name);
+
+    if overlay_dir.is_dir() {
+        if beside_source.symlink_metadata().is_ok() {
+            bail!(
+                "stale lean baseline in aptos-core for overlayed directory: {} \
+                 (remove it; baselines for this directory belong at {} under VEREX_ROOT, i.e. {})",
+                beside_source.display(),
+                overlay_rel_file.display(),
+                overlay_file.display(),
+            );
+        }
+        return Ok(LeanBaseline {
+            path: overlay_file,
+            overlay_dir: Some(overlay_dir),
+        });
+    }
+
+    if update_baseline {
+        Ok(LeanBaseline {
+            path: overlay_file,
+            overlay_dir: Some(overlay_dir),
+        })
+    } else {
+        Ok(LeanBaseline {
+            path: beside_source,
+            overlay_dir: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            loop {
+                let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("move-model-exchange-overlay-{label}-{pid}-{id}"));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp test dir {}: {err}", path.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct Fixture {
+        _temp: TempDir,
+        root: PathBuf,
+        aptos: PathBuf,
+        verex: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let temp = TempDir::new(label);
+            let root = fs::canonicalize(&temp.path).unwrap();
+            let aptos = root.join("aptos-core");
+            let verex = root.join("verex");
+            fs::create_dir_all(&aptos).unwrap();
+            fs::create_dir_all(&verex).unwrap();
+            Self {
+                _temp: temp,
+                root,
+                aptos,
+                verex,
+            }
+        }
+
+        fn write_aptos(&self, rel: &str, contents: &str) -> PathBuf {
+            let path = self.aptos.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            path
+        }
+
+        fn write_overlay(&self, rel: &str, contents: &str) -> PathBuf {
+            let path = self.verex.join(OVERLAY_APTOS_CORE_REL).join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    fn apply_baseline_write(path: &Path, text: &str) -> Result<()> {
+        if !text.is_empty() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, text)?;
+        } else if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlayed_dir_reads_overlay_and_missing_means_missing() {
+        let fx = Fixture::new("overlayed-read");
+        let present = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/a.move",
+            "module 0x1::a {}",
+        );
+        let clean = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/b.move",
+            "module 0x1::b {}",
+        );
+        let expected_present = fx.write_overlay(
+            "third_party/move/move-prover/tests/sources/functional/a.lean_exp",
+            "overlay diagnostic\n",
+        );
+
+        let res_present = resolve_lean_baseline(&present, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(res_present.path, expected_present);
+        assert_eq!(
+            fs::read_to_string(&res_present.path).unwrap(),
+            "overlay diagnostic\n"
+        );
+        assert_eq!(
+            res_present.overlay_dir.as_deref(),
+            Some(expected_present.parent().unwrap())
+        );
+
+        let res_clean = resolve_lean_baseline(&clean, &fx.aptos, &fx.verex, false).unwrap();
+        let expected_clean = fx
+            .verex
+            .join(OVERLAY_APTOS_CORE_REL)
+            .join("third_party/move/move-prover/tests/sources/functional/b.lean_exp");
+        assert_eq!(res_clean.path, expected_clean);
+        assert!(
+            !res_clean.path.exists(),
+            "missing overlay baseline must stay missing (no fallback)"
+        );
+    }
+
+    #[test]
+    fn overlayed_dir_with_stale_aptos_baseline_errors_naming_both_paths() {
+        let fx = Fixture::new("stale");
+        let src = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/stale.move",
+            "module 0x1::stale {}",
+        );
+        let stale = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/stale.lean_exp",
+            "stale copy in aptos-core\n",
+        );
+        // Overlay dir is authoritative even when it holds only `.overlay`.
+        fx.write_overlay(
+            "third_party/move/move-prover/tests/sources/functional/.overlay",
+            "",
+        );
+
+        for update_baseline in [false, true] {
+            let err = resolve_lean_baseline(&src, &fx.aptos, &fx.verex, update_baseline)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&stale.display().to_string()),
+                "error must name stale aptos-core file (update={update_baseline}): {err}"
+            );
+            assert!(
+                err.contains("overlay/aptos-core/third_party/move/move-prover/tests/sources/functional/stale.lean_exp"),
+                "error must name overlay destination (update={update_baseline}): {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_overlayed_sibling_and_empty_overlay_read_beside_source() {
+        let fx = Fixture::new("non-overlayed");
+        let func_src = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/f.move",
+            "module 0x1::f {}",
+        );
+        let func_exp = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/functional/f.lean_exp",
+            "func beside source\n",
+        );
+        let reg_src = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/regression/r.move",
+            "module 0x1::r {}",
+        );
+        let reg_exp = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/regression/r.lean_exp",
+            "reg beside source\n",
+        );
+
+        // With overlay completely empty, reads go beside the source.
+        let empty_res = resolve_lean_baseline(&func_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(empty_res.path, func_exp);
+        assert_eq!(empty_res.overlay_dir, None);
+
+        // Overlay `functional`, leaving sibling `regression` non-overlayed.
+        fs::remove_file(&func_exp).unwrap();
+        fx.write_overlay(
+            "third_party/move/move-prover/tests/sources/functional/.overlay",
+            "",
+        );
+
+        let sibling_res = resolve_lean_baseline(&reg_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(sibling_res.path, reg_exp);
+        assert_eq!(sibling_res.overlay_dir, None);
+    }
+
+    #[test]
+    fn first_write_to_unoverlayed_dir_creates_marker_and_makes_reads_authoritative() {
+        let fx = Fixture::new("first-write");
+        let src_a = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/newdir/a.move",
+            "module 0x1::a {}",
+        );
+        let src_b = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/newdir/b.move",
+            "module 0x1::b {}",
+        );
+        let aptos_exp_a = src_a.with_extension(LEAN_EXP_EXT);
+        let overlay_dir = fx
+            .verex
+            .join(OVERLAY_APTOS_CORE_REL)
+            .join("third_party/move/move-prover/tests/sources/newdir");
+        let overlay_marker = overlay_dir.join(OVERLAY_MARKER);
+        let overlay_exp_a = overlay_dir.join("a.lean_exp");
+
+        assert!(!overlay_dir.exists());
+
+        // Write mode targets the overlay even before the directory is overlayed.
+        let write_target = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, true).unwrap();
+        assert_eq!(write_target.path, overlay_exp_a);
+        assert_eq!(
+            write_target.overlay_dir.as_deref(),
+            Some(overlay_dir.as_path())
+        );
+
+        write_target
+            .update_with(false, |p| apply_baseline_write(p, "new error\n"))
+            .unwrap();
+
+        assert!(overlay_exp_a.is_file());
+        assert_eq!(fs::read_to_string(&overlay_exp_a).unwrap(), "new error\n");
+        assert!(
+            overlay_marker.is_file(),
+            "first write must create .overlay marker"
+        );
+        assert!(
+            !aptos_exp_a.exists(),
+            "write must never create a baseline in aptos-core"
+        );
+
+        // Subsequent reads now treat the directory as authoritative.
+        let read_a = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(read_a.path, overlay_exp_a);
+
+        // A sibling source in the same directory has no fallback to aptos-core
+        // and rejects any stale aptos-core baseline.
+        let read_b = resolve_lean_baseline(&src_b, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(read_b.path, overlay_dir.join("b.lean_exp"));
+        assert!(!read_b.path.exists());
+
+        let stale_b = fx.write_aptos(
+            "third_party/move/move-prover/tests/sources/newdir/b.lean_exp",
+            "stale\n",
+        );
+        let err = resolve_lean_baseline(&src_b, &fx.aptos, &fx.verex, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&stale_b.display().to_string()));
+        fs::remove_file(&stale_b).unwrap();
+
+        // Removing the last baseline in the directory preserves `.overlay`.
+        let remove_target = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, true).unwrap();
+        remove_target
+            .update_with(true, |p| apply_baseline_write(p, ""))
+            .unwrap();
+        assert!(
+            !overlay_exp_a.exists(),
+            "now-clean baseline should be removed"
+        );
+        assert!(
+            overlay_marker.is_file(),
+            ".overlay marker must stay after removing the last baseline"
+        );
+        assert!(overlay_dir.is_dir());
+
+        // Directory remains authoritative after the last baseline is removed.
+        let read_after_remove = resolve_lean_baseline(&src_a, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(read_after_remove.path, overlay_exp_a);
+        assert!(!read_after_remove.path.exists());
+    }
+
+    #[test]
+    fn source_outside_aptos_core_and_prefix_sibling_keep_beside_source_path() {
+        let fx = Fixture::new("outside");
+
+        // User package completely outside aptos-core.
+        let user_dir = fx.root.join("user-pkg/sources");
+        fs::create_dir_all(&user_dir).unwrap();
+        let user_src = user_dir.join("u.move");
+        fs::write(&user_src, "module 0xCAFE::u {}").unwrap();
+        let user_exp = user_dir.join("u.lean_exp");
+
+        for update in [false, true] {
+            let res = resolve_lean_baseline(&user_src, &fx.aptos, &fx.verex, update).unwrap();
+            assert_eq!(res.path, user_exp);
+            assert_eq!(res.overlay_dir, None);
+        }
+
+        // Sibling directory sharing a string prefix with `aptos-core`
+        // (`aptos-core-other/...`) must NOT match `aptos-core`.
+        let prefix_sibling = fx.root.join("aptos-core-other/tests/sources");
+        fs::create_dir_all(&prefix_sibling).unwrap();
+        let sib_src = prefix_sibling.join("s.move");
+        fs::write(&sib_src, "module 0x1::s {}").unwrap();
+        let sib_exp = prefix_sibling.join("s.lean_exp");
+
+        for update in [false, true] {
+            let res = resolve_lean_baseline(&sib_src, &fx.aptos, &fx.verex, update).unwrap();
+            assert_eq!(res.path, sib_exp);
+            assert_eq!(res.overlay_dir, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_roots_resolve_overlay_consistently() {
+        let fx = Fixture::new("symlink-roots");
+        let _ = fx.write_aptos("tests/sources/x.move", "module 0x1::x {}");
+        let expected = fx.write_overlay("tests/sources/x.lean_exp", "ok\n");
+
+        let aptos_link = fx.root.join("aptos-link");
+        let verex_link = fx.root.join("verex-link");
+        std::os::unix::fs::symlink(&fx.aptos, &aptos_link).unwrap();
+        std::os::unix::fs::symlink(&fx.verex, &verex_link).unwrap();
+
+        let linked_src = aptos_link.join("tests/sources/x.move");
+        let res = resolve_lean_baseline(&linked_src, &aptos_link, &verex_link, false).unwrap();
+        assert_eq!(res.path, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_root_symlinked_source_uses_containing_directory() {
+        let fx = Fixture::new("symlink-source");
+        let inside_target = fx.write_aptos("tests/sources/inside.move", "module 0x1::inside {}");
+        fx.write_overlay("tests/sources/.overlay", "");
+
+        let outside_dir = fx.root.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_target = outside_dir.join("outside.move");
+        fs::write(&outside_target, "module 0x1::outside {}").unwrap();
+
+        // Symlink inside an overlayed aptos-core directory pointing outside:
+        // uses its containing directory (overlayed) and symlink stem.
+        let link_in = fx.aptos.join("tests/sources/link_in.move");
+        std::os::unix::fs::symlink(&outside_target, &link_in).unwrap();
+        let expected_in = fx.write_overlay("tests/sources/link_in.lean_exp", "overlay\n");
+        let res_in = resolve_lean_baseline(&link_in, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(res_in.path, expected_in);
+        assert_eq!(
+            res_in.overlay_dir.as_deref(),
+            Some(expected_in.parent().unwrap())
+        );
+
+        // Symlink outside aptos-core pointing inside an overlayed aptos-core
+        // directory: uses its containing directory (outside) and stays beside it.
+        let link_out = outside_dir.join("link_out.move");
+        std::os::unix::fs::symlink(&inside_target, &link_out).unwrap();
+        let res_out = resolve_lean_baseline(&link_out, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(res_out.path, outside_dir.join("link_out.lean_exp"));
+        assert_eq!(res_out.overlay_dir, None);
+    }
+}
