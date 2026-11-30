@@ -19,6 +19,26 @@ const BENCH_NUM_ACCOUNTS: usize = 500;
 /// every block after onboarding measures the mix.
 const BENCH_NUM_TXNS: usize = 1_000_000;
 
+/// Markets the native position and order workloads spread over.
+const NATIVE_NUM_MARKETS: u64 = 10;
+
+/// Single-order slots per account per market in the native order workloads.
+const NATIVE_ORDER_SLOTS: u64 = 4;
+
+fn native_order_place() -> EntryPoints {
+    EntryPoints::NativeOrderPlace {
+        num_markets: NATIVE_NUM_MARKETS,
+        num_slots: NATIVE_ORDER_SLOTS,
+    }
+}
+
+fn native_order_cancel() -> EntryPoints {
+    EntryPoints::NativeOrderCancel {
+        num_markets: NATIVE_NUM_MARKETS,
+        num_slots: NATIVE_ORDER_SLOTS,
+    }
+}
+
 /// Utility class for specifying transaction type with predefined configurations through CLI
 #[derive(Debug, Copy, Clone, ValueEnum, Default, Deserialize, Parser, Serialize)]
 pub enum TransactionTypeArg {
@@ -140,6 +160,13 @@ pub enum TransactionTypeArg {
     NativePositionSet,
     NativePositionDelete,
     NativePositionChurn,
+    // native order
+    NativeOrderPlace,
+    NativeOrderChurn,
+    NativeBulkOrderChurn,
+    /// Position churn and single-order churn in one mix, for position
+    /// throughput under order load.
+    NativePositionAndOrderChurn,
 }
 
 impl TransactionTypeArg {
@@ -163,24 +190,82 @@ impl TransactionTypeArg {
 
         match &self {
             TransactionTypeArg::NativePositionSet => {
-                call_custom_module(EntryPoints::NativePositionSet { num_markets: 10 })
+                call_custom_module(EntryPoints::NativePositionSet {
+                    num_markets: NATIVE_NUM_MARKETS,
+                })
             },
             TransactionTypeArg::NativePositionDelete => {
-                call_custom_module(EntryPoints::NativePositionDelete { num_markets: 10 })
+                call_custom_module(EntryPoints::NativePositionDelete {
+                    num_markets: NATIVE_NUM_MARKETS,
+                })
             },
             TransactionTypeArg::NativePositionChurn => TransactionType::CallCustomModulesMix {
                 entry_points: vec![
                     (
-                        Box::new(EntryPoints::NativePositionSet { num_markets: 10 }),
+                        Box::new(EntryPoints::NativePositionSet {
+                            num_markets: NATIVE_NUM_MARKETS,
+                        }),
                         3,
                     ),
                     (
-                        Box::new(EntryPoints::NativePositionDelete { num_markets: 10 }),
+                        Box::new(EntryPoints::NativePositionDelete {
+                            num_markets: NATIVE_NUM_MARKETS,
+                        }),
                         1,
                     ),
                 ],
                 num_modules: module_working_set_size,
                 use_account_pool: sender_use_account_pool,
+            },
+            TransactionTypeArg::NativeOrderPlace => call_custom_module(native_order_place()),
+            TransactionTypeArg::NativeOrderChurn => TransactionType::CallCustomModulesMix {
+                entry_points: vec![
+                    (Box::new(native_order_place()), 3),
+                    (Box::new(native_order_cancel()), 1),
+                ],
+                num_modules: module_working_set_size,
+                use_account_pool: sender_use_account_pool,
+            },
+            TransactionTypeArg::NativeBulkOrderChurn => TransactionType::CallCustomModulesMix {
+                entry_points: vec![
+                    (
+                        Box::new(EntryPoints::NativeBulkOrderPlace {
+                            num_markets: NATIVE_NUM_MARKETS,
+                            levels: 5,
+                        }),
+                        3,
+                    ),
+                    (
+                        Box::new(EntryPoints::NativeBulkOrderCancel {
+                            num_markets: NATIVE_NUM_MARKETS,
+                        }),
+                        1,
+                    ),
+                ],
+                num_modules: module_working_set_size,
+                use_account_pool: sender_use_account_pool,
+            },
+            TransactionTypeArg::NativePositionAndOrderChurn => {
+                TransactionType::CallCustomModulesMix {
+                    entry_points: vec![
+                        (
+                            Box::new(EntryPoints::NativePositionSet {
+                                num_markets: NATIVE_NUM_MARKETS,
+                            }),
+                            3,
+                        ),
+                        (
+                            Box::new(EntryPoints::NativePositionDelete {
+                                num_markets: NATIVE_NUM_MARKETS,
+                            }),
+                            1,
+                        ),
+                        (Box::new(native_order_place()), 3),
+                        (Box::new(native_order_cancel()), 1),
+                    ],
+                    num_modules: module_working_set_size,
+                    use_account_pool: sender_use_account_pool,
+                }
             },
             TransactionTypeArg::CoinTransfer => TransactionType::CoinTransfer {
                 invalid_transaction_ratio: 0,

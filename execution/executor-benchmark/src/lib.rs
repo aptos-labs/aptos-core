@@ -12,6 +12,7 @@ mod ledger_update_stage;
 pub mod measurements;
 mod metrics;
 pub mod native;
+pub mod order_verifier;
 pub mod pipeline;
 pub mod position_verifier;
 pub mod transaction_committer;
@@ -112,9 +113,10 @@ pub fn default_benchmark_features() -> Features {
     let mut features = Features::default();
     features.disable(FeatureFlag::CALCULATE_TRANSACTION_FEE_FOR_DISTRIBUTION);
     // Off by default on-chain; harmless here, the natives only fire when
-    // the native-position workloads call them.
+    // the native-position and native-order workloads call them.
     features.enable(FeatureFlag::TRADING_NATIVE);
     features.enable(FeatureFlag::NATIVE_POSITION);
+    features.enable(FeatureFlag::NATIVE_ORDERBOOK);
     features
 }
 
@@ -449,6 +451,13 @@ where
         pipeline_config.position_verifier = Some(Arc::new(
             position_verifier::PositionIndexVerifier::new(reader),
         ));
+    }
+    if pipeline_config.verify_orders_each_block {
+        let reader = aptos_db
+            .trading_native_reader()
+            .expect("--verify-orders-each-block needs --enable-trading-native");
+        pipeline_config.order_verifier =
+            Some(Arc::new(order_verifier::OrderIndexVerifier::new(reader)));
     }
     if pipeline_config.onchain_config_from_features {
         let state_view = db
@@ -1634,6 +1643,25 @@ mod tests {
     ) where
         E: VMBlockExecutor + 'static,
     {
+        test_generic_benchmark_with::<E>(
+            transaction_type,
+            verify_sequence_numbers,
+            false, /* enable_trading_native */
+            PipelineConfig {
+                wait_for_indexer_grpc: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn test_generic_benchmark_with<E>(
+        transaction_type: Option<TransactionTypeArg>,
+        verify_sequence_numbers: bool,
+        enable_trading_native: bool,
+        pipeline_config: PipelineConfig,
+    ) where
+        E: VMBlockExecutor + 'static,
+    {
         aptos_logger::Logger::new().init();
 
         let storage_dir = TempPath::new();
@@ -1646,7 +1674,7 @@ mod tests {
         let storage_test_config = StorageTestConfig {
             pruner_config: NO_OP_STORAGE_PRUNER_CONFIG,
             enable_indexer_grpc: true,
-            enable_trading_native: false,
+            enable_trading_native,
         };
 
         crate::db_generator::create_db_with_accounts::<AptosVMBlockExecutor>(
@@ -1690,15 +1718,45 @@ mod tests {
             checkpoint_dir,
             verify_sequence_numbers,
             storage_test_config,
-            PipelineConfig {
-                wait_for_indexer_grpc: true,
-                ..Default::default()
-            },
+            pipeline_config,
             features,
             false,
             FeatureFlagOverrides::default(),
             BlockSource::Generate,
         );
+    }
+
+    /// Runs a trading-native workload with the position and order indexes
+    /// checked against the ledger after every block.
+    fn test_trading_native_benchmark(transaction_type: TransactionTypeArg) {
+        AptosVM::set_num_shards_once(1);
+        AptosVM::set_concurrency_level_once(4);
+        test_generic_benchmark_with::<AptosVMBlockExecutor>(
+            Some(transaction_type),
+            true,
+            true, /* enable_trading_native */
+            PipelineConfig {
+                wait_for_indexer_grpc: true,
+                verify_positions_each_block: true,
+                verify_orders_each_block: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn test_native_order_churn_verified() {
+        test_trading_native_benchmark(TransactionTypeArg::NativeOrderChurn);
+    }
+
+    #[test]
+    fn test_native_bulk_order_churn_verified() {
+        test_trading_native_benchmark(TransactionTypeArg::NativeBulkOrderChurn);
+    }
+
+    #[test]
+    fn test_native_position_and_order_churn_verified() {
+        test_trading_native_benchmark(TransactionTypeArg::NativePositionAndOrderChurn);
     }
 
     #[test]
