@@ -28,6 +28,7 @@ use aptos_testcases::{
     load_vs_perf_benchmark::{LoadVsPerfBenchmark, TransactionWorkload, Workloads},
     multi_region_network_test::MultiRegionNetworkEmulationTest,
     performance_test::PerformanceBenchmark,
+    remote_emitters_test::RemoteEmittersTest,
     two_traffics_test::TwoTrafficsTest,
     CompositeNetworkTest,
 };
@@ -58,6 +59,13 @@ pub(crate) fn get_realistic_env_test(
         },
         "realistic_env_max_load_50_validators_falcon_txns_slim" => {
             realistic_env_max_load_50_validators_test(duration, true, AccountType::FnDsa512)
+        },
+        "realistic_env_max_load_50_validators_slh_dsa_txns" => {
+            realistic_env_max_load_50_validators_remote_emitters_test(
+                duration,
+                AccountType::SlhDsa,
+                "slh-dsa",
+            )
         },
         "realistic_env_load_sweep" => realistic_env_load_sweep_test(),
         "realistic_env_workload_sweep" => realistic_env_workload_sweep_test(),
@@ -555,25 +563,7 @@ pub(crate) fn realistic_env_max_load_50_validators_test(
                 .account_type(account_type),
             inner_success_criteria: SuccessCriteria::new(100),
         }))
-        .with_genesis_helm_config_fn(Arc::new(|helm_values| {
-            helm_values["chain"]["epoch_duration_secs"] = 300.into();
-            helm_values["chain"]["on_chain_consensus_config"] =
-                serde_yaml::to_value(OnChainConsensusConfig::default_for_genesis())
-                    .expect("must serialize");
-            helm_values["chain"]["on_chain_execution_config"] =
-                serde_yaml::to_value(OnChainExecutionConfig::default_for_genesis())
-                    .expect("must serialize");
-            helm_values["chain"]["randomness_config_override"] =
-                serde_yaml::to_value(OnChainRandomnessConfig::default_disabled())
-                    .expect("must serialize");
-            helm_values["chain"]["chunky_dkg_config_override"] =
-                serde_yaml::to_value(OnChainChunkyDKGConfig::default_disabled())
-                    .expect("must serialize");
-            let mut features = Features::default();
-            features.disable(FeatureFlag::ENCRYPTED_TRANSACTIONS);
-            helm_values["chain"]["initial_features_override"] =
-                serde_yaml::to_value(features).expect("must serialize");
-        }))
+        .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
         .with_validator_override_node_config_fn(Arc::new(move |config, _| {
             config.consensus.slim_vote_msgs = slim_vote_msgs;
         }))
@@ -588,6 +578,97 @@ pub(crate) fn realistic_env_max_load_50_validators_test(
         // The global TPS check applies to the 100 TPS traffic above, so require less than 100.
         .with_success_criteria(
             SuccessCriteria::new(50)
+                .add_no_restarts()
+                .add_wait_for_catchup_s((duration.as_secs() / 10).max(60))
+                .add_chain_progress(StateProgressThreshold {
+                    max_non_epoch_no_progress_secs: 30.0,
+                    max_epoch_no_progress_secs: 30.0,
+                    max_non_epoch_round_gap: 8,
+                    max_epoch_round_gap: 8,
+                }),
+        )
+}
+
+/// Genesis for the 50-validator max load tests: randomness, Chunky DKG, and encrypted
+/// transactions are off, so that signature schemes are the only change between builds.
+fn max_load_50_validators_genesis(helm_values: &mut serde_yaml::Value) {
+    helm_values["chain"]["epoch_duration_secs"] = 300.into();
+    helm_values["chain"]["on_chain_consensus_config"] =
+        serde_yaml::to_value(OnChainConsensusConfig::default_for_genesis())
+            .expect("must serialize");
+    helm_values["chain"]["on_chain_execution_config"] =
+        serde_yaml::to_value(OnChainExecutionConfig::default_for_genesis())
+            .expect("must serialize");
+    helm_values["chain"]["randomness_config_override"] =
+        serde_yaml::to_value(OnChainRandomnessConfig::default_disabled()).expect("must serialize");
+    helm_values["chain"]["chunky_dkg_config_override"] =
+        serde_yaml::to_value(OnChainChunkyDKGConfig::default_disabled()).expect("must serialize");
+    let mut features = Features::default();
+    features.disable(FeatureFlag::ENCRYPTED_TRANSACTIONS);
+    helm_values["chain"]["initial_features_override"] =
+        serde_yaml::to_value(features).expect("must serialize");
+}
+
+/// Emitter pods for transactions with slow signing. One pod uses one node of the validator
+/// node pool.
+const REMOTE_EMITTER_PODS: usize = 14;
+const REMOTE_EMITTER_CPU: u32 = 30;
+const REMOTE_EMITTER_MEMORY_GIB: u32 = 24;
+
+/// Like `realistic_env_max_load_50_validators_test`, but most of the max load comes from
+/// `REMOTE_EMITTER_PODS` emitter pods. Use it for transactions that one Forge runner cannot
+/// sign fast enough: one SLH-DSA-SHA2-128s signature takes tens of milliseconds.
+///
+/// `account_type` is the key type of the Forge runner traffic, and `remote_account_type` is
+/// the same key type as an `aptos-transaction-emitter --account-type` value. The success
+/// criteria apply only to the Forge runner traffic. The report also shows the chain-wide
+/// rate of committed versions, which includes the load from the pods.
+pub(crate) fn realistic_env_max_load_50_validators_remote_emitters_test(
+    duration: Duration,
+    account_type: AccountType,
+    remote_account_type: &'static str,
+) -> ForgeConfig {
+    let num_validators = 50;
+    ForgeConfig::default()
+        .with_initial_validator_count(NonZeroUsize::new(num_validators).unwrap())
+        .add_network_test(wrap_with_realistic_env(
+            num_validators,
+            RemoteEmittersTest::new(
+                REMOTE_EMITTER_PODS,
+                REMOTE_EMITTER_CPU,
+                REMOTE_EMITTER_MEMORY_GIB,
+                remote_account_type,
+                3000,
+                // 100 million APT per pod. The emitter budgets the maximum gas per
+                // transaction.
+                10_000_000_000_000_000,
+                Duration::from_secs(180),
+                TwoTrafficsTest {
+                    inner_traffic: EmitJobRequest::default()
+                        .mode(EmitJobMode::MaxLoad {
+                            mempool_backlog: 1000,
+                        })
+                        .init_gas_price_multiplier(20)
+                        .account_type(account_type)
+                        // A worker signs its whole batch before it submits.
+                        .txn_expiration_time_secs(120),
+                    inner_success_criteria: SuccessCriteria::new(10),
+                },
+            ),
+        ))
+        .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
+        // Constant-rate traffic for latency. It is lower than the 100 TPS of the other
+        // 50-validator tests, because the Forge runner signs it too.
+        .with_emit_job(
+            EmitJobRequest::default()
+                .mode(EmitJobMode::ConstTps { tps: 20 })
+                .gas_price(5 * aptos_global_constants::GAS_UNIT_PRICE)
+                .latency_polling_interval(Duration::from_millis(100))
+                .account_type(account_type)
+                .txn_expiration_time_secs(120),
+        )
+        .with_success_criteria(
+            SuccessCriteria::new(10)
                 .add_no_restarts()
                 .add_wait_for_catchup_s((duration.as_secs() / 10).max(60))
                 .add_chain_progress(StateProgressThreshold {

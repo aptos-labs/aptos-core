@@ -4,8 +4,9 @@
 //! The signature scheme that validators use to sign consensus messages.
 //!
 //! The default scheme is BLS12-381. For performance experiments, the `pq-consensus`
-//! feature replaces it with ML-DSA-65, and the `pq-consensus-falcon` feature replaces it
-//! with FN-DSA-512 (Falcon-512).
+//! feature replaces it with ML-DSA-65, the `pq-consensus-falcon` feature replaces it
+//! with FN-DSA-512 (Falcon-512), and the `pq-consensus-slh-dsa` feature replaces it with
+//! SLH-DSA-SHA2-128s.
 //!
 //! Each scheme provides four types:
 //! - [`ConsensusSignature`]: the signature of one validator.
@@ -18,13 +19,21 @@
 //! are derived from the BLS public key of a validator, which is public, so these schemes
 //! give no security.
 
-#[cfg(all(feature = "pq-consensus", feature = "pq-consensus-falcon"))]
-compile_error!("Enable at most one of `pq-consensus` and `pq-consensus-falcon`.");
+#[cfg(any(
+    all(feature = "pq-consensus", feature = "pq-consensus-falcon"),
+    all(feature = "pq-consensus", feature = "pq-consensus-slh-dsa"),
+    all(feature = "pq-consensus-falcon", feature = "pq-consensus-slh-dsa"),
+))]
+compile_error!(
+    "Enable at most one of `pq-consensus`, `pq-consensus-falcon`, and `pq-consensus-slh-dsa`."
+);
 
 #[cfg(feature = "pq-consensus-falcon")]
 pub mod falcon;
 #[cfg(feature = "pq-consensus")]
 pub mod ml_dsa;
+#[cfg(feature = "pq-consensus-slh-dsa")]
+pub mod slh_dsa;
 
 #[cfg(not(feature = "pq-consensus-any"))]
 mod scheme {
@@ -70,6 +79,13 @@ mod scheme {
         MlDsaMultiSignature as LazyConsensusMultiSignature, MlDsaSignature as ConsensusSignature,
         MlDsaSignature as LazyConsensusSignature, MlDsaSigningKey as PqSigningKey,
         MlDsaVerificationKey as PqVerificationKey,
+    };
+    #[cfg(feature = "pq-consensus-slh-dsa")]
+    pub use super::slh_dsa::{
+        SlhDsaMultiSignature as ConsensusMultiSignature,
+        SlhDsaMultiSignature as LazyConsensusMultiSignature, SlhDsaSignature as ConsensusSignature,
+        SlhDsaSignature as LazyConsensusSignature, SlhDsaSigningKey as PqSigningKey,
+        SlhDsaVerificationKey as PqVerificationKey,
     };
     use aptos_crypto::{bls12381, hash::CryptoHash, CryptoMaterialError, PrivateKey};
     use dashmap::DashMap;

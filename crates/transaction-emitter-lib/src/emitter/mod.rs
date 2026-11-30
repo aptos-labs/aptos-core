@@ -12,7 +12,7 @@ use crate::emitter::{
     account_minter::{bulk_create_accounts, SourceAccountManager},
     local_account_generator::{
         create_fn_dsa_512_account_generator, create_keyless_account_generator,
-        create_private_key_account_generator,
+        create_private_key_account_generator, create_slh_dsa_account_generator,
     },
     metrics::update_tps_gauges,
     stats::{DynamicStatsTracking, TxnStats},
@@ -836,6 +836,7 @@ impl TxnEmitter {
         let account_generator = match req.account_type {
             AccountType::Local => create_private_key_account_generator(),
             AccountType::FnDsa512 => create_fn_dsa_512_account_generator(),
+            AccountType::SlhDsa => create_slh_dsa_account_generator(),
             AccountType::Keyless => {
                 let ephem_sk = Ed25519PrivateKey::try_from(
                     req.keyless_ephem_secret_key

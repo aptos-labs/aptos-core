@@ -101,7 +101,17 @@ impl SubmissionWorker {
             let stats_clone = self.stats.clone();
             let loop_stats = stats_clone.get_cur();
 
-            let requests = self.gen_requests();
+            // Slow signature schemes block this thread for a long time (SLH-DSA signing
+            // takes tens of milliseconds per transaction). On a multi-thread runtime, tell
+            // tokio, so it moves other tasks away and workers sign in parallel.
+            let requests = if matches!(
+                tokio::runtime::Handle::current().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) {
+                tokio::task::block_in_place(|| self.gen_requests())
+            } else {
+                self.gen_requests()
+            };
             if !requests.is_empty() {
                 let mut account_to_start_and_end_seq_num = HashMap::new();
                 let mut account_to_orderless_txns: HashMap<AccountAddress, HashSet<HashValue>> =

@@ -65,6 +65,8 @@ enum LocalAccountAuthenticator {
     DerivableAbstraction(DomainAbstractedAccount), // TODO: Add support for keyless authentication
     /// FN-DSA-512 (Falcon-512) single-key account. EXPERIMENT ONLY.
     FnDsa512(std::sync::Arc<aptos_types::fn_dsa::FnDsa512PrivateKey>),
+    /// SLH-DSA-SHA2-128s single-key account.
+    SlhDsa(std::sync::Arc<SlhDsaKey>),
 }
 
 impl LocalAccountAuthenticator {
@@ -90,6 +92,10 @@ impl LocalAccountAuthenticator {
             LocalAccountAuthenticator::DerivableAbstraction(..) => unreachable!(),
             LocalAccountAuthenticator::FnDsa512(key) => txn
                 .sign_fn_dsa_512(key)
+                .expect("Signing a txn can't fail")
+                .into_inner(),
+            LocalAccountAuthenticator::SlhDsa(key) => txn
+                .sign_slh_dsa_sha2_128s(&key.private_key, key.public_key.clone())
                 .expect("Signing a txn can't fail")
                 .into_inner(),
         }
@@ -186,6 +192,20 @@ impl LocalAccount {
         Self {
             address: fn_dsa_512_authentication_key(&key).account_address(),
             auth: LocalAccountAuthenticator::FnDsa512(key),
+            sequence_number: AtomicU64::new(sequence_number),
+        }
+    }
+
+    /// An account that signs transactions with SLH-DSA-SHA2-128s. Its address is the
+    /// single-key authentication key of the public key. Signing takes tens of milliseconds.
+    pub fn new_slh_dsa(
+        private_key: aptos_crypto::slh_dsa_sha2_128s::PrivateKey,
+        sequence_number: u64,
+    ) -> Self {
+        let key = Arc::new(SlhDsaKey::new(private_key));
+        Self {
+            address: key.authentication_key().account_address(),
+            auth: LocalAccountAuthenticator::SlhDsa(key),
             sequence_number: AtomicU64::new(sequence_number),
         }
     }
@@ -494,6 +514,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
 
@@ -505,6 +526,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
 
@@ -520,6 +542,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(key) => fn_dsa_512_authentication_key(key),
+            LocalAccountAuthenticator::SlhDsa(key) => key.authentication_key(),
         }
     }
 
@@ -534,6 +557,7 @@ impl LocalAccount {
             },
             LocalAccountAuthenticator::Abstraction(..) => None,
             LocalAccountAuthenticator::FnDsa512(key) => Some(fn_dsa_512_authentication_key(key)),
+            LocalAccountAuthenticator::SlhDsa(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::DerivableAbstraction(account) => {
                 Some(AuthenticationKey::domain_abstraction_address(
                     bcs::to_bytes(&account.function_info).expect("FunctionInfo must serialize"),
@@ -549,6 +573,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::SlhDsa(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
                 Auth::Abstraction(aa.function_info.clone(), aa.sign_func.clone())
             },
@@ -596,6 +621,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
 
@@ -1255,6 +1281,28 @@ async fn get_pepper_from_jwt(
     };
     let response = rest_client.make_pepper_request(pepper_request).await?;
     Ok(response)
+}
+
+/// An SLH-DSA-SHA2-128s key pair. The public key is kept because deriving it from the
+/// private key recomputes a Merkle tree root.
+#[derive(Debug)]
+pub struct SlhDsaKey {
+    private_key: aptos_crypto::slh_dsa_sha2_128s::PrivateKey,
+    public_key: aptos_crypto::slh_dsa_sha2_128s::PublicKey,
+}
+
+impl SlhDsaKey {
+    fn new(private_key: aptos_crypto::slh_dsa_sha2_128s::PrivateKey) -> Self {
+        let public_key = aptos_crypto::slh_dsa_sha2_128s::PublicKey::from(&private_key);
+        Self {
+            private_key,
+            public_key,
+        }
+    }
+
+    fn authentication_key(&self) -> AuthenticationKey {
+        AuthenticationKey::any_key(AnyPublicKey::slh_dsa_sha2_128s(self.public_key.clone()))
+    }
 }
 
 fn fn_dsa_512_authentication_key(

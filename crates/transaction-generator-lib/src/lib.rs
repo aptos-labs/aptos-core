@@ -112,6 +112,9 @@ pub enum AccountType {
     Keyless,
     /// Single-key accounts that sign with FN-DSA-512 (Falcon-512). EXPERIMENT ONLY.
     FnDsa512,
+    /// Single-key accounts that sign with SLH-DSA-SHA2-128s. Signing takes tens of
+    /// milliseconds per transaction.
+    SlhDsa,
 }
 
 #[derive(Debug, Copy, Clone)]

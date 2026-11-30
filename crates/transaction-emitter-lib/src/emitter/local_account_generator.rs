@@ -13,7 +13,7 @@ use aptos_types::{
 };
 use async_trait::async_trait;
 use futures::StreamExt;
-use rand::{rngs::StdRng, Rng};
+use rand::{rngs::StdRng, Rng, RngCore};
 use std::{
     fs::File,
     io::{self, BufRead},
@@ -136,6 +136,69 @@ impl LocalAccountGenerator for FnDsa512AccountGenerator {
             .into_iter()
             .map(|key| LocalAccount::new_fn_dsa_512(key, 0))
             .collect();
+        let result_futures = accounts
+            .iter()
+            .map(|account| txn_executor.query_sequence_number(account.address()))
+            .collect::<Vec<_>>();
+        let seq_nums = futures::stream::iter(result_futures)
+            .buffered(QUERY_PARALLELISM)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        for (account, sequence_number) in accounts.iter_mut().zip(seq_nums) {
+            account.set_sequence_number(sequence_number);
+        }
+        Ok(accounts)
+    }
+}
+
+pub fn create_slh_dsa_account_generator() -> Box<dyn LocalAccountGenerator> {
+    Box::new(SlhDsaAccountGenerator)
+}
+
+/// Generates single-key accounts that sign with SLH-DSA-SHA2-128s. The minter creates each
+/// account by transferring coins to its address.
+pub struct SlhDsaAccountGenerator;
+
+#[async_trait]
+impl LocalAccountGenerator for SlhDsaAccountGenerator {
+    async fn gen_local_accounts(
+        &self,
+        txn_executor: &dyn ReliableTransactionSubmitter,
+        num_accounts: usize,
+        rng: &mut StdRng,
+    ) -> anyhow::Result<Vec<LocalAccount>> {
+        // Key generation computes a Merkle tree root (milliseconds per key), so it runs on
+        // the blocking pool, in chunks that run in parallel.
+        const KEYGEN_CHUNK: usize = 16;
+        let seeds: Vec<[u8; aptos_crypto::slh_dsa_sha2_128s::PRIVATE_KEY_LENGTH]> = (0
+            ..num_accounts)
+            .map(|_| {
+                let mut seed = [0u8; aptos_crypto::slh_dsa_sha2_128s::PRIVATE_KEY_LENGTH];
+                rng.fill_bytes(&mut seed);
+                seed
+            })
+            .collect();
+        let tasks = seeds.chunks(KEYGEN_CHUNK).map(|chunk| {
+            let chunk = chunk.to_vec();
+            tokio::task::spawn_blocking(move || {
+                chunk
+                    .iter()
+                    .map(|seed| {
+                        let private_key =
+                            aptos_crypto::slh_dsa_sha2_128s::PrivateKey::try_from(&seed[..])
+                                .expect("48 bytes are a valid SLH-DSA private key");
+                        LocalAccount::new_slh_dsa(private_key, 0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let mut accounts = Vec::with_capacity(num_accounts);
+        for chunk in futures::future::join_all(tasks).await {
+            accounts.extend(chunk?);
+        }
+
         let result_futures = accounts
             .iter()
             .map(|account| txn_executor.query_sequence_number(account.address()))

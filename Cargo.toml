@@ -1021,6 +1021,18 @@ opt-level = 3
 [profile.dev.package.libcrux-intrinsics]
 opt-level = 3
 
+# Unoptimized SLH-DSA signing takes seconds, which stalls debug-build smoke tests with
+# SLH-DSA consensus signatures or SLH-DSA transaction signatures. The generic SLH-DSA code
+# is compiled into `aptos-crypto`, so that crate needs the override too.
+[profile.dev.package.aptos-crypto]
+opt-level = 3
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.ci]
 inherits = "release"
 debug = "line-tables-only"

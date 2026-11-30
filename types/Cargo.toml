@@ -32,7 +32,9 @@ fuzzing = [
 pq-consensus = ["dep:libcrux-ml-dsa", "pq-consensus-any"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with FN-DSA-512 (Falcon-512) instead of ML-DSA-65.
 pq-consensus-falcon = ["pq-consensus-any"]
-# Set by either post-quantum consensus feature. Do not enable directly.
+# EXPERIMENT ONLY. Like `pq-consensus`, but with SLH-DSA-SHA2-128s instead of ML-DSA-65.
+pq-consensus-slh-dsa = ["pq-consensus-any"]
+# Set by every post-quantum consensus feature. Do not enable directly.
 pq-consensus-any = []
 
 [dependencies]

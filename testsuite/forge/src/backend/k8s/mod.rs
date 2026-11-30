@@ -24,6 +24,7 @@ pub mod constants;
 pub mod kube_api;
 pub mod node;
 pub mod prometheus;
+mod remote_emitter;
 mod stateful_set;
 mod swarm;
 
@@ -38,6 +39,7 @@ pub use constants::*;
 pub use kube_api::mocks::*;
 pub use kube_api::*;
 pub use node::K8sNode;
+pub use remote_emitter::*;
 pub use stateful_set::*;
 pub use swarm::*;
 

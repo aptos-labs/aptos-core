@@ -19,6 +19,7 @@ pub mod performance_test;
 pub mod public_fullnode_performance;
 pub mod quorum_store_onchain_enable_test;
 pub mod reconfiguration_test;
+pub mod remote_emitters_test;
 pub mod state_sync_performance;
 pub mod three_region_simulation_test;
 pub mod transaction_tracing_test;

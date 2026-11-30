@@ -210,6 +210,48 @@ async fn test_fn_dsa_512_txn_emitter() {
     assert!(txn_stat.committed > 100, "committed {}", txn_stat.committed);
 }
 
+/// The emitter creates SLH-DSA-SHA2-128s accounts and sends SLH-DSA-signed coin transfers.
+/// The multi-thread runtime runs the path where workers sign off the async threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_slh_dsa_txn_emitter() {
+    let mut swarm = new_local_swarm_with_aptos(4).await;
+    let all_validators = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    let emit_job_request = create_emit_job_request(
+        &mut swarm,
+        &all_validators,
+        100,
+        vec![vec![(
+            TransactionTypeArg::CoinTransfer.materialize_default(),
+            1,
+        )]],
+        AccountType::SlhDsa,
+    )
+    .await
+    .unwrap()
+    // A worker signs its whole batch before it submits, which takes seconds.
+    .txn_expiration_time_secs(300);
+    let transaction_factory =
+        TransactionFactory::new(swarm.chain_info().chain_id).with_gas_unit_price(100);
+    let rest_cli = swarm.validators().next().unwrap().rest_client();
+    let emitter = TxnEmitter::new(
+        transaction_factory,
+        SeedableRng::from_rng(OsRng).unwrap(),
+        rest_cli,
+    );
+    let txn_stat = emitter
+        .emit_txn_for_with_stats(
+            swarm.chain_info().root_account,
+            emit_job_request,
+            Duration::from_secs(30),
+            3,
+        )
+        .await
+        .unwrap();
+    println!("{:?}", txn_stat.rate());
+    // Signing takes tens of milliseconds, so the bar is lower than for other key types.
+    assert!(txn_stat.committed > 50, "committed {}", txn_stat.committed);
+}
+
 #[ignore]
 #[tokio::test]
 async fn test_txn_emmitter() {
