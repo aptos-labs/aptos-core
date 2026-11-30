@@ -131,6 +131,8 @@ pub async fn emit_transactions_with_cluster(
                 .as_ref()
                 .expect("jwt should be set"),
         )
+    } else {
+        emit_job_request = emit_job_request.account_type(args.account_type_args.account_type);
     }
 
     let num_accounts =
