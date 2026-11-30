@@ -12,7 +12,7 @@ use aptos_config::{
 use aptos_db::{
     db::test_helper::{
         arb_blocks_to_commit, arb_blocks_to_commit_with_collateral,
-        arb_blocks_to_commit_with_positions,
+        arb_blocks_to_commit_with_orders, arb_blocks_to_commit_with_positions,
     },
     AptosDB,
 };
@@ -57,6 +57,20 @@ pub fn tmp_db_with_random_positions() -> (
     let tmpdir = TempPath::new();
     let db = Arc::new(open_with_native_stores(tmpdir.path()));
     let blocks = ValueGenerator::new().generate(arb_blocks_to_commit_with_positions());
+    commit_blocks(&db, &blocks);
+    (tmpdir, db, blocks)
+}
+
+/// Like [`tmp_db_with_random_content`], on a DB with native storage whose
+/// checkpoints commit order state roots.
+pub fn tmp_db_with_random_orders() -> (
+    TempPath,
+    Arc<AptosDB>,
+    Vec<(Vec<TransactionToCommit>, LedgerInfoWithSignatures)>,
+) {
+    let tmpdir = TempPath::new();
+    let db = Arc::new(open_with_native_stores(tmpdir.path()));
+    let blocks = ValueGenerator::new().generate(arb_blocks_to_commit_with_orders());
     commit_blocks(&db, &blocks);
     (tmpdir, db, blocks)
 }

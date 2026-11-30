@@ -2,7 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    db::{CollateralBundle, PositionBundle},
+    db::{CollateralBundle, OrderBundle, PositionBundle},
     ledger_db::LedgerDb,
     metrics::{
         BACKUP_EPOCH_ENDING_EPOCH, BACKUP_STATE_SNAPSHOT_LEAF_IDX, BACKUP_STATE_SNAPSHOT_VERSION,
@@ -10,7 +10,7 @@ use crate::{
     },
     native_store::{
         bundle::NativeStoreBundle, state_sync::NativeStoreReader, CollateralStore, NativeStoreSpec,
-        PositionStore,
+        OrderStore, PositionStore,
     },
     state_store::StateStore,
 };
@@ -42,6 +42,7 @@ pub struct BackupHandler {
     state_store: Arc<StateStore>,
     ledger_db: Arc<LedgerDb>,
     position: Option<Arc<PositionBundle>>,
+    order: Option<Arc<OrderBundle>>,
     collateral: Option<Arc<CollateralBundle>>,
 }
 
@@ -50,12 +51,14 @@ impl BackupHandler {
         state_store: Arc<StateStore>,
         ledger_db: Arc<LedgerDb>,
         position: Option<Arc<PositionBundle>>,
+        order: Option<Arc<OrderBundle>>,
         collateral: Option<Arc<CollateralBundle>>,
     ) -> Self {
         Self {
             state_store,
             ledger_db,
             position,
+            order,
             collateral,
         }
     }
@@ -236,6 +239,13 @@ impl BackupHandler {
         Ok(self.native_store_reader(&self.position()?.store))
     }
 
+    fn order_store_reader(&self) -> Result<NativeStoreReader<'_, OrderStore>> {
+        let order = self.order.as_ref().ok_or_else(|| {
+            AptosDbError::Other("native-order storage is not enabled on this node".into())
+        })?;
+        Ok(self.native_store_reader(&order.store))
+    }
+
     fn collateral_store_reader(&self) -> Result<NativeStoreReader<'_, CollateralStore>> {
         let collateral = self.collateral.as_ref().ok_or_else(|| {
             AptosDbError::Other("native-collateral storage is not enabled on this node".into())
@@ -266,6 +276,32 @@ impl BackupHandler {
         version: Version,
     ) -> Result<SparseMerkleRangeProof> {
         self.position_store_reader()?
+            .range_proof(rightmost_key, version)
+    }
+
+    /// Gets the number of orders in the snapshot at `version`.
+    pub fn get_order_state_item_count(&self, version: Version) -> Result<usize> {
+        self.order_store_reader()?.item_count(version)
+    }
+
+    /// Iterate through orders in the snapshot at `version`.
+    pub fn get_order_state_item_iter(
+        &self,
+        version: Version,
+        start_idx: usize,
+        limit: usize,
+    ) -> Result<Box<dyn Iterator<Item = Result<(StateKey, StateValue)>> + Send + Sync>> {
+        self.order_store_reader()?
+            .value_chunk_iter(version, start_idx, limit)
+    }
+
+    /// Gets the proof that proves a range of orders.
+    pub fn get_order_state_range_proof(
+        &self,
+        rightmost_key: HashValue,
+        version: Version,
+    ) -> Result<SparseMerkleRangeProof> {
+        self.order_store_reader()?
             .range_proof(rightmost_key, version)
     }
 

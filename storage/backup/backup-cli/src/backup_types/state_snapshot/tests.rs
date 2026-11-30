@@ -12,7 +12,7 @@ use crate::{
         backup_service_client::BackupServiceClient,
         test_utils::{
             open_with_native_stores, start_local_backup_service, tmp_db_with_random_collateral,
-            tmp_db_with_random_content, tmp_db_with_random_positions,
+            tmp_db_with_random_content, tmp_db_with_random_orders, tmp_db_with_random_positions,
         },
         ConcurrentDownloadsOpt, GlobalBackupOpt, GlobalRestoreOpt, ReplayConcurrencyLevelOpt,
         RocksdbOpt, TrustedWaypointOpt,
@@ -374,6 +374,58 @@ fn position_restore_resumes() {
 
     let tgt_db = open_with_native_stores(tgt_db_dir.path());
     assert_eq!(positions_at(&tgt_db, version), expected);
+}
+
+fn orders_at(db: &AptosDB, version: Version) -> Vec<(StateKey, StateValue)> {
+    db.get_state_value_chunk_iter(version, 0, usize::MAX, StateKind::Order)
+        .unwrap()
+        .collect::<aptos_storage_interface::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn end_to_end_with_orders() {
+    let (_src_db_dir, src_db, _blocks) = tmp_db_with_random_orders();
+    let tgt_db_dir = TempPath::new();
+    tgt_db_dir.create_as_dir().unwrap();
+
+    let version = backup_and_restore(
+        Arc::clone(&src_db),
+        Some(&tgt_db_dir),
+        RocksdbOpt::default_with_trading_native(),
+    );
+
+    let expected = orders_at(&src_db, version);
+    assert!(!expected.is_empty(), "generated blocks write orders");
+    let committed_root = src_db
+        .get_transactions(version, 1, version, false)
+        .unwrap()
+        .consume_transaction_list_with_proof()
+        .proof
+        .transaction_infos
+        .pop()
+        .unwrap()
+        .order_state_checkpoint_hash()
+        .expect("checkpoint commits an order root");
+    drop(src_db);
+
+    // Reopening as a node runs the open-time root check against the ledger.
+    let tgt_db = open_with_native_stores(tgt_db_dir.path());
+    assert_eq!(orders_at(&tgt_db, version), expected);
+    assert_eq!(
+        tgt_db
+            .get_pre_committed_order_state_summary()
+            .unwrap()
+            .last_checkpoint()
+            .root_hash(),
+        committed_root
+    );
+}
+
+#[test]
+fn verify_with_orders() {
+    let (_src_db_dir, src_db, _blocks) = tmp_db_with_random_orders();
+    backup_and_restore(src_db, None, RocksdbOpt::default());
 }
 
 fn collateral_at(db: &AptosDB, version: Version) -> Vec<(StateKey, StateValue)> {

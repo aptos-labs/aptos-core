@@ -255,6 +255,13 @@ impl StateSnapshotBackupController {
                 txn_info.transaction_info().position_state_checkpoint_hash(),
             )
             .await?;
+        let orders = self
+            .write_native_chunks(
+                &backup_handle,
+                SnapshotKind::Order,
+                txn_info.transaction_info().order_state_checkpoint_hash(),
+            )
+            .await?;
         let collateral = self
             .write_native_chunks(
                 &backup_handle,
@@ -271,6 +278,7 @@ impl StateSnapshotBackupController {
             txn_info,
             chunks,
             positions,
+            orders,
             collateral,
         )
         .await
@@ -450,6 +458,7 @@ impl StateSnapshotBackupController {
         match kind {
             SnapshotKind::State => "",
             SnapshotKind::Position => "position-",
+            SnapshotKind::Order => "order-",
             SnapshotKind::Collateral => "collateral-",
         }
     }
@@ -542,6 +551,7 @@ impl StateSnapshotBackupController {
         txn_info: TransactionInfoWithProof,
         chunks: Vec<StateSnapshotChunk>,
         positions: Option<NativeSnapshotBackup>,
+        orders: Option<NativeSnapshotBackup>,
         collateral: Option<NativeSnapshotBackup>,
     ) -> Result<FileHandle> {
         let (proof_handle, mut proof_file) = self
@@ -558,6 +568,7 @@ impl StateSnapshotBackupController {
             chunks,
             proof: proof_handle,
             positions,
+            orders,
             collateral,
         };
 
