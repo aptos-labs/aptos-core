@@ -616,7 +616,7 @@ firebase-token = { git = "https://github.com/aptos-labs/firebase-token", rev = "
 firestore = "=0.60.1"
 fixed = "1.31.0"
 flate2 = "1.0.24"
-flexi_logger = "0.31.10"
+flexi_logger = "0.32.0"
 float-cmp = "0.10.0"
 fs2 = "0.4.3"
 futures = "0.3.29"
@@ -705,8 +705,8 @@ nalgebra = "0.35.0"
 named-lock = "0.4.1"
 native-tls = "0.2.10"
 neptune = { version = "13.0.0", default-features = false }
-nix = { version = "0.31", features = ["signal"] }
-notify = "8.2.0"
+nix = { version = "0.32", features = ["signal"] }
+notify = "8.2.2"
 ntest = "0.10.0"
 num = "0.4.0"
 num-bigint = { version = "0.3.2", features = ["rand"] }
@@ -780,11 +780,11 @@ reqwest-middleware = "0.2.0"
 reqwest-retry = "0.2.1"
 ring = { version = "0.17.14", features = ["std"] }
 ripemd = "0.1.1"
-rlimit = "0.11.0"
+rlimit = "0.12.0"
 rmcp = { version = "3.11.0", features = ["server", "transport-io"] }
 rocksdb = { version = "0.24.0", features = ["lz4"] }
 rstack-self = { version = "0.3.0", features = ["dw"], default-features = false }
-rstest = { version = "0.28.0", default-features = false }
+rstest = { version = "0.29.0", default-features = false }
 rustc-hash = "2"
 rustls = { version = "0.23.46", default-features = false, features = [
     "ring",
