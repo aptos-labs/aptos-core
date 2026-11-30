@@ -90,20 +90,29 @@ convention. It is expected that only errors for functions with this suffix appea
 ## Verex Verifier Tests
 
 `MVP_TEST_FEATURE=lean cargo test -p move-prover --test testsuite` verifies each test with the Verex verifier
-(`third_party/move/lean/verex-move`). Inside a checkout the gate builds and snapshots the verifier; a missing
-Lean toolchain or failed build fails the requested gate. Listing tests or selecting no tests needs no verifier.
-Its messages differ from Boogie's, so its baselines are `.lean_exp` files.
+(`$VEREX_ROOT/verex-move`). Set `VEREX_ROOT` to the root of a Verex checkout (`VEREX_ROOT` is required for
+the `lean` feature even when `VEREX_MOVE_EXE` is also set; if `APTOS_CORE_ROOT` is set it must match this
+workspace root). With `VEREX_ROOT` set, the gate builds and snapshots the verifier (unless `VEREX_MOVE_EXE`
+is set); a missing Lean toolchain, invalid `VEREX_ROOT`, mismatched `APTOS_CORE_ROOT`, or failed build fails
+the requested gate. When neither `VEREX_ROOT` nor `VEREX_MOVE_EXE` is set, the `lean` trials are visibly
+ignored with the standard message on stderr (passing `--ignored` runs them and fails with that message).
+Listing tests or selecting no tests needs no verifier.
+Its messages differ from Boogie's, so its baselines are `.lean_exp` files stored in the Verex overlay
+`$VEREX_ROOT/overlay/aptos-core/` (authoritative per directory, with `.overlay` markers; `UB=1`/`UPBL=1`
+always writes to the overlay, and a stale copy beside a source in `aptos-core` is reported as an error).
 `MVP_TEST_FILTERS=part1,part2` selects several fixtures in one process, sharing one snapshot.
 
 - Automatic verification uses the verifier's default heartbeat cap. A function that
   verifies but needs more raises its own budget with `pragma heartbeats = N;` in its spec block.
   `MVP_TEST_FLAGS=--heartbeats=N` runs with another default budget.
 - A function the automatic verification does not prove, e.g. where Boogie relies on a Move `proof` block or on
-  nonlinear arithmetic, is proved in a proof file beside the test, `foo.proof.lean` for `foo.move`, whose header
-  names the test (`verex proofs for "foo.move"`). The failure message names the file, and `verify f by
-  verex_obligations` there shows the obligations left. Only a file declaring a single module can have one. A run
-  writes the test's rendering to `.verex/foo.move.lean`, from which the proof file opens in the editor, in the
-  Lake workspace of `tests/sources`.
+  nonlinear arithmetic, is proved in a proof file `foo.proof.lean` for `foo.move` under
+  `$VEREX_ROOT/overlay/aptos-core/` (or beside the test in non-overlayed directories / user packages), whose
+  header names the test (`verex proofs for "foo.move"`). The failure message names the logical file, and
+  `verify f by verex_obligations` there shows the obligations left. Only a file declaring a single module can
+  have one. A run writes the test's rendering to `.verex/foo.move.lean`; to open an overlay proof file in the
+  Lean editor, generate an untracked local workspace in `$VEREX_ROOT/overlay/aptos-core` with
+  `"$VEREX_ROOT/scripts/verex-editor-workspace.py" "$VEREX_ROOT/overlay/aptos-core"`.
 - The run uses every core, and each verifier process takes up to about 2 GB of memory.
 
 ## Debugging Long Running Tests
