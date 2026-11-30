@@ -24,6 +24,13 @@ use std::{
 /// this time are reported, and the test runs with the others.
 const POD_START_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Coins for each emitter account: 10 APT, enough for thousands of transactions plus the
+/// maximum gas of one transaction.
+const COINS_PER_ACCOUNT: u64 = 1_000_000_000;
+
+/// Maximum gas units of one emitter transaction.
+const MAX_GAS_PER_TXN: u64 = 100_000;
+
 pub struct RemoteEmittersTest {
     /// Number of emitter pods.
     pub num_pods: usize,
@@ -156,6 +163,18 @@ impl NetworkLoadTest for RemoteEmittersTest {
                 self.account_type.to_string(),
                 "--mempool-backlog".to_string(),
                 self.mempool_backlog_per_pod.to_string(),
+                // The CLI needs either the number of accounts or the transactions per
+                // account. One account per backlog slot keeps every account busy.
+                "--num-accounts".to_string(),
+                self.mempool_backlog_per_pod.to_string(),
+                // By default the CLI budgets the maximum gas for every transaction of the
+                // whole run, which needs far more coins than the source has.
+                "--coins-per-account-override".to_string(),
+                COINS_PER_ACCOUNT.to_string(),
+                // The default maximum gas (20 million units) needs more balance than
+                // COINS_PER_ACCOUNT. A transfer uses a few thousand units.
+                "--max-gas-per-txn".to_string(),
+                MAX_GAS_PER_TXN.to_string(),
                 "--duration".to_string(),
                 emit_duration.as_secs().to_string(),
                 // Signing a batch can take seconds, so give transactions more time.

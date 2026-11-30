@@ -133,7 +133,14 @@ fn emitter_pod(name: &str, image: &str, cpu: u32, memory_gib: u32, args: &[Strin
     )]
     .into_iter()
     .collect();
-    let mut command = vec![EMITTER_BINARY.to_string(), "emit-tx".to_string()];
+    // With a coin source that is not the root account, the emitter asks for confirmation
+    // on stdin before it spends, and it asks again forever when stdin is empty.
+    let mut command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "yes | \"$0\" emit-tx \"$@\"".to_string(),
+        EMITTER_BINARY.to_string(),
+    ];
     command.extend(args.iter().cloned());
 
     Pod {

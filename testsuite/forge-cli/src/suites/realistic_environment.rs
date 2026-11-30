@@ -61,8 +61,20 @@ pub(crate) fn get_realistic_env_test(
             realistic_env_max_load_50_validators_test(duration, true, AccountType::FnDsa512)
         },
         "realistic_env_max_load_50_validators_slh_dsa_txns" => {
-            realistic_env_max_load_50_validators_remote_emitters_test(
+            realistic_env_max_load_remote_emitters_test(
                 duration,
+                50,
+                14,
+                AccountType::SlhDsa,
+                "slh-dsa",
+            )
+        },
+        // A small run that checks the emitter pods before the 50-validator run.
+        "realistic_env_max_load_10_validators_slh_dsa_txns_pilot" => {
+            realistic_env_max_load_remote_emitters_test(
+                duration,
+                10,
+                2,
                 AccountType::SlhDsa,
                 "slh-dsa",
             )
@@ -609,32 +621,32 @@ fn max_load_50_validators_genesis(helm_values: &mut serde_yaml::Value) {
         serde_yaml::to_value(features).expect("must serialize");
 }
 
-/// Emitter pods for transactions with slow signing. One pod uses one node of the validator
-/// node pool.
-const REMOTE_EMITTER_PODS: usize = 14;
+/// Resources of one emitter pod for transactions with slow signing. One pod uses one node
+/// of the validator node pool.
 const REMOTE_EMITTER_CPU: u32 = 30;
 const REMOTE_EMITTER_MEMORY_GIB: u32 = 24;
 
 /// Like `realistic_env_max_load_50_validators_test`, but most of the max load comes from
-/// `REMOTE_EMITTER_PODS` emitter pods. Use it for transactions that one Forge runner cannot
-/// sign fast enough: one SLH-DSA-SHA2-128s signature takes tens of milliseconds.
+/// `num_pods` emitter pods. Use it for transactions that one Forge runner cannot sign fast
+/// enough: one SLH-DSA-SHA2-128s signature takes tens of milliseconds.
 ///
 /// `account_type` is the key type of the Forge runner traffic, and `remote_account_type` is
 /// the same key type as an `aptos-transaction-emitter --account-type` value. The success
 /// criteria apply only to the Forge runner traffic. The report also shows the chain-wide
 /// rate of committed versions, which includes the load from the pods.
-pub(crate) fn realistic_env_max_load_50_validators_remote_emitters_test(
+pub(crate) fn realistic_env_max_load_remote_emitters_test(
     duration: Duration,
+    num_validators: usize,
+    num_pods: usize,
     account_type: AccountType,
     remote_account_type: &'static str,
 ) -> ForgeConfig {
-    let num_validators = 50;
     ForgeConfig::default()
         .with_initial_validator_count(NonZeroUsize::new(num_validators).unwrap())
         .add_network_test(wrap_with_realistic_env(
             num_validators,
             RemoteEmittersTest::new(
-                REMOTE_EMITTER_PODS,
+                num_pods,
                 REMOTE_EMITTER_CPU,
                 REMOTE_EMITTER_MEMORY_GIB,
                 remote_account_type,
