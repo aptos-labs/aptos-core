@@ -18,8 +18,9 @@ use move_model::{
 };
 use move_prover_boogie_backend::{
     add_prelude,
-    boogie_wrapper::{BoogieRunStatus, BoogieWrapper},
+    boogie_wrapper::{BoogieJobSpec, BoogieRunStatus, BoogieWrapper},
     bytecode_translator::BoogieTranslator,
+    split_outcomes::SplitProcedures,
 };
 use move_prover_bytecode_pipeline::{
     mono_analysis::{self, MonoAnalysisProcessor, VerificationRoot},
@@ -50,6 +51,7 @@ struct BoogieJob {
     root_timeout: usize,
     seed_handoff_after: Option<Duration>,
     process_deadline: Option<Instant>,
+    split_procedures: SplitProcedures,
 }
 
 pub mod cli;
@@ -361,11 +363,14 @@ fn run_move_prover_with_model_v2_internal<W: WriteColor>(
                     )?;
                 }
                 Ok((
-                    job.path.clone(),
-                    job.process_timeout,
-                    job.root_timeout,
-                    job.seed_handoff_after,
-                    job.process_deadline,
+                    BoogieJobSpec {
+                        boogie_file: job.path.clone(),
+                        process_timeout_secs: job.process_timeout,
+                        vc_timeout_secs: job.root_timeout,
+                        seed_handoff_after: job.seed_handoff_after,
+                        process_deadline: job.process_deadline,
+                        split_procedures: job.split_procedures.clone(),
+                    },
                     job,
                 ))
             },
@@ -475,21 +480,40 @@ pub fn generate_boogie(
     verification_root: Option<VerificationRoot>,
     targets: &FunctionTargetsHolder,
 ) -> anyhow::Result<CodeWriter> {
-    let writer = CodeWriter::new(env.internal_loc());
-    add_prelude(env, &options.backend, &writer)?;
-    let mut translator =
-        BoogieTranslator::new(env, &options.backend, verification_root, targets, &writer);
-    translator.translate();
-    Ok(writer)
+    generate_boogie_with_split_procedures(env, options, verification_root, targets)
+        .map(|(writer, _)| writer)
 }
 
+/// Like `generate_boogie`, and also returns the procedures Boogie checks one assertion at a
+/// time.
+pub fn generate_boogie_with_split_procedures(
+    env: &GlobalEnv,
+    options: &Options,
+    verification_root: Option<VerificationRoot>,
+    targets: &FunctionTargetsHolder,
+) -> anyhow::Result<(CodeWriter, SplitProcedures)> {
+    let writer = CodeWriter::new(env.internal_loc());
+    add_prelude(env, &options.backend, &writer)?;
+    let split_procedures = {
+        let mut translator =
+            BoogieTranslator::new(env, &options.backend, verification_root, targets, &writer);
+        translator.translate();
+        translator.into_split_procedures()
+    };
+    Ok((writer, split_procedures))
+}
+
+/// Verifies the generated program. Returns whether the run has split procedures and a
+/// refutation, which makes the run an error even beside timeouts.
 pub fn verify_boogie(
     env: &GlobalEnv,
     options: &Options,
     targets: &FunctionTargetsHolder,
     writer: CodeWriter,
-) -> anyhow::Result<()> {
+    split_procedures: SplitProcedures,
+) -> anyhow::Result<bool> {
     let output_existed = write_boogie(&options.output_path, &writer)?;
+    let mut has_split_refutation = false;
     if !options.prover.generate_only {
         let boogie = BoogieWrapper {
             env,
@@ -497,12 +521,13 @@ pub fn verify_boogie(
             writer: &writer,
             options: &options.backend,
         };
-        boogie.call_boogie_and_verify_output(&options.output_path)?;
+        has_split_refutation =
+            boogie.call_boogie_and_verify_output(&options.output_path, split_procedures)?;
         if !output_existed && !options.backend.keep_artifacts {
             std::fs::remove_file(&options.output_path).unwrap_or_default();
         }
     }
-    Ok(())
+    Ok(has_split_refutation)
 }
 
 fn write_boogie(output_path: &str, writer: &CodeWriter) -> anyhow::Result<bool> {
@@ -547,9 +572,10 @@ fn generate_boogie_job(
     let now = Instant::now();
     let root_mono_info = MonoAnalysisProcessor::analyze_for_root(env, targets, root.clone());
     env.set_extension(root_mono_info);
-    let generated = generate_boogie(env, &root_options, Some(root.clone()), targets);
+    let generated =
+        generate_boogie_with_split_procedures(env, &root_options, Some(root.clone()), targets);
     env.set_extension(package_mono_info.clone());
-    let writer = generated?;
+    let (writer, split_procedures) = generated?;
     let duration = now.elapsed();
     if package_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(anyhow!("package verification deadline exceeded"));
@@ -565,6 +591,7 @@ fn generate_boogie_job(
             root_timeout,
             seed_handoff_after,
             process_deadline: package_deadline,
+            split_procedures,
         },
         duration,
     ))
