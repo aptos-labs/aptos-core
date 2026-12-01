@@ -109,6 +109,16 @@ pub trait CheckpointStateReader: Send + Sync {
         unimplemented!()
     }
 
+    /// Like `get_state_value_with_version_at_checkpoint`, but reads only the cold state, which
+    /// can be behind the hot state. For readers that consult the hot state on their own.
+    fn get_cold_state_value_with_version_at_checkpoint(
+        &self,
+        _state_key: &StateKey,
+        _version: Version,
+    ) -> Result<Option<(Version, StateValue)>> {
+        unimplemented!()
+    }
+
     /// Returns the proof of the given state key and version.
     fn get_state_proof_by_version_ext(
         &self,

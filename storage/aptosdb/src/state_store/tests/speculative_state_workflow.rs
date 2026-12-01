@@ -553,7 +553,7 @@ impl StateByVersion {
 }
 
 impl CheckpointStateReader for StateByVersion {
-    fn get_state_value_with_version_at_checkpoint(
+    fn get_cold_state_value_with_version_at_checkpoint(
         &self,
         state_key: &StateKey,
         version: Version,

@@ -27,6 +27,7 @@ use aptos_logger::prelude::info;
 use aptos_metrics_core::TimerHelper;
 use aptos_schemadb::{
     batch::{SchemaBatch, WriteBatch},
+    schema::{KeyCodec, Schema},
     Cache, Env, ReadOptions, DB,
 };
 use aptos_storage_interface::Result;
@@ -310,78 +311,29 @@ impl StateKvDb {
             .map(|((_, version), value_opt)| (version, value_opt)))
     }
 
-    /// Returns the version of the earliest row of `state_key` after `version`.
-    pub(crate) fn get_next_state_value_row_version(
+    /// Returns the version of the earliest row of `key_hash` after `version` in the value schema
+    /// `S`.
+    pub(crate) fn get_next_row_version<S>(
         &self,
-        state_key: &StateKey,
+        key_hash: HashValue,
         version: Version,
-    ) -> Result<Option<Version>> {
+    ) -> Result<Option<Version>>
+    where
+        S: Schema<Key = (HashValue, Version)>,
+        S::Key: KeyCodec<S>,
+    {
         let Some(next_version) = version.checked_add(1) else {
             return Ok(None);
         };
         let mut read_opts = ReadOptions::default();
         read_opts.set_prefix_same_as_start(true);
         let mut iter = self
-            .db_shard(state_key.get_shard_id())
-            .rev_iter_with_opts::<StateValueByKeyHashSchema>(read_opts)?;
+            .db_shard(usize::from(key_hash.nibble(0)))
+            .rev_iter_with_opts::<S>(read_opts)?;
         // Versions are encoded in descending order, so this lands on the smallest version at or
         // after `next_version`.
-        iter.seek_for_prev(&(state_key.hash(), next_version))?;
+        iter.seek_for_prev(&(key_hash, next_version))?;
         Ok(iter.next().transpose()?.map(|((_, version), _)| version))
-    }
-
-    /// Returns the latest write to `state_key` at or before `version`, with `None` as the value
-    /// of a deletion. Seeks state KV first, then checks write sets in `ledger_db` if the key's
-    /// next row is in the same block. `error_if_ledger_pruned` runs before each ledger read.
-    pub(crate) fn get_latest_state_write(
-        &self,
-        ledger_db: &LedgerDb,
-        state_key: &StateKey,
-        version: Version,
-        error_if_ledger_pruned: impl Fn(&str, Version) -> Result<()>,
-    ) -> Result<Option<(Version, Option<StateValue>)>> {
-        let row = self.get_state_value_row_by_version(state_key, version)?;
-        let first_version_after_row = row.as_ref().map_or(0, |(row_version, _)| row_version + 1);
-        if first_version_after_row > version {
-            return Ok(row);
-        }
-
-        // A write in `[first_version_after_row, version]` can only lack a row if a later write
-        // in the same block replaced it, and that block's last write has a row. That row must be
-        // after `version`, so such a write can only be in `version`'s block, and only if the
-        // key's next row is in that block too.
-        let Some(next_row_version) = self.get_next_state_value_row_version(state_key, version)?
-        else {
-            return Ok(row);
-        };
-        // TODO: This is slow for mid-block reads, which API clients can trigger by picking the
-        // version. Block bounds come from linear scans over txn infos instead of the block index,
-        // nothing is reused across keys, and each scanned version decodes a full write set.
-        error_if_ledger_pruned("TransactionInfo", version)?;
-        if has_block_end_in(ledger_db, version, next_row_version)? {
-            return Ok(row);
-        }
-
-        for v in (first_version_after_row..=version).rev() {
-            error_if_ledger_pruned("WriteSet", v)?;
-            // `v` ends the previous block (`version` doesn't, as checked above).
-            if v < version
-                && ledger_db
-                    .transaction_info_db()
-                    .get_transaction_info(v)?
-                    .has_state_checkpoint_hash()
-            {
-                break;
-            }
-            if let Some(write_op) = ledger_db
-                .write_set_db()
-                .get_write_set(v)?
-                .get_write_op(state_key)
-            {
-                return Ok(Some((v, write_op.as_state_value_opt().cloned())));
-            }
-        }
-        Ok(row)
     }
 
     /// Returns the latest hot state entry for the given key hash at or before
@@ -619,6 +571,125 @@ impl StateKvDb {
         loaded.validate_lru_chain();
         loaded
     }
+}
+
+/// The latest row of a key at or before some version, in either state KV DB.
+struct LatestStateRow {
+    /// The row's version, which is the `hot_since_version` for a hot row.
+    version: Version,
+    /// The value and the version it was written at. `None` for a deletion.
+    value: Option<(Version, StateValue)>,
+}
+
+/// Returns the latest row of `state_key` at or before `version`, which holds the value at
+/// `version` if it's a block end. A live hot entry wins, since cold can be behind for hot keys.
+fn get_latest_state_row(
+    hot_state_kv_db: &StateKvDb,
+    state_kv_db: &StateKvDb,
+    state_key: &StateKey,
+    version: Version,
+) -> Result<Option<LatestStateRow>> {
+    if let Some((hot_since_version, Some(entry))) =
+        hot_state_kv_db.get_hot_state_entry_by_version(*state_key.crypto_hash_ref(), version)?
+    {
+        let value = match entry {
+            HotStateEntry::Occupied {
+                value,
+                value_version,
+                ..
+            } => Some((value_version, value)),
+            HotStateEntry::Vacant { .. } => None,
+        };
+        return Ok(Some(LatestStateRow {
+            version: hot_since_version,
+            value,
+        }));
+    }
+    Ok(state_kv_db
+        .get_state_value_row_by_version(state_key, version)?
+        .map(|(version, value)| LatestStateRow {
+            version,
+            value: value.map(|value| (version, value)),
+        }))
+}
+
+/// Returns the value of `state_key` at the block end `version`, with the version it was written
+/// at.
+pub(crate) fn get_state_value_at_checkpoint(
+    hot_state_kv_db: &StateKvDb,
+    state_kv_db: &StateKvDb,
+    state_key: &StateKey,
+    version: Version,
+) -> Result<Option<(Version, StateValue)>> {
+    Ok(
+        get_latest_state_row(hot_state_kv_db, state_kv_db, state_key, version)?
+            .and_then(|row| row.value),
+    )
+}
+
+/// Returns the value of `state_key` at `version`, with the version it was written at. Seeks both
+/// state KV DBs first, then checks write sets in `ledger_db` if the key's next row in either is in
+/// the same block. `error_if_ledger_pruned` runs before each ledger read.
+pub(crate) fn get_latest_state_value(
+    ledger_db: &LedgerDb,
+    hot_state_kv_db: &StateKvDb,
+    state_kv_db: &StateKvDb,
+    state_key: &StateKey,
+    version: Version,
+    error_if_ledger_pruned: impl Fn(&str, Version) -> Result<()>,
+) -> Result<Option<(Version, StateValue)>> {
+    let row = get_latest_state_row(hot_state_kv_db, state_kv_db, state_key, version)?;
+    let first_version_after_row = row.as_ref().map_or(0, |row| row.version + 1);
+    let value = row.and_then(|row| row.value);
+    if first_version_after_row > version {
+        return Ok(value);
+    }
+
+    // Every write to the key has a row at or after it in its block, in each DB: cold at the
+    // block's last write, hot at the block's last hot change or eviction. A write in
+    // `[first_version_after_row, version]` is newer than `row`, so its row in `row`'s DB must be
+    // after `version`. Such a write can only be in `version`'s block then, and only if the key's
+    // next row in either DB is in that block too.
+    let key_hash = *state_key.crypto_hash_ref();
+    let Some(next_row_version) = [
+        hot_state_kv_db.get_next_row_version::<HotStateValueByKeyHashSchema>(key_hash, version)?,
+        state_kv_db.get_next_row_version::<StateValueByKeyHashSchema>(key_hash, version)?,
+    ]
+    .into_iter()
+    .flatten()
+    .min() else {
+        return Ok(value);
+    };
+    // TODO: This is slow for mid-block reads, which API clients can trigger by picking the
+    // version. Block bounds come from linear scans over txn infos instead of the block index,
+    // nothing is reused across keys, and each scanned version decodes a full write set.
+    error_if_ledger_pruned("TransactionInfo", version)?;
+    if has_block_end_in(ledger_db, version, next_row_version)? {
+        return Ok(value);
+    }
+
+    for v in (first_version_after_row..=version).rev() {
+        error_if_ledger_pruned("WriteSet", v)?;
+        // `v` ends the previous block (`version` doesn't, as checked above).
+        if v < version
+            && ledger_db
+                .transaction_info_db()
+                .get_transaction_info(v)?
+                .has_state_checkpoint_hash()
+        {
+            break;
+        }
+        if let Some(write_op) = ledger_db
+            .write_set_db()
+            .get_write_set(v)?
+            .get_write_op(state_key)
+        {
+            return Ok(write_op
+                .as_state_value_opt()
+                .map(|value| (v, value.clone())));
+        }
+    }
+    Ok(value)
 }
 
 /// Whether a block ends in `[begin, end)`.
