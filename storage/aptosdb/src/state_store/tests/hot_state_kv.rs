@@ -16,7 +16,7 @@ use aptos_config::config::{RocksdbConfig, StorageDirPaths};
 use aptos_crypto::{hash::CryptoHash, HashValue};
 use aptos_schemadb::batch::WriteBatch;
 use aptos_storage_interface::state_store::{
-    empty_hot_state_updates, HotEvictionOp, HotInsertionOp, HotStateUpdates,
+    HotEvictionOp, HotInsertionOp, HotStateShardUpdates, HotStateUpdates,
 };
 use aptos_temppath::TempPath;
 use aptos_types::{
@@ -65,6 +65,10 @@ fn make_state_key(seed: u8) -> StateKey {
 fn make_state_value(seed: u8) -> StateValue {
     // Vary length with the seed so total_value_bytes isn't summed over fixed-width values.
     StateValue::new_legacy(vec![seed; (seed % 16) as usize + 1].into())
+}
+
+fn empty_hot_state_updates() -> [HotStateShardUpdates; NUM_STATE_SHARDS] {
+    Default::default()
 }
 
 fn put_hot_state_entry(

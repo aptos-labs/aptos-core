@@ -103,11 +103,6 @@ impl HotStateShardUpdates {
     }
 }
 
-/// Creates an empty `[HotStateShardUpdates; NUM_STATE_SHARDS]`.
-pub fn empty_hot_state_updates() -> [HotStateShardUpdates; NUM_STATE_SHARDS] {
-    std::array::from_fn(|_| HotStateShardUpdates::default())
-}
-
 #[derive(Clone, Debug)]
 pub struct HotStateUpdates {
     /// Per shard, the updates of each block in the chunk, in order. Blocks are kept apart so that

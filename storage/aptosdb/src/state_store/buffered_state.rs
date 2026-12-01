@@ -16,7 +16,6 @@ use crate::{
 use aptos_infallible::Mutex;
 use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::state_store::{
-    empty_hot_state_updates,
     state_with_summary::{LedgerStateWithSummary, StateWithSummary},
     HotStateShardUpdates, HotStateUpdates,
 };
@@ -43,7 +42,7 @@ pub struct HotStateAccumulator {
 impl HotStateAccumulator {
     pub fn new() -> Self {
         Self {
-            pending: empty_hot_state_updates(),
+            pending: Default::default(),
         }
     }
 }
@@ -66,7 +65,7 @@ impl BufferedStateExtras<SnapshotToCommit, StateWithSummary> for HotStateAccumul
     }
 
     fn build_payload(&mut self, snapshot: StateWithSummary) -> SnapshotToCommit {
-        let hot_state_updates = std::mem::replace(&mut self.pending, empty_hot_state_updates());
+        let hot_state_updates = std::mem::take(&mut self.pending);
         SnapshotToCommit {
             snapshot,
             hot_state_updates,
