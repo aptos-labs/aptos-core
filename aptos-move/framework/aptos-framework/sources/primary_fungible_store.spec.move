@@ -37,8 +37,10 @@ spec aptos_framework::primary_fungible_store {
     /// Implementation: The function balance returns the balance of the store, if the store exists, otherwise it returns 0.
     /// The function is_frozen returns the frozen flag of the fungible store, if the store exists, otherwise it returns
     /// false.
-    /// Enforcement: Audited that the balance function returns the balance of the FungibleStore. Audited that the
-    /// is_frozen function returns the frozen status of the FungibleStore resource. Audited that it never aborts.
+    /// Enforcement: Formally verified via [high-level-req-4.1](balance) that the balance is zero without a primary
+    /// store and, without a derived-balance hook, the balance of the store, and via [high-level-req-4.2](is_frozen)
+    /// that the result is the frozen flag of the store, or false without one. Both abort only for a store without
+    /// its object; a derived-balance hook, which may also abort, is audited.
     ///
     /// No.: 5
     /// Requirement: The ability to withdraw, deposit, transfer, mint and burn should only be available for assets with
@@ -81,15 +83,18 @@ spec aptos_framework::primary_fungible_store {
     /// [high-level-req-7.2](withdraw_with_ref); that it aborts if the store doesn't have sufficient balance via
     /// [high-level-req-7.3](withdraw) (without a withdraw hook) and [high-level-req-7.4](withdraw_with_ref); and that
     /// the store balance is decreased by the amount withdrawn via [high-level-req-7.5](withdraw) (without a withdraw
-    /// hook) and [high-level-req-7.6](withdraw_with_ref). Audited that it aborts if the owner doesn't own the store
-    /// and that the store is unburned (withdraw).
+    /// hook) and [high-level-req-7.6](withdraw_with_ref). Formally verified via [high-level-req-7.7](withdraw) that
+    /// withdraw aborts if the signer does not own an existing store, or the store is burnt and the signer may not
+    /// unburn it, and via [high-level-req-7.8](withdraw) that the store is not burnt afterwards (without a withdraw
+    /// hook).
     ///
     /// No.: 8
     /// Requirement: Only the fungible store owner is allowed to unburn a burned store.
     /// Criticality: High
     /// Implementation: The function may_be_unburn checks if the store is burned and then proceeds to call
     /// object::unburn which ensures that the owner of the object matches the address of the signer.
-    /// Enforcement: Audited that the store is unburned successfully.
+    /// Enforcement: Formally verified via [high-level-req-8](may_be_unburn) that unburning a burnt store aborts
+    /// unless the signer is its owner, and that the store is not burnt afterwards.
     ///
     /// No.: 9
     /// Requirement: Only the owner of a primary store can transfer its balance to any recipient's primary store.
@@ -102,8 +107,11 @@ spec aptos_framework::primary_fungible_store {
     /// the asset to the recipient with the ref.
     /// Enforcement: Formally verified that the sender's store balance is decreased by the specified amount and the
     /// recipient's increased by it via [high-level-req-9.1](PlainTransferBalancesToNew) (transfer without dispatch
-    /// hooks) and [high-level-req-9.2](transfer_with_ref). Audited the owner check and that the sender's store is
-    /// unburned (transfer), and transfers with dispatch hooks.
+    /// hooks) and [high-level-req-9.2](transfer_with_ref). Formally verified via [high-level-req-9.3](transfer) that
+    /// transfer aborts if the sender's store is burnt and the sender may not unburn it, or, when the recipient's store
+    /// already exists, if the sender does not own its store; and via [high-level-req-9.4](transfer) that the sender's
+    /// store is not burnt afterwards (without dispatch hooks). Audited the owner check when the recipient's store is
+    /// created by the transfer, and transfers with dispatch hooks.
     ///
     /// No.: 10
     /// Requirement: Minting an amount of assets to an unfrozen store is only allowed with a valid mint reference.
@@ -203,13 +211,78 @@ spec aptos_framework::primary_fungible_store {
             && exists<fungible_asset::ConcurrentFungibleBalance>(store_addr);
     }
 
+    /// Zero without a primary store; else, without a derived-balance hook, the balance of the store.
+    spec balance<T: key>(account: address, metadata: Object<T>): u64 {
+        // Partial: the aborts of a derived-balance hook are not known.
+        pragma aborts_if_is_partial;
+        let store_addr = spec_primary_store_address(account, metadata);
+        let existing = exists<FungibleStore>(store_addr);
+        aborts_if existing && !exists<object::ObjectCore>(store_addr);
+        /// [high-level-req-4.1]
+        ensures !existing ==> result == 0;
+        ensures existing && !fungible_asset::spec_store_has_balance_hook(store_addr) ==>
+            result == fungible_asset::spec_balance(store_addr);
+    }
+
+    /// As `balance`, compared against `amount`.
+    spec is_balance_at_least<T: key>(account: address, metadata: Object<T>, amount: u64): bool {
+        // Partial: the aborts of a derived-balance hook are not known.
+        pragma aborts_if_is_partial;
+        let store_addr = spec_primary_store_address(account, metadata);
+        let existing = exists<FungibleStore>(store_addr);
+        aborts_if existing && !exists<object::ObjectCore>(store_addr);
+        ensures !existing ==> result == (amount == 0);
+        ensures existing && !fungible_asset::spec_store_has_balance_hook(store_addr) ==>
+            result == (fungible_asset::spec_balance(store_addr) >= amount);
+    }
+
+    /// The frozen flag of the primary store, false without one.
+    spec is_frozen<T: key>(account: address, metadata: Object<T>): bool {
+        let store_addr = spec_primary_store_address(account, metadata);
+        let existing = exists<FungibleStore>(store_addr);
+        aborts_if existing && !exists<object::ObjectCore>(store_addr);
+        /// [high-level-req-4.2]
+        ensures result == (existing && global<FungibleStore>(store_addr).frozen);
+    }
+
+    /// A burnt store is unburnt, which only its owner can do.
+    spec may_be_unburn(owner: &signer, store: Object<FungibleStore>) {
+        let store_addr = store.inner;
+        let burnt = exists<object::TombStone>(store_addr);
+        let owner_addr = signer::address_of(owner);
+        let current_owner = global<object::ObjectCore>(store_addr).owner;
+        let burn_address = @0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+        aborts_if burnt && !exists<object::ObjectCore>(store_addr);
+        /// [high-level-req-8]
+        aborts_if burnt && current_owner != owner_addr
+            && (current_owner != burn_address || global<object::TombStone>(store_addr).original_owner != owner_addr);
+        ensures !exists<object::TombStone>(store_addr);
+    }
+
+    /// An existing store at `store_addr` cannot be used by `owner`: it is burnt and `owner` may not unburn it, or
+    /// it is not burnt and not owned by `owner`.
+    spec fun spec_store_owner_rejected(store_addr: address, owner: address): bool {
+        let current_owner = global<object::ObjectCore>(store_addr).owner;
+        let burn_address = @0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+        exists<FungibleStore>(store_addr) && if (exists<object::TombStone>(store_addr)) {
+            current_owner != owner && (current_owner != burn_address
+                || global<object::TombStone>(store_addr).original_owner != owner)
+        } else {
+            !object::spec_owns(store_addr, owner)
+        }
+    }
+
     spec withdraw<T: key>(owner: &signer, metadata: Object<T>, amount: u64): FungibleAsset {
-        // Partial: the abort conditions of store creation, unburning, the ownership check and a
-        // withdraw hook are not specified.
+        // Partial: the abort conditions of store creation, the object lookups and a withdraw hook are not specified.
         pragma aborts_if_is_partial;
         let store_addr = spec_primary_store_address(signer::address_of(owner), metadata);
         let existing = exists<FungibleStore>(store_addr);
         let store = global<FungibleStore>(store_addr);
+        /// [high-level-req-7.7]
+        aborts_if spec_store_owner_rejected(store_addr, signer::address_of(owner));
+        /// [high-level-req-7.8]
+        ensures existing && fungible_asset::spec_store_no_withdraw_hook(store_addr) ==>
+            !exists<object::TombStone>(store_addr);
         /// [high-level-req-7.1]
         aborts_if existing && store.frozen;
         /// [high-level-req-7.3]
@@ -306,10 +379,18 @@ spec aptos_framework::primary_fungible_store {
     }
 
     spec transfer<T: key>(sender: &signer, metadata: Object<T>, recipient: address, amount: u64) {
-        // Partial: the abort conditions of store creation, unburning, the ownership check and the
-        // dispatch hooks are not specified.
+        // Partial: the abort conditions of store creation, the object lookups and the dispatch hooks are not
+        // specified.
         pragma aborts_if_is_partial;
         include PrimaryTransfer<T>;
+        let from = spec_primary_store_address(signer::address_of(sender), metadata);
+        let to = spec_primary_store_address(recipient, metadata);
+        // Creating a missing recipient store before the ownership check can change the owner chain.
+        /// [high-level-req-9.3]
+        aborts_if spec_store_owner_rejected(from, signer::address_of(sender))
+            && (exists<object::TombStone>(from) || exists<FungibleStore>(to));
+        /// [high-level-req-9.4]
+        ensures old(spec_is_plain_transfer_to(from, to, metadata.inner)) ==> !exists<object::TombStone>(from);
     }
 
     spec transfer_assert_minimum_deposit<T: key>(

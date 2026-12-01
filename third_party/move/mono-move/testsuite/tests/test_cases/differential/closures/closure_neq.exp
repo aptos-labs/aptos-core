@@ -15,9 +15,9 @@ fun distinct_neq() {
   entry_gas: 92
   code:
     0: AddU64Imm [8] <- [0] + #1 @2
-    1: PackClosure [16] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[0](8)] @5
-    2: PackClosure [24] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[8](8)] @7
-    3: ValueCmp [32] <- [16] != [24] : |u64|(u64) has copy + drop @12
+    1: PackClosure [24] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[0](8)] @5
+    2: PackClosure [16] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[8](8)] @7
+    3: ValueCmp [32] <- [24] != [16] : |u64|(u64) has copy + drop @12
     4: Move(1) [0] <- [32] @13
     5: Return @13
   safe_point_layouts:
@@ -31,11 +31,11 @@ fun neq_branch() {
   code:
     0: PackClosure [16] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[0](8)] @1
     1: PackClosure [24] <- func_ref=Unresolved(add_base), mask=1, persistent=false, captured_desc=0, captured=[[8](8)] @4
-    2: Move8 [32] <- [16] @6
-    3: DeepCopyHeapPtrs [32] deep-copy ptrs at [0] @6
-    4: Move8 [40] <- [24] @7
-    5: DeepCopyHeapPtrs [40] deep-copy ptrs at [0] @7
-    6: JumpValueCmp @11 [32] == [40] : |u64|(u64) has copy + drop gas_taken=118 gas_fallthrough=118 @12
+    2: Move8 [40] <- [16] @6
+    3: DeepCopyHeapPtrs [40] deep-copy ptrs at [0] @6
+    4: Move8 [32] <- [24] @7
+    5: DeepCopyHeapPtrs [32] deep-copy ptrs at [0] @7
+    6: JumpValueCmp @11 [40] == [32] : |u64|(u64) has copy + drop gas_taken=118 gas_fallthrough=118 @12
     7: StoreImm8 [48] <- #10 @14
     8: CallClosure closure=[16], provided_args=[[48](8)] @16
     9: Move8 [0] <- [80] @17

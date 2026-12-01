@@ -12,7 +12,8 @@ spec aptos_framework::staking_contract {
     /// Criticality: High
     /// Implementation: The create_staking_contract_with_coins function adds the newly created StakingContract to the
     /// staking_contracts map with the operator as a key of the Store resource, effectively storing the staking contract.
-    /// Enforcement: Audited that the new staking contract is stored in the staking_contracts map under the operator.
+    /// Enforcement: Formally verified via [high-level-req-2](create_staking_contract_with_coins) that the map holds a
+    /// contract under the operator, with the staked amount as principal, the given commission and the new stake pool.
     ///
     /// No.: 3
     /// Requirement: Adding stake to the stake pool increases the principal value of the pool, reflecting the additional
@@ -56,9 +57,9 @@ spec aptos_framework::staking_contract {
     /// Implementation: The switch_operator function initiates the commission payout from the stake pool associated with
     /// the old operator, ensuring a smooth transition. Paying out the commission before the switch guarantees that the
     /// staker receives the appropriate commission amount and maintains the integrity of the staking process.
-    /// Enforcement: Audited that the commission is paid to the old operator. Formally verified via
-    /// [high-level-req-7](switch_operator) that the contract moves from the old to the new operator, keeping its
-    /// stake pool.
+    /// Enforcement: Formally verified via [high-level-req-7](switch_operator) that the contract is re-keyed to the new
+    /// operator with the same pool and its principal reset to the active stake minus the old operator's commission.
+    /// Audited that the commission is paid to the old operator.
     ///
     /// No.: 8
     /// Requirement: Stakers can withdraw their funds from the staking contract, ensuring the unlocked amount becomes
@@ -66,7 +67,9 @@ spec aptos_framework::staking_contract {
     /// Criticality: High
     /// Implementation: The unlock_stake function ensures that the requested amount is properly unlocked from the stake
     /// pool, considering the lockup period and that the funds become available for withdrawal when the lockup expires.
-    /// Enforcement: Audited that funds are unlocked properly.
+    /// Enforcement: Formally verified via [high-level-req-8](unlock_stake) that the commission and then the requested
+    /// amount, each capped by the remaining active stake, leave the pool's active stake, and that the principal is
+    /// reduced by the unlocked amount. Audited that the funds become withdrawable after the lockup.
     /// </high-level-req>
     ///
     spec module {
@@ -76,6 +79,8 @@ spec aptos_framework::staking_contract {
 
     spec StakingContract {
         invariant commission_percentage >= 0 && commission_percentage <= 100;
+        /// The contract owns the stake pool it records.
+        invariant owner_cap.pool_address == pool_address;
     }
 
     spec stake_pool_address(staker: address, operator: address): address {
@@ -122,8 +127,7 @@ spec aptos_framework::staking_contract {
 
         ensures result_1 == total_active_stake;
         ensures result_2 == accumulated_rewards;
-        // TODO: This property causes timeout
-        // ensures result_3 == accumulated_rewards * staking_contract.commission_percentage / 100;
+        ensures result_3 == accumulated_rewards * staking_contract.commission_percentage / 100;
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -205,12 +209,12 @@ spec aptos_framework::staking_contract {
         ensures amount != 0 ==> old(exists<stake::ValidatorSet>(@aptos_framework));
         ensures exists<stake::ValidatorSet>(@aptos_framework) == old(exists<stake::ValidatorSet>(@aptos_framework));
 
-        // TODO: this property causes timeout
-        // let staker_address = signer::address_of(staker);
-        // let seed_0 = bcs::to_bytes(staker_address);
-        // let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
-        // let resource_addr = account::spec_create_resource_address(staker_address, seed_1);
-        // ensures result == resource_addr;
+        /// The stake pool lives in a resource account derived from the staker, the operator and the seed.
+        let staker_address = signer::address_of(staker);
+        let seed_0 = bcs::to_bytes(staker_address);
+        let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
+        ensures result == account::spec_create_resource_address(staker_address, seed_1);
+        ensures simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address == result;
     }
 
     /// The staker's paired store holds enough to withdraw.
@@ -290,6 +294,18 @@ spec aptos_framework::staking_contract {
         aborts_if account_addr != staker && account_addr != operator
             && account_addr != spec_beneficiary_for_operator(operator);
         include ContractExistsAbortsIf { staker };
+        let contract = simple_map::spec_get(global<Store>(staker).staking_contracts, operator);
+        let pool = global<stake::StakePool>(contract.pool_address);
+        let total_active = coin::value(pool.active) + coin::value(pool.pending_active);
+        let commission = (total_active - contract.principal) * contract.commission_percentage / 100;
+        let post post_contract = simple_map::spec_get(global<Store>(staker).staking_contracts, operator);
+        let post post_pool = global<stake::StakePool>(contract.pool_address);
+        // The commission, capped by the active stake, leaves the pool's active stake and the principal is reset to
+        // the active stake net of the commission.
+        ensures contract.commission_percentage != 0 ==> post_contract.principal == total_active - commission;
+        ensures contract.commission_percentage != 0 ==>
+            post_pool.active.value == pool.active.value - aptos_std::math64::min(commission, pool.active.value);
+        ensures contract.commission_percentage == 0 ==> post_contract == contract;
     }
 
     spec request_commission_internal(
@@ -316,6 +332,18 @@ spec aptos_framework::staking_contract {
         let staking_contract = simple_map::spec_get(staking_contracts, operator);
         include ContractExistsAbortsIf { staker: staker_address };
         include GetStakingContractAmountsAbortsIf;
+        let pool = global<stake::StakePool>(staking_contract.pool_address);
+        let total_active = coin::value(pool.active) + coin::value(pool.pending_active);
+        let commission = (total_active - staking_contract.principal) * staking_contract.commission_percentage / 100;
+        let staker_rewards = total_active - staking_contract.principal - commission;
+        let active_after_commission = pool.active.value - aptos_std::math64::min(commission, pool.active.value);
+        let unlocked = aptos_std::math64::min(staker_rewards, active_after_commission);
+        let post post_contract = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator);
+        let post post_pool = global<stake::StakePool>(staking_contract.pool_address);
+        // The commission and then the staker's rewards, each capped by the remaining active stake, are unlocked.
+        // Uncapped, the principal is unchanged.
+        ensures staker_rewards != 0 ==> post_pool.active.value == active_after_commission - unlocked;
+        ensures staker_rewards != 0 ==> post_contract.principal == total_active - commission - unlocked;
     }
 
     /// Unless the amount is zero, the staking_contract must exist for the staker/operator pair.
@@ -332,6 +360,18 @@ spec aptos_framework::staking_contract {
         ensures amount != 0 ==> old(exists<Store>(staker_address))
             && old(simple_map::spec_contains_key(global<Store>(staker_address).staking_contracts, operator))
             && !old(spec_distribute_internal_aborts(contract));
+        // The commission is unlocked first, then the requested amount, each capped by the remaining active stake.
+        let pool = global<stake::StakePool>(contract.pool_address);
+        let total_active = coin::value(pool.active) + coin::value(pool.pending_active);
+        let commission = (total_active - contract.principal) * contract.commission_percentage / 100;
+        let active_after_commission = pool.active.value - aptos_std::math64::min(commission, pool.active.value);
+        let unlocked = aptos_std::math64::min(amount, active_after_commission);
+        let post post_contract = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator);
+        let post post_pool = global<stake::StakePool>(contract.pool_address);
+        /// [high-level-req-8]
+        ensures amount != 0 ==> post_pool.active.value == active_after_commission - unlocked;
+        ensures amount != 0 ==> post_contract.principal == total_active - commission - unlocked;
+        ensures amount != 0 ==> post_contract.pool_address == contract.pool_address;
     }
 
     /// Aborts of distributing the inactive stake, up to the distribution loop.
@@ -394,6 +434,10 @@ spec aptos_framework::staking_contract {
         /// [high-level-req-7]
         ensures post_contract.pool_address == pre_contract.pool_address;
         ensures post_contract.commission_percentage == new_commission_percentage;
+        let pre_pool = global<stake::StakePool>(pre_contract.pool_address);
+        let pre_active = coin::value(pre_pool.active) + coin::value(pre_pool.pending_active);
+        let commission = (pre_active - pre_contract.principal) * pre_contract.commission_percentage / 100;
+        ensures post_contract.principal == pre_active - commission;
     }
 
     /// Requires the operator beneficiary change feature.
@@ -428,14 +472,25 @@ spec aptos_framework::staking_contract {
         operator: address,
         staking_contract: &mut StakingContract,
     ) {
+        // Opaque, so that callers do not reason through the distribution loop and the deposits.
+        pragma opaque;
         // TODO: Call `update_distribution_pool` and could not verify `update_distribution_pool`.
         pragma aborts_if_is_partial;
+        include DistributeInternalAbortsIf;
+        // The aborts are partial, so callers learn the conditions above from this.
+        ensures !old(spec_distribute_internal_aborts(staking_contract));
+        // Only the inactive stake is withdrawn and only the distribution pool changes.
         let pool_address = staking_contract.pool_address;
-        let stake_pool = borrow_global<stake::StakePool>(pool_address);
-        aborts_if !exists<stake::StakePool>(pool_address);
-        aborts_if stake_pool.inactive.value + stake_pool.pending_inactive.value
-            > MAX_U64;
-        aborts_if !exists<stake::StakePool>(staking_contract.owner_cap.pool_address);
+        let stake_pool = global<stake::StakePool>(pool_address);
+        let post post_stake_pool = global<stake::StakePool>(pool_address);
+        ensures exists<stake::StakePool>(pool_address);
+        ensures post_stake_pool.active == stake_pool.active;
+        ensures post_stake_pool.pending_active == stake_pool.pending_active;
+        ensures staking_contract.principal == old(staking_contract).principal;
+        ensures staking_contract.pool_address == old(staking_contract).pool_address;
+        ensures staking_contract.owner_cap == old(staking_contract).owner_cap;
+        ensures staking_contract.signer_cap == old(staking_contract).signer_cap;
+        ensures staking_contract.commission_percentage == old(staking_contract).commission_percentage;
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -654,24 +709,21 @@ spec aptos_framework::staking_contract {
 
         let store = global<Store>(staker_address);
         let staking_contracts = store.staking_contracts;
-        // TODO: this property causes timeout
-        // aborts_if simple_map::spec_contains_key(staking_contracts, operator);
+        aborts_if exists<Store>(staker_address) && simple_map::spec_contains_key(staking_contracts, operator);
 
-        // Verify create_stake_pool()
-        // TODO: this property causes timeout
-        // let seed_0 = bcs::to_bytes(staker_address);
-        // let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
-        // let resource_addr = account::spec_create_resource_address(staker_address, seed_1);
-        // include CreateStakePoolAbortsIf {resource_addr};
+        // Creating the stake pool in its resource account.
+        let seed_0 = bcs::to_bytes(staker_address);
+        let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
+        let resource_addr = account::spec_create_resource_address(staker_address, seed_1);
+        include CreateStakePoolAbortsIf { resource_addr };
 
-        // Verify stake::add_stake_with_cap()
-        let owner_cap = simple_map::spec_get(store.staking_contracts, operator).owner_cap;
-        // TODO: this property causes timeout
-        // include stake::AddStakeWithCapAbortsIfAndEnsures{owner_cap: owner_cap};
         let post post_store = global<Store>(staker_address);
         let post post_staking_contracts = post_store.staking_contracts;
-        // TODO: this property causes timeout
-        // ensures simple_map::spec_contains_key(post_staking_contracts, operator);
+        /// [high-level-req-2]
+        ensures simple_map::spec_contains_key(post_staking_contracts, operator);
+        let post post_contract = simple_map::spec_get(post_staking_contracts, operator);
+        ensures post_contract.principal == amount;
+        ensures post_contract.commission_percentage == commission_percentage;
     }
 
     spec schema CreateStakePoolAbortsIf {

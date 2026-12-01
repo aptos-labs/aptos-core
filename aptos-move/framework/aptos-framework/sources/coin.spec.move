@@ -57,7 +57,8 @@ spec aptos_framework::coin {
     /// Criticality: Low
     /// Implementation: The following functions should never abort: (1) is_coin_initialized, and (2) is_account_registered. The following functions should not abort if the coin exists: (1) name, (2) symbol, and (3) supply.
     /// Enforcement: Formally Verified in corresponding functions: [high-level-req-7.1](is_coin_initialized), [high-level-req-7.3](name), [high-level-req-7.4](symbol) and [high-level-req-7.5](coin_supply).
-    /// Audited that is_account_registered aborts only if the coin does not exist.
+    /// Formally verified via [high-level-req-7.2](is_account_registered) that is_account_registered aborts only if the
+    /// coin does not exist (or, like is_coin_initialized, if CoinType is not a struct).
     ///
     /// No.: 8
     /// Requirement: Coin operations should fail if the user's CoinStore is frozen.
@@ -268,6 +269,7 @@ spec aptos_framework::coin {
         pragma opaque;
         pragma aborts_if_is_partial = false;
         aborts_if !type_info::spec_is_struct<CoinType>();
+        /// [high-level-req-7.2]
         aborts_if !exists<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
         ensures result == true;
     }
