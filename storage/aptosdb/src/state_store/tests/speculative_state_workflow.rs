@@ -17,14 +17,14 @@ use aptos_storage_interface::{
         state_with_summary::{LedgerStateWithSummary, StateWithSummary},
         HotStateShardUpdates, HotStateUpdates,
     },
-    DbReader, Result as DbResult,
+    CheckpointStateReader, Result as DbResult,
 };
 use aptos_types::{
     proof::SparseMerkleProofExt,
     state_store::{
-        hot_state::{HotStateValueRef, LRUEntry},
+        hot_state::{HotStateValue, HotStateValueRef, LRUEntry},
         state_key::StateKey,
-        state_slot::{StateSlot, StateSlotKind},
+        state_slot::{ColdCopy, StateSlot, StateSlotKind},
         state_storage_usage::StateStorageUsage,
         state_value::{StateValue, ARB_STATE_VALUE_MAX_SIZE},
         StateViewId, StateViewResult, TStateView, NUM_STATE_SHARDS,
@@ -116,6 +116,15 @@ impl Chunk {
 
     fn update_refs(&self) -> &StateUpdateRefs<'_> {
         self.borrow_update_refs()
+    }
+
+    fn checkpoint_versions(&self) -> Vec<Version> {
+        let first_version = self.update_refs().per_version.first_version;
+        self.borrow_txns()
+            .iter()
+            .positions(|t| t.is_checkpoint)
+            .map(|idx| first_version + idx as Version)
+            .collect()
     }
 }
 
@@ -233,6 +242,7 @@ impl VersionState {
                 Op::Write(None) => {
                     let slot = StateSlot::new(k.clone(), StateSlotKind::HotVacant {
                         hot_since_version: version,
+                        cold_copy: ColdCopy::InSync,
                         lru_info: LRUEntry::uninitialized(),
                     });
                     hot_smt_updates
@@ -246,6 +256,7 @@ impl VersionState {
                         value_version: version,
                         value: v.clone(),
                         hot_since_version: version,
+                        cold_copy: ColdCopy::InSync,
                         lru_info: LRUEntry::uninitialized(),
                     });
                     hot_smt_updates
@@ -272,11 +283,13 @@ impl VersionState {
                                     value_version: *value_version,
                                     value: value.clone(),
                                     hot_since_version: version,
+                                    cold_copy: ColdCopy::InSync,
                                     lru_info: LRUEntry::uninitialized(),
                                 })
                             },
                             None => StateSlot::new(k.clone(), StateSlotKind::HotVacant {
                                 hot_since_version: version,
+                                cold_copy: ColdCopy::InSync,
                                 lru_info: LRUEntry::uninitialized(),
                             }),
                         };
@@ -393,30 +406,38 @@ impl StateByVersion {
             (
                 StateSlotKind::HotVacant {
                     hot_since_version: v1,
+                    cold_copy: c1,
                     ..
                 },
                 StateSlotKind::HotVacant {
                     hot_since_version: v2,
+                    cold_copy: c2,
                     ..
                 },
-            ) => assert_eq!(v1, v2),
+            ) => {
+                assert_eq!(v1, v2);
+                assert_eq!(c1, c2);
+            },
             (
                 StateSlotKind::HotOccupied {
                     value_version: vv1,
                     value: v1,
                     hot_since_version: h1,
+                    cold_copy: c1,
                     ..
                 },
                 StateSlotKind::HotOccupied {
                     value_version: vv2,
                     value: v2,
                     hot_since_version: h2,
+                    cold_copy: c2,
                     ..
                 },
             ) => {
                 assert_eq!(vv1, vv2);
                 assert_eq!(v1, v2);
                 assert_eq!(h1, h2);
+                assert_eq!(c1, c2);
             },
             (k1, k2) => assert_eq!(k1, k2),
         }
@@ -531,8 +552,8 @@ impl StateByVersion {
     }
 }
 
-impl DbReader for StateByVersion {
-    fn get_state_value_with_version_by_version(
+impl CheckpointStateReader for StateByVersion {
+    fn get_state_value_with_version_at_checkpoint(
         &self,
         state_key: &StateKey,
         version: Version,
@@ -549,30 +570,73 @@ impl DbReader for StateByVersion {
     ) -> DbResult<SparseMerkleProofExt> {
         Ok(self.get_state(Some(version)).summary.get_proof(key_hash))
     }
+
+    fn get_state_value_with_proof_by_version_ext(
+        &self,
+        key_hash: HashValue,
+        version: Version,
+        _root_depth: usize,
+    ) -> DbResult<(Option<StateValue>, SparseMerkleProofExt)> {
+        let state = self.get_state(Some(version));
+        let value = state
+            .state
+            .iter()
+            .find(|(k, _)| *k.crypto_hash_ref() == key_hash)
+            .map(|(_k, (_ver, val))| val.clone());
+        Ok((value, state.summary.get_proof(&key_hash)))
+    }
+
+    fn get_hot_state_value_with_proof_by_version_ext(
+        &self,
+        key_hash: HashValue,
+        version: Version,
+        _root_depth: usize,
+    ) -> DbResult<(Option<HotStateValue>, SparseMerkleProofExt)> {
+        let state = self.get_state(Some(version));
+        let value = state.hot_state[usize::from(key_hash.nibble(0))]
+            .iter()
+            .find(|(k, _)| *k.crypto_hash_ref() == key_hash)
+            .map(|(_k, slot)| HotStateValue::clone_from_slot(slot));
+        Ok((value, state.hot_summary.get_proof(&key_hash)))
+    }
 }
 
-/// Verifies `HotInsertionOp` / `HotEvictionOp` fields against the naive model.
+/// Verifies `HotInsertionOp` / `HotEvictionOp` fields of each block against the naive model.
 ///
-/// Checks per shard:
+/// Checks per block and shard:
 ///  - Insertions and evictions have disjoint key sets.
-///  - Insertion / eviction key sets exactly match the naive model's diff between base and result.
-///  - `superseded_version` bijects with the base hot state:
-///    - key hot at base with `hot_since == v`  ⟹  `superseded_version == Some(v)`
-///    - key cold at base                       ⟹  `superseded_version == None`
-///  - `value_version` matches the naive model's result-version hot state slot.
+///  - Insertion / eviction key sets exactly match the naive model's diff between the previous
+///    block end and this one.
+///  - `superseded_version` bijects with the hot state at the previous block end:
+///    - key hot there with `hot_since == v`  ⟹  `superseded_version == Some(v)`
+///    - key cold there                       ⟹  `superseded_version == None`
+///  - `value_version` and `cold_copy` match the naive model's hot state slot at the block end.
 ///  - `value_version.is_some() == value.value_opt().is_some()`.
-///  - `eviction_version` matches the naive model: the key is absent from the naive hot state
-///    at `eviction_version`.
+///  - `eviction_version` is the block end, and the key is absent from the naive hot state there.
 fn assert_hot_state_ops(
     state_by_version: &StateByVersion,
     hot_state_updates: &HotStateUpdates,
-    for_ckpt_base: Option<Version>,
-    for_ckpt_result: Option<Version>,
+    base_version: Option<Version>,
+    checkpoint_versions: &[Version],
 ) {
-    if let Some(shards) = &hot_state_updates.for_last_checkpoint {
-        let base = state_by_version.get_state(for_ckpt_base);
-        let result = state_by_version.get_state(for_ckpt_result);
-        assert_hot_state_shard_ops(state_by_version, &base.hot_state, &result.hot_state, shards);
+    for blocks in &hot_state_updates.shards {
+        assert_eq!(blocks.len(), checkpoint_versions.len());
+    }
+    let mut base = state_by_version.get_state(base_version);
+    for (block_idx, checkpoint_version) in checkpoint_versions.iter().enumerate() {
+        let result = state_by_version.get_state(Some(*checkpoint_version));
+        let shards = hot_state_updates
+            .shards
+            .each_ref()
+            .map(|blocks| &blocks[block_idx]);
+        assert_hot_state_shard_ops(
+            state_by_version,
+            &base.hot_state,
+            &result.hot_state,
+            *checkpoint_version,
+            shards,
+        );
+        base = result;
     }
 }
 
@@ -580,9 +644,10 @@ fn assert_hot_state_shard_ops(
     state_by_version: &StateByVersion,
     naive_base_hot: &[LruCache<StateKey, StateSlot>; NUM_STATE_SHARDS],
     naive_result_hot: &[LruCache<StateKey, StateSlot>; NUM_STATE_SHARDS],
-    shards: &[HotStateShardUpdates; NUM_STATE_SHARDS],
+    checkpoint_version: Version,
+    shards: [&HotStateShardUpdates; NUM_STATE_SHARDS],
 ) {
-    for (shard_id, shard) in shards.iter().enumerate() {
+    for (shard_id, shard) in shards.into_iter().enumerate() {
         // Insertions and evictions must be disjoint — a key is either still hot (insertion) or
         // removed (eviction), never both.
         for key_hash in shard.insertions.keys() {
@@ -616,7 +681,7 @@ fn assert_hot_state_shard_ops(
 
         // Completeness for evictions: every key in the base but absent from the result must
         // be evicted.  The actual set may also contain "transient" evictions — keys that were
-        // inserted and evicted within the same batch (never in the base, never in the result).
+        // inserted and evicted within the same block (never in the base, never in the result).
         let expected_evictions: HashSet<HashValue> = base_hot
             .keys()
             .filter(|kh| !result_hot.contains_key(kh))
@@ -639,8 +704,10 @@ fn assert_hot_state_shard_ops(
             // must be present in the result.
             let result_slot = result_hot.get(key_hash).unwrap();
             assert_eq!(op.value_version, result_slot.value_version_opt());
+            assert_eq!(op.cold_copy, result_slot.expect_cold_copy());
         }
         for (key_hash, op) in &shard.evictions {
+            assert_eq!(op.eviction_version, checkpoint_version);
             assert_eq!(op.superseded_version, base_hot.get(key_hash).copied());
             // Verify eviction_version against the naive model: the key must be absent
             // from the naive hot state at eviction_version (i.e. it has been evicted at
@@ -687,9 +754,10 @@ fn update_state(
                 let value = state_view.get_state_value(k).unwrap();
                 let expected_value = parent_state.version().and_then(|version| {
                     state_by_version
-                        .get_state_value_with_version_by_version(k, version)
-                        .unwrap()
-                        .map(|(_ver, val)| val)
+                        .get_state(Some(version))
+                        .state
+                        .get(k)
+                        .map(|(_ver, val)| val.clone())
                 });
                 assert_eq!(value, expected_value)
             });
@@ -711,7 +779,7 @@ fn update_state(
             &state_by_version,
             &hot_state_updates,
             parent_state.last_checkpoint().version(),
-            next_state.last_checkpoint().version(),
+            &block.checkpoint_versions(),
         );
 
         parent_state = next_state.clone();
@@ -739,7 +807,8 @@ fn update_state_summary(
 
         let next_summary = parent_summary
             .update(
-                &ProvableStateSummary::new(persisted_summary, state_by_version.as_ref()),
+                &ProvableStateSummary::new(persisted_summary, state_by_version.as_ref())
+                    .with_full_proof_one_in(2),
                 &hot_state_updates,
                 block.update_refs(),
             )
