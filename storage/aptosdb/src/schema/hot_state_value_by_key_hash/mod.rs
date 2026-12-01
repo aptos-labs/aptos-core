@@ -11,8 +11,8 @@
 //! |  state key hash | hot since version  |  Option<HotStateEntry>  |
 //! ```
 //!
-//! `HotStateEntry` is either `Occupied { value, value_version }` or `Vacant`.
-//! `None` means the key was evicted from hot state at that version.
+//! `HotStateEntry` is either `Occupied` or `Vacant`. `None` means the key was
+//! evicted from hot state at that version.
 
 use crate::schema::{ensure_slice_len_eq, HOT_STATE_VALUE_BY_KEY_HASH_CF_NAME};
 use anyhow::Result;
@@ -21,7 +21,10 @@ use aptos_schemadb::{
     define_schema,
     schema::{KeyCodec, ValueCodec},
 };
-use aptos_types::{state_store::state_value::StateValue, transaction::Version};
+use aptos_types::{
+    state_store::{state_slot::ColdCopy, state_value::StateValue},
+    transaction::Version,
+};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest_derive::Arbitrary;
@@ -38,8 +41,11 @@ pub(crate) enum HotStateEntry {
     Occupied {
         value: StateValue,
         value_version: Version,
+        cold_copy: ColdCopy,
     },
-    Vacant,
+    Vacant {
+        cold_copy: ColdCopy,
+    },
 }
 
 define_schema!(
@@ -73,7 +79,45 @@ impl ValueCodec<HotStateValueByKeyHashSchema> for Option<HotStateEntry> {
     }
 
     fn decode_value(data: &[u8]) -> Result<Self> {
-        bcs::from_bytes(data).map_err(Into::into)
+        bcs::from_bytes(data)
+            .or_else(|e| {
+                bcs::from_bytes::<Option<LegacyHotStateEntry>>(data)
+                    .map(|entry| entry.map(Into::into))
+                    .map_err(|_| e)
+            })
+            .map_err(Into::into)
+    }
+}
+
+/// The layout from before `ColdCopy`. Every write went to cold too, so these are in sync.
+///
+/// TODO(HotState): remove after the next release. Nodes wipe the hot state KV on restart, so no
+/// rows will be left in this layout.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Arbitrary, Debug, Serialize))]
+enum LegacyHotStateEntry {
+    Occupied {
+        value: StateValue,
+        value_version: Version,
+    },
+    Vacant,
+}
+
+impl From<LegacyHotStateEntry> for HotStateEntry {
+    fn from(entry: LegacyHotStateEntry) -> Self {
+        match entry {
+            LegacyHotStateEntry::Occupied {
+                value,
+                value_version,
+            } => Self::Occupied {
+                value,
+                value_version,
+                cold_copy: ColdCopy::InSync,
+            },
+            LegacyHotStateEntry::Vacant => Self::Vacant {
+                cold_copy: ColdCopy::InSync,
+            },
+        }
     }
 }
 
