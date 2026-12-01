@@ -1,0 +1,40 @@
+Move prover returns: exiting with verification errors
+error: verification out of resources/timeout (timeout set to 2s)
+   ┌─ tests/sources/functional/split_vcs_by_assert_timeout.move:48:9
+   │
+48 │         ensures !eleven_below_ten(a0, _a1, _a2, _a3, _a4, _a5, _a6, _a7, _a8, _a9, _a10);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   = timeout analysis requested; runtime evidence redacted for stable output
+
+error: verification out of resources/timeout (timeout set to 2s)
+   ┌─ tests/sources/functional/split_vcs_by_assert_timeout.move:62:9
+   │
+62 │         ensures !eleven_below_ten(a0, _a1, _a2, _a3, _a4, _a5, _a6, _a7, _a8, _a9, _a10);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   = timeout analysis requested; runtime evidence redacted for stable output
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_timeout.move:63:9
+   │
+63 │         ensures result > a0;
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_timeout.move:53: timeout_and_error
+   =         a0 = <redacted>
+   =         _a1 = <redacted>
+   =         _a2 = <redacted>
+   =         _a3 = <redacted>
+   =         _a4 = <redacted>
+   =         _a5 = <redacted>
+   =         _a6 = <redacted>
+   =         _a7 = <redacted>
+   =         _a8 = <redacted>
+   =         _a9 = <redacted>
+   =         _a10 = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_timeout.move:57: timeout_and_error
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_timeout.move:61: timeout_and_error (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_timeout.move:62: timeout_and_error (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_timeout.move:63: timeout_and_error (spec)
