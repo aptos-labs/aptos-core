@@ -1154,7 +1154,11 @@ impl SpecTranslator<'_> {
                 .collect_vec()
         };
         assert!(self.type_inst.is_empty());
-        let mut next_choice_id = infos_sorted_with_keys.len();
+        let mut next_choice_id = infos_sorted_with_keys
+            .iter()
+            .map(|(_, info)| info.id + 1)
+            .max()
+            .unwrap_or(0);
         let mut cursor = 0;
         while cursor < infos_sorted_with_keys.len() {
             let (key, info) = infos_sorted_with_keys[cursor].clone();
