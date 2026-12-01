@@ -1142,13 +1142,23 @@ impl SpecTranslator<'_> {
     #[allow(clippy::literal_string_with_formatting_args)]
     fn translate_choice_functions(&self) {
         let env = self.env;
-        let infos_ref = self.lifted_choice_infos.borrow();
-        // need the sorting here because `lifted_choice_infos` is a hashmap while we want
-        // deterministic ordering of the output. Sorting uses the `.id` field, which represents the
-        // insertion order.
-        let infos_sorted_with_keys = infos_ref.iter().sorted_by(|v1, v2| v1.1.id.cmp(&v2.1.id));
+        // Translating a choice condition can discover a nested choice. Collect the current
+        // choices without holding the `RefCell` borrow while rendering, then drain any choices
+        // discovered later in insertion order for deterministic output.
+        let mut infos_sorted_with_keys = {
+            let infos_ref = self.lifted_choice_infos.borrow();
+            infos_ref
+                .iter()
+                .map(|(key, info)| (key.clone(), info.clone()))
+                .sorted_by(|v1, v2| v1.1.id.cmp(&v2.1.id))
+                .collect_vec()
+        };
         assert!(self.type_inst.is_empty());
-        for (key, info) in infos_sorted_with_keys {
+        let mut next_choice_id = infos_sorted_with_keys.len();
+        let mut cursor = 0;
+        while cursor < infos_sorted_with_keys.len() {
+            let (key, info) = infos_sorted_with_keys[cursor].clone();
+            cursor += 1;
             let fun_name = boogie_choice_fun_name(info.id);
             let result_ty = &env.get_node_type(info.node_id);
             let exp_loc = env.get_node_loc(info.node_id);
@@ -1358,6 +1368,22 @@ impl SpecTranslator<'_> {
                 emit!(new_spec_trans.writer, ")");
             }
             emitln!(new_spec_trans.writer, ");\n");
+
+            if cursor == infos_sorted_with_keys.len() {
+                let newly_registered = {
+                    let infos_ref = self.lifted_choice_infos.borrow();
+                    infos_ref
+                        .iter()
+                        .filter(|(_, nested_info)| nested_info.id >= next_choice_id)
+                        .map(|(nested_key, nested_info)| (nested_key.clone(), nested_info.clone()))
+                        .sorted_by(|v1, v2| v1.1.id.cmp(&v2.1.id))
+                        .collect_vec()
+                };
+                if let Some((_, last_info)) = newly_registered.last() {
+                    next_choice_id = last_info.id + 1;
+                }
+                infos_sorted_with_keys.extend(newly_registered);
+            }
         }
     }
 
