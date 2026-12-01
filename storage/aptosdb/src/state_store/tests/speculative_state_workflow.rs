@@ -1,7 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::state_store::{hot_state::LoadedHotState, persisted_state::PersistedState};
+use crate::{
+    common::BufferedStateExtras,
+    state_store::{
+        buffered_state::SnapshotAccumulator, hot_state::LoadedHotState,
+        persisted_state::PersistedState,
+    },
+};
 use aptos_block_executor::hot_state_op_accumulator::BlockHotStateOpAccumulator;
 use aptos_config::config::HotStateConfig;
 use aptos_crypto::{hash::CryptoHash, HashValue};
@@ -9,13 +15,12 @@ use aptos_infallible::Mutex;
 use aptos_scratchpad::test_utils::naive_smt::NaiveSmt;
 use aptos_storage_interface::{
     state_store::{
-        leaf_entry::leaf_entry_to_jmt_update,
         state::{LedgerState, State},
         state_summary::{LedgerStateSummary, ProvableStateSummary, StateSummary},
         state_update_refs::StateUpdateRefs,
         state_view::cached_state_view::CachedStateView,
         state_with_summary::{LedgerStateWithSummary, StateWithSummary},
-        ColdStateUpdates, HotStateShardUpdates, HotStateUpdates,
+        ColdStateUpdates, ColdWrite, HotStateShardUpdates, HotStateUpdates,
     },
     CheckpointStateReader, Result as DbResult,
 };
@@ -470,7 +475,13 @@ impl StateByVersion {
         self.assert_state_summary(ledger_state_summary.last_checkpoint());
     }
 
-    fn assert_jmt_updates(&self, last_snapshot: &StateWithSummary, snapshot: &StateWithSummary) {
+    /// `cold_writes` are the last cold write to each key since `last_snapshot`.
+    fn assert_jmt_updates(
+        &self,
+        last_snapshot: &StateWithSummary,
+        snapshot: &StateWithSummary,
+        cold_writes: &[HashMap<HashValue, ColdWrite>; NUM_STATE_SHARDS],
+    ) {
         let base_state = self.get_state(last_snapshot.version()).clone();
         let result_state = self.get_state(snapshot.version()).clone();
         assert_eq!(
@@ -478,14 +489,10 @@ impl StateByVersion {
             snapshot.summary().root_hash()
         );
 
-        let jmt_updates = snapshot
-            .make_delta(last_snapshot)
-            .shards
+        let jmt_updates = cold_writes
             .iter()
-            .flat_map(|shard| shard.iter())
-            .filter(|(_key_hash, slot)| slot.passes_jmt_filter(last_snapshot.next_version()))
-            .map(|(key_hash, slot)| leaf_entry_to_jmt_update(key_hash, &slot))
-            .map(|(key_hash, value_opt)| (key_hash, value_opt.map(|(val_hash, _key)| val_hash)))
+            .flatten()
+            .map(|(key_hash, write)| (*key_hash, write.value.as_ref().map(|v| v.hash())))
             .collect_vec();
 
         let base_kv_hashes: HashSet<_> = base_state.summary.leaves.iter().collect();
@@ -856,7 +863,7 @@ fn update_state_summary(
     empty: LedgerStateWithSummary,
     persisted_state: PersistedState,
     from_state_update: Receiver<(Chunk, LedgerState, HotStateUpdates, ColdStateUpdates)>,
-    to_db_commit: Sender<LedgerStateWithSummary>,
+    to_db_commit: Sender<(LedgerStateWithSummary, HotStateUpdates, ColdStateUpdates)>,
 ) {
     let mut parent_summary = empty.ledger_state_summary();
 
@@ -881,7 +888,13 @@ fn update_state_summary(
         let ledger_state_with_summary =
             LedgerStateWithSummary::from_state_and_summary(ledger_state, next_summary);
 
-        to_db_commit.send(ledger_state_with_summary).unwrap();
+        to_db_commit
+            .send((
+                ledger_state_with_summary,
+                hot_state_updates,
+                cold_state_updates,
+            ))
+            .unwrap();
     }
 
     // inform downstream to quit
@@ -891,18 +904,23 @@ fn update_state_summary(
 fn send_to_state_buffer(
     empty: LedgerStateWithSummary,
     state_by_version: Arc<StateByVersion>,
-    from_summary_update: Receiver<LedgerStateWithSummary>,
+    from_summary_update: Receiver<(LedgerStateWithSummary, HotStateUpdates, ColdStateUpdates)>,
     to_buffered_state_commit: Sender<StateWithSummary>,
     current_state: Arc<Mutex<LedgerStateWithSummary>>,
 ) {
     let mut last_snapshot = empty.last_checkpoint().clone();
+    let mut accumulator = SnapshotAccumulator::new();
 
-    while let Ok(ledger_state_with_summary) = from_summary_update.recv() {
+    while let Ok((ledger_state_with_summary, hot_state_updates, cold_state_updates)) =
+        from_summary_update.recv()
+    {
         *current_state.lock() = ledger_state_with_summary.clone();
+        accumulator.absorb_chunk((hot_state_updates, cold_state_updates));
         let snapshot = ledger_state_with_summary.last_checkpoint();
         if let Some(checkpoint_version) = snapshot.version() {
             if checkpoint_version % 7 == 0 && Some(checkpoint_version) != last_snapshot.version() {
-                state_by_version.assert_jmt_updates(&last_snapshot, snapshot);
+                let payload = accumulator.build_payload(snapshot.clone());
+                state_by_version.assert_jmt_updates(&last_snapshot, snapshot, &payload.cold_writes);
 
                 last_snapshot = snapshot.clone();
                 to_buffered_state_commit.send(snapshot.clone()).unwrap();
@@ -915,7 +933,8 @@ fn send_to_state_buffer(
     let final_version = final_state_with_summary.version().unwrap();
     if last_snapshot.version() != Some(final_version) {
         let snapshot = final_state_with_summary.last_checkpoint();
-        state_by_version.assert_jmt_updates(&last_snapshot, snapshot);
+        let payload = accumulator.build_payload(snapshot.clone());
+        state_by_version.assert_jmt_updates(&last_snapshot, snapshot, &payload.cold_writes);
         to_buffered_state_commit.send(snapshot.clone()).unwrap();
     }
 
