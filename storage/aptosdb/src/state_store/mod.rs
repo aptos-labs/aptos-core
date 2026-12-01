@@ -17,7 +17,7 @@ use crate::{
         state_value_by_key_hash::StateValueByKeyHashSchema,
         version_data::VersionDataSchema,
     },
-    state_kv_db::StateKvDb,
+    state_kv_db::{self, StateKvDb},
     state_merkle_db::StateMerkleDb,
     state_restore::{StateSnapshotRestore, StateSnapshotRestoreMode, StateValueWriter},
     state_store::{
@@ -225,10 +225,23 @@ impl Deref for StateStore {
     }
 }
 
-// A single seek in state KV is only guaranteed to be exact at a block end. Reads at any version
-// go through `AptosDB`.
+// Seeks in state KV are only guaranteed to be exact at a block end. Reads at any version go
+// through `AptosDB`.
 impl CheckpointStateReader for StateDb {
     fn get_state_value_with_version_at_checkpoint(
+        &self,
+        state_key: &StateKey,
+        version: Version,
+    ) -> Result<Option<(Version, StateValue)>> {
+        state_kv_db::get_state_value_at_checkpoint(
+            &self.hot_state_kv_db,
+            &self.state_kv_db,
+            state_key,
+            version,
+        )
+    }
+
+    fn get_cold_state_value_with_version_at_checkpoint(
         &self,
         state_key: &StateKey,
         version: Version,
@@ -324,11 +337,11 @@ impl StateDb {
         state_key: &StateKey,
         version: Version,
     ) -> Result<StateValue> {
-        // `version` comes from a JMT leaf, which is the snapshot version it was written at, so a
-        // block end.
-        self.get_state_value_at_checkpoint(state_key, version)
+        // `version` comes from a cold JMT leaf, which is the snapshot version it was written at,
+        // so a block end.
+        self.get_cold_state_value_with_version_at_checkpoint(state_key, version)
             .and_then(|opt| {
-                opt.ok_or_else(|| {
+                opt.map(|(_, value)| value).ok_or_else(|| {
                     AptosDbError::NotFound(format!(
                         "State Value is missing for key {:?} by version {}",
                         state_key, version
@@ -1491,7 +1504,11 @@ impl StateStore {
             .map(|i| {
                 Self::hot_state_usage_delta(
                     self.get_hot_state_value_chunk_iter(version, i * CHUNK_SIZE, CHUNK_SIZE)?,
-                    |key| self.get_state_value_at_checkpoint(key, version),
+                    |key| {
+                        Ok(self
+                            .get_cold_state_value_with_version_at_checkpoint(key, version)?
+                            .map(|(_, value)| value))
+                    },
                 )
             })
             .try_reduce(|| (0, 0), |(i1, b1), (i2, b2)| Ok((i1 + i2, b1 + b2)))?;

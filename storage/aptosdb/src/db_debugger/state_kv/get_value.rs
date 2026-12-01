@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::db_debugger::common::DbDir;
+use crate::{db_debugger::common::DbDir, state_kv_db};
 use aptos_storage_interface::Result;
 use aptos_types::{
     state_store::{state_key::StateKey, state_value::StateValue},
@@ -50,7 +50,8 @@ impl Cmd {
         let key = StateKey::resource(&address, &struct_tag)?;
 
         let ledger_db = self.db_dir.open_ledger_db()?;
-        let db = self.db_dir.open_state_kv_db()?;
+        let hot_state_kv_db = self.db_dir.open_hot_state_kv_db()?;
+        let state_kv_db = self.db_dir.open_state_kv_db()?;
         let latest_version = ledger_db
             .metadata_db()
             .get_synced_version()?
@@ -76,10 +77,14 @@ impl Cmd {
         let mut start_version = version;
         let mut count = 0;
         while count < 10 {
-            match db
-                .get_latest_state_write(&ledger_db, &key, start_version, |_, _| Ok(()))?
-                .and_then(|(version, value)| value.map(|value| (version, value)))
-            {
+            match state_kv_db::get_latest_state_value(
+                &ledger_db,
+                &hot_state_kv_db,
+                &state_kv_db,
+                &key,
+                start_version,
+                |_, _| Ok(()),
+            )? {
                 None => {
                     if count == 0 {
                         println!("{}", "Value not found.".to_string().yellow());

@@ -334,7 +334,8 @@ fn txn_to_commit(write_set: WriteSet, is_block_end: bool) -> TransactionToCommit
 }
 
 /// Checks reads of `keys` at every version (and past the last one) against the write sets of
-/// `txns`. Below `prune_version` reads must fail, and in the block containing it they may.
+/// `txns`. Below `prune_version` reads must fail, and in the block containing it reads by version
+/// may.
 fn check_state_reads(
     db: &AptosDB,
     txns: &[TransactionToCommit],
@@ -352,6 +353,23 @@ fn check_state_reads(
                 expected = write_op
                     .as_state_value_opt()
                     .map(|value| (version, value.clone()));
+            }
+
+            if txns
+                .get(version as usize)
+                .is_some_and(TransactionToCommit::has_state_checkpoint_hash)
+            {
+                // Cold still has every write.
+                for result in [
+                    db.get_state_value_with_version_at_checkpoint(key, version),
+                    db.get_cold_state_value_with_version_at_checkpoint(key, version),
+                ] {
+                    if version < prune_version {
+                        assert!(result.is_err());
+                    } else {
+                        assert_eq!(result.unwrap(), expected, "{key:?} at block end {version}");
+                    }
+                }
             }
 
             let result = db.get_state_value_with_version_by_version(key, version);
@@ -420,10 +438,31 @@ fn state_kv_blocks(
     (keys, blocks)
 }
 
+/// Like a block epilogue, makes each block end promote the keys in its bit mask.
+fn add_block_end_promotions(
+    blocks: &mut [Vec<TransactionToCommit>],
+    keys: &[StateKey],
+    masks: Vec<u8>,
+) {
+    for (block, mask) in blocks.iter_mut().zip(masks) {
+        block.last_mut().unwrap().write_set.add_hotness(
+            keys.iter()
+                .enumerate()
+                .filter(|(i, _key)| mask & (1 << i) != 0)
+                .map(|(_i, key)| key.clone())
+                .collect(),
+        );
+    }
+}
+
 /// Large enough that nothing is pruned until `prune_state_kv_test_db` asks for it.
 const STATE_KV_TEST_PRUNE_WINDOW: Version = 1_000_000;
 
-fn open_state_kv_test_db(db_dir: &TempPath, squash_state_kv_writes_per_block: bool) -> AptosDB {
+fn open_state_kv_test_db(
+    db_dir: &TempPath,
+    squash_state_kv_writes_per_block: bool,
+    delete_hot_state_on_restart: bool,
+) -> AptosDB {
     AptosDB::open(
         StorageDirPaths::from_path(db_dir.path()),
         /*readonly=*/ false,
@@ -443,7 +482,14 @@ fn open_state_kv_test_db(db_dir: &TempPath, squash_state_kv_writes_per_block: bo
         BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
         DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
         None,
-        HotStateConfig::default(),
+        HotStateConfig {
+            // The test keys share a shard, so they keep evicting each other.
+            max_items_per_shard: 2,
+            // Short enough that promotions mix refreshes and no-ops.
+            refresh_interval_versions: 2,
+            delete_on_restart: delete_hot_state_on_restart,
+            ..HotStateConfig::default()
+        },
     )
     .expect("Unable to open AptosDB")
 }
@@ -457,6 +503,11 @@ fn prune_state_kv_test_db(db: &AptosDB, prune_version: Version) {
     db.state_store
         .state_pruner
         .state_kv_pruner
+        .wake_and_wait_pruner(latest_version)
+        .unwrap();
+    db.state_store
+        .state_pruner
+        .hot_state_kv_pruner
         .wake_and_wait_pruner(latest_version)
         .unwrap();
 }
@@ -562,13 +613,16 @@ proptest! {
     #[test]
     fn test_get_state_value_mid_block(
         blocks in arb_state_kv_blocks(),
+        make_hot in vec(0..8u8, 8),
         blocks_per_chunk in 1..=3usize,
         squash in any::<bool>(),
+        delete_hot_state_on_restart in any::<bool>(),
         restart_index in any::<Index>(),
         truncate_index in any::<Index>(),
         prune_index in any::<Index>(),
     ) {
-        let (keys, blocks) = state_kv_blocks(blocks);
+        let (keys, mut blocks) = state_kv_blocks(blocks);
+        add_block_end_promotions(&mut blocks, &keys, make_hot);
         let txns = blocks.concat();
         let mut block_starts = vec![];
         for block in &blocks {
@@ -582,12 +636,12 @@ proptest! {
         };
         let restart_block = restart_index.index(blocks.len() + 1);
         let mut chunk_ends = commit_blocks(
-            &open_state_kv_test_db(&tmp_dir, squash),
+            &open_state_kv_test_db(&tmp_dir, squash, delete_hot_state_on_restart),
             &blocks[..restart_block],
             0,
             blocks_per_chunk,
         );
-        let db = open_state_kv_test_db(&tmp_dir, !squash);
+        let db = open_state_kv_test_db(&tmp_dir, !squash, delete_hot_state_on_restart);
         chunk_ends.extend(commit_blocks(
             &db,
             &blocks[restart_block..],
@@ -605,7 +659,7 @@ proptest! {
             .unwrap();
         AptosDB::truncate_to_version(&StorageDirPaths::from_path(tmp_dir.path()), target_version)
             .unwrap();
-        let db = open_state_kv_test_db(&tmp_dir, squash);
+        let db = open_state_kv_test_db(&tmp_dir, squash, delete_hot_state_on_restart);
         prop_assert_eq!(db.expect_synced_version(), target_version);
         commit_blocks(
             &db,
@@ -632,7 +686,7 @@ proptest! {
             // Rows and stale indices don't depend on how blocks are grouped into chunks.
             for blocks_per_chunk in [1, blocks_per_chunk] {
                 let tmp_dir = TempPath::new();
-                let db = open_state_kv_test_db(&tmp_dir, squash);
+                let db = open_state_kv_test_db(&tmp_dir, squash, /*delete_hot_state_on_restart=*/ true);
                 commit_blocks(&db, &blocks, 0, blocks_per_chunk);
                 prop_assert_eq!(&state_kv_contents(&db), &expected);
             }
@@ -684,21 +738,16 @@ proptest! {
         blocks_per_chunk in 2..=3usize,
     ) {
         let (keys, mut blocks) = state_kv_blocks(blocks);
-        // Like a block epilogue, each block end promotes the keys in its bit mask.
-        for (block, mask) in blocks.iter_mut().zip(make_hot) {
-            block.last_mut().unwrap().write_set.add_hotness(
-                keys.iter()
-                    .enumerate()
-                    .filter(|(i, _key)| mask & (1 << i) != 0)
-                    .map(|(_i, key)| key.clone())
-                    .collect(),
-            );
-        }
+        add_block_end_promotions(&mut blocks, &keys, make_hot);
 
         // Rows and stale indices don't depend on how blocks are grouped into chunks.
         let [expected, actual] = [1, blocks_per_chunk].map(|blocks_per_chunk| {
             let tmp_dir = TempPath::new();
-            let db = open_hot_state_kv_test_db(&tmp_dir);
+            let db = open_state_kv_test_db(
+                &tmp_dir,
+                /*squash_state_kv_writes_per_block=*/ false,
+                /*delete_hot_state_on_restart=*/ false,
+            );
             commit_blocks(&db, &blocks, 0, blocks_per_chunk);
             kv_contents::<HotStateValueByKeyHashSchema>(&db.hot_state_kv_db)
         });
@@ -706,25 +755,66 @@ proptest! {
     }
 }
 
-fn open_hot_state_kv_test_db(db_dir: &TempPath) -> AptosDB {
-    AptosDB::open(
-        StorageDirPaths::from_path(db_dir.path()),
-        /*readonly=*/ false,
-        NO_OP_STORAGE_PRUNER_CONFIG,
-        RocksdbConfigs::default(),
-        BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
-        DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
-        None,
-        HotStateConfig {
-            // The test keys share a shard, so they keep evicting each other.
-            max_items_per_shard: 2,
-            // Short enough that promotions mix refreshes and no-ops.
-            refresh_interval_versions: 2,
-            delete_on_restart: false,
-            ..HotStateConfig::default()
-        },
-    )
-    .expect("Unable to open AptosDB")
+#[test]
+fn test_hot_state_kv_supersedes_cold() {
+    let tmp_dir = TempPath::new();
+    let db = open_state_kv_test_db(
+        &tmp_dir, /*squash_state_kv_writes_per_block=*/ false,
+        /*delete_hot_state_on_restart=*/ false,
+    );
+    let key = StateKey::raw(b"key");
+    let value = |byte| StateValue::from(vec![byte]);
+    // Blocks `[0]`, `[1, 2]` and `[3, 4, 5]`, writing at 0 and 1 and deleting at 3.
+    let txns: Vec<_> = (0..6)
+        .map(|version| {
+            let write_set = WriteSet::new_for_test(match version {
+                0 => Some((key.clone(), Some(value(0)))),
+                1 => Some((key.clone(), Some(value(1)))),
+                3 => Some((key.clone(), None)),
+                _ => None,
+            });
+            txn_to_commit(write_set, [0, 2, 5].contains(&version))
+        })
+        .collect();
+    db.save_transactions_for_test(&txns, 0, None, true).unwrap();
+
+    // Leave cold behind at the write at 0, as deferring the later writes would.
+    let cold_shard = db.state_kv_db.db_shard(key.get_shard_id());
+    for version in [1, 3] {
+        cold_shard
+            .delete::<StateValueByKeyHashSchema>(&(key.hash(), version))
+            .unwrap();
+    }
+
+    for (version, expected) in [
+        (0, Some((0, value(0)))),
+        (1, Some((1, value(1)))),
+        (2, Some((1, value(1)))),
+        (3, None),
+        (4, None),
+        (5, None),
+    ] {
+        assert_eq!(
+            db.get_state_value_with_version_by_version(&key, version)
+                .unwrap(),
+            expected,
+            "at version {version}",
+        );
+        if txns[version as usize].has_state_checkpoint_hash() {
+            assert_eq!(
+                db.get_state_value_with_version_at_checkpoint(&key, version)
+                    .unwrap(),
+                expected,
+                "at block end {version}",
+            );
+            assert_eq!(
+                db.get_cold_state_value_with_version_at_checkpoint(&key, version)
+                    .unwrap(),
+                Some((0, value(0))),
+                "at block end {version}",
+            );
+        }
+    }
 }
 
 pub fn test_state_merkle_pruning_impl(
