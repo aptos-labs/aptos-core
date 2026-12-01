@@ -15,6 +15,17 @@ proptest! {
     ) {
         assert_encode_decode::<HotStateValueByKeyHashSchema>(&(state_key, version), &entry);
     }
+
+    #[test]
+    fn test_decode_legacy(entry in any::<Option<LegacyHotStateEntry>>()) {
+        let data = bcs::to_bytes(&entry).expect("legacy entry must serialize");
+        let decoded =
+            <Option<HotStateEntry> as ValueCodec<HotStateValueByKeyHashSchema>>::decode_value(
+                &data,
+            )
+            .expect("legacy entry must decode");
+        prop_assert_eq!(decoded, entry.map(Into::into));
+    }
 }
 
 test_no_panic_decoding!(HotStateValueByKeyHashSchema);
