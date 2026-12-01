@@ -106,15 +106,27 @@ pub(crate) fn get_realistic_env_test(
         "realistic_env_chunky_dkg_quorum_loss" => {
             realistic_env_chunky_dkg_quorum_loss_test(duration)
         },
-        _ => match parse_slh_dsa_remote_emitters_test_name(test_name) {
-            Some((num_validators, num_pods)) => realistic_env_max_load_remote_emitters_test(
-                duration,
-                num_validators,
-                num_pods,
-                AccountType::SlhDsa,
-                "slh-dsa",
-            ),
-            None => return None, // The test name does not match a realistic-env test
+        _ => {
+            if let Some(interval_ms) = parse_pq_checkpoint_test_name(test_name) {
+                realistic_env_max_load_50_validators_test(
+                    duration,
+                    false,
+                    AccountType::Local,
+                    interval_ms,
+                )
+            } else if let Some((num_validators, num_pods)) =
+                parse_slh_dsa_remote_emitters_test_name(test_name)
+            {
+                realistic_env_max_load_remote_emitters_test(
+                    duration,
+                    num_validators,
+                    num_pods,
+                    AccountType::SlhDsa,
+                    "slh-dsa",
+                )
+            } else {
+                return None; // The test name does not match a realistic-env test
+            }
         },
     };
     Some(test)
@@ -127,6 +139,17 @@ fn parse_slh_dsa_remote_emitters_test_name(test_name: &str) -> Option<(usize, us
     let (num_validators, rest) = rest.split_once("_validators_slh_dsa_txns_")?;
     let num_pods = rest.strip_suffix("_pods")?;
     Some((num_validators.parse().ok()?, num_pods.parse().ok()?))
+}
+
+/// Parses `realistic_env_max_load_50_validators_pq_checkpoint_<interval>ms`, so that one build
+/// can run any checkpoint interval. An interval of 1 ms checkpoints every block.
+fn parse_pq_checkpoint_test_name(test_name: &str) -> Option<u64> {
+    test_name
+        .strip_prefix("realistic_env_max_load_50_validators_pq_checkpoint_")?
+        .strip_suffix("ms")?
+        .parse()
+        .ok()
+        .filter(|interval_ms| *interval_ms > 0)
 }
 
 pub(crate) fn realistic_env_sweep_wrap(
