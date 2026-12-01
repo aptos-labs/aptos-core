@@ -42,6 +42,7 @@ use crate::{
     payload_manager::{DirectMempoolPayloadManager, TPayloadManager},
     persistent_liveness_storage::{LedgerRecoveryData, PersistentLivenessStorage, RecoveryData},
     pipeline::{commit_reliable_broadcast::CommitMessage, execution_client::TExecutionClient},
+    pq_checkpoint::{PqCheckpointVote, PqCheckpointer},
     quorum_store::{
         quorum_store_builder::{DirectMempoolInnerBuilder, InnerBuilder, QuorumStoreBuilder},
         quorum_store_coordinator::CoordinatorCommand,
@@ -182,6 +183,8 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     // channels to secret share manager
     secret_share_manager_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingSecretShareRequest>>,
+    /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
+    pq_checkpoint_vote_tx: Option<tokio::sync::mpsc::UnboundedSender<PqCheckpointVote>>,
     // channels to round manager
     round_manager_tx: Option<
         aptos_channel::Sender<(Author, Discriminant<VerifiedEvent>), (Author, VerifiedEvent)>,
@@ -265,6 +268,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             reconfig_events,
             rand_manager_msg_tx: None,
             secret_share_manager_tx: None,
+            pq_checkpoint_vote_tx: None,
             round_manager_tx: None,
             round_manager_close_tx: None,
             buffered_proposal_tx: None,
@@ -781,6 +785,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         // Shutdown the previous secret share manager
         self.secret_share_manager_tx = None;
 
+        // Stops the post-quantum checkpointer.
+        self.pq_checkpoint_vote_tx = None;
+
         // Shutdown the previous buffer manager, to release the SafetyRule client
         self.execution_client.end_epoch().await;
 
@@ -1000,7 +1007,22 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         let consensus_sk = consensus_key;
 
         let signer = Arc::new(ValidatorSigner::new(self.author, consensus_sk));
-        let pipeline_builder = self.execution_client.pipeline_builder(signer);
+        let public_key = signer.public_key();
+        let mut pipeline_builder = self.execution_client.pipeline_builder(signer);
+        if self.config.pq_checkpoint_interval_ms > 0 {
+            let (committed_tx, committed_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (vote_tx, vote_rx) = tokio::sync::mpsc::unbounded_channel();
+            let checkpointer = PqCheckpointer::new(
+                epoch_state.clone(),
+                self.author,
+                &public_key,
+                self.config.pq_checkpoint_interval_ms,
+                network_sender.clone(),
+            );
+            tokio::spawn(checkpointer.run(committed_rx, vote_rx));
+            pipeline_builder = pipeline_builder.with_pq_checkpoint_sender(committed_tx);
+            self.pq_checkpoint_vote_tx = Some(vote_tx);
+        }
         info!(epoch = epoch, "Create BlockStore");
         // Read the last vote, before "moving" `recovery_data`
         let last_vote = recovery_data.last_vote();
@@ -1950,6 +1972,13 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     counters::EPOCH_MANAGER_ISSUES_DETAILS
                         .with_label_values(&["epoch_proof_wrong_epoch"])
                         .inc();
+                }
+            },
+            ConsensusMsg::PqCheckpointVoteMsg(vote) => {
+                if vote.epoch() == self.epoch() {
+                    if let Some(vote_tx) = &self.pq_checkpoint_vote_tx {
+                        let _ = vote_tx.send(*vote);
+                    }
                 }
             },
             ConsensusMsg::EpochRetrievalRequest(request) => {

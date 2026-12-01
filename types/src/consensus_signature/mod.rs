@@ -32,7 +32,7 @@ compile_error!(
 pub mod falcon;
 #[cfg(feature = "pq-consensus")]
 pub mod ml_dsa;
-#[cfg(feature = "pq-consensus-slh-dsa")]
+// Always built: the post-quantum checkpoint experiment uses it with BLS consensus.
 pub mod slh_dsa;
 
 #[cfg(not(feature = "pq-consensus-any"))]

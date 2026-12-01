@@ -896,6 +896,7 @@ impl NetworkTask {
                         | ConsensusMsg::RoundTimeoutMsg(_)
                         | ConsensusMsg::OrderVoteMsg(_)
                         | ConsensusMsg::SyncInfo(_)
+                        | ConsensusMsg::PqCheckpointVoteMsg(_)
                         | ConsensusMsg::EpochRetrievalRequest(_)
                         | ConsensusMsg::EpochChangeProof(_)) => {
                             if let ConsensusMsg::ProposalMsg(proposal) = &consensus_msg {
@@ -1066,6 +1067,7 @@ impl NetworkTask {
                         | ConsensusMsg::SlimOrderVoteMsg(_)
                         | ConsensusMsg::SyncInfoRequest(_)
                         | ConsensusMsg::OrderVoteMsg(_)
+                        | ConsensusMsg::PqCheckpointVoteMsg(_)
                         | ConsensusMsg::RoundTimeoutMsg(_)
                         | ConsensusMsg::SyncInfo(_)
                         | ConsensusMsg::EpochRetrievalRequest(_)

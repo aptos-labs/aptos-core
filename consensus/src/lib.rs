@@ -35,6 +35,7 @@ mod pending_votes;
 mod pending_votes_test;
 pub mod persistent_liveness_storage;
 mod pipeline;
+mod pq_checkpoint;
 pub mod quorum_store;
 mod rand;
 mod recovery_manager;

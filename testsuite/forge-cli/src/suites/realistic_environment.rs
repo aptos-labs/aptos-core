@@ -49,16 +49,22 @@ pub(crate) fn get_realistic_env_test(
             realistic_env_max_load_test(duration, test_cmd, 20, 10, 0)
         },
         "realistic_env_max_load_50_validators" => {
-            realistic_env_max_load_50_validators_test(duration, false, AccountType::Local)
+            realistic_env_max_load_50_validators_test(duration, false, AccountType::Local, 0)
         },
         "realistic_env_max_load_50_validators_slim" => {
-            realistic_env_max_load_50_validators_test(duration, true, AccountType::Local)
+            realistic_env_max_load_50_validators_test(duration, true, AccountType::Local, 0)
+        },
+        "realistic_env_max_load_50_validators_pq_checkpoint_10s" => {
+            realistic_env_max_load_50_validators_test(duration, false, AccountType::Local, 10_000)
+        },
+        "realistic_env_max_load_50_validators_pq_checkpoint_1s" => {
+            realistic_env_max_load_50_validators_test(duration, false, AccountType::Local, 1_000)
         },
         "realistic_env_max_load_50_validators_falcon_txns" => {
-            realistic_env_max_load_50_validators_test(duration, false, AccountType::FnDsa512)
+            realistic_env_max_load_50_validators_test(duration, false, AccountType::FnDsa512, 0)
         },
         "realistic_env_max_load_50_validators_falcon_txns_slim" => {
-            realistic_env_max_load_50_validators_test(duration, true, AccountType::FnDsa512)
+            realistic_env_max_load_50_validators_test(duration, true, AccountType::FnDsa512, 0)
         },
         "realistic_env_max_load_50_validators_slh_dsa_txns" => {
             realistic_env_max_load_remote_emitters_test(
@@ -576,10 +582,13 @@ pub(crate) fn realistic_env_max_load_test(
 /// signatures are the only change between the two builds. With `slim_vote_msgs`, validators
 /// send votes without SyncInfo and order votes without QC. `account_type` selects the key
 /// type of the accounts that send the user transactions.
+/// `pq_checkpoint_interval_ms` turns on post-quantum checkpoints of committed blocks when
+/// it is not 0.
 pub(crate) fn realistic_env_max_load_50_validators_test(
     duration: Duration,
     slim_vote_msgs: bool,
     account_type: AccountType,
+    pq_checkpoint_interval_ms: u64,
 ) -> ForgeConfig {
     let num_validators = 50;
     ForgeConfig::default()
@@ -596,6 +605,7 @@ pub(crate) fn realistic_env_max_load_50_validators_test(
         .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
         .with_validator_override_node_config_fn(Arc::new(move |config, _| {
             config.consensus.slim_vote_msgs = slim_vote_msgs;
+            config.consensus.pq_checkpoint_interval_ms = pq_checkpoint_interval_ms;
         }))
         // Higher gas-fee traffic at a constant rate. Its latency is the headline latency.
         .with_emit_job(

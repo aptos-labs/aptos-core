@@ -12,6 +12,7 @@ use crate::{
     monitor,
     network::NetworkSender,
     payload_manager::TPayloadManager,
+    pq_checkpoint::CommittedBlock,
     txn_notifier::TxnNotifier,
     IntGaugeGuard,
 };
@@ -162,6 +163,8 @@ pub struct PipelineBuilder {
     secret_share_config: Option<SecretShareConfig>,
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
     enable_v2_observer_messages: bool,
+    /// EXPERIMENT ONLY. Receives each block that commits, for post-quantum checkpoints.
+    pq_checkpoint_tx: Option<tokio::sync::mpsc::UnboundedSender<CommittedBlock>>,
 }
 
 fn spawn_shared_fut<
@@ -312,7 +315,17 @@ impl PipelineBuilder {
             secret_share_config,
             consensus_publisher,
             enable_v2_observer_messages,
+            pq_checkpoint_tx: None,
         }
+    }
+
+    /// EXPERIMENT ONLY. Sends each block that commits to `pq_checkpoint_tx`.
+    pub fn with_pq_checkpoint_sender(
+        mut self,
+        pq_checkpoint_tx: tokio::sync::mpsc::UnboundedSender<CommittedBlock>,
+    ) -> Self {
+        self.pq_checkpoint_tx = Some(pq_checkpoint_tx);
+        self
     }
 
     pub fn pre_commit_status(&self) -> Arc<Mutex<PreCommitStatus>> {
@@ -706,6 +719,22 @@ impl PipelineBuilder {
             ),
             None,
         );
+        if let (Some(pq_checkpoint_tx), false) = (self.pq_checkpoint_tx.clone(), observer_enabled) {
+            let post_commit_fut = post_commit_fut.clone();
+            let commit_vote_fut = commit_vote_fut.clone();
+            let parent_timestamp_usecs = block.quorum_cert().certified_block().timestamp_usecs();
+            tokio::spawn(async move {
+                if post_commit_fut.await.is_err() {
+                    return;
+                }
+                if let Ok(commit_vote) = commit_vote_fut.await {
+                    let _ = pq_checkpoint_tx.send(CommittedBlock {
+                        ledger_info: commit_vote.ledger_info().clone(),
+                        parent_timestamp_usecs,
+                    });
+                }
+            });
+        }
 
         let all_fut = PipelineFutures {
             decryption_fut,

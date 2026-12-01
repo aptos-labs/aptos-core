@@ -783,6 +783,63 @@ pub static SLIM_VOTE_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+fn pq_checkpoint_seconds_buckets() -> Vec<f64> {
+    // 10 µs to about 5 s.
+    exponential_buckets(
+        /*start=*/ 0.00001, /*factor=*/ 2.0, /*count=*/ 20,
+    )
+    .unwrap()
+}
+
+/// Post-quantum checkpoint events: committed checkpoint blocks, own signatures, received
+/// and invalid signatures, and certificates.
+pub static PQ_CHECKPOINT_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "aptos_consensus_pq_checkpoint_events",
+        "Count of post-quantum checkpoint events",
+        &["event"]
+    )
+    .unwrap()
+});
+
+pub static PQ_CHECKPOINT_SIGN_SECONDS: Lazy<Histogram> = Lazy::new(|| {
+    register_histogram!(
+        "aptos_consensus_pq_checkpoint_sign_seconds",
+        "Time to sign one post-quantum checkpoint",
+        pq_checkpoint_seconds_buckets()
+    )
+    .unwrap()
+});
+
+pub static PQ_CHECKPOINT_VERIFY_SECONDS: Lazy<Histogram> = Lazy::new(|| {
+    register_histogram!(
+        "aptos_consensus_pq_checkpoint_verify_seconds",
+        "Time to verify one post-quantum checkpoint signature",
+        pq_checkpoint_seconds_buckets()
+    )
+    .unwrap()
+});
+
+/// Time until a checkpoint certificate forms, from the local commit of the block (`commit`)
+/// or from the block timestamp (`block_timestamp`).
+pub static PQ_CHECKPOINT_CERT_LATENCY_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    register_histogram_vec!(
+        "aptos_consensus_pq_checkpoint_cert_latency_seconds",
+        "Time until a post-quantum checkpoint certificate forms",
+        &["from"],
+        pq_checkpoint_seconds_buckets()
+    )
+    .unwrap()
+});
+
+pub static PQ_CHECKPOINT_CERT_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "aptos_consensus_pq_checkpoint_cert_bytes",
+        "Signature bytes in the latest post-quantum checkpoint certificate"
+    )
+    .unwrap()
+});
+
 pub static ORDER_VOTE_NOT_IN_RANGE: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_consensus_order_vote_not_in_range",

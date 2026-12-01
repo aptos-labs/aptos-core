@@ -6,6 +6,7 @@
 use crate::{
     dag::DAGNetworkMessage,
     pipeline,
+    pq_checkpoint::PqCheckpointVote,
     quorum_store::types::{Batch, BatchMsg, BatchRequest, BatchResponse},
     rand::{
         rand_gen::network_messages::RandGenMessage,
@@ -109,6 +110,8 @@ pub enum ConsensusMsg {
     SlimOrderVoteMsg(Box<SlimOrderVoteMsg>),
     /// Asks a peer for its SyncInfo.
     SyncInfoRequest(Box<SyncInfoRequest>),
+    /// EXPERIMENT ONLY. The post-quantum signature of a validator on a checkpoint.
+    PqCheckpointVoteMsg(Box<PqCheckpointVote>),
 }
 
 /// Network type for consensus
@@ -146,6 +149,7 @@ impl ConsensusMsg {
             ConsensusMsg::SlimVoteMsg(_) => "SlimVoteMsg",
             ConsensusMsg::SlimOrderVoteMsg(_) => "SlimOrderVoteMsg",
             ConsensusMsg::SyncInfoRequest(_) => "SyncInfoRequest",
+            ConsensusMsg::PqCheckpointVoteMsg(_) => "PqCheckpointVoteMsg",
         }
     }
 }
