@@ -15,7 +15,8 @@ use crate::{
             hot_state_view::HotStateView,
         },
         versioned_state_value::StateUpdateRef,
-        HotEvictionOp, HotInsertionOp, HotStateShardUpdates, HotStateUpdates,
+        ColdStateUpdates, ColdWrite, HotEvictionOp, HotInsertionOp, HotStateShardUpdates,
+        HotStateUpdates,
     },
     CheckpointStateReader,
 };
@@ -199,7 +200,7 @@ impl State {
         per_version_updates: &PerVersionStateUpdateRefs,
         all_checkpoint_versions: &[Version],
         state_cache: &ShardedStateCache,
-    ) -> Result<(Self, HotStateUpdates)> {
+    ) -> Result<(Self, HotStateUpdates, ColdStateUpdates)> {
         let _timer = TIMER.timer_with(&["state__update"]);
 
         // 1. The update batch must begin at self.next_version().
@@ -223,10 +224,10 @@ impl State {
 
         let overlay = self.make_delta(persisted);
         let config_changes = self.hot_state_config_changes(batched_updates, per_version_updates);
-        let (((shards, new_metadata), usage_delta_per_shard), hot_state_updates): (
-            ((Vec<_>, Vec<_>), Vec<_>),
-            Vec<_>,
-        ) = (
+        let (
+            (((shards, new_metadata), usage_delta_per_shard), hot_state_updates),
+            cold_state_updates,
+        ): ((((Vec<_>, Vec<_>), Vec<_>), Vec<_>), Vec<_>) = (
             state_cache.shards.as_slice(),
             overlay.shards.as_slice(),
             self.hot_state_metadata.as_slice(),
@@ -250,8 +251,11 @@ impl State {
                     );
                     let mut all_updates = per_version.iter();
                     let mut updates_per_block = Vec::with_capacity(all_checkpoint_versions.len());
+                    let mut cold_writes_per_block =
+                        Vec::with_capacity(all_checkpoint_versions.len());
                     for ckpt_version in all_checkpoint_versions {
                         let mut shard_updates = HotStateShardUpdates::default();
+                        let mut cold_writes = Vec::new();
                         for (key, update) in
                             all_updates.take_while_ref(|(_k, u)| u.version <= *ckpt_version)
                         {
@@ -265,6 +269,7 @@ impl State {
                                 cursor
                                     .for_update(update.version)
                                     .refresh_interval_versions(),
+                                &mut cold_writes,
                             ) {
                                 shard_updates.insert(key_hash, op);
                             }
@@ -285,6 +290,7 @@ impl State {
                                 .expect("LRU eviction must succeed.");
                         }
                         updates_per_block.push(shard_updates);
+                        cold_writes_per_block.push(cold_writes);
                     }
                     assert!(
                         all_updates.next().is_none(),
@@ -304,7 +310,10 @@ impl State {
                         total_value_bytes: new_total_value_bytes,
                     };
                     let new_usage = Self::usage_delta_for_shard(cache, overlay, batched_updates);
-                    (((new_layer, new_metadata), new_usage), updates_per_block)
+                    (
+                        (((new_layer, new_metadata), new_usage), updates_per_block),
+                        cold_writes_per_block,
+                    )
                 },
             )
             .unzip();
@@ -313,6 +322,11 @@ impl State {
         let usage = self.update_usage(usage_delta_per_shard);
         let hot_state_updates = HotStateUpdates {
             shards: hot_state_updates
+                .try_into()
+                .expect("Known to be 16 shards."),
+        };
+        let cold_state_updates = ColdStateUpdates {
+            shards: cold_state_updates
                 .try_into()
                 .expect("Known to be 16 shards."),
         };
@@ -329,6 +343,7 @@ impl State {
                 new_config,
             ),
             hot_state_updates,
+            cold_state_updates,
         ))
     }
 
@@ -364,8 +379,8 @@ impl State {
             .collect()
     }
 
-    /// Applies one update to the LRU. Returns `None` if the op is `MakeHot` and refresh is not
-    /// necessary.
+    /// Applies one update to the LRU, and appends the cold write it makes, if any, to
+    /// `cold_writes`. Returns `None` if the op is `MakeHot` and refresh is not necessary.
     fn apply_one_update(
         lru: &mut HotStateLRU,
         overlay: &LayeredMap<HashValue, StateSlot>,
@@ -373,9 +388,20 @@ impl State {
         key: &StateKey,
         update: &StateUpdateRef,
         refresh_interval: Version,
+        cold_writes: &mut Vec<ColdWrite>,
     ) -> Option<HotInsertionOp> {
         let key_hash = *key.crypto_hash_ref();
         if let Some(state_value_opt) = update.state_op.as_state_value_opt() {
+            let old_slot = lru
+                .get_slot(&key_hash)
+                .unwrap_or_else(|| Self::expect_old_slot(overlay, read_cache, key));
+            cold_writes.push(ColdWrite {
+                version: update.version,
+                state_key: key.clone(),
+                value: state_value_opt.cloned(),
+                superseded_version: old_slot.cold_value_version_opt(),
+            });
+
             let slot = update.to_result_slot((*key).clone()).unwrap();
             let cold_copy = slot.expect_cold_copy();
             let superseded_version = lru.insert(key, slot);
@@ -526,10 +552,10 @@ impl LedgerState {
         persisted_snapshot: &State,
         updates: &StateUpdateRefs,
         reads: &ShardedStateCache,
-    ) -> Result<(LedgerState, HotStateUpdates)> {
+    ) -> Result<(LedgerState, HotStateUpdates, ColdStateUpdates)> {
         let _timer = TIMER.timer_with(&["ledger_state__update"]);
 
-        let (last_checkpoint, hot_state_updates) =
+        let (last_checkpoint, hot_state_updates, cold_state_updates) =
             if let Some(batched) = updates.for_last_checkpoint_batched() {
                 self.last_checkpoint.update(
                     persisted_hot_view,
@@ -540,10 +566,18 @@ impl LedgerState {
                     reads,
                 )?
             } else {
-                (self.last_checkpoint.clone(), HotStateUpdates::new_empty())
+                (
+                    self.last_checkpoint.clone(),
+                    HotStateUpdates::new_empty(),
+                    ColdStateUpdates::new_empty(),
+                )
             };
 
-        Ok((LedgerState::new(last_checkpoint), hot_state_updates))
+        Ok((
+            LedgerState::new(last_checkpoint),
+            hot_state_updates,
+            cold_state_updates,
+        ))
     }
 
     /// Old values of the updated keys are read from `reader` at the version of the
@@ -554,7 +588,7 @@ impl LedgerState {
         hot_state: Arc<dyn HotStateView>,
         updates: &StateUpdateRefs,
         reader: Arc<dyn CheckpointStateReader>,
-    ) -> Result<(LedgerState, ShardedStateCache, HotStateUpdates)> {
+    ) -> Result<(LedgerState, HotStateUpdates, ColdStateUpdates)> {
         let state_view = CachedStateView::new_impl(
             StateViewId::Miscellaneous,
             reader,
@@ -564,14 +598,12 @@ impl LedgerState {
         );
         state_view.prime_cache(updates, PrimingPolicy::All)?;
 
-        let (updated, hot_state_updates) = self.update_with_memorized_reads(
+        self.update_with_memorized_reads(
             hot_state,
             persisted_snapshot,
             updates,
             state_view.memorized_reads(),
-        )?;
-        let state_reads = state_view.into_memorized_reads();
-        Ok((updated, state_reads, hot_state_updates))
+        )
     }
 
     pub fn is_the_same(&self, other: &Self) -> bool {
@@ -652,6 +684,24 @@ mod tests {
         )
     }
 
+    /// Records `k` in the read cache as nonexistent, as a write to a new key would.
+    fn cache_vacant(cache: &StateCacheShard, k: &StateKey) {
+        cache.insert(
+            k.clone(),
+            StateSlot::new(k.clone(), StateSlotKind::ColdVacant),
+        );
+    }
+
+    /// The cold writes as `(version, value, superseded_version)`.
+    fn cold_writes_summary(
+        cold_writes: &[ColdWrite],
+    ) -> Vec<(Version, Option<StateValue>, Option<Version>)> {
+        cold_writes
+            .iter()
+            .map(|w| (w.version, w.value.clone(), w.superseded_version))
+            .collect()
+    }
+
     /// Makes `k` hot by applying a write at `version`. Returns nothing; just primes the LRU so a
     /// later `MakeHot` can exercise the refresh path.
     fn seed_hot(
@@ -661,8 +711,17 @@ mod tests {
         k: &StateKey,
         version: Version,
     ) {
+        cache_vacant(cache, k);
         let op = BaseStateOp::Modification(val(b"v"));
-        State::apply_one_update(lru, overlay, cache, k, &upd(version, &op), REFRESH);
+        State::apply_one_update(
+            lru,
+            overlay,
+            cache,
+            k,
+            &upd(version, &op),
+            REFRESH,
+            &mut vec![],
+        );
     }
 
     /// Builds an empty `State` that is a child of `parent` at `version`, sharing the layer family
@@ -692,10 +751,26 @@ mod tests {
         let mut lru = empty_lru(&overlay);
 
         let k = key("a");
+        cache_vacant(&cache, &k);
         let op = BaseStateOp::Creation(val(b"v0"));
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(7, &op), REFRESH).unwrap();
+        let mut cold_writes = vec![];
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(7, &op),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
 
+        assert_eq!(cold_writes_summary(&cold_writes), vec![(
+            7,
+            Some(val(b"v0")),
+            None
+        )]);
+        assert_eq!(cold_writes[0].state_key, k);
         assert_eq!(result.state_key, k);
         assert_eq!(result.value.value_opt(), Some(&val(b"v0")));
         assert_eq!(result.value.hot_since_version(), 7);
@@ -716,10 +791,30 @@ mod tests {
         let cache = StateCacheShard::new();
         let mut lru = empty_lru(&overlay);
 
+        // The key has a cold value at 2.
         let k = key("a");
+        cache.insert(
+            k.clone(),
+            StateSlot::new(k.clone(), StateSlotKind::ColdOccupied {
+                value_version: 2,
+                value: val(b"v"),
+            }),
+        );
         let op = WriteOp::legacy_deletion().into_base_op();
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(3, &op), REFRESH).unwrap();
+        let mut cold_writes = vec![];
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(3, &op),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
+
+        // The tombstone supersedes the cold row at 2.
+        assert_eq!(cold_writes_summary(&cold_writes), vec![(3, None, Some(2))]);
 
         assert_eq!(result.value.value_opt(), None);
         assert_eq!(result.value.hot_since_version(), 3);
@@ -739,12 +834,35 @@ mod tests {
         let mut lru = empty_lru(&overlay);
 
         let k = key("a");
+        cache_vacant(&cache, &k);
+        let mut cold_writes = vec![];
         let op0 = BaseStateOp::Modification(val(b"v0"));
-        State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(1, &op0), REFRESH);
+        State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(1, &op0),
+            REFRESH,
+            &mut cold_writes,
+        );
         let op1 = BaseStateOp::Modification(val(b"v1"));
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(5, &op1), REFRESH)
-                .unwrap();
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(5, &op1),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
+
+        // The second cold row supersedes the first.
+        assert_eq!(cold_writes_summary(&cold_writes), vec![
+            (1, Some(val(b"v0")), None),
+            (5, Some(val(b"v1")), Some(1)),
+        ]);
 
         // The second write supersedes the first, reporting the first's hot_since_version.
         assert_eq!(result.superseded_version, Some(1));
@@ -777,9 +895,20 @@ mod tests {
         );
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(9, &op), REFRESH).unwrap();
+        let mut cold_writes = vec![];
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(9, &op),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
 
+        // Promotion doesn't write to cold.
+        assert!(cold_writes.is_empty());
         assert_eq!(result.superseded_version, None);
         // The value and its version carry over from the cold slot; only hot_since is new.
         assert_eq!(result.value_version, Some(2));
@@ -807,8 +936,16 @@ mod tests {
         );
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(4, &op), REFRESH).unwrap();
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(4, &op),
+            REFRESH,
+            &mut vec![],
+        )
+        .unwrap();
 
         assert_eq!(result.superseded_version, None);
         assert_eq!(result.value_version, None);
@@ -836,8 +973,16 @@ mod tests {
         let mut lru = empty_lru(&overlay);
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(6, &op), REFRESH).unwrap();
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(6, &op),
+            REFRESH,
+            &mut vec![],
+        )
+        .unwrap();
 
         assert_eq!(result.superseded_version, None);
         assert_eq!(result.value_version, Some(1));
@@ -862,7 +1007,15 @@ mod tests {
 
         // 0 + 10 <= 9 is false: not enough versions elapsed, no refresh, no op emitted.
         let op = BaseStateOp::MakeHot;
-        let result = State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(9, &op), REFRESH);
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(9, &op),
+            REFRESH,
+            &mut vec![],
+        );
 
         assert!(result.is_none(), "below-interval make-hot must not refresh");
         let slot = lru.get_slot(&khash(&k)).unwrap();
@@ -885,9 +1038,16 @@ mod tests {
 
         // 0 + 10 <= 10 is true: refresh fires exactly at the boundary.
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(10, &op), REFRESH)
-                .expect("boundary make-hot must refresh");
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(10, &op),
+            REFRESH,
+            &mut vec![],
+        )
+        .expect("boundary make-hot must refresh");
 
         assert_eq!(result.superseded_version, Some(0));
         assert_eq!(result.value.hot_since_version(), 10);
@@ -910,9 +1070,16 @@ mod tests {
         seed_hot(&mut lru, &overlay, &cache, &k, 0);
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(11, &op), REFRESH)
-                .expect("above-interval make-hot must refresh");
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(11, &op),
+            REFRESH,
+            &mut vec![],
+        )
+        .expect("above-interval make-hot must refresh");
 
         assert_eq!(result.superseded_version, Some(0));
         assert_eq!(result.value.hot_since_version(), 11);
@@ -930,8 +1097,9 @@ mod tests {
 
         // refresh_interval == 0: any later version refreshes (0 + 0 <= 1).
         let op = BaseStateOp::MakeHot;
-        let result = State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(1, &op), 0)
-            .expect("zero interval always refreshes");
+        let result =
+            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(1, &op), 0, &mut vec![])
+                .expect("zero interval always refreshes");
         assert_eq!(result.value.hot_since_version(), 1);
     }
 
@@ -946,8 +1114,15 @@ mod tests {
         seed_hot(&mut lru, &overlay, &cache, &k, 1);
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(100, &op), Version::MAX);
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(100, &op),
+            Version::MAX,
+            &mut vec![],
+        );
         assert!(result.is_none());
     }
 
@@ -974,22 +1149,111 @@ mod tests {
         );
 
         let op = BaseStateOp::MakeHot;
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(20, &op), REFRESH)
-                .unwrap();
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(20, &op),
+            REFRESH,
+            &mut vec![],
+        )
+        .unwrap();
         assert_eq!(result.cold_copy, behind);
         assert_eq!(lru.get_slot(&khash(&k)).unwrap().expect_cold_copy(), behind);
 
-        // The write goes to cold too.
+        // The write goes to cold too, superseding the cold row the slot was behind on.
         let op = BaseStateOp::Modification(val(b"v1"));
-        let result =
-            State::apply_one_update(&mut lru, &overlay, &cache, &k, &upd(21, &op), REFRESH)
-                .unwrap();
+        let mut cold_writes = vec![];
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(21, &op),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
+        assert_eq!(cold_writes_summary(&cold_writes), vec![(
+            21,
+            Some(val(b"v1")),
+            Some(1)
+        )]);
         assert_eq!(result.cold_copy, ColdCopy::InSync);
         assert_eq!(
             lru.get_slot(&khash(&k)).unwrap().expect_cold_copy(),
             ColdCopy::InSync
         );
+    }
+
+    #[test]
+    fn test_write_supersedes_cold_slot_in_overlay() {
+        // A key evicted earlier in the speculative chain sits in the overlay as a cold slot, and
+        // the read cache may not have it.
+        let k = key("a");
+        let cold = StateSlot::new(k.clone(), StateSlotKind::ColdOccupied {
+            value_version: 1,
+            value: val(b"v"),
+        });
+        let (base, top) = layers(&[(khash(&k), cold)]);
+        let overlay = top.view_layers_after(&base);
+        let cache = StateCacheShard::new();
+        let mut lru = empty_lru(&overlay);
+
+        let op = BaseStateOp::Modification(val(b"v1"));
+        let mut cold_writes = vec![];
+        let result = State::apply_one_update(
+            &mut lru,
+            &overlay,
+            &cache,
+            &k,
+            &upd(6, &op),
+            REFRESH,
+            &mut cold_writes,
+        )
+        .unwrap();
+
+        assert_eq!(cold_writes_summary(&cold_writes), vec![(
+            6,
+            Some(val(b"v1")),
+            Some(1)
+        )]);
+        assert_eq!(result.superseded_version, None);
+    }
+
+    #[test]
+    fn test_write_after_deletion_supersedes_nothing() {
+        let (base, top) = layers(&[]);
+        let overlay = top.view_layers_after(&base);
+        let cache = StateCacheShard::new();
+        let mut lru = empty_lru(&overlay);
+
+        let k = key("a");
+        cache_vacant(&cache, &k);
+        let mut cold_writes = vec![];
+        for (version, op) in [
+            (1, BaseStateOp::Creation(val(b"v0"))),
+            (2, WriteOp::legacy_deletion().into_base_op()),
+            (3, BaseStateOp::Creation(val(b"v1"))),
+        ] {
+            State::apply_one_update(
+                &mut lru,
+                &overlay,
+                &cache,
+                &k,
+                &upd(version, &op),
+                REFRESH,
+                &mut cold_writes,
+            );
+        }
+
+        // The tombstone at 2 is stale from its own version, so the row at 3 supersedes nothing.
+        assert_eq!(cold_writes_summary(&cold_writes), vec![
+            (1, Some(val(b"v0")), None),
+            (2, None, Some(1)),
+            (3, Some(val(b"v1")), None),
+        ]);
     }
 
     // ===== usage accounting =====
@@ -1193,7 +1457,7 @@ mod tests {
         parent: &LedgerState,
         write_sets: &[Vec<(StateKey, BaseStateOp)>],
         checkpoint_indices: Vec<usize>,
-    ) -> (LedgerState, HotStateUpdates) {
+    ) -> (LedgerState, HotStateUpdates, ColdStateUpdates) {
         let updates = StateUpdateRefs::index(
             parent.next_version(),
             write_sets.iter().map(|ws| ws.iter().map(|(k, op)| (k, op))),
@@ -1230,7 +1494,7 @@ mod tests {
                 ON_CHAIN_CONFIG_KEY.clone(),
                 on_chain_config_op(max_items, max_bytes, 100),
             )]];
-            let (state, updates) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1]);
+            let (state, updates, _) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1]);
 
             for shard_id in 0..NUM_STATE_SHARDS {
                 let num_hot = if shard_id == config_shard {
@@ -1258,7 +1522,7 @@ mod tests {
     fn test_on_chain_config_change_applies_to_later_updates() {
         let empty = LedgerState::new_empty(TEST_CONFIG);
         let k = key("a");
-        let (state, _) = apply_write_sets(
+        let (state, ..) = apply_write_sets(
             &empty,
             &empty,
             &[creations(std::slice::from_ref(&k))],
@@ -1279,11 +1543,11 @@ mod tests {
             ),
             (k.clone(), BaseStateOp::MakeHot),
         ]];
-        let (state, updates) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        let (state, updates, _) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
         assert!(!refreshed(&updates));
 
         let write_sets = [vec![(k.clone(), BaseStateOp::MakeHot)]];
-        let (_state, updates) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        let (_state, updates, _) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
         assert!(refreshed(&updates));
     }
 
@@ -1305,15 +1569,15 @@ mod tests {
         ];
 
         // Blocks [v0], [v1, v2] and [v3]. All in one batch, like replaying write sets on restart.
-        let (one_batch, _) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 2, 3]);
+        let (one_batch, ..) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 2, 3]);
         let a = one_batch.last_checkpoint();
         // Split right before the change, and right after it so it carries over to the next batch.
         for (split_at, first_checkpoints, second_checkpoints) in
             [(1, vec![0], vec![1, 2]), (3, vec![0, 2], vec![0])]
         {
-            let (first, _) =
+            let (first, ..) =
                 apply_write_sets(&empty, &empty, &write_sets[..split_at], first_checkpoints);
-            let (two_batches, _) =
+            let (two_batches, ..) =
                 apply_write_sets(&empty, &first, &write_sets[split_at..], second_checkpoints);
 
             let b = two_batches.last_checkpoint();
@@ -1349,7 +1613,7 @@ mod tests {
             creations(std::slice::from_ref(&b)),
             creations(std::slice::from_ref(&a)),
         ];
-        let (_state, updates) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1, 2]);
+        let (_state, updates, _) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1, 2]);
 
         let blocks = &updates.shards[0];
         assert_eq!(blocks.len(), 3);
@@ -1378,5 +1642,63 @@ mod tests {
         assert_eq!(insertion(2, &a), (2, None));
         assert_eq!(blocks[2].evictions.len(), 1);
         assert_eq!(eviction(2, &b), (2, Some(1)));
+    }
+
+    #[test]
+    fn test_cold_writes_per_block() {
+        let [a, b] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(2)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 1,
+            ..TEST_CONFIG
+        });
+        let modify = |k: &StateKey, v: &[u8]| (k.clone(), BaseStateOp::Modification(val(v)));
+        // Blocks [v0, v1], [v2] and [v3, v4]. Writing `b` at v2 evicts `a`, and the promotion at v4
+        // doesn't write to cold.
+        let write_sets = [
+            creations(std::slice::from_ref(&a)),
+            vec![modify(&a, b"a1")],
+            creations(std::slice::from_ref(&b)),
+            vec![modify(&a, b"a3")],
+            vec![(b.clone(), BaseStateOp::MakeHot)],
+        ];
+        let (_state, _hot, cold) = apply_write_sets(&empty, &empty, &write_sets, vec![1, 2, 4]);
+
+        let blocks = cold.shards[0]
+            .iter()
+            .map(|writes| {
+                writes
+                    .iter()
+                    .map(|w| {
+                        (
+                            w.version,
+                            w.state_key.clone(),
+                            w.value.clone(),
+                            w.superseded_version,
+                        )
+                    })
+                    .collect_vec()
+            })
+            .collect_vec();
+        assert_eq!(blocks, vec![
+            vec![
+                (0, a.clone(), Some(val(b"v")), None),
+                (1, a.clone(), Some(val(b"a1")), Some(0)),
+            ],
+            vec![(2, b.clone(), Some(val(b"v")), None)],
+            // `a` is cold after the eviction, and still supersedes its row at v1.
+            vec![(3, a.clone(), Some(val(b"a3")), Some(1))],
+        ]);
+        for (shard_id, blocks) in cold.shards.iter().enumerate() {
+            assert_eq!(blocks.len(), 3);
+            if shard_id != 0 {
+                assert!(blocks.iter().all(Vec::is_empty));
+            }
+        }
     }
 }
