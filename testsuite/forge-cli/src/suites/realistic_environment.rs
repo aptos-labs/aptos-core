@@ -100,9 +100,27 @@ pub(crate) fn get_realistic_env_test(
         "realistic_env_chunky_dkg_quorum_loss" => {
             realistic_env_chunky_dkg_quorum_loss_test(duration)
         },
-        _ => return None, // The test name does not match a realistic-env test
+        _ => match parse_slh_dsa_remote_emitters_test_name(test_name) {
+            Some((num_validators, num_pods)) => realistic_env_max_load_remote_emitters_test(
+                duration,
+                num_validators,
+                num_pods,
+                AccountType::SlhDsa,
+                "slh-dsa",
+            ),
+            None => return None, // The test name does not match a realistic-env test
+        },
     };
     Some(test)
+}
+
+/// Parses `realistic_env_max_load_<validators>_validators_slh_dsa_txns_<pods>_pods`, so that
+/// one build can run any number of validators and emitter pods.
+fn parse_slh_dsa_remote_emitters_test_name(test_name: &str) -> Option<(usize, usize)> {
+    let rest = test_name.strip_prefix("realistic_env_max_load_")?;
+    let (num_validators, rest) = rest.split_once("_validators_slh_dsa_txns_")?;
+    let num_pods = rest.strip_suffix("_pods")?;
+    Some((num_validators.parse().ok()?, num_pods.parse().ok()?))
 }
 
 pub(crate) fn realistic_env_sweep_wrap(
