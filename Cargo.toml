@@ -1002,6 +1002,18 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
+# Size-optimized SLH-DSA signing is about 5x slower (373 ms vs. 76 ms per signature). The
+# tools image builds `aptos-transaction-emitter` with this profile, and emitters that sign
+# SLH-DSA transactions need full speed.
+[profile.cli.package.aptos-crypto]
+opt-level = 3
+
+[profile.cli.package.slh-dsa]
+opt-level = 3
+
+[profile.cli.package.sha2]
+opt-level = 3
+
 [profile.tool]
 inherits = "release"
 debug = false
