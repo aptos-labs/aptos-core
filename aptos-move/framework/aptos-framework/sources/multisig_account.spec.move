@@ -134,11 +134,9 @@ spec aptos_framework::multisig_account {
     /// create_transaction.
     /// Enforcement: Formally verified via [high-level-req-13.1](create_transaction) and
     /// [high-level-req-13.2](create_transaction_with_hash) that it aborts if the caller is not in the owner's list of
-    /// the account. Audited that the transaction is successfully stored in the
-    /// MultisigAccount.(create_transaction_with_hash, create_transaction, add_transaction) Audited that the creators
-    /// voted to approve the transaction. (create_transaction_with_hash, create_transaction, add_transaction) Audited
-    /// that the next_sequence_number increases monotonically. (create_transaction_with_hash, create_transaction,
-    /// add_transaction)
+    /// the account, and via [high-level-req-13.3](AddTransactionEnsures), [high-level-req-13.4](AddTransactionEnsures)
+    /// and [high-level-req-13.5](AddTransactionEnsures), included by both, that the transaction is stored under the
+    /// old next_sequence_number with the creator's approval vote and that next_sequence_number increases by one.
     ///
     /// No.: 14
     /// Requirement: Only owners are allowed to vote for a valid transaction.
@@ -149,8 +147,11 @@ spec aptos_framework::multisig_account {
     /// Enforcement: Formally verified via [high-level-req-14.1](approve_transaction),
     /// [high-level-req-14.2](reject_transaction) and [high-level-req-14.3](vote_transaction) that it aborts if the
     /// caller is not in the owner's list, and via [high-level-req-14.4](vote_transaction) that vote_transaction aborts
-    /// if the transaction with the given sequence number doesn't exist in the account. Audited the latter for
-    /// approve_transaction and reject_transaction, and that the vote is recorded as intended.
+    /// if the transaction with the given sequence number doesn't exist in the account, the latter also via
+    /// [high-level-req-14.5](approve_transaction) and [high-level-req-14.6](reject_transaction). Formally verified via
+    /// [high-level-req-14.7](approve_transaction), [high-level-req-14.8](reject_transaction),
+    /// [high-level-req-14.9](vote_transanction) and [high-level-req-14.10](vote_transaction) that the owner's vote is
+    /// recorded as the given approval or rejection.
     ///
     /// No.: 15
     /// Requirement: Only owners are allowed to execute a valid transaction, if the number of approvals meets the k-of-n
@@ -167,8 +168,13 @@ spec aptos_framework::multisig_account {
     /// via [high-level-req-15.3](validate_multisig_transaction) that validate_multisig_transaction aborts if the next
     /// transaction doesn't exist in the account, and via [high-level-req-15.4](TransactionExecutionCleanup), included by
     /// successful_transaction_execution_cleanup and failed_transaction_execution_cleanup, that the executed transaction
-    /// is removed. Audited that it aborts if the votes (approvals or rejections) are less than num_signatures_required,
-    /// that execute_rejected_transaction aborts if the transaction doesn't exist, and that it removes the transaction.
+    /// is removed. Formally verified via [high-level-req-15.5](execute_rejected_transaction) that
+    /// execute_rejected_transaction aborts if the transaction doesn't exist, via
+    /// [high-level-req-15.6](execute_rejected_transaction) that it aborts if the rejections by current owners,
+    /// including the owner's implicit rejection under MULTISIG_V2_ENHANCEMENT, are less than num_signatures_required
+    /// (the vote-counting overflow aborts are not specified), and via
+    /// [high-level-req-15.7](execute_rejected_transaction) that it removes the transaction. Audited that the VM
+    /// prologue aborts if the approvals are less than num_signatures_required.
     ///
     /// No.: 16
     /// Requirement: Removing an executed transaction from the transactions list should increase the last sequence number
@@ -697,6 +703,9 @@ spec aptos_framework::multisig_account {
         // Caller must be an owner.
         /// [high-level-req-13.1]
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
+        include AddTransactionEnsures { creator: signer::address_of(owner) };
+        ensures table::spec_get(global<MultisigAccount>(multisig_account).transactions,
+            old(global<MultisigAccount>(multisig_account).next_sequence_number)).payload == option::spec_some(payload);
     }
 
     spec create_transaction_with_hash(owner: &signer, multisig_account: address, payload_hash: vector<u8>) {
@@ -710,6 +719,10 @@ spec aptos_framework::multisig_account {
         // Caller must be an owner.
         /// [high-level-req-13.2]
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
+        include AddTransactionEnsures { creator: signer::address_of(owner) };
+        ensures table::spec_get(global<MultisigAccount>(multisig_account).transactions,
+            old(global<MultisigAccount>(multisig_account).next_sequence_number)).payload_hash
+            == option::spec_some(payload_hash);
     }
 
     /// Queueing a transaction needs queue capacity, a fresh sequence number and the clock.
@@ -725,13 +738,48 @@ spec aptos_framework::multisig_account {
         aborts_if !exists<aptos_framework::timestamp::CurrentTimeMicroseconds>(@aptos_framework);
     }
 
+    /// The new transaction is stored under the old next sequence number with the creator's approval, and the next
+    /// sequence number is incremented.
+    spec schema AddTransactionEnsures {
+        multisig_account: address;
+        creator: address;
+        let pre = global<MultisigAccount>(multisig_account);
+        let post post_r = global<MultisigAccount>(multisig_account);
+        let post txn = table::spec_get(post_r.transactions, pre.next_sequence_number);
+        /// [high-level-req-13.3]
+        ensures table::spec_contains(post_r.transactions, pre.next_sequence_number);
+        ensures txn.creator == creator;
+        /// [high-level-req-13.4]
+        ensures simple_map::spec_contains_key(txn.votes, creator) && simple_map::spec_get(txn.votes, creator);
+        /// [high-level-req-13.5]
+        ensures post_r.next_sequence_number == pre.next_sequence_number + 1;
+        ensures post_r.last_executed_sequence_number == pre.last_executed_sequence_number;
+        ensures post_r.owners == pre.owners;
+        ensures post_r.num_signatures_required == pre.num_signatures_required;
+    }
+
+    /// The owner's vote on the transaction is recorded as `approved`.
+    spec schema VoteRecordedEnsures {
+        use std::signer;
+        owner: &signer;
+        multisig_account: address;
+        sequence_number: u64;
+        approved: bool;
+        let post votes = table::spec_get(global<MultisigAccount>(multisig_account).transactions, sequence_number).votes;
+        ensures simple_map::spec_contains_key(votes, signer::address_of(owner))
+            && simple_map::spec_get(votes, signer::address_of(owner)) == approved;
+    }
+
     spec approve_transaction(owner: &signer, multisig_account: address, sequence_number: u64) {
         use std::signer;
         /// [high-level-req-17.3]
         aborts_if !exists<MultisigAccount>(multisig_account);
         /// [high-level-req-14.1]
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
+        /// [high-level-req-14.5]
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
+        /// [high-level-req-14.7]
+        include VoteRecordedEnsures { approved: true };
     }
 
     spec reject_transaction(owner: &signer, multisig_account: address, sequence_number: u64) {
@@ -740,7 +788,10 @@ spec aptos_framework::multisig_account {
         aborts_if !exists<MultisigAccount>(multisig_account);
         /// [high-level-req-14.2]
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
+        /// [high-level-req-14.6]
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
+        /// [high-level-req-14.8]
+        include VoteRecordedEnsures { approved: false };
     }
 
     spec vote_transanction(owner: &signer, multisig_account: address, sequence_number: u64, approved: bool) {
@@ -750,6 +801,8 @@ spec aptos_framework::multisig_account {
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
         // Transaction must exist.
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
+        /// [high-level-req-14.9]
+        include VoteRecordedEnsures;
     }
 
     spec vote_transaction(owner: &signer, multisig_account: address, sequence_number: u64, approved: bool) {
@@ -762,14 +815,40 @@ spec aptos_framework::multisig_account {
         aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
         /// [high-level-req-14.4]
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
+        /// [high-level-req-14.10]
+        include VoteRecordedEnsures;
     }
 
     spec execute_rejected_transaction(owner: &signer, multisig_account: address) {
         use std::signer;
+        use std::features;
+        // Partial: the vote-counting overflow aborts are not specified.
         pragma aborts_if_is_partial;
+        let owner_addr = signer::address_of(owner);
+        let pre = global<MultisigAccount>(multisig_account);
+        let post post_r = global<MultisigAccount>(multisig_account);
+        let sequence_number = pre.last_executed_sequence_number + 1;
+        let votes = table::spec_get(pre.transactions, sequence_number).votes;
+        let rejected = simple_map::spec_contains_key(votes, owner_addr) && !simple_map::spec_get(votes, owner_addr);
+        // The owner's rejection is recorded first if it is missing.
+        let final_votes = if (features::spec_is_enabled(features::MULTISIG_V2_ENHANCEMENT) && !rejected) {
+            simple_map::spec_set(votes, owner_addr, false)
+        } else {
+            votes
+        };
         aborts_if !exists<MultisigAccount>(multisig_account);
         /// [high-level-req-15.1]
-        aborts_if !vector::spec_contains(global<MultisigAccount>(multisig_account).owners, signer::address_of(owner));
+        aborts_if !vector::spec_contains(pre.owners, owner_addr);
+        /// [high-level-req-15.5]
+        aborts_if !table::spec_contains(pre.transactions, sequence_number);
+        /// [high-level-req-15.6]
+        aborts_if spec_num_rejections(pre.owners, final_votes) < pre.num_signatures_required;
+        /// [high-level-req-15.7]
+        ensures !table::spec_contains(post_r.transactions, sequence_number);
+        ensures post_r.last_executed_sequence_number == sequence_number;
+        ensures post_r.next_sequence_number == pre.next_sequence_number;
+        ensures post_r.owners == pre.owners;
+        ensures post_r.num_signatures_required == pre.num_signatures_required;
     }
 
     spec vote_transactions(
@@ -975,6 +1054,11 @@ spec aptos_framework::multisig_account {
 
     spec remove_executed_transaction(multisig_account_resource: &mut MultisigAccount): (u64, u64) {
         pragma aborts_if_is_partial;
+        let removed_votes = table::spec_get(multisig_account_resource.transactions,
+            multisig_account_resource.last_executed_sequence_number + 1).votes;
+        // The approvals and rejections of the removed transaction by current owners.
+        ensures result_1 == spec_num_approvals(old(multisig_account_resource).owners, removed_votes);
+        ensures result_2 == spec_num_rejections(old(multisig_account_resource).owners, removed_votes);
         // last_executed_sequence_number must not overflow.
         aborts_if multisig_account_resource.last_executed_sequence_number + 1 > MAX_U64;
         // The transaction to remove must exist.
