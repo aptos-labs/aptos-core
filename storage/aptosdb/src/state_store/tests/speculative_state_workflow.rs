@@ -15,7 +15,7 @@ use aptos_storage_interface::{
         state_update_refs::StateUpdateRefs,
         state_view::cached_state_view::CachedStateView,
         state_with_summary::{LedgerStateWithSummary, StateWithSummary},
-        HotStateShardUpdates, HotStateUpdates,
+        ColdStateUpdates, HotStateShardUpdates, HotStateUpdates,
     },
     CheckpointStateReader, Result as DbResult,
 };
@@ -726,12 +726,64 @@ fn assert_hot_state_shard_ops(
     }
 }
 
+/// Verifies the cold writes of each block against the write sets and the naive model: every value
+/// write in `(version, key_hash)` order, superseding the key's value in the model right before it.
+fn assert_cold_writes(
+    state_by_version: &StateByVersion,
+    cold_state_updates: &ColdStateUpdates,
+    update_refs: &StateUpdateRefs,
+    checkpoint_versions: &[Version],
+) {
+    for (blocks, updates) in cold_state_updates
+        .shards
+        .iter()
+        .zip_eq(&update_refs.per_version.shards)
+    {
+        let actual = blocks
+            .iter()
+            .map(|writes| {
+                writes
+                    .iter()
+                    .map(|w| {
+                        (
+                            w.version,
+                            w.state_key.clone(),
+                            w.value.clone(),
+                            w.superseded_version,
+                        )
+                    })
+                    .collect_vec()
+            })
+            .collect_vec();
+
+        let mut expected = vec![vec![]; checkpoint_versions.len()];
+        for (key, update) in updates {
+            let Some(value) = update.state_op.as_state_value_opt() else {
+                continue;
+            };
+            let block_idx = checkpoint_versions.partition_point(|v| *v < update.version);
+            let superseded_version = state_by_version
+                .get_state(update.version.checked_sub(1))
+                .state
+                .get(*key)
+                .map(|(version, _value)| *version);
+            expected[block_idx].push((
+                update.version,
+                (*key).clone(),
+                value.cloned(),
+                superseded_version,
+            ));
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
 fn update_state(
     blocks: Vec<Chunk>,
     state_by_version: Arc<StateByVersion>,
     empty: LedgerStateWithSummary,
     persisted_state: PersistedState,
-    to_summary_update: Sender<(Chunk, LedgerState, HotStateUpdates)>,
+    to_summary_update: Sender<(Chunk, LedgerState, HotStateUpdates, ColdStateUpdates)>,
 ) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -764,7 +816,7 @@ fn update_state(
         });
         let memorized_reads = state_view.into_memorized_reads();
 
-        let (next_state, hot_state_updates) = parent_state
+        let (next_state, hot_state_updates, cold_state_updates) = parent_state
             .update_with_memorized_reads(
                 hot_state.clone(),
                 &persisted_state,
@@ -781,11 +833,17 @@ fn update_state(
             parent_state.last_checkpoint().version(),
             &block.checkpoint_versions(),
         );
+        assert_cold_writes(
+            &state_by_version,
+            &cold_state_updates,
+            block.update_refs(),
+            &block.checkpoint_versions(),
+        );
 
         parent_state = next_state.clone();
 
         to_summary_update
-            .send((block, next_state, hot_state_updates))
+            .send((block, next_state, hot_state_updates, cold_state_updates))
             .expect("send() failed.");
     }
 
@@ -797,12 +855,14 @@ fn update_state_summary(
     state_by_version: Arc<StateByVersion>,
     empty: LedgerStateWithSummary,
     persisted_state: PersistedState,
-    from_state_update: Receiver<(Chunk, LedgerState, HotStateUpdates)>,
+    from_state_update: Receiver<(Chunk, LedgerState, HotStateUpdates, ColdStateUpdates)>,
     to_db_commit: Sender<LedgerStateWithSummary>,
 ) {
     let mut parent_summary = empty.ledger_state_summary();
 
-    while let Ok((block, ledger_state, hot_state_updates)) = from_state_update.recv() {
+    while let Ok((block, ledger_state, hot_state_updates, cold_state_updates)) =
+        from_state_update.recv()
+    {
         let persisted_summary = persisted_state.get_state_summary();
 
         let next_summary = parent_summary
@@ -810,6 +870,7 @@ fn update_state_summary(
                 &ProvableStateSummary::new(persisted_summary, state_by_version.as_ref())
                     .with_full_proof_one_in(2),
                 &hot_state_updates,
+                &cold_state_updates,
                 block.update_refs(),
             )
             .unwrap();
