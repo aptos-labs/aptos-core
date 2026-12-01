@@ -189,7 +189,7 @@ jobs:
 
       - name: Build and Push Rust images
         if: ${{ steps.check-images.outcome == 'failure' && steps.lock.outputs.wait_images != 'true' && inputs.DRY_RUN == false }}
-        run: docker/builder/docker-bake-rust-all.sh
+        run: docker/builder/docker-bake-rust-all.sh faucet
         env:
           PROFILE: ${{ env.PROFILE }}
           FEATURES: ${{ env.FEATURES }}
