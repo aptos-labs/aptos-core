@@ -421,10 +421,15 @@ impl Generator<'_> {
                 self.scopes.pop();
             },
             ExpData::Mutate(id, lhs, rhs) => {
-                // A bare local does not otherwise generate code, so without forcing a temporary
-                // it would be read only when the write executes, after evaluating `lhs`.
-                let force_rhs_temp =
-                    matches!(rhs.as_ref(), ExpData::LocalVar(..)) && !is_definitely_pure(lhs);
+                // A bare local or parameter temporary does not otherwise generate code, so
+                // without forcing a copy it would be read only when the write executes,
+                // after evaluating `lhs`.
+                let parameter_count = self.func_env.get_parameters().len();
+                let force_rhs_temp = match rhs.as_ref() {
+                    ExpData::LocalVar(..) => true,
+                    ExpData::Temporary(_, temp) => *temp < parameter_count,
+                    _ => false,
+                } && !is_definitely_pure(lhs);
                 let rhs_temp = self.gen_escape_auto_ref_arg(rhs, force_rhs_temp);
                 let lhs_temp = self.gen_auto_ref_arg(lhs, ReferenceKind::Mutable);
                 let lhs_type = self.get_node_type(lhs.node_id());
