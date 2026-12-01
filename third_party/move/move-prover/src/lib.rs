@@ -749,6 +749,125 @@ mod tests {
         assert!(temporary_dir.is_none());
     }
 
+    /// `pragma split_vcs_by_assert` writes Boogie's attribute with its value on all
+    /// verification procedures of the function, also under the command-line option; without
+    /// the pragma there is no attribute.
+    #[test]
+    fn split_pragma_writes_the_procedure_attribute() {
+        for option in [false, true] {
+            let (dir, mut options) = split_attr_options(option);
+            options.output_path = dir.path().join("out.bpl").to_string_lossy().to_string();
+            options.prover.generate_only = true;
+            options.backend.boogie_exe = String::new();
+            options.backend.timeout_analysis = false;
+            options.backend.keep_artifacts = true;
+            let mut errors = codespan_reporting::term::termcolor::Buffer::no_color();
+            run_move_prover_v2(&mut errors, options, vec![]).unwrap_or_else(|err| {
+                panic!("{err}\n{}", String::from_utf8_lossy(errors.as_slice()))
+            });
+            let mut boogie = String::new();
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "bpl") {
+                    boogie.push_str(&fs::read_to_string(path).unwrap());
+                }
+            }
+            let header = |procedure: &str| {
+                let name = format!(" $42.split_attr.{}(", procedure);
+                boogie
+                    .lines()
+                    .find(|line| line.starts_with("procedure ") && line.contains(&name))
+                    .unwrap_or_else(|| panic!("no procedure {procedure}"))
+                    .to_string()
+            };
+            for procedure in ["on$verify", "on$verify_inconsistency_", "lem$verify"] {
+                assert!(header(procedure).contains("{:vcs_split_on_every_assert true}"));
+            }
+            for procedure in ["off$verify", "off$verify_inconsistency_"] {
+                assert!(header(procedure).contains("{:vcs_split_on_every_assert false}"));
+            }
+            for procedure in ["plain$verify", "plain$verify_inconsistency_"] {
+                assert!(!header(procedure).contains("vcs_split_on_every_assert"));
+            }
+        }
+    }
+
+    /// The procedures recorded as split, whose checks are read from Boogie's report, follow
+    /// the pragma, and the command-line option where there is no pragma.
+    #[test]
+    fn split_pragma_decides_the_recorded_split_procedures() {
+        for option in [false, true] {
+            let (_dir, options) = split_attr_options(option);
+            let mut errors = codespan_reporting::term::termcolor::Buffer::no_color();
+            let env = create_move_prover_v2_model(&mut errors, options.clone(), vec![
+                Experiment::DEFERRED_CLOSURE_FRAMES.to_string(),
+            ])
+            .unwrap_or_else(|err| panic!("{err}\n{}", String::from_utf8_lossy(errors.as_slice())));
+            env.set_extension(options.prover.clone());
+            create_init_num_operation_state(&env);
+            let targets = create_and_process_bytecode(&options, &env);
+            let (_, split) =
+                generate_boogie_with_split_procedures(&env, &options, None, &targets).unwrap();
+            let split = split
+                .iter()
+                .map(|(name, procedure)| (name.as_str(), procedure.inconsistency))
+                .collect::<Vec<_>>();
+            let mut expected = vec![
+                ("$42.split_attr.lem$verify", false),
+                ("$42.split_attr.on$verify", false),
+                ("$42.split_attr.on$verify_inconsistency_", true),
+            ];
+            if option {
+                expected.extend([
+                    ("$42.split_attr.plain$verify", false),
+                    ("$42.split_attr.plain$verify_inconsistency_", true),
+                ]);
+            }
+            expected.sort();
+            assert_eq!(split, expected, "with the option: {option}");
+        }
+    }
+
+    /// Options over `SPLIT_ATTR_SOURCE`, written into a new directory, with inconsistency
+    /// checks and the command-line option `--split-vcs-by-assert` as given.
+    fn split_attr_options(option: bool) -> (tempfile::TempDir, Options) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("split_attr.move");
+        fs::write(&source, SPLIT_ATTR_SOURCE).unwrap();
+        let mut options = Options {
+            move_sources: vec![source.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        options.prover.check_inconsistency = true;
+        options.backend.split_vcs_by_assert = option;
+        (dir, options)
+    }
+
+    const SPLIT_ATTR_SOURCE: &str = r#"
+module 0x42::split_attr {
+    fun on(x: u64): u64 { x }
+    spec on {
+        pragma split_vcs_by_assert;
+        ensures result == x;
+    }
+    fun off(x: u64): u64 { x }
+    spec off {
+        pragma split_vcs_by_assert = false;
+        ensures result == x;
+    }
+    fun plain(x: u64): u64 { x }
+    spec plain {
+        ensures result == x;
+    }
+    spec module {
+        lemma lem(x: u64) {
+            pragma split_vcs_by_assert;
+            ensures x <= x;
+        }
+    }
+}
+"#;
+
     /// The opaque `$apply` variant takes its result from the carrier for a
     /// target whose specification determines it, and havocs it otherwise.
     #[test]

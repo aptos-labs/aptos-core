@@ -28,6 +28,14 @@ pub const TIMEOUT_PRAGMA: &str = "timeout";
 /// Pragma defining a random seed.
 pub const SEED_PRAGMA: &str = "seed";
 
+/// Pragma asking the Boogie backend to check each condition of a function's or
+/// lemma's verification on its own (Boogie's per-implementation
+/// `{:vcs_split_on_every_assert}`), with the time limit applying to each. The
+/// limit of each Boogie process is unchanged. With `--lean` the prover does not
+/// split, but still checks the pragma's value and placement. Its value must be
+/// `true` or `false`. See "Checking Conditions One at a Time" in the book.
+pub const SPLIT_VCS_BY_ASSERT_PRAGMA: &str = "split_vcs_by_assert";
+
 /// Property of a recursive spec function carrying the `:weight` of its
 /// defining axiom (`spec fun NAME(...): T [weight = N]`).
 pub const WEIGHT_PROP: &str = "weight";
@@ -734,6 +742,7 @@ const FUNCTION_PRAGMAS: &[&str] = &[
     HEARTBEATS_PRAGMA,
     TIMEOUT_PRAGMA,
     SEED_PRAGMA,
+    SPLIT_VCS_BY_ASSERT_PRAGMA,
     VERIFY_DURATION_ESTIMATE_PRAGMA,
     INTRINSIC_PRAGMA,
     OPAQUE_PRAGMA,

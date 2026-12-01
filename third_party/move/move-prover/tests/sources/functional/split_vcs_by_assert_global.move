@@ -69,4 +69,18 @@ module 0x42::split_vcs_by_assert_global {
     spec count_false {
         ensures result == n;
     }
+
+    // `pragma split_vcs_by_assert = false` is accepted under the option; its two false
+    // postconditions are reported. The attribute it writes is pinned by a unit test of the
+    // prover crate.
+    fun opted_out(x: u64): u64 {
+        x
+    }
+    spec opted_out {
+        pragma split_vcs_by_assert = false;
+        ensures result >= x;
+        ensures result > 1;
+        ensures result <= x;
+        ensures result > 2;
+    }
 }
