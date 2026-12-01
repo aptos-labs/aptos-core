@@ -133,3 +133,31 @@ error: induction case of the loop invariant does not hold
    =         i = <redacted>
    =     at tests/sources/functional/split_vcs_by_assert_global.move:59: count_false
    =     at tests/sources/functional/split_vcs_by_assert_global.move:61: count_false
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:82:9
+   │
+82 │         ensures result > 1;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:76: opted_out
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:77: opted_out
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:81: opted_out (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:82: opted_out (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:84:9
+   │
+84 │         ensures result > 2;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:76: opted_out
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:77: opted_out
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:81: opted_out (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:82: opted_out (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:83: opted_out (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:84: opted_out (spec)

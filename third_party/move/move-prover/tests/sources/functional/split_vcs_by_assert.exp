@@ -1,0 +1,61 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert.move:32:9
+   │
+32 │         ensures result * 2 == x;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert.move:26: one_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:27: one_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:31: one_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert.move:32: one_false (spec)
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/split_vcs_by_assert.move:43:9
+   │
+43 │         aborts_if y == 1;
+   │         ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert.move:38: div
+   =         x = <redacted>
+   =         y = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:39: div
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:43: div (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert.move:41:5
+   │
+39 │           x / y
+   │           ----- abort happened here with execution failure
+40 │       }
+41 │ ╭     spec div {
+42 │ │         pragma split_vcs_by_assert;
+43 │ │         aborts_if y == 1;
+44 │ │         ensures result == x / y;
+45 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert.move:38: div
+   =         x = <redacted>
+   =         y = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:39: div
+   =         ABORTED
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert.move:97:9
+   │
+97 │         ensures result == a;
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert.move:91: max_false
+   =         a = <redacted>
+   =         b = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:99: max_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert.move:92: max_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert.move:93: max_false
+   =     at tests/sources/functional/split_vcs_by_assert.move:96: max_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert.move:97: max_false (spec)
