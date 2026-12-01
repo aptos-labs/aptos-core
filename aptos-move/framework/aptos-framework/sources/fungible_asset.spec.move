@@ -103,8 +103,9 @@ spec aptos_framework::fungible_asset {
     /// amount burned using the decrease_supply function.
     /// Enforcement: Formally verified for mint_to via [high-level-req-11.1](mint_to) (the store balance via
     /// UncheckedDeposit), for burn via [high-level-req-11.2](burn), and for burn_from via
-    /// [high-level-req-11.3](burn_from) and [high-level-req-11.4](burn_from). Audited for mint, which returns the
-    /// minted asset and has no specification.
+    /// [high-level-req-11.3](burn_from) and [high-level-req-11.4](burn_from), and for mint via
+    /// [high-level-req-11.5](mint) that it returns the minted amount of the asset and via [high-level-req-11.6](mint)
+    /// that the total supply increases by it.
     ///
     /// No.: 12
     /// Requirement: It must not be possible to burn an amount of fungible assets larger than their current supply.
@@ -816,6 +817,16 @@ spec aptos_framework::fungible_asset {
         ensures spec_balance(store_addr) == old(spec_balance(store_addr)) - amount;
         /// [high-level-req-11.4]
         ensures amount != 0 ==> spec_supply(addr) == old(spec_supply(addr)) - amount;
+    }
+
+    /// Returns `amount` of the ref's asset and adds it to the supply.
+    spec mint(self: &MintRef, amount: u64): FungibleAsset {
+        let addr = self.metadata.inner;
+        include IncreaseSupplyAbortsIf { metadata_addr: addr };
+        /// [high-level-req-11.5]
+        ensures result == FungibleAsset { metadata: self.metadata, amount };
+        /// [high-level-req-11.6]
+        ensures amount != 0 ==> spec_supply(addr) == old(spec_supply(addr)) + amount;
     }
 
     /// Mints `amount` into an unfrozen store of the ref's asset.
