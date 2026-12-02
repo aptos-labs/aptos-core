@@ -11,7 +11,7 @@ use clap::*;
 use legacy_move_compiler::shared::NumericalAddress;
 use move_command_line_common::{
     address::ParsedAddress,
-    files::{LEAN_EXTENSION, MOVE_ASM_EXTENSION, MOVE_EXTENSION},
+    files::{LEAN_EXTENSION, MOVE_ASM_EXTENSION, MOVE_EXTENSION, RUST_EXTENSION},
     types::{ParsedStructType, ParsedType},
     values::{ParsableValue, ParsedValue},
 };
@@ -24,7 +24,7 @@ use std::{
     path::Path,
     str::FromStr,
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 #[derive(Debug)]
 pub struct TaskInput<Command> {
@@ -82,15 +82,38 @@ fn is_args_value(s: &str) -> bool {
     !s.starts_with('-') || (s.len() > 1 && s.as_bytes()[1].is_ascii_digit())
 }
 
-#[allow(clippy::needless_collect)]
+/// The tasks of a test file, for a caller which does not take the private
+/// directories of their source blocks.
+///
+/// Only a Rust test has one, so this is the whole behaviour for every other
+/// syntax. Such a directory is persisted instead of removed, because a task's
+/// source file must outlive the task; [`taskify_with_sources`] hands it to a
+/// caller which owns it for the test instead.
 pub fn taskify<Command: Debug + Parser>(filename: &Path) -> Result<Vec<TaskInput<Command>>> {
+    let (tasks, source_directories) = taskify_with_sources(filename)?;
+    for directory in source_directories {
+        let _ = directory.keep();
+    }
+    Ok(tasks)
+}
+
+/// The tasks of a test file, with the private directories holding the source
+/// blocks which need a name of their own. They are removed when the returned
+/// value is dropped, so a caller keeps them for as long as the test state
+/// which reads those sources.
+#[allow(clippy::needless_collect)]
+pub fn taskify_with_sources<Command: Debug + Parser>(
+    filename: &Path,
+) -> Result<(Vec<TaskInput<Command>>, Vec<TempDir>)> {
     use regex::Regex;
     use std::io::Write;
     // checks whether there is a tera statement or comment header
     let re_is_tera = Regex::new(r"(?m)^\s*\{(%|#)").unwrap();
     // checks for lines that are entirely whitespace
     let re_whitespace = Regex::new(r"^\s*$").unwrap();
-    let is_lean = filename.extension().and_then(|ext| ext.to_str()) == Some(LEAN_EXTENSION);
+    let extension = filename.extension().and_then(|ext| ext.to_str());
+    let is_lean = extension == Some(LEAN_EXTENSION);
+    let is_rust = extension == Some(RUST_EXTENSION);
     // Checks for ordinary source comments. Lean additionally uses `--`.
     // here the next character is whitespace or an ASCII character other than #
     let comment_pattern = if is_lean {
@@ -153,10 +176,11 @@ pub fn taskify<Command: Debug + Parser>(filename: &Path) -> Result<Vec<TaskInput
     bucketed_lines.push((cur_commands, cur_text));
 
     if bucketed_lines.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], vec![]));
     }
 
     let mut tasks = vec![];
+    let mut source_directories = vec![];
     for (number, (commands, text)) in bucketed_lines.into_iter().enumerate() {
         if commands.is_empty() {
             assert!(number == 0);
@@ -219,14 +243,23 @@ pub fn taskify<Command: Debug + Parser>(filename: &Path) -> Result<Vec<TaskInput
             None
         } else {
             let content = file_text_vec.join("\n");
-            // Preserve the test's source extension. Compiler frontends use it
-            // to distinguish Move, MASM, and Verex source blocks.
-            let suffix = filename
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| format!(".{ext}"))
-                .unwrap_or_default();
-            let data = tempfile::Builder::new().suffix(&suffix).tempfile()?;
+            let data = if is_rust {
+                let directory = tempfile::Builder::new()
+                    .prefix("verex-rust-task-")
+                    .tempdir()?;
+                let file = rust_source_file(filename, directory.path())?;
+                source_directories.push(directory);
+                file
+            } else {
+                // Preserve the test's source extension. Compiler frontends use
+                // it to distinguish Move, MASM, and Verex source blocks.
+                let suffix = filename
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                tempfile::Builder::new().suffix(&suffix).tempfile()?
+            };
             data.reopen()?.write_all(content.as_bytes())?;
             Some(data)
         };
@@ -242,7 +275,26 @@ pub fn taskify<Command: Debug + Parser>(filename: &Path) -> Result<Vec<TaskInput
             data,
         })
     }
-    Ok(tasks)
+    Ok((tasks, source_directories))
+}
+
+/// The file a Rust source block is written to, named after the test file.
+///
+/// The crate name of a single-file Rust source is its file name, and the crate
+/// name is the Move named address of the crate's modules, so the block cannot
+/// go into a randomly named temporary file. It goes under that exact name
+/// into `directory`, one per block, which the caller owns for as long as the
+/// test state which reads the source.
+fn rust_source_file(filename: &Path, directory: &Path) -> Result<NamedTempFile> {
+    let stem = filename
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| anyhow!("test file `{}` has no crate name", filename.display()))?;
+    Ok(tempfile::Builder::new()
+        .prefix(stem)
+        .suffix(&format!(".{RUST_EXTENSION}"))
+        .rand_bytes(0)
+        .tempfile_in(directory)?)
 }
 
 impl<T> TaskInput<T> {
@@ -275,6 +327,9 @@ pub enum SyntaxChoice {
     Source,
     ASM,
     Verex,
+    /// Rust contract sources, compiled to Move XIR. Like [`SyntaxChoice::Verex`]
+    /// a source syntax only: neither scripts nor cross-compilation.
+    Rust,
 }
 
 /// When printing bytecode, the input program must either be a script or a module.
@@ -291,8 +346,8 @@ pub struct PrintBytecodeCommand {
     /// The kind of input: either a script, or a module.
     #[clap(long = "input", value_enum, ignore_case = true, default_value_t = PrintBytecodeInputChoice::Script)]
     pub input: PrintBytecodeInputChoice,
-    /// Select Move source ("move"), Move Assembler ("masm"), or Verex
-    /// source ("lean"). Is inferred
+    /// Select Move source ("move"), Move Assembler ("masm"), Verex source
+    /// ("lean"), or Rust source ("rs"). Is inferred
     /// from filename if absent.
     #[clap(long = "syntax")]
     pub syntax: Option<SyntaxChoice>,
@@ -485,6 +540,7 @@ impl fmt::Display for SyntaxChoice {
             SyntaxChoice::Source => MOVE_EXTENSION,
             SyntaxChoice::ASM => MOVE_ASM_EXTENSION,
             SyntaxChoice::Verex => LEAN_EXTENSION,
+            SyntaxChoice::Rust => RUST_EXTENSION,
         })
     }
 }
@@ -497,11 +553,13 @@ impl FromStr for SyntaxChoice {
             MOVE_EXTENSION => Ok(SyntaxChoice::Source),
             MOVE_ASM_EXTENSION => Ok(SyntaxChoice::ASM),
             LEAN_EXTENSION => Ok(SyntaxChoice::Verex),
+            RUST_EXTENSION => Ok(SyntaxChoice::Rust),
             _ => Err(anyhow!(
-                "Invalid syntax choice. Expected '{}', '{}', or '{}'",
+                "Invalid syntax choice. Expected '{}', '{}', '{}', or '{}'",
                 MOVE_EXTENSION,
                 MOVE_ASM_EXTENSION,
-                LEAN_EXTENSION
+                LEAN_EXTENSION,
+                RUST_EXTENSION
             )),
         }
     }

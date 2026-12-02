@@ -3,7 +3,7 @@
 
 //! The Move VM transactional-test corpus.
 
-use crate::{Applicability, Corpus, MatrixConfig, MonoMoveDivergence, Resolution};
+use crate::{Applicability, Corpus, MatrixConfig, MonoMoveDivergence, Resolution, SourceExtension};
 use move_bytecode_verifier::{verifier::VerificationScope, VerifierConfig};
 use move_compiler_v2::Experiment;
 use move_model::metadata::LanguageVersion;
@@ -287,7 +287,10 @@ const MONO_MOVE_DIVERGENCES: &[MonoMoveDivergence] = &[
 pub static MOVE_VM: Corpus<MoveVmPayload> = Corpus {
     name: "move-vm",
     root: "third_party/move/move-vm/transactional-tests",
-    source_extensions: &["move", "masm"],
+    source_extensions: &[
+        SourceExtension::anywhere("move"),
+        SourceExtension::anywhere("masm"),
+    ],
     configs: CONFIGS,
     separate_baseline: SEPARATE_BASELINE,
     // Applicable configs run the same payload on V1 and MonoMove.

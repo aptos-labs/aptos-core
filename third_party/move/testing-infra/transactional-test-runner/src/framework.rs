@@ -7,8 +7,8 @@
 
 use crate::{
     tasks::{
-        taskify, InitCommand, PrintBytecodeCommand, PrintBytecodeInputChoice, PublishCommand,
-        RunCommand, SyntaxChoice, TaskCommand, TaskInput, ViewCommand,
+        taskify_with_sources, InitCommand, PrintBytecodeCommand, PrintBytecodeInputChoice,
+        PublishCommand, RunCommand, SyntaxChoice, TaskCommand, TaskInput, ViewCommand,
     },
     vm_test_harness::{CrossCompileTarget, PrecompiledFilesModules, TestRunConfig},
 };
@@ -25,7 +25,7 @@ use move_command_line_common::{
     address::ParsedAddress,
     files::{
         DECOMPILED_EXTENSION, DISASSEMBLED_EXTENSION, LEAN_EXTENSION, MOVE_ASM_EXTENSION,
-        MOVE_EXTENSION,
+        MOVE_EXTENSION, RUST_EXTENSION,
     },
     testing::{add_exp_suffix, add_update_baseline_fix, format_diff, read_env_update_baseline},
     types::ParsedType,
@@ -224,6 +224,8 @@ pub trait MoveTestAdapter<'a>: Sized {
         let data = match syntax {
             SyntaxChoice::Source => temp_with_extension(data, MOVE_EXTENSION)?,
             SyntaxChoice::Verex => temp_with_extension(data, LEAN_EXTENSION)?,
+            // A Rust block is already named after its crate by `taskify`.
+            SyntaxChoice::Rust => temp_with_extension(data, RUST_EXTENSION)?,
             SyntaxChoice::ASM => data,
         };
         // Keep an extension-normalized compiler input associated with the
@@ -234,26 +236,25 @@ pub trait MoveTestAdapter<'a>: Sized {
         let run_config = self.run_config();
         let state = self.compiled_state();
         let (named_addr_opt, module, opt_model, warnings_opt) = match syntax {
-            SyntaxChoice::Source | SyntaxChoice::Verex => {
+            SyntaxChoice::Source | SyntaxChoice::Verex | SyntaxChoice::Rust => {
                 // It is possible that a module gets republished. In this case, we need to filter
                 // existing pre-compiled dependencies to remove old module. Because we do not know
                 // in advance the module we are compiling, we need to see if the module matches the
                 // one already compiled. This special case is sufficient for testing, and in case
                 // match is not found, compiler should complain when seeing a duplicate symbol.
+                let code = std::fs::read_to_string(data_path)
+                    .expect("the source block was written to its compiler input");
+                let published = published_module_id(
+                    syntax,
+                    Path::new(data_path),
+                    &code,
+                    &state.named_address_mapping,
+                );
                 let deps = state
                     .source_files()
-                    .filter_map(|(dep_id, path)| {
-                        let re =
-                            Regex::new(r"module\s+(0x[0-9a-fA-F]+::[A-Za-z]\w*)\s*\{").unwrap();
-                        let code = std::fs::read_to_string(data_path).unwrap();
-                        if let Some(id) = re
-                            .captures(code.trim())
-                            .and_then(|c| ModuleId::from_str(&c[1]).ok())
-                        {
-                            id.ne(dep_id).then(|| path.to_owned())
-                        } else {
-                            Some(path.to_owned())
-                        }
+                    .filter_map(|(dep_id, path)| match &published {
+                        Some(id) => id.ne(dep_id).then(|| path.to_owned()),
+                        None => Some(path.to_owned()),
                     })
                     .collect::<Vec<_>>();
 
@@ -266,7 +267,7 @@ pub trait MoveTestAdapter<'a>: Sized {
                         self.known_attributes(),
                         run_config.language_version,
                         run_config.experiments,
-                        syntax == SyntaxChoice::Verex,
+                        syntax == SyntaxChoice::Verex || syntax == SyntaxChoice::Rust,
                     )?
                 };
                 let (named_addr_opt, module) = match unit {
@@ -354,6 +355,7 @@ pub trait MoveTestAdapter<'a>: Sized {
                 (script, None, None)
             },
             SyntaxChoice::Verex => bail!("Verex XIR currently represents modules, not scripts"),
+            SyntaxChoice::Rust => bail!("a Rust crate represents modules, not scripts"),
         };
         Ok((script, opt_model, warning_opt))
     }
@@ -606,6 +608,7 @@ pub trait MoveTestAdapter<'a>: Sized {
                     out
                 },
                 SyntaxChoice::Verex => unreachable!("Verex is not a cross-compilation target"),
+                SyntaxChoice::Rust => unreachable!("Rust is not a cross-compilation target"),
             };
             self.compiled_state()
                 .cross_compiled
@@ -638,6 +641,7 @@ pub trait MoveTestAdapter<'a>: Sized {
                     out
                 },
                 SyntaxChoice::Verex => unreachable!("Verex is not a cross-compilation target"),
+                SyntaxChoice::Rust => unreachable!("Rust is not a cross-compilation target"),
             };
             self.compiled_state()
                 .cross_compiled
@@ -674,17 +678,20 @@ pub trait MoveTestAdapter<'a>: Sized {
     }
 
     fn rewrite_temp_filenames(&mut self, output: String) -> String {
+        let default_syntax = self.default_syntax();
         let compiled_state = self.compiled_state();
         let mapping = &mut compiled_state.temp_file_mapping;
-        if !mapping.is_empty() {
-            let mut result_string = output;
-            for (source, target) in mapping.iter() {
-                result_string = result_string.replace(source, target);
-            }
-            result_string
-        } else {
-            output
+        let mut result_string = output;
+        for (source, target) in mapping.iter() {
+            result_string = result_string.replace(source, target);
         }
+        if default_syntax == SyntaxChoice::Rust {
+            result_string = normalize_rust_driver_diagnostic(
+                result_string,
+                configured_rust_driver().as_deref(),
+            );
+        }
+        result_string
     }
 
     fn display_return_values(&self, return_values: SerializedReturnValues) -> Option<String> {
@@ -882,6 +889,111 @@ fn next_temp_filename(mapping: &BTreeMap<String, String>) -> String {
     }
 }
 
+fn configured_rust_driver() -> Option<String> {
+    let path = std::env::var_os("VEREX_RUST_MOVE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            move_compiler_v2::verex::verex_root()
+                .ok()
+                .map(|root| root.join("verex-rust-move/.lake/build/bin/verex-rust-move"))
+        })?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn normalize_rust_driver_diagnostic(output: String, driver: Option<&str>) -> String {
+    let Some(driver) = driver else {
+        return output;
+    };
+    let mut normalized = output;
+    for suffix in [
+        " failed on `",
+        " exited with unexpected status ",
+        " was terminated by a signal on `",
+    ] {
+        let from = format!("`{driver}`{suffix}");
+        let to = format!("`verex-rust-move`{suffix}");
+        normalized = normalized.replace(&from, &to);
+    }
+    normalized
+}
+
+fn is_external_attribute(attribute: &syn::Attribute) -> bool {
+    if !matches!(attribute.style, syn::AttrStyle::Outer) || attribute.path.leading_colon.is_some() {
+        return false;
+    }
+    let segments = attribute
+        .path
+        .segments
+        .iter()
+        .map(|segment| {
+            matches!(segment.arguments, syn::PathArguments::None).then(|| segment.ident.to_string())
+        })
+        .collect::<Option<Vec<_>>>();
+    matches!(
+        segments
+            .as_deref()
+            .map(|names| names.iter().map(String::as_str).collect::<Vec<_>>())
+            .as_deref(),
+        Some(["external"] | ["mv", "external"])
+    )
+}
+
+fn rust_published_module_name(code: &str, crate_name: &str) -> Option<String> {
+    let parsed = syn::parse_file(code).ok()?;
+    let owned = parsed
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(module) if !module.attrs.iter().any(is_external_attribute) => {
+                Some(module.ident.to_string())
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    owned
+        .iter()
+        .find(|name| name.as_str() == crate_name)
+        .cloned()
+        .or_else(|| owned.into_iter().next())
+}
+
+/// The module a source block publishes, where its text determines it.
+///
+/// Only a republished module needs this: its stale source must leave the
+/// dependencies. [`None`] keeps them all, which the compiler rejects as a
+/// duplicate symbol if the module really was republished.
+fn published_module_id(
+    syntax: SyntaxChoice,
+    path: &Path,
+    code: &str,
+    named_address_mapping: &BTreeMap<String, NumericalAddress>,
+) -> Option<ModuleId> {
+    match syntax {
+        SyntaxChoice::Source | SyntaxChoice::Verex => {
+            let re = Regex::new(r"module\s+(0x[0-9a-fA-F]+::[A-Za-z]\w*)\s*\{")
+                .expect("the module pattern compiles");
+            re.captures(code.trim())
+                .and_then(|captures| ModuleId::from_str(&captures[1]).ok())
+        },
+        // A Rust crate's modules are Move modules at the address its name
+        // denotes, so the id is that address and the name of the crate's
+        // top-level owned module. Both are read from the parsed crate-level
+        // items: the crate name is the file name (`taskify` wrote the block
+        // under it), and an external module carries `#[mv::external(..)]`.
+        SyntaxChoice::Rust => {
+            let crate_name = path.file_stem()?.to_str()?.replace('-', "_");
+            let address = named_address_mapping.get(&crate_name)?;
+            let module = rust_published_module_name(code, &crate_name)?;
+            Some(ModuleId::new(
+                AccountAddress::new(address.into_bytes()),
+                Identifier::new(module).ok()?,
+            ))
+        },
+        SyntaxChoice::ASM => None,
+    }
+}
+
 fn temp_with_extension(data: NamedTempFile, extension: &str) -> Result<NamedTempFile> {
     if data.path().extension().and_then(|ext| ext.to_str()) == Some(extension) {
         return Ok(data);
@@ -1036,13 +1148,17 @@ where
         MOVE_EXTENSION | DECOMPILED_EXTENSION => SyntaxChoice::Source,
         MOVE_ASM_EXTENSION | DISASSEMBLED_EXTENSION => SyntaxChoice::ASM,
         LEAN_EXTENSION => SyntaxChoice::Verex,
+        RUST_EXTENSION => SyntaxChoice::Rust,
         _ => {
             panic!("unexpected extensions `{}`", extension)
         },
     };
 
     let mut output = String::new();
-    let mut tasks = taskify::<
+    // The private directories of Rust source blocks are owned here, so they
+    // outlive the adapter whose state reads those sources and are removed
+    // with the test.
+    let (tasks, _source_directories) = taskify_with_sources::<
         TaskCommand<
             Adapter::ExtraInitArgs,
             Adapter::ExtraPublishArgs,
@@ -1050,9 +1166,8 @@ where
             Adapter::ExtraRunArgs,
             Adapter::Subcommand,
         >,
-    >(path)?
-    .into_iter()
-    .collect::<VecDeque<_>>();
+    >(path)?;
+    let mut tasks = tasks.into_iter().collect::<VecDeque<_>>();
     assert!(!tasks.is_empty());
     let num_tasks = tasks.len();
     writeln!(
@@ -1179,6 +1294,7 @@ fn handle_cross_compiled_output(
         SyntaxChoice::Source => DECOMPILED_EXTENSION,
         SyntaxChoice::ASM => DISASSEMBLED_EXTENSION,
         SyntaxChoice::Verex => unreachable!("Verex is not a cross-compilation target"),
+        SyntaxChoice::Rust => unreachable!("Rust is not a cross-compilation target"),
     };
     let file_name = test_path
         .with_extension(ending)
@@ -1517,6 +1633,129 @@ mod baseline_tests {
             BaselineTarget::beside_source(Some("optimize.exp".to_owned()))
                 .path(Path::new("a/b.move")),
             PathBuf::from("a/b.optimize.exp")
+        );
+    }
+
+    #[test]
+    fn rust_driver_diagnostic_normalization_preserves_unrelated_text() {
+        let configured = "/home/user/verex/verex-rust-move/.lake/build/bin/verex-rust-move";
+        let output = format!(
+            "`{configured}` failed on `TEMPFILE1`:\n\
+             note: see `/other/path/verex-rust-move` and `{configured}` in prose\n\
+             `/other/path/verex-rust-move` failed on `TEMPFILE1`:\n"
+        );
+        let normalized = normalize_rust_driver_diagnostic(output, Some(configured));
+        assert_eq!(
+            normalized,
+            "`verex-rust-move` failed on `TEMPFILE1`:\n\
+             note: see `/other/path/verex-rust-move` and `/home/user/verex/verex-rust-move/.lake/build/bin/verex-rust-move` in prose\n\
+             `/other/path/verex-rust-move` failed on `TEMPFILE1`:\n"
+        );
+    }
+
+    #[test]
+    fn rust_published_module_parses_crate_items_across_layouts_and_fixtures() {
+        let mut addresses = BTreeMap::new();
+        addresses.insert(
+            "my_crate".to_owned(),
+            NumericalAddress::parse_str("0x42").unwrap(),
+        );
+        let resolve = |code: &str| {
+            published_module_id(
+                SyntaxChoice::Rust,
+                Path::new("/tmp/my-crate.rs"),
+                code,
+                &addresses,
+            )
+            .map(|id| id.short_str_lossless())
+        };
+
+        // Multi-line external binding with bodyless functions before an owned module with a non-crate name.
+        assert_eq!(
+            resolve(
+                "#[mv::external(user)]\npub mod opaque { pub struct Opaque { value: u64 } pub fn make(value: u64) -> Opaque; }\n\
+                 #[external(std)]\nmod string { pub fn utf8(bytes: Vec<u8>); }\n\
+                 pub mod vault { pub fn run() -> u64 { 1 } }\n"
+            ),
+            Some("0x42::vault".to_owned())
+        );
+
+        // Single-line `#[mv::external(user)] pub mod opaque {}` followed by owned `pub mod vault {}`.
+        assert_eq!(
+            resolve(
+                "#[mv::external(user)] pub mod opaque { pub fn make(v: u64) -> u64; }\n\
+                 pub mod vault { pub fn run() -> u64 { 1 } }\n"
+            ),
+            Some("0x42::vault".to_owned())
+        );
+
+        // Same-line external and owned module declarations, and leading whitespace on top-level items.
+        assert_eq!(
+            resolve(
+                "  #[mv::external(user)] pub mod opaque {}   pub mod vault { pub mod nested {} }\n"
+            ),
+            Some("0x42::vault".to_owned())
+        );
+
+        // Leading whitespace on a top-level owned module after an indented external module.
+        assert_eq!(
+            resolve(
+                "    #[mv::external(user)]\n    pub mod opaque {\n        pub fn make() -> u64;\n    }\n\
+                     pub(crate) mod vault {\n        pub mod inner {}\n    }\n"
+            ),
+            Some("0x42::vault".to_owned())
+        );
+
+        // Nested modules inside an external module or comments/strings are not crate-level modules.
+        assert_eq!(
+            resolve(
+                "// pub mod comment_fake {}\n\
+                 /* pub mod block_comment_fake {} */\n\
+                 #[mv::external(user)] pub mod opaque { pub mod nested_inside_external {} }\n"
+            ),
+            None
+        );
+
+        // Every `.rs` transactional fixture's Rust publish task parses via `syn::parse_file`
+        // and resolves to its owned crate module.
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../move-compiler-v2/transactional-tests/tests/verex-rust");
+        let mut fixture_count = 0usize;
+        for entry in std::fs::read_dir(&corpus).expect("verex-rust transactional corpus exists") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for block in text.split("//# publish").skip(1) {
+                let first_line = block.lines().next().unwrap_or("");
+                if first_line.contains("--syntax=move") {
+                    continue;
+                }
+                let code = block
+                    .lines()
+                    .skip(1)
+                    .take_while(|line| !line.trim_start().starts_with("//#"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    syn::parse_file(&code).is_ok(),
+                    "syn::parse_file rejected Rust publish block in `{}`",
+                    path.display()
+                );
+                assert_eq!(
+                    rust_published_module_name(&code, stem).as_deref(),
+                    Some(stem),
+                    "unexpected module name in `{}`",
+                    path.display()
+                );
+                fixture_count += 1;
+            }
+        }
+        assert!(
+            fixture_count >= 41,
+            "expected at least 41 Rust publish blocks, saw {fixture_count}"
         );
     }
 }

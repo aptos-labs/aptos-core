@@ -7,6 +7,7 @@
 //! sources.
 
 use anyhow::{bail, Result};
+use fs2::FileExt as _;
 use log::info;
 use move_model::model::{GlobalEnv, ModuleId, VerificationScope};
 use move_model_exchange::{
@@ -138,6 +139,7 @@ pub struct Snapshot {
 /// discard the copy and retry. This also detects concurrent builds that do not
 /// participate in a lock owned by this test harness.
 pub fn snapshot(package: &Path, into: &Path) -> Result<Snapshot> {
+    let _guard = SnapshotLock::acquire(package)?;
     for _ in 0..3 {
         let env = lake_environment(package)?;
         let mut roots = BTreeSet::from([package.to_path_buf()]);
@@ -181,6 +183,37 @@ pub fn snapshot(package: &Path, into: &Path) -> Result<Snapshot> {
 /// The content digest of each inventoried file. Metadata cannot replace it: a
 /// same-length rewrite within one timestamp tick keeps size, inode and times.
 type Inventory = BTreeMap<PathBuf, digest::Output<Sha256>>;
+
+/// One snapshot at a time: the snapshot builds the verifier in the shared
+/// Verex tree, and two takers building there invalidate each other's
+/// inventories (five lean-route groups starting together made every group
+/// after the first bail with "cannot snapshot"). The lock is an advisory
+/// exclusive lock on a file inside the package's `.lake`, which the
+/// snapshot's own inventory never counts (its suffix is not inventoried)
+/// and its copy never reads; a taker that holds `VEREX_MOVE_EXE` skips
+/// the snapshot entirely and never locks. The guard blocks until the
+/// holder's snapshot ends, and releases on drop on every path.
+struct SnapshotLock(std::fs::File);
+
+impl SnapshotLock {
+    fn acquire(package: &Path) -> Result<Self> {
+        let lake = package.join(".lake");
+        std::fs::create_dir_all(&lake)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lake.join("verex-snapshot.lock"))?;
+        file.lock_exclusive()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SnapshotLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 fn snapshot_inventory(roots: &BTreeSet<PathBuf>) -> Result<Inventory> {
     fn visit(dir: &Path, found: &mut Inventory) -> Result<()> {

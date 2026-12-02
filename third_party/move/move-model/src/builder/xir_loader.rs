@@ -36,6 +36,9 @@ pub struct XirStructData {
     pub fields: Vec<FieldData>,
     pub variants: Option<Vec<XirVariantData>>,
     pub visibility: Visibility,
+    /// Whether that visibility is Move's `public(package)`, which the model
+    /// stores as `friend` with this flag, as it does for a function.
+    pub has_package_visibility: bool,
     pub attributes: Vec<Attribute>,
 }
 
@@ -48,6 +51,12 @@ pub struct XirFunctionData {
     pub name: Symbol,
     pub loc: Loc,
     pub visibility: Visibility,
+    /// Whether `visibility` is the `friend` that Move's `public(package)` is
+    /// stored as. The model holds the two apart, so that the builder's
+    /// package pass declares the calling modules of the package as friends
+    /// and the function checker words its message as it does for a source
+    /// `package` function.
+    pub has_package_visibility: bool,
     pub is_native: bool,
     pub kind: FunctionKind,
     pub attributes: Vec<Attribute>,
@@ -57,6 +66,10 @@ pub struct XirFunctionData {
     pub acquired_structs: BTreeSet<StructId>,
     /// The called functions and the targets of closures.
     pub used_funs: BTreeSet<QualifiedId<FunId>>,
+    /// The structs and enums the function reaches into, which an XIR function
+    /// states as it states the functions it uses: it has no AST definition
+    /// the model could read the usage from.
+    pub used_structs: BTreeSet<QualifiedId<StructId>>,
     pub called_funs: BTreeSet<QualifiedId<FunId>>,
 }
 
@@ -102,9 +115,8 @@ impl GlobalEnv {
             });
             ensure!(
                 structs
-                    .insert(
-                        id,
-                        StructData::new_runtime(
+                    .insert(id, {
+                        let mut data = StructData::new_runtime(
                             decl.name,
                             decl.loc,
                             decl.abilities,
@@ -114,8 +126,10 @@ impl GlobalEnv {
                             false,
                             decl.visibility,
                             decl.attributes,
-                        ),
-                    )
+                        );
+                        data.has_package_visibility = decl.has_package_visibility;
+                        data
+                    },)
                     .is_none(),
                 "duplicate XIR struct declaration"
             );
@@ -126,9 +140,8 @@ impl GlobalEnv {
             let id = FunId::new(decl.name);
             ensure!(
                 functions
-                    .insert(
-                        id,
-                        FunctionData::new_runtime(
+                    .insert(id, {
+                        let mut data = FunctionData::new_runtime(
                             decl.name,
                             decl.loc,
                             decl.visibility,
@@ -142,8 +155,11 @@ impl GlobalEnv {
                             Some(decl.acquired_structs),
                             Some(decl.used_funs),
                             Some(decl.called_funs),
-                        ),
-                    )
+                        );
+                        data.used_structs = Some(decl.used_structs);
+                        data.has_package_visibility = decl.has_package_visibility;
+                        data
+                    })
                     .is_none(),
                 "duplicate XIR function declaration"
             );
