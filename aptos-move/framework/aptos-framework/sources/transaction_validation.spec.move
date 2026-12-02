@@ -13,7 +13,10 @@ spec aptos_framework::transaction_validation {
     /// Implementation: The function multi_agent_script_prologue ensures that each secondary signer address undergoes
     /// authentication validation, including verification of account existence and authentication key matching,
     /// confirming their authenticity.
-    /// Enforcement: Audited that each secondary signer's account exists and its authentication key matches. Moreover, the native transaction validation patterns have been manually audited.
+    /// Enforcement: Formally verified via [high-level-req-2](MultiAgentPrologueCommonAbortsIf) that the common prologue
+    /// aborts unless each secondary signer's account exists and its authentication key matches. Audited that the
+    /// entry prologues pass every key hash to it. Moreover, the native transaction validation patterns have been
+    /// manually audited.
     ///
     /// No.: 3
     /// Requirement: After successful execution, base the transaction fee on the configuration set by the features library.
@@ -214,7 +217,7 @@ spec aptos_framework::transaction_validation {
         let num_secondary_signers = len(secondary_signer_addresses);
         aborts_if len(secondary_signer_public_key_hashes) != num_secondary_signers;
 
-        // property 2: All secondary signer addresses are verified to be authentic through a validation process.
+        /// [high-level-req-2]
         aborts_if exists i in 0..num_secondary_signers: !spec_secondary_signer_valid(
             secondary_signer_addresses[i], secondary_signer_public_key_hashes[i], is_simulation
         );
@@ -259,23 +262,13 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the secondary signer checks are not specified.
+        // Partial: the secondary signer checks are not specified here; the mapped key hashes are not tracked.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: sender,
             replay_protector: ReplayProtector::SequenceNumber(txn_sequence_number),
             txn_authentication_key: option::spec_some(txn_sender_public_key),
         };
-        // include PrologueCommonAbortsIf {
-        //     gas_payer,
-        //     txn_sequence_number,
-        //     txn_authentication_key: txn_sender_public_key,
-        // };
-        // include MultiAgentPrologueCommonAbortsIf {
-        //     secondary_signer_addresses,
-        //     vector::map(secondary_signer_public_key_hashes, |x| option::spec_some(x)),
-        //     is_simulation,
-        // };
     }
 
     spec multi_agent_script_prologue(
@@ -289,7 +282,7 @@ spec aptos_framework::transaction_validation {
         txn_expiration_time: u64,
         chain_id: u8,
     ) {
-        // Partial: the secondary signer checks are not specified.
+        // Partial: the secondary signer checks are not specified here; the mapped key hashes are not tracked.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: sender,
@@ -313,7 +306,7 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the secondary signer checks are not specified.
+        // Partial: the secondary signer checks are not specified here; the mapped key hashes are not tracked.
         pragma aborts_if_is_partial;
         let fee_payer = create_signer::spec_create_signer(fee_payer_address);
         include PrologueCommonAbortsIf {
@@ -337,7 +330,7 @@ spec aptos_framework::transaction_validation {
         txn_expiration_time: u64,
         chain_id: u8,
     ) {
-        // Partial: the secondary signer checks are not specified.
+        // Partial: the secondary signer checks are not specified here; the mapped key hashes are not tracked.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: create_signer::spec_create_signer(fee_payer_address),
