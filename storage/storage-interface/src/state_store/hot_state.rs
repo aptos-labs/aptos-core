@@ -277,10 +277,8 @@ impl Iterator for Iter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::HotStateLRU;
-    use crate::state_store::{
-        leaf_entry::leaf_entry_to_jmt_update, state_view::hot_state_view::HotStateView,
-    };
-    use aptos_crypto::{hash::CryptoHash, HashValue};
+    use crate::state_store::state_view::hot_state_view::HotStateView;
+    use aptos_crypto::HashValue;
     use aptos_experimental_layered_map::{LayeredMap, MapLayer};
     use aptos_types::{
         state_store::{
@@ -545,9 +543,8 @@ mod tests {
         }
     }
 
-    /// Slots from the base carry no `StateKey`, and are never newer than the persisted snapshot.
-    /// Touching them as LRU neighbors or evicting them must not produce JMT updates that need the
-    /// full key, and re-inserting them must restore the key.
+    /// Slots from the base carry no `StateKey`. Touching them as LRU neighbors or evicting them
+    /// leaves them without one, and re-inserting them restores it.
     #[test]
     fn test_slots_from_base_without_state_key() {
         let key_a = StateKey::raw(b"a");
@@ -565,7 +562,6 @@ mod tests {
         };
 
         // Persisted snapshot at version 9. Base from newest to oldest: a, b, c (vacant).
-        let min_version = 10;
         let base_slot = |kind: StateSlotKind, prev, next| {
             StateSlot::new_without_state_key(kind.with_lru_info(LRUEntry { prev, next }))
         };
@@ -596,10 +592,9 @@ mod tests {
             total_value_bytes,
         );
         // Writing d touches a as the old head.
-        let value_d = value(b"vd");
         lru.insert(
             &key_d,
-            StateSlot::new(key_d.clone(), occupied(10, value_d.clone())),
+            StateSlot::new(key_d.clone(), occupied(10, value(b"vd"))),
         );
         // Refresh b the way `State::apply_one_update` does, starting from the slot in the base.
         let mut refreshed_b = lru.get_slot(&b).unwrap();
@@ -613,24 +608,16 @@ mod tests {
         lru.validate();
         let (updates, ..) = lru.into_updates();
 
-        let jmt_updates: HashMap<_, _> = updates
-            .iter()
-            .filter(|(_, slot)| slot.passes_jmt_filter(min_version))
-            .map(|(key_hash, slot)| leaf_entry_to_jmt_update(*key_hash, slot))
-            .collect();
         // a: only its LRU pointers changed.
         assert!(updates[&a].state_key().is_none());
-        assert!(!jmt_updates.contains_key(&a));
-        // b: gets its key back, but the value didn't change.
+        // b: gets its key back.
         assert_eq!(updates[&b].state_key(), Some(&key_b));
-        assert!(!jmt_updates.contains_key(&b));
-        // c: the JMT deletion only needs the hash.
+        // c: evicted.
         assert!(updates[&c].is_cold());
         assert!(updates[&c].state_key().is_none());
-        assert_eq!(jmt_updates[&c], None);
         // d: newly written.
-        assert_eq!(jmt_updates[&d], Some((CryptoHash::hash(&value_d), key_d)));
-        assert_eq!(jmt_updates.len(), 2);
+        assert_eq!(updates[&d].state_key(), Some(&key_d));
+        assert_eq!(updates.len(), 4);
     }
 
     fn hot_occupied(value_len: usize) -> StateSlotKind {

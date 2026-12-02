@@ -7,18 +7,20 @@ use crate::{
     state_store::{state_merkle_batch_committer::StateMerkleCommit, StateDb},
     versioned_node_cache::VersionedNodeCache,
 };
-use aptos_crypto::hash::CryptoHash;
+use aptos_crypto::{hash::CryptoHash, HashValue};
 use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::state_store::{
-    leaf_entry::leaf_entry_to_jmt_update, state_with_summary::StateWithSummary,
-    HotStateShardUpdates,
+    state_with_summary::StateWithSummary, ColdWrite, HotStateShardUpdates,
 };
 use aptos_types::state_store::NUM_STATE_SHARDS;
 use static_assertions::const_assert;
+use std::collections::HashMap;
 
 pub(crate) struct SnapshotToCommit {
     pub snapshot: StateWithSummary,
     pub hot_state_updates: [HotStateShardUpdates; NUM_STATE_SHARDS],
+    /// The last cold write to each key since the last snapshot.
+    pub cold_writes: [HashMap<HashValue, ColdWrite>; NUM_STATE_SHARDS],
 }
 
 /// Rendezvous channel — must stay below the JMT node cache depth.
@@ -32,6 +34,7 @@ pub(crate) fn merklize_main_state(
     SnapshotToCommit {
         snapshot,
         hot_state_updates,
+        cold_writes,
     }: SnapshotToCommit,
 ) -> StateMerkleCommit {
     let version = snapshot.version().expect("Cannot be empty");
@@ -42,25 +45,16 @@ pub(crate) fn merklize_main_state(
         .get_previous_epoch_ending(version)
         .unwrap()
         .map(|(v, _e)| v);
-    let min_version = last_snapshot.next_version();
 
-    // Element format: (key_hash, Option<(value_hash, key)>). Routes
-    // through the shared `LeafEntry`-based extractor — same shape
-    // position-shaped pipelines use. Main state's per-slot filter
-    // (`passes_jmt_filter`, which checks `value_version`/
-    // `hot_since_version >= min_version`) skips entries that haven't
-    // changed since the last snapshot; position-shaped pipelines'
-    // default `passes_jmt_filter` returns `true`.
-    let all_updates: Vec<_> = snapshot
-        .make_delta(last_snapshot)
-        .shards
-        .iter()
-        .map(|updates| {
+    let all_updates: Vec<_> = cold_writes
+        .into_iter()
+        .map(|shard| {
             let _timer = OTHER_TIMERS_SECONDS.timer_with(&["hash_jmt_updates"]);
-            updates
-                .iter()
-                .filter(|(_key_hash, slot)| slot.passes_jmt_filter(min_version))
-                .map(|(key_hash, slot)| leaf_entry_to_jmt_update(key_hash, &slot))
+            shard
+                .into_iter()
+                .map(|(key_hash, write)| {
+                    (key_hash, write.value.map(|v| (v.hash(), write.state_key)))
+                })
                 .collect::<Vec<_>>()
         })
         .collect();
