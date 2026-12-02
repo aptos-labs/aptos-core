@@ -8,7 +8,7 @@ use crate::{
         state::LedgerState,
         state_update_refs::{BatchedStateUpdateRefs, StateUpdateRefs},
         state_with_summary::LedgerWithSummary,
-        HotStateUpdates,
+        ColdStateUpdates, HotStateUpdates,
     },
     CheckpointStateReader, DbReader,
 };
@@ -103,6 +103,7 @@ impl StateSummary {
         &self,
         persisted: &ProvableStateSummary,
         hot_updates: &HotStateUpdates,
+        cold_updates: &ColdStateUpdates,
         updates: &BatchedStateUpdateRefs,
     ) -> Result<Self> {
         let _timer = TIMER.timer_with(&["state_summary__update"]);
@@ -133,7 +134,7 @@ impl StateSummary {
 
         let (hot_smt_result, smt_result) = rayon::join(
             || self.update_hot_state_summary(persisted, hot_updates),
-            || self.update_global_state_summary(persisted, updates),
+            || self.update_global_state_summary(persisted, cold_updates),
         );
 
         Ok(Self {
@@ -183,26 +184,26 @@ impl StateSummary {
     fn update_global_state_summary(
         &self,
         persisted: &ProvableStateSummary,
-        updates: &BatchedStateUpdateRefs,
+        cold_updates: &ColdStateUpdates,
     ) -> Result<SparseMerkleTree> {
-        let smt_updates = updates
+        let smt_updates = cold_updates
             .shards
             .par_iter() // clone hashes and sort items in parallel
             // TODO(aldenhu): smt per shard?
-            .flat_map(|shard| {
-                shard
+            .flat_map(|blocks| {
+                // The last write to each key in the chunk.
+                let latest: HashMap<_, _> = blocks
                     .iter()
-                    .filter_map(|(k, u)| {
-                        // Filter out `MakeHot` ops.
-                        u.state_op
-                            .as_state_value_opt()
-                            .map(|value_opt| (k, value_opt))
-                    })
-                    .map(|(k, value_opt)| (*k, value_opt.map(|v| v.hash())))
-                    // The keys in the shard are already unique, and shards are ordered by the
-                    // first nibble of the key hash. `batch_update_sorted_uniq` can be
-                    // called if within each shard items are sorted by key hash.
-                    .sorted_by_key(|(k, _v)| k.crypto_hash_ref())
+                    .flatten()
+                    .map(|write| (write.state_key.crypto_hash_ref(), &write.value))
+                    .collect();
+                latest
+                    .into_iter()
+                    .map(|(key_hash, value)| (key_hash, value.as_ref().map(|v| v.hash())))
+                    // Shards are ordered by the first nibble of the key hash.
+                    // `batch_update_sorted_uniq` can be called if within each shard items are
+                    // sorted by key hash.
+                    .sorted_by_key(|(key_hash, _v)| *key_hash)
                     .collect_vec()
             })
             .collect::<Vec<_>>();
@@ -248,6 +249,7 @@ impl LedgerStateSummary {
         &self,
         persisted: &ProvableStateSummary,
         hot_state_updates: &HotStateUpdates,
+        cold_state_updates: &ColdStateUpdates,
         updates: &StateUpdateRefs,
     ) -> Result<Self> {
         let _timer = TIMER.timer_with(&["ledger_state_summary__update"]);
@@ -257,8 +259,12 @@ impl LedgerStateSummary {
                 hot_updates_cover_writes(hot_state_updates, updates),
                 "Hot state updates don't match the chunk.",
             );
-            self.last_checkpoint
-                .update(persisted, hot_state_updates, updates)?
+            self.last_checkpoint.update(
+                persisted,
+                hot_state_updates,
+                cold_state_updates,
+                updates,
+            )?
         } else {
             self.last_checkpoint.clone()
         };

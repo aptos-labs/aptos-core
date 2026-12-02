@@ -19,8 +19,10 @@ pub mod state_view;
 pub mod state_with_summary;
 pub mod versioned_state_value;
 
+use crate::metrics::TIMER;
 use anyhow::{bail, Result};
 use aptos_crypto::HashValue;
+use aptos_metrics_core::TimerHelper;
 use aptos_types::{
     state_store::{
         hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy,
@@ -28,7 +30,8 @@ use aptos_types::{
     },
     transaction::Version,
 };
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{hash_map::Entry, HashMap};
 
 #[derive(Clone, Debug)]
 pub struct HotInsertionOp {
@@ -143,6 +146,49 @@ impl ColdStateUpdates {
             shards: std::array::from_fn(|_| Vec::new()),
         }
     }
+
+    /// Keeps only the last write to each key in each block. It takes over the
+    /// `superseded_version` of the first write to the key in the block, since the writes in
+    /// between leave no rows.
+    ///
+    /// Blocks must end at the versions whose transaction infos have a state checkpoint hash, since
+    /// exact reads by version find blocks that way. `State::update` closes them at checkpoints.
+    pub fn last_writes_per_block(&self) -> Self {
+        let _timer = TIMER.timer_with(&["cold_state_updates__last_writes_per_block"]);
+
+        let shards: Vec<_> = self
+            .shards
+            .par_iter()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .map(|writes| {
+                        let mut kept = Vec::new();
+                        // Index in `kept` of each key's write.
+                        let mut kept_idx = HashMap::new();
+                        for write in writes.iter().rev() {
+                            match kept_idx.entry(write.state_key.crypto_hash_ref()) {
+                                Entry::Vacant(entry) => {
+                                    entry.insert(kept.len());
+                                    kept.push(write.clone());
+                                },
+                                // An earlier write to the key, so far the first one seen.
+                                Entry::Occupied(entry) => {
+                                    kept[*entry.get()].superseded_version =
+                                        write.superseded_version;
+                                },
+                            }
+                        }
+                        kept.reverse();
+                        kept
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            shards: shards.try_into().expect("Known to be 16 shards."),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +300,62 @@ mod tests {
         let ev = pending.evictions.get(&hash(1)).unwrap();
         assert_eq!(ev.eviction_version, 200);
         assert_eq!(ev.superseded_version, Some(5));
+    }
+
+    #[test]
+    fn last_writes_per_block() {
+        let key = |k: &str| StateKey::raw(k.as_bytes());
+        let write = |version, k: &str, value: Option<&str>, superseded| ColdWrite {
+            version,
+            state_key: key(k),
+            value: value.map(|v| StateValue::new_legacy(v.as_bytes().to_vec().into())),
+            superseded_version: superseded,
+        };
+        let summary = |writes: &[ColdWrite]| {
+            writes
+                .iter()
+                .map(|w| (w.version, w.state_key.clone(), w.superseded_version))
+                .collect::<Vec<_>>()
+        };
+
+        let mut updates = ColdStateUpdates::new_empty();
+        updates.shards[0] = vec![
+            vec![
+                write(10, "A", Some("A0"), Some(5)),
+                write(10, "B", Some("B0"), None),
+                write(11, "A", None, Some(10)),
+                write(12, "A", Some("A2"), None),
+            ],
+            vec![],
+            vec![
+                write(13, "B", None, Some(10)),
+                write(14, "C", Some("C4"), None),
+            ],
+        ];
+        updates.shards[1] = vec![vec![write(12, "D", Some("D2"), None)], vec![], vec![]];
+
+        let squashed = updates.last_writes_per_block();
+        // A's last write in the first block takes over the version its first write superseded.
+        assert_eq!(summary(&squashed.shards[0][0]), vec![
+            (10, key("B"), None),
+            (12, key("A"), Some(5)),
+        ]);
+        assert_eq!(
+            squashed.shards[0][0][1].value,
+            Some(StateValue::new_legacy(b"A2".to_vec().into()))
+        );
+        assert!(squashed.shards[0][1].is_empty());
+        assert_eq!(
+            summary(&squashed.shards[0][2]),
+            summary(&updates.shards[0][2])
+        );
+        assert_eq!(
+            summary(&squashed.shards[1][0]),
+            summary(&updates.shards[1][0])
+        );
+        for shard in &squashed.shards[2..] {
+            assert!(shard.is_empty());
+        }
     }
 
     #[test]
