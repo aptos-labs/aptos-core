@@ -128,53 +128,6 @@ impl StateSlot {
         &self.kind
     }
 
-    fn maybe_update_cold_state(&self, min_version: Version) -> Option<Option<&StateValue>> {
-        match &self.kind {
-            ColdVacant => Some(None),
-            HotVacant {
-                hot_since_version, ..
-            } => {
-                if *hot_since_version >= min_version {
-                    // TODO(HotState): revisit after the hot state is exclusive with the cold state
-                    // Can't tell if there was a deletion to the cold state here, not much harm to
-                    // issue a deletion anyway.
-                    // TODO(HotState): query the base version before doing the JMT update to filter
-                    //                 out "empty deletes"
-                    Some(None)
-                } else {
-                    None
-                }
-            },
-            ColdOccupied {
-                value_version,
-                value,
-            }
-            | HotOccupied {
-                value_version,
-                value,
-                ..
-            } => {
-                if *value_version >= min_version {
-                    // an update happened at or after min_version, need to update
-                    Some(Some(value))
-                } else {
-                    // cached value from before min_version, ignore
-                    None
-                }
-            },
-        }
-    }
-
-    /// JMT-pass inclusion filter. Returns `true` for slots that
-    /// should contribute a JMT-pass entry; `false` for slots that
-    /// haven't changed since `min_version` (only LRU pointer updates,
-    /// stale hot evictions, etc.). Used by the shared pipeline-level
-    /// snapshot committer loop alongside the generic
-    /// `leaf_entry_to_jmt_update` extractor.
-    pub fn passes_jmt_filter(&self, min_version: Version) -> bool {
-        self.maybe_update_cold_state(min_version).is_some()
-    }
-
     // TODO(HotState): db returns cold slot directly
     pub fn from_db_get(state_key: StateKey, tuple_opt: Option<(Version, StateValue)>) -> Self {
         let kind = match tuple_opt {
@@ -343,8 +296,8 @@ impl StateSlot {
             } => ColdOccupied {
                 value_version: match cold_copy {
                     ColdCopy::InSync => value_version,
-                    // TODO(HotState): the new version gets this slot into the JMT update, which
-                    // needs the `StateKey`, but slots from the hot state base don't have it.
+                    // TODO(HotState): the cold write at this version needs the `StateKey` for the
+                    // cold JMT leaf, but slots from the hot state base don't have it.
                     ColdCopy::Behind { .. } => eviction_version,
                 },
                 value,
