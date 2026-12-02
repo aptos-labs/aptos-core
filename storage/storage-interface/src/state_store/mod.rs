@@ -23,7 +23,8 @@ use anyhow::{bail, Result};
 use aptos_crypto::HashValue;
 use aptos_types::{
     state_store::{
-        hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy, NUM_STATE_SHARDS,
+        hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy,
+        state_value::StateValue, NUM_STATE_SHARDS,
     },
     transaction::Version,
 };
@@ -111,6 +112,33 @@ pub struct HotStateUpdates {
 }
 
 impl HotStateUpdates {
+    pub fn new_empty() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+/// A write to the cold state. There is one per value write, with no squashing: a key written
+/// several times in a block has several, and each later one supersedes the previous write.
+#[derive(Clone, Debug)]
+pub struct ColdWrite {
+    pub version: Version,
+    pub state_key: StateKey,
+    /// `None` for a deletion.
+    pub value: Option<StateValue>,
+    /// Version of the cold row this one supersedes. `None` if cold has no value for the key.
+    pub superseded_version: Option<Version>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColdStateUpdates {
+    /// Per shard, the writes of each block in the chunk, in order. Within a block, writes are in
+    /// `(version, key_hash)` order.
+    pub shards: [Vec<Vec<ColdWrite>>; NUM_STATE_SHARDS],
+}
+
+impl ColdStateUpdates {
     pub fn new_empty() -> Self {
         Self {
             shards: std::array::from_fn(|_| Vec::new()),

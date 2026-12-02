@@ -134,12 +134,13 @@ impl AptosDB {
         let live = self.state_store.live()?;
         let current = live.current_state_locked().clone();
         let (hot_state, persisted_state) = live.persisted_state().get_state();
-        let (new_state, reads, hot_state_updates) = current.ledger_state().update_with_db_reader(
-            &persisted_state,
-            hot_state,
-            transactions_to_keep.state_update_refs(),
-            self.state_store.state_db.clone(),
-        )?;
+        let (new_state, reads, hot_state_updates, _cold_state_updates) =
+            current.ledger_state().update_with_db_reader(
+                &persisted_state,
+                hot_state,
+                transactions_to_keep.state_update_refs(),
+                self.state_store.state_db.clone(),
+            )?;
         let persisted_summary = live.persisted_state().get_state_summary();
         let new_state_summary = current.ledger_state_summary().update(
             &ProvableStateSummary::new(persisted_summary, self),
