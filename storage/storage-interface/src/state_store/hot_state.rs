@@ -64,7 +64,18 @@ impl<'a> HotStateLRU<'a> {
 
     /// Inserts a hot slot as the most recent entry. Returns the old `hot_since_version` if
     /// replacing an existing hot entry.
-    pub fn insert(&mut self, key: &StateKey, mut slot: StateSlot) -> Option<Version> {
+    pub fn insert(&mut self, key: &StateKey, slot: StateSlot) -> Option<Version> {
+        let old_slot = self.get_slot(key.crypto_hash_ref());
+        self.insert_with_old_slot(key, slot, old_slot)
+    }
+
+    /// Same as `insert`, for a caller that already has what `get_slot` returns for `key`.
+    pub fn insert_with_old_slot(
+        &mut self,
+        key: &StateKey,
+        mut slot: StateSlot,
+        old_slot: Option<StateSlot>,
+    ) -> Option<Version> {
         assert!(
             slot.is_hot(),
             "Should not insert cold slots into hot state."
@@ -79,7 +90,7 @@ impl<'a> HotStateLRU<'a> {
             slot.set_state_key(key.clone());
         }
         let key_hash = *key.crypto_hash_ref();
-        let old_slot = self.delete(&key_hash);
+        let old_slot = self.delete_slot(old_slot);
         match &old_slot {
             Some(old) => self.total_value_bytes -= old.size(),
             None => self.num_items += 1,
@@ -136,13 +147,15 @@ impl<'a> HotStateLRU<'a> {
 
     /// Returns the deleted slot, or `None` if the key doesn't exist or is not hot.
     fn delete(&mut self, key_hash: &HashValue) -> Option<StateSlot> {
-        // Fetch the slot corresponding to the given key. Note that `self.pending` and
-        // `self.overlay` may contain cold slots, like the ones recently evicted, and we need to
-        // ignore them.
-        let old_slot = match self.get_slot(key_hash) {
-            Some(slot) if slot.is_hot() => slot,
-            _ => return None,
-        };
+        let old_slot = self.get_slot(key_hash);
+        self.delete_slot(old_slot)
+    }
+
+    /// Same as `delete`, with `old_slot` being what `get_slot` returns for the key.
+    fn delete_slot(&mut self, old_slot: Option<StateSlot>) -> Option<StateSlot> {
+        // Note that `self.pending` and `self.overlay` may contain cold slots, like the ones
+        // recently evicted, and we need to ignore them.
+        let old_slot = old_slot.filter(StateSlot::is_hot)?;
 
         match old_slot.prev() {
             Some(prev_key_hash) => {
