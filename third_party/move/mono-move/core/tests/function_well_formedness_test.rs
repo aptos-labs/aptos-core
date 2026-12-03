@@ -1,12 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Tests for the well-formedness checker (`check_well_formedness`).
+//! Tests for the well-formedness checker (`check_function_well_formedness`).
 
 use mono_move_alloc::GlobalArenaPtr;
 use mono_move_core::{
-    check_well_formedness,
-    interner::{FunctionRef, InternedFunctionRef, InternedModuleId, ModuleId},
+    check_function_well_formedness,
+    interner::{FunctionRef, InternedFunctionRef, ModuleId},
     native::{FrameSlot, NativeABI, NativeIdx},
     types::{
         InternedType, InternedTypeList, Type, ADDRESS_TY, EMPTY_TYPE_LIST, U32_TY, U64_TY, U8_TY,
@@ -21,6 +21,7 @@ use mono_move_core::{
     VecUnpackOp, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
 use move_core_types::ability::AbilitySet;
+use std::sync::LazyLock;
 
 /// Published layouts and descriptors, including the reserved primitive layouts.
 struct TestProvider {
@@ -98,15 +99,11 @@ fn trivial_descriptors() -> TestProvider {
     TestProvider::new(ObjectDescriptorTable::new())
 }
 
+/// Module id for hand-built test functions.
 static MODULE_ID: ModuleId = ModuleId::new(
     move_core_types::account_address::AccountAddress::ONE,
     GlobalArenaPtr::from_static("test"),
 );
-
-/// Interned module id for hand-built test functions.
-fn test_module_id() -> InternedModuleId {
-    GlobalArenaPtr::from_static(&MODULE_ID)
-}
 
 /// Interned function reference for hand-built test functions.
 fn test_func_ref() -> InternedFunctionRef {
@@ -222,7 +219,7 @@ fn frame_bounds_store_u64() {
         extended_frame_size: 32, // offset 8 lands in metadata [8, 32)
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert_eq!(errors.len(), 1);
     assert!(
         errors[0].message.contains("overlaps metadata"),
@@ -247,7 +244,7 @@ fn frame_bounds_mov() {
         extended_frame_size: 40, // dst [8, 24) overlaps metadata [16, 40)
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -273,7 +270,7 @@ fn frame_bounds_fat_ptr_write() {
         extended_frame_size: 40, // dst [8, 24) overlaps metadata [16, 40)
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -286,7 +283,7 @@ fn frame_bounds_extended_frame_too_small() {
         extended_frame_size: 16, // param_and_local_sizes_sum 8 + 24 = 32 > 16
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -298,7 +295,7 @@ fn origins_table_must_be_empty_or_match_code_length() {
     // Two-entry origins table against one-op code.
     let mut func = minimal_func();
     func.code = Code::with_origins(vec![MicroOp::Return], vec![0, 0]);
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(errors
         .iter()
         .any(|error| error.message.contains("number of origins")));
@@ -319,7 +316,7 @@ fn pointer_slots_offset_out_of_bounds() {
         frame_layout: FrameLayoutInfo::new(vec![FO(100)]), // offset 100 + 8 > extended_frame_size 32
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -334,7 +331,7 @@ fn pointer_slots_overlaps_metadata() {
         frame_layout: FrameLayoutInfo::new(vec![FO(8)]), // offset 8 overlaps metadata [8, 32) since param_and_local_sizes_sum = 8
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -348,7 +345,7 @@ fn param_and_local_sizes_sum_misaligned() {
         param_and_local_sizes_sum: 1, // not a multiple of 8
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("8-byte aligned")));
 }
@@ -359,7 +356,7 @@ fn args_size_exceeds_data_size() {
         param_region_size: 16, // > param_and_local_sizes_sum 8
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors
         .iter()
@@ -383,7 +380,7 @@ fn invalid_jump_target() {
         ]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("jump target")));
 }
@@ -407,7 +404,7 @@ fn invalid_conditional_jump_target() {
         ]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("jump target")));
 }
@@ -445,7 +442,7 @@ fn invalid_descriptor_id() {
         frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("descriptor_id")));
 }
@@ -468,7 +465,7 @@ fn zero_size_mov() {
         ]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("size")));
 }
@@ -502,7 +499,7 @@ fn zero_elem_size_vec_push() {
         frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("size")));
 }
@@ -517,7 +514,7 @@ fn empty_code() {
         code: Code::from_vec(vec![]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("non-empty")));
 }
@@ -529,7 +526,7 @@ fn zero_frame_size() {
         extended_frame_size: 0,
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(!errors.is_empty());
     assert!(errors.iter().any(|e| e.message.contains("frame_size")));
 }
@@ -558,7 +555,7 @@ fn div_u64_imm_zero() {
         src: FO(8),
         imm: 0,
     });
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(
         errors
             .iter()
@@ -575,7 +572,7 @@ fn mod_u64_imm_zero() {
         src: FO(8),
         imm: 0,
     });
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(
         errors
             .iter()
@@ -602,7 +599,7 @@ fn shl_u64_imm_oversize() {
         src: FO(8),
         imm: 64,
     });
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(
         errors.iter().any(|e| e.message.contains("shift amount")),
         "expected oversize-shift error, got: {:?}",
@@ -617,7 +614,7 @@ fn shr_u64_imm_oversize() {
         src: FO(8),
         imm: 100,
     });
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(
         errors.iter().any(|e| e.message.contains("shift amount")),
         "expected oversize-shift error, got: {:?}",
@@ -656,7 +653,7 @@ fn multiple_errors_collected() {
         ]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(
         errors.len() >= 2,
         "expected at least 2 errors, got {}",
@@ -714,7 +711,8 @@ fn vec_pushback_rejects_non_vector_descriptor() {
     let mut descriptors = ObjectDescriptorTable::new();
     let struct_desc = descriptors.push(ObjectDescriptor::new_struct(8, vec![]).unwrap());
     let func = vec_pushback_func(struct_desc);
-    let errors = check_well_formedness(&func, &TestProvider::new(descriptors), NO_CONSTANTS);
+    let errors =
+        check_function_well_formedness(&func, &TestProvider::new(descriptors), NO_CONSTANTS);
     assert!(errors.iter().any(|e| e.message.contains("VecPushBack")
         && e.message.contains("not a non-empty Vector or Trivial")));
 }
@@ -734,7 +732,7 @@ fn heap_new_rejects_vector_descriptor() {
         frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
         ..minimal_func()
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(errors
         .iter()
         .any(|e| e.message.contains("not a Struct or Enum")));
@@ -772,7 +770,7 @@ fn ref_u64() -> InternedType {
 }
 
 fn errors_of(func: &Function) -> Vec<String> {
-    check_well_formedness(func, &trivial_descriptors(), NO_CONSTANTS)
+    check_function_well_formedness(func, &trivial_descriptors(), NO_CONSTANTS)
         .into_iter()
         .map(|e| e.message)
         .collect()
@@ -896,7 +894,7 @@ fn value_cmp_uses_the_layout_alignment() {
     provider
         .layouts
         .push(ValueLayout::vector(vec_ty, elem_id, TRIVIAL_DESCRIPTOR_ID));
-    let errors = check_well_formedness(&func, &provider, NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &provider, NO_CONSTANTS);
     assert!(
         errors
             .iter()
@@ -960,7 +958,7 @@ fn param_slots_must_be_ascending_and_disjoint() {
         extended_frame_size: 40,
         ..minimal_func()
     };
-    assert_error_contains(&func, "param slot 1: offset 4 != signature layout offset 8");
+    assert_error_contains(&func, "param slot 1: offset 4 != packed offset 8");
 }
 
 #[test]
@@ -1024,10 +1022,7 @@ fn return_slots_must_fit_data_region_and_be_disjoint() {
         extended_frame_size: 40,
         ..minimal_func()
     };
-    assert_error_contains(
-        &overlapping,
-        "return slot 1: offset 0 != signature layout offset 8",
-    );
+    assert_error_contains(&overlapping, "return slot 1: offset 0 != packed offset 8");
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,7 +1102,7 @@ fn safe_points_must_be_sorted_in_bounds_at_allocating_ops_and_disjoint_from_base
 // ---------------------------------------------------------------------------
 
 #[test]
-fn last_op_must_be_a_terminator() {
+fn last_op_must_not_fall_through() {
     let falls_off = Function {
         code: Code::from_vec(vec![MicroOp::StoreImm8 {
             dst: FO(0),
@@ -1115,7 +1110,7 @@ fn last_op_must_be_a_terminator() {
         }]),
         ..minimal_func()
     };
-    assert_error_contains(&falls_off, "last op must be a terminator");
+    assert_error_contains(&falls_off, "last op must not fall through");
     for terminator in [
         MicroOp::Return,
         MicroOp::Abort { code: FO(0) },
@@ -1352,7 +1347,7 @@ fn store_imm_vec_constant_index_must_exist() {
         dst: FO(0),
         idx: ConstantPoolIndex(0),
     });
-    let errors = check_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), NO_CONSTANTS);
     assert!(errors
         .iter()
         .any(|e| e.message.contains("constant pool index 0 out of range")));
@@ -1365,10 +1360,10 @@ fn store_imm_vec_destination_is_sized_for_the_constant() {
         idx: ConstantPoolIndex(0),
     });
     // A u64 constant fits an 8-byte slot...
-    let errors = check_well_formedness(&func, &trivial_descriptors(), &[U64_TY][..]);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), &[U64_TY][..]);
     assert!(errors.is_empty(), "{errors:#?}");
     // ...but a 32-byte address written at offset 0 runs into the metadata.
-    let errors = check_well_formedness(&func, &trivial_descriptors(), &[ADDRESS_TY][..]);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), &[ADDRESS_TY][..]);
     assert!(errors
         .iter()
         .any(|e| e.message.contains("[0, 32) overlaps metadata")));
@@ -1391,13 +1386,13 @@ fn enum_new_tag_must_name_a_variant() {
             variant,
         })
     };
-    let errors = check_well_formedness(&enum_new(enum_desc, 1), &provider, NO_CONSTANTS);
+    let errors = check_function_well_formedness(&enum_new(enum_desc, 1), &provider, NO_CONSTANTS);
     assert!(errors
         .iter()
         .any(|e| e.message.contains("tag 1 out of range")));
-    let errors = check_well_formedness(&enum_new(struct_desc, 0), &provider, NO_CONSTANTS);
+    let errors = check_function_well_formedness(&enum_new(struct_desc, 0), &provider, NO_CONSTANTS);
     assert!(errors.iter().any(|e| e.message.contains("is not an Enum")));
-    let errors = check_well_formedness(&enum_new(enum_desc, 0), &provider, NO_CONSTANTS);
+    let errors = check_function_well_formedness(&enum_new(enum_desc, 0), &provider, NO_CONSTANTS);
     assert!(errors.is_empty(), "{errors:#?}");
 }
 
@@ -1507,6 +1502,8 @@ fn call_direct_callee_must_fit_the_callee_region() {
         extended_frame_size: 56,
         ..func_with_single_op(call)
     });
+    // SAFETY: every op holding the pointer has been dropped.
+    unsafe { callee.free_unchecked() };
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,12 +1518,20 @@ fn pack_closure(op: PackClosureOp) -> Function {
     }
 }
 
+/// One `one_param_callee` shared by every test that packs a closure. It is
+/// never freed, and stays reachable from this static.
+fn shared_one_param_callee() -> FunctionPtr {
+    static CALLEE: LazyLock<FunctionPtr> =
+        LazyLock::new(|| FunctionPtr::new(Box::new(one_param_callee())));
+    *CALLEE
+}
+
 /// A closure over `one_param_callee` capturing its single `u64` parameter
 /// from frame slot 8.
 fn capturing_closure() -> PackClosureOp {
     PackClosureOp {
         dst: FO(0),
-        func_ref: ClosureFuncRef::Resolved(FunctionPtr::new(Box::new(one_param_callee()))),
+        func_ref: ClosureFuncRef::Resolved(shared_one_param_callee()),
         mask: 0b1,
         persistent: false,
         captured_data_descriptor_id: Some(TRIVIAL_DESCRIPTOR_ID),
@@ -1578,7 +1583,7 @@ fn pack_closure_captured_data_pointers_must_lie_inside_the_values() {
         captured_data_descriptor_id: Some(captured_data),
         ..capturing_closure()
     };
-    let errors = check_well_formedness(
+    let errors = check_function_well_formedness(
         &pack_closure(op),
         &TestProvider::new(descriptors),
         NO_CONSTANTS,
@@ -1748,7 +1753,7 @@ fn pack_errors(op: PackClosureOp, layouts: ValueLayoutTable) -> Vec<String> {
         descriptors: ObjectDescriptorTable::new(),
         layouts,
     };
-    check_well_formedness(&func, &provider, NO_CONSTANTS)
+    check_function_well_formedness(&func, &provider, NO_CONSTANTS)
         .into_iter()
         .map(|e| e.message)
         .collect()
@@ -1846,11 +1851,11 @@ fn pack_closure_captured_layout_must_match_the_callee_parameter_types() {
 }
 
 // ---------------------------------------------------------------------------
-// Signature layout and entry root coverage
+// Packed slot layout and entry root coverage
 // ---------------------------------------------------------------------------
 
 #[test]
-fn signatures_require_type_sizes_alignments_and_canonical_offsets() {
+fn slots_require_type_sizes_alignments_and_packed_offsets() {
     for bad_slot in [slot(0, 1, 1), slot(0, 8, 1), slot(8, 8, 8)] {
         let parameter = Function {
             param_slots: vec![bad_slot],
@@ -1867,7 +1872,7 @@ fn signatures_require_type_sizes_alignments_and_canonical_offsets() {
             ..minimal_func()
         };
         let error = if bad_slot.offset.0 == 8 {
-            "offset 8 != signature layout offset 0"
+            "offset 8 != packed offset 0"
         } else {
             "!= type layout (8, 8)"
         };
@@ -1877,7 +1882,7 @@ fn signatures_require_type_sizes_alignments_and_canonical_offsets() {
 }
 
 #[test]
-fn signature_padding_and_parameter_return_storage_reuse_are_valid() {
+fn padding_and_parameter_return_storage_reuse_are_valid() {
     static TYS: [InternedType; 3] = [U8_TY, U64_TY, U8_TY];
     let slots = vec![slot(0, 1, 1), slot(8, 8, 8), slot(16, 1, 1)];
     let func = Function {
@@ -1896,19 +1901,19 @@ fn signature_padding_and_parameter_return_storage_reuse_are_valid() {
             param_region_size: 24,
             ..func
         },
-        "must equal parameter signature layout size (17)",
+        "must equal the packed parameter size (17)",
     );
     assert_error_contains(
         &Function {
             param_region_size: 8,
             ..minimal_func()
         },
-        "must equal parameter signature layout size (0)",
+        "must equal the packed parameter size (0)",
     );
 }
 
 #[test]
-fn signature_types_must_have_known_shapes() {
+fn slot_types_must_have_known_shapes() {
     static UNKNOWN: Type = Type::TypeParam { idx: 0 };
     static TYS: [InternedType; 1] = [GlobalArenaPtr::from_static(&UNKNOWN)];
     let func = Function {
@@ -1939,7 +1944,7 @@ fn base_roots_must_fit_one_parameter_not_padding_or_two_parameters() {
                 frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
                 ..minimal_func()
             };
-            // Each signature is valid; the sole error is root coverage.
+            // The slots are valid; the sole error is root coverage.
             let errors = errors_of(&func);
             assert_eq!(errors.len(), 1, "{errors:#?}");
             assert!(errors[0].contains("not inside one parameter slot"));
@@ -2023,7 +2028,8 @@ fn typed_values_and_constants_cannot_alias_gc_roots() {
             constant.zero_frame = true;
             constant.frame_layout = FrameLayoutInfo::new(vec![FO(0)]);
         }
-        let errors = check_well_formedness(&constant, &trivial_descriptors(), &[U64_TY][..]);
+        let errors =
+            check_function_well_formedness(&constant, &trivial_descriptors(), &[U64_TY][..]);
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(errors[0].message.contains("access [0, 8) aliases"));
     }
@@ -2031,11 +2037,12 @@ fn typed_values_and_constants_cannot_alias_gc_roots() {
 
 #[test]
 fn non_pointer_aggregate_layout_flag_applies_to_values_and_constants() {
-    let ty = GlobalArenaPtr::from_static(Box::leak(Box::new(Type::Nominal {
-        module_id: test_module_id(),
+    static PAIR: Type = Type::Nominal {
+        module_id: GlobalArenaPtr::from_static(&MODULE_ID),
         name: GlobalArenaPtr::from_static("Pair"),
         ty_args: EMPTY_TYPE_LIST,
-    })));
+    };
+    let ty = GlobalArenaPtr::from_static(&PAIR);
     let mut provider = trivial_descriptors();
     let field_id = provider.layout_id(U64_TY).unwrap();
     provider.layouts.push(ValueLayout::struct_layout(
@@ -2078,7 +2085,7 @@ fn non_pointer_aggregate_layout_flag_applies_to_values_and_constants() {
             frame_layout: FrameLayoutInfo::new(vec![FO(8)]),
             ..func_with_single_op(op)
         };
-        let errors = check_well_formedness(&func, &provider, &[ty][..]);
+        let errors = check_function_well_formedness(&func, &provider, &[ty][..]);
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(errors[0]
             .message
@@ -2096,7 +2103,7 @@ fn typed_reference_constant_has_a_non_pointer_offset_half() {
             idx: ConstantPoolIndex(0),
         })
     };
-    let errors = check_well_formedness(&func, &trivial_descriptors(), &[ref_u64()][..]);
+    let errors = check_function_well_formedness(&func, &trivial_descriptors(), &[ref_u64()][..]);
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(errors[0]
         .message
@@ -2157,7 +2164,7 @@ fn all_comparisons_and_constants_require_published_layouts() {
             extended_frame_size: 64,
             ..func_with_single_op(op.clone())
         };
-        let errors = check_well_formedness(&func, &provider, &[ty][..]);
+        let errors = check_function_well_formedness(&func, &provider, &[ty][..]);
         assert!(!errors.is_empty());
         assert!(
             errors
@@ -2176,7 +2183,7 @@ fn all_comparisons_and_constants_require_published_layouts() {
             extended_frame_size: 64,
             ..func_with_single_op(op)
         };
-        let errors = check_well_formedness(&func, &provider, &[ty][..]);
+        let errors = check_function_well_formedness(&func, &provider, &[ty][..]);
         assert!(errors.is_empty(), "{errors:#?}");
     }
 }
@@ -2232,16 +2239,14 @@ fn unresolved_capture(captured: Vec<SizedSlot>, values_size: u32) -> PackClosure
         3 => Some(u8_u64_u8),
         _ => Some(one_u64),
     };
-    let function_ref = FunctionRef {
-        module_id: test_module_id(),
+    static CALLEE_REF: FunctionRef = FunctionRef {
+        module_id: GlobalArenaPtr::from_static(&MODULE_ID),
         func_name: GlobalArenaPtr::from_static("callee"),
         ty_args: EMPTY_TYPE_LIST,
     };
     PackClosureOp {
         dst: FO(0),
-        func_ref: ClosureFuncRef::Unresolved(GlobalArenaPtr::from_static(Box::leak(Box::new(
-            function_ref,
-        )))),
+        func_ref: ClosureFuncRef::Unresolved(GlobalArenaPtr::from_static(&CALLEE_REF)),
         mask: (1u64 << captured.len()) - 1,
         persistent: false,
         captured_data_descriptor_id: (!captured.is_empty()).then_some(TRIVIAL_DESCRIPTOR_ID),
@@ -2362,9 +2367,8 @@ fn direct_call_checks_the_final_return_end() {
         ..minimal_func()
     };
     assert_accepted(&callee);
-    let call = MicroOp::CallByPtr {
-        ptr: FunctionPtr::new(Box::new(callee)),
-    };
+    let callee = FunctionPtr::new(Box::new(callee));
+    let call = MicroOp::CallByPtr { ptr: callee };
     let caller = Function {
         extended_frame_size: 56,
         ..func_with_single_op(call)
@@ -2377,60 +2381,78 @@ fn direct_call_checks_the_final_return_end() {
         extended_frame_size: 64,
         ..caller
     });
+    // SAFETY: every op holding the pointer has been dropped.
+    unsafe { callee.free_unchecked() };
 }
 
 // ---------------------------------------------------------------------------
 // Specification / implementation consistency
 // ---------------------------------------------------------------------------
 
-/// A check id: an uppercase letter followed by digits (`F1`, `O6`).
+/// A check id: lowercase words joined by hyphens (`gc-base-sorted`).
 fn is_check_id(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_uppercase())
-        && !s[1..].is_empty()
-        && chars.all(|c| c.is_ascii_digit())
+    s.contains('-')
+        && s.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
 }
 
-/// Expands `F1, P2-P4` into `{F1, P2, P3, P4}`, or `None` if `list` is not a
-/// comma-separated list of ids and id ranges.
-fn expand_ids(list: &str) -> Option<Vec<String>> {
-    let mut ids = Vec::new();
-    for item in list.split(',').map(str::trim) {
-        match item.split_once('-') {
-            Some((lo, hi)) if is_check_id(lo) && is_check_id(hi) && lo[..1] == hi[..1] => {
-                let (a, b): (u32, u32) = (lo[1..].parse().ok()?, hi[1..].parse().ok()?);
-                ids.extend((a..=b).map(|n| format!("{}{n}", &lo[..1])));
-            },
-            None if is_check_id(item) => ids.push(item.to_string()),
-            _ => return None,
-        }
-    }
-    Some(ids)
+/// The ids in a comma-separated list, or `None` if any item is not an id. A
+/// trailing comma is allowed, for a list that continues on the next line.
+fn parse_ids(list: &str) -> Option<Vec<String>> {
+    let list = list.trim().trim_end_matches(',');
+    list.split(',')
+        .map(|item| is_check_id(item.trim()).then(|| item.trim().to_string()))
+        .collect()
 }
 
 /// Every check in the spec tables is cited at least once where it is
 /// evaluated, and every cited id is specified. A spec row is a module doc
-/// line `//! | F1 | ...`; a citation is a `//` or `///` comment opening with a
-/// bracketed id list such as `[F1]` or `[P1-P4, R1-R4]`.
+/// line ``//! | `gc-base-sorted` | ...``. A citation is a `//` comment opening
+/// with a bracketed id list such as `[gc-base-sorted]`; a list that does not
+/// close its bracket continues on the following comment lines.
 #[test]
 fn every_specified_check_is_implemented_and_vice_versa() {
     use std::collections::BTreeSet;
-    let source = include_str!("../src/well_formedness.rs");
+    let source = include_str!("../src/function_well_formedness.rs");
     let mut specified = BTreeSet::new();
     let mut cited = BTreeSet::new();
+    // Whether the previous line left a citation list open.
+    let mut open = false;
     for line in source.lines().map(str::trim_start) {
         if let Some(row) = line.strip_prefix("//! | ") {
-            let id = row.split(' ').next().unwrap_or("");
+            let id = row.split(' ').next().unwrap_or("").trim_matches('`');
             if is_check_id(id) {
                 specified.insert(id.to_string());
             }
-        } else if let Some(comment) = line.strip_prefix("//").filter(|c| !c.starts_with('!')) {
-            let body = comment.trim_start_matches('/').trim_start();
-            if let Some(list) = body.strip_prefix('[').and_then(|b| b.split(']').next()) {
-                if let Some(ids) = expand_ids(list) {
-                    cited.extend(ids);
-                }
-            }
+            continue;
+        }
+        let Some(body) = line.strip_prefix("// ") else {
+            open = false;
+            continue;
+        };
+        let list = match (open, body.trim_start().strip_prefix('[')) {
+            (false, Some(list)) => list,
+            (true, _) => body,
+            (false, None) => continue,
+        };
+        let (list, closed) = match list.split_once(']') {
+            Some((list, rest)) if rest.trim().is_empty() => (list, true),
+            Some(_) => {
+                open = false;
+                continue;
+            },
+            None => (list, false),
+        };
+        match parse_ids(list) {
+            Some(ids) => {
+                cited.extend(ids);
+                open = !closed;
+            },
+            None => open = false,
         }
     }
     assert!(!specified.is_empty() && !cited.is_empty());

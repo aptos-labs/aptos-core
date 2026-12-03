@@ -26,8 +26,8 @@ pub use memory::{
     write_u64, MemoryRegion,
 };
 pub use mono_move_core::{
-    assert_well_formed, check_well_formedness, ConstantPoolProvider, ObjectDescriptor,
-    ObjectDescriptorTable, WellFormednessError,
+    assert_function_well_formed, check_function_well_formedness, ConstantPoolProvider,
+    ObjectDescriptor, ObjectDescriptorTable, WellFormednessError,
 };
 pub use native_context::{
     LoaderAccess, ProductionContextFamily, ProductionNativeContext, ProductionNativeFunction,

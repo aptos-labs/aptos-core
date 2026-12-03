@@ -64,7 +64,7 @@ pub const fn checked_align_max(size: usize) -> Option<usize> {
 /// in this module.
 #[inline(always)]
 pub const fn is_valid_align(align: usize) -> bool {
-    align != 0 && align.is_power_of_two() && align <= MAX_ALIGN
+    align.is_power_of_two() && align <= MAX_ALIGN
 }
 
 /// `u32` variant of [`align_up`].

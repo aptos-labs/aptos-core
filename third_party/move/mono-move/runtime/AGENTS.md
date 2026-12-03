@@ -24,7 +24,7 @@ Any change that could break one needs a matching well-formedness check or a proo
    `obj_ptr - 8` and `obj_ptr - 4`, written by the allocator. User micro-ops
    address only offsets `>= 0`, so they cannot reach the header.
 
-`mono_move_core::check_well_formedness` (run by the loader on every lowered function
+`mono_move_core::check_function_well_formedness` (run by the loader on every lowered function
 before it is cached) checks frame-access bounds, metadata overlap, jump targets, and
 descriptor validity before execution. Everything else is the compiler's
 responsibility.

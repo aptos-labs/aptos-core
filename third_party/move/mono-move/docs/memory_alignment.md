@@ -275,7 +275,7 @@ Alignment correctness depends on three layers cooperating; if any of them is wro
 
 1. **Specializer.** The compile-time layout pass (`LoweringContext::layout_slots` today, plus equivalent passes for struct bodies, enum variants, and captured-data values) is responsible for emitting offsets that respect each field's alignment. This is where most alignment rules are baked in: every micro-op that names a slot or field offset relies on this layout being correct. Bugs here would directly produce mis-aligned reads.
 
-2. **Well-formedness checker.** The checker (`core/src/well_formedness.rs`, run by the loader on every lowered function) checks what it can statically before execution: frame-access bounds and alignment, jump targets, descriptor validity, parameter and return slot layout, and pointer-offset alignment within descriptors. Every slot-access micro-op must use an offset aligned as the interpreter's access requires, which catches specializer layout bugs at no runtime cost (the check runs once per lowering).
+2. **Well-formedness checker.** The checker (`core/src/function_well_formedness.rs`, run by the loader on every lowered function) checks what it can statically before execution: frame-access bounds and alignment, jump targets, descriptor validity, parameter and return slot layout, and pointer-offset alignment within descriptors. Every slot-access micro-op must use an offset aligned as the interpreter's access requires. The check runs once per lowered function, before it executes.
 
 3. **Runtime invariants.** Three structural invariants do the rest:
    - `MemoryRegion::new` allocates with `MAX_ALIGN`, so the heap and stack base addresses are always sufficiently aligned.

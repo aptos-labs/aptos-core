@@ -24,7 +24,7 @@ use crate::{
 };
 use mono_move_core::{
     abilities::{AbilityCalculator, AbilityError},
-    check_well_formedness,
+    check_function_well_formedness,
     interner::{
         is_script_module_id, script_module_id, view_module_id, InternedFunctionRef,
         InternedIdentifier, InternedModuleId, SCRIPT_MAIN,
@@ -680,7 +680,7 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
         // Check well-formedness once per lowering, before the function is
         // leaked into a cache: a rejected function is dropped here and never
         // executed.
-        let errors = check_well_formedness(&function, self.guard, &module.ir().module);
+        let errors = check_function_well_formedness(&function, self.guard, &module.ir().module);
         if !errors.is_empty() {
             invariant_violation!(NotWellFormed { errors });
         }

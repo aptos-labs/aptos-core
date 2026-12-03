@@ -541,7 +541,7 @@ pub enum Type {
 
 /// Width and alignment of a slot holding a `width`-byte scalar: natural
 /// alignment capped at [`MAX_ALIGN`]. This is the layout convention every
-/// primitive follows (see `docs/memory_alignment.md`).
+/// primitive follows.
 pub const fn int_slot_size_and_align(width: Size) -> (Size, Alignment) {
     let align = if width as usize <= MAX_ALIGN {
         width

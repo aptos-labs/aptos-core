@@ -3,122 +3,136 @@
 
 //! Static well-formedness checker for lowered [`Function`] bodies.
 //!
-//! The loader runs [`check_well_formedness`] on every lowered function before it
-//! is cached, so a rejected lowering is never executed. Any error it reports is
-//! an invariant violation: the bytecode already passed the Move bytecode
-//! verifier, so a lowering that fails here is a bug in the specializer
-//! pipeline. Test harnesses that build `Function`s by hand call
-//! [`assert_well_formed`].
+//! The loader runs [`check_function_well_formedness`] on every lowered function
+//! before it is cached, so a rejected lowering is never executed. Any error it
+//! reports is an invariant violation. Test harnesses that build `Function`s by
+//! hand call [`assert_function_well_formed`].
 //!
-//! Each check below has an identifier (`F1`, `P3`, `O1`, ...) that the
-//! implementation cites where the check is evaluated, as `[F1]` or
-//! `[P1-P4, R1-R4]`; a test checks that every check is cited and every citation
-//! is specified. All checks run and every violation is reported; none depends
-//! on another having passed.
+//! Each check below has an id, such as `code-nonempty`. The implementation
+//! cites the id in brackets at the line that evaluates the check, as
+//! `[code-nonempty]`. A citation can name several ids, separated by commas,
+//! and continue on the next comment line. A test checks that every check is
+//! cited and every citation is specified.
+//!
+//! Every violation is reported, except that a check is skipped when a check it
+//! depends on has failed; that failure is reported.
 //!
 //! The checker is unmetered, so its cost must stay linear, or at worst
-//! `O(n * log(n))`. Lookups must be implemented efficiently, e.g. with binary
-//! search over sorted lists or with map data structures.
+//! `O(n * log(n))`.
 //!
 //! # Notation
 //!
 //! For a function `F`:
 //!
-//! | Symbol                | Meaning                                                                                |
-//! |-----------------------|----------------------------------------------------------------------------------------|
-//! | `code`                | `F.code.ops()`; `N = len(code)`; `code[pc]` is the op at `pc`                          |
-//! | `origins`             | `F.code.origins()`, one bytecode offset per op, or empty                               |
-//! | `S`                   | `F.param_and_local_sizes_sum`                                                          |
-//! | `M`                   | `FRAME_METADATA_SIZE` (24)                                                             |
-//! | `E`                   | `F.extended_frame_size`                                                                |
-//! | `P`                   | `F.param_region_size`                                                                  |
-//! | `A`                   | `MAX_ALIGN` (8)                                                                        |
-//! | `ptr`                 | `PTR_SLOT`: width and alignment `(w, a)` of a heap-pointer slot, currently `(8, 8)`    |
-//! | `Data`                | `[0, S)`: parameters and locals                                                        |
-//! | `Meta`                | `[S, S + M)`: saved pc, fp, and function pointer, written only by call and return      |
-//! | `Callee`              | `[S + M, E)`: the callee's argument and return region; the callee's fp is `fp + S + M` |
-//! | `params`, `param_tys` | `F.param_slots` and the matching types                                                 |
-//! | `rets`, `ret_tys`     | `F.return_slots` and the matching types                                                |
-//! | `base`                | `F.frame_layout.heap_ptr_offsets`: pointer slots the GC scans at every pc              |
-//! | `sps`                 | `F.safe_point_layouts.entries()`: `(code_offset, heap_ptr_offsets)` pairs              |
-//! | `desc(id)`            | the descriptor for `id`, or none                                                       |
-//! | `shape(ty)`           | `(size, align)` of `ty`, intrinsic or from a published layout, or none                 |
-//! | `layout(ty)`          | the published `ValueLayout` for `ty`, or none                                          |
-//! | `const_ty(idx)`       | the type of constant `idx` in `F`'s module, or none                                    |
+//! | Symbol                | Meaning                                                                                                 |
+//! |-----------------------|---------------------------------------------------------------------------------------------------------|
+//! | `code`                | `F.code.ops()`; `code_len = len(code)`; `code[pc]` is the op at `pc`                                    |
+//! | `origins`             | `F.code.origins()`, one bytecode offset per op, or empty                                                |
+//! | `data_size`           | `F.param_and_local_sizes_sum`                                                                           |
+//! | `META_SIZE`           | `FRAME_METADATA_SIZE` (24)                                                                              |
+//! | `frame_size`          | `data_size + META_SIZE`, which is `F.frame_size()`                                                      |
+//! | `ext_size`            | `F.extended_frame_size`                                                                                 |
+//! | `param_size`          | `F.param_region_size`                                                                                   |
+//! | `MAX_ALIGN`           | the largest alignment a slot may have (8)                                                               |
+//! | `PTR`                 | `PTR_SLOT`: the `(width, align)` of a heap-pointer slot, currently `(8, 8)`                             |
+//! | `Data`                | `[0, data_size)`: parameters and locals                                                                 |
+//! | `Meta`                | `[data_size, frame_size)`: saved pc, fp, and function pointer, written only by call and return          |
+//! | `Callee`              | `[frame_size, ext_size)`: the callee's argument and return region; the callee's fp is `fp + frame_size` |
+//! | `params`, `param_tys` | `F.param_slots` and the matching types                                                                  |
+//! | `rets`, `ret_tys`     | `F.return_slots` and the matching types                                                                 |
+//! | `base`                | `F.frame_layout.heap_ptr_offsets`: pointer slots the GC scans at every pc                               |
+//! | `safe_points`         | `F.safe_point_layouts.entries()`: `(code_offset, heap_ptr_offsets)` pairs                               |
+//! | `desc(id)`            | the descriptor for `id`, or none                                                                        |
+//! | `shape(ty)`           | `(width, align)` of `ty`, intrinsic or from a published layout, or none                                 |
+//! | `layout(ty)`          | the published `ValueLayout` for `ty`, or none                                                           |
+//! | `const_ty(idx)`       | the type of constant `idx` in `F`'s module, or none                                                     |
 //!
-//! A **slot** is `(o, w, a)`: offset `o` from the frame pointer, width `w`,
-//! alignment `a`; `end = o + w`. A slot is **well-formed** iff `w > 0`, `a` is a
-//! power of two with `a <= A`, and `o mod a = 0`.
+//! A **slot** or **access** is `(offset, width, align)`, with `offset` counted
+//! from the frame pointer; `end = offset + width`.
 //!
-//! An **access** `(o, w, a)` is **valid** iff `o + w <= E`, `[o, o + w)` does not
-//! intersect `Meta`, and `o mod a = 0`. Accesses into `Callee` are valid: that is
-//! how arguments and return values are passed.
+//! A slot is **well-formed** iff `width > 0`, `align` is a power of two with
+//! `align <= MAX_ALIGN`, and `offset mod align = 0`.
 //!
-//! A slot list is **ascending and disjoint** iff `end(s_i) <= o_{i+1}` for every
-//! consecutive pair.
+//! An access is **valid** iff `end <= ext_size`, `[offset, end)` does not
+//! intersect `Meta`, and `offset mod align = 0`. The bound is `ext_size`, not
+//! `data_size`, because arguments and return values pass through `Callee`.
 //!
-//! The **canonical signature layout** starts at cursor zero. For each type,
-//! resolve `shape(ty)`, align the cursor to that alignment, place a slot with
-//! that offset/size/alignment, and advance by its size. Sizes must be positive,
-//! alignments valid, and offsets and ends must fit in `u32`. There is no final
-//! padding. The same checked calculation packs capture sizes/alignments.
+//! A slot list is **ascending and disjoint** iff `end_i <= offset_{i+1}` for
+//! every consecutive pair.
+//!
+//! For shapes `(width_0, align_0) .. (width_{n-1}, align_{n-1})`, **`pack`** is
+//! the slots `(offset_i, width_i, align_i)`, with `end_i = offset_i + width_i`,
+//! where:
+//!
+//! - `offset_0 = 0`, and `offset_i` (`i > 0`) is the least multiple of
+//!   `align_i` with `offset_i >= end_{i-1}`;
+//! - the size is `end_{n-1}`, or 0 when `n = 0`;
+//! - it is defined only if every `width_i > 0`, every `align_i` is a power of
+//!   two with `align_i <= MAX_ALIGN`, and every `offset_i` and `end_i` fits in
+//!   `u32`.
+//!
+//! For a type list, `pack` applies to the types' shapes and is undefined if any
+//! shape is none. A condition on an undefined `pack` does not hold.
 //!
 //! # Checks
 //!
 //! ## Function shape
 //!
-//! | Id | Property                       | Condition                                                               | Rationale                                                                 |
-//! |----|--------------------------------|-------------------------------------------------------------------------|---------------------------------------------------------------------------|
-//! | F1 | has code                       | `N >= 1`                                                                |                                                                           |
-//! | F2 | cannot run off the end         | `code[N - 1].is_terminator()`: `Return`, `Abort`, `AbortMsg`, or `Jump` | every other op falls through to `pc + 1`; a call returns to `call_pc + 1` |
-//! | F3 | frame holds its metadata       | `S + M <= E`                                                            |                                                                           |
-//! | F4 | parameters fit the data region | `P <= S`                                                                |                                                                           |
-//! | F5 | metadata is aligned            | `S mod A = 0`                                                           | `Meta` is written with aligned `u64` stores                               |
-//! | F6 | callee fp is aligned           | `(S + M) mod A = 0`                                                     | a callee's frame pointer is `fp + S + M`                                  |
-//! | F7 | origins match code             | `len(origins) = 0` or `len(origins) = N`                                | a partial table would attribute errors to the wrong bytecode offsets      |
+//! | Id                            | Condition                                       | Rationale                                                                       |
+//! |-------------------------------|-------------------------------------------------|---------------------------------------------------------------------------------|
+//! | `code-nonempty`               | `code_len >= 1`                                 | the bytecode verifier rejects an empty function body                            |
+//! | `code-last-op-no-fallthrough` | `!code[code_len - 1].falls_through()`           | an op that falls through continues at `pc + 1`; a call returns to `call_pc + 1` |
+//! | `code-origins-match`          | `len(origins) = 0` or `len(origins) = code_len` | a partial table would attribute errors to the wrong bytecode offsets            |
+//! | `frame-holds-metadata`        | `frame_size <= ext_size`                        |                                                                                 |
+//! | `frame-param-region-in-data`  | `param_size <= data_size`                       |                                                                                 |
+//! | `frame-metadata-aligned`      | `data_size mod MAX_ALIGN = 0`                   | `Meta` is written with aligned `u64` stores                                     |
+//! | `frame-callee-fp-aligned`     | `frame_size mod MAX_ALIGN = 0`                  | a callee's frame pointer is `fp + frame_size`                                   |
 //!
 //! ## Parameter and return slots
 //!
-//! | Id | Property                                | Condition                                                                        | Rationale                                                                      |
-//! |----|-----------------------------------------|----------------------------------------------------------------------------------|--------------------------------------------------------------------------------|
-//! | P1 | one slot per parameter                  | `len(params) = len(param_tys)`                                                   |                                                                                |
-//! | P2 | parameter slots are well-formed         | every slot in `params` is well-formed                                            |                                                                                |
-//! | P3 | parameters lie in the parameter region  | every slot in `params` has `end <= P`                                            | callers write each parameter at its slot, then the callee zeroes `[P, E)`      |
-//! | P4 | parameter slots match the signature ABI | every slot has the offset, size, and alignment of the canonical signature layout | implies ascending, disjoint slots; callers calculate this layout independently |
-//! | P5 | parameter region has exact extent       | `P` equals the canonical parameter layout size, or zero for no parameters        | no final alignment rounding                                                    |
-//! | R1 | one slot per return value               | `len(rets) = len(ret_tys)`                                                       |                                                                                |
-//! | R2 | return slots are well-formed            | every slot in `rets` is well-formed                                              |                                                                                |
-//! | R3 | return values lie in the data region    | every slot in `rets` has `end <= S`                                              |                                                                                |
-//! | R4 | return slots match the signature ABI    | every slot has the offset, size, and alignment of the canonical signature layout | parameters and returns reuse storage and are checked separately                |
+//! | Id                              | Condition                                         | Rationale                                                                                 |
+//! |---------------------------------|---------------------------------------------------|-------------------------------------------------------------------------------------------|
+//! | `param-one-slot-per-type`       | `len(params) = len(param_tys)`                    |                                                                                           |
+//! | `param-slots-well-formed`       | every slot in `params` is well-formed             |                                                                                           |
+//! | `param-slots-in-param-region`   | every slot in `params` has `end <= param_size`    | callers write each parameter at its slot, then the callee zeroes `[param_size, ext_size)` |
+//! | `param-slots-follow-convention` | `params` equals the slots of `pack(param_tys)`    | implies ascending, disjoint slots; callers calculate this layout independently            |
+//! | `param-region-exact`            | `param_size` equals the size of `pack(param_tys)` |                                                                                           |
+//! | `ret-one-slot-per-type`         | `len(rets) = len(ret_tys)`                        |                                                                                           |
+//! | `ret-slots-well-formed`         | every slot in `rets` is well-formed               |                                                                                           |
+//! | `ret-slots-in-data`             | every slot in `rets` has `end <= data_size`       |                                                                                           |
+//! | `ret-slots-follow-convention`   | `rets` equals the slots of `pack(ret_tys)`        | parameters and returns reuse storage and are checked separately                           |
 //!
 //! ## GC layouts
 //!
-//! | Id | Property                                      | Condition                                                                                                     | Rationale                                                         |
-//! |----|-----------------------------------------------|---------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
-//! | G1 | base pointer slots are real slots             | every `o` in `base` is a valid access `(o, ptr.w, ptr.a)`                                                     |                                                                   |
-//! | G2 | base layout is sorted                         | `base` is strictly increasing                                                                                 |                                                                   |
-//! | G3 | base roots have entry initialization coverage | for each `b` in `base`: if `b < P`, `[b, b + ptr.w)` fits within one parameter slot; otherwise `F.zero_frame` | argument copies do not initialize padding between parameter slots |
-//! | G4 | safe points are sorted                        | the `code_offset`s of `sps` are strictly increasing                                                           |                                                                   |
-//! | G5 | safe points sit at allocating ops             | every `code_offset < N` and `code[code_offset].is_allocating()`                                               |                                                                   |
-//! | G6 | safe-point pointer slots are real slots       | every entry's `heap_ptr_offsets` satisfies G1 and G2                                                          |                                                                   |
-//! | G7 | safe points do not repeat the base layout     | no offset is in both an entry's `heap_ptr_offsets` and `base`                                                 |                                                                   |
+//! | Id                                  | Condition                                                                                                                                      | Rationale                                                         |
+//! |-------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
+//! | `gc-base-slots-valid`               | every `offset` in `base` is a valid access `(offset, PTR.width, PTR.align)`                                                                    |                                                                   |
+//! | `gc-base-sorted`                    | `base` is strictly increasing                                                                                                                  |                                                                   |
+//! | `gc-base-initialized-at-entry`      | for each `offset` in `base`: if `offset < param_size`, `[offset, offset + PTR.width)` fits within one parameter slot; otherwise `F.zero_frame` | argument copies do not initialize padding between parameter slots |
+//! | `gc-safe-points-sorted`             | the `code_offset`s of `safe_points` are strictly increasing                                                                                    |                                                                   |
+//! | `gc-safe-points-at-allocating-ops`  | every `code_offset < code_len` and `code[code_offset].is_allocating()`                                                                         |                                                                   |
+//! | `gc-safe-point-slots-valid`         | every entry's `heap_ptr_offsets` is strictly increasing, and each `offset` in it is a valid access `(offset, PTR.width, PTR.align)`            |                                                                   |
+//! | `gc-safe-points-disjoint-from-base` | no offset is in both an entry's `heap_ptr_offsets` and `base`                                                                                  |                                                                   |
 //!
 //! ## Operand accesses
 //!
-//! For every `pc` and every `(o, kind, access)` reported by `code[pc].for_each_frame_operand` (see `instruction::operands`):
+//! For every `pc` and every `(offset, kind, access)` reported by
+//! `code[pc].for_each_frame_operand` (see `instruction::operands`). The
+//! operand's `(width, align)` is fixed by its kind, or comes from the published
+//! layout for `Value(ty)` and `Constant(idx)`.
 //!
-//! | Id | Property                                                        | Condition                                                                                                                           | Rationale                                                            |
-//! |----|-----------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------|
-//! | O1 | every operand access is in frame, off the metadata, and aligned | the access `(o, w, a)` is valid; width/alignment come from the fixed kind or the published layout for `Value(ty)` / `Constant(idx)` |                                                                      |
-//! | O2 | compared values have a published layout                         | the `ty` of all four value comparison ops has `layout(ty)`                                                                          | reference comparisons also interpret their pointee using this layout |
-//! | O3 | comparison is on values, not references                         | the `ty` of `ValueCmp`, `ValueRefCmp`, `JumpValueCmp`, and `JumpValueRefCmp` is not a reference type                                |                                                                      |
-//! | O4 | constants exist                                                 | for `Constant(idx)`, `const_ty(idx)` exists                                                                                         |                                                                      |
-//! | O5 | constants have a layout                                         | for `Constant(idx)`, `layout(const_ty(idx))` exists                                                                                 |                                                                      |
-//! | O6 | known non-pointer bytes do not alias GC roots                   | every known non-pointer operand range is disjoint from every root range in `base` and the safe-point layout at `pc`                 | applies to both reads and writes; see ranges below                   |
+//! | Id                                    | Condition                                                                                                           | Rationale                                                            |
+//! |---------------------------------------|---------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------|
+//! | `operand-access-valid`                | the access `(offset, width, align)` is valid                                                                        |                                                                      |
+//! | `operand-compared-type-has-layout`    | for every op with `compared_type() = Some(ty)`, `layout(ty)` exists                                                 | reference comparisons also interpret their pointee using this layout |
+//! | `operand-compared-type-not-reference` | for every op with `compared_type() = Some(ty)`, `ty` is not a reference type                                        |                                                                      |
+//! | `operand-constant-exists`             | for `Constant(idx)`, `const_ty(idx)` exists                                                                         |                                                                      |
+//! | `operand-constant-has-layout`         | for `Constant(idx)`, `layout(const_ty(idx))` exists                                                                 |                                                                      |
+//! | `operand-scalar-not-gc-root`          | every known non-pointer operand range is disjoint from every root range in `base` and the safe-point layout at `pc` | applies to both reads and writes; see ranges below                   |
 //!
 //! Known non-pointer ranges, relative to the operand start:
 //!
-//! - `Bool`, `Byte`, `U64`, `Int`, `Address`: the entire operand;
+//! - `Bool`, `Int`, `Address`: the entire operand;
 //! - `FatPtr`, or a typed operand with `LayoutKind::Ref`: `[8, 16)`;
 //! - `Value`/`Constant` with `NO_POINTERS_NO_PADDING`: the entire operand.
 //!
@@ -126,81 +140,89 @@
 //!
 //! ## Instruction-local invariants
 //!
-//! | Id | Property                                  | Condition                                                                                        | Rationale                                                                               |
-//! |----|-------------------------------------------|--------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|
-//! | I1 | no unchecked division by zero             | `DivU64Imm`, `ModU64Imm`: `imm != 0`                                                             | lowering emits the checked op when the immediate may be zero, so this is a lowering bug |
-//! | I2 | no unchecked over-shift                   | `ShlU64Imm`, `ShrU64Imm`: `imm < 64`                                                             | lowering emits the checked op when the amount may be out of range                       |
-//! | I3 | bitwise ops are unsigned                  | `IntBitAnd`, `IntBitOr`, `IntBitXor`: `rhs` is unsigned                                          | the interpreter rejects it at runtime as an invariant violation                         |
-//! | I4 | shifts are unsigned                       | `IntShl`, `IntShr`: `ty` is unsigned                                                             | the interpreter rejects it at runtime as an invariant violation                         |
-//! | I5 | negation is signed                        | `IntNegate`: `ty` is signed                                                                      | the interpreter rejects it at runtime as an invariant violation                         |
-//! | Z1 | copies move at least one byte             | `size > 0`, or `elem_size > 0`, for the ops listed below                                         |                                                                                         |
-//! | Z2 | heap and reference windows do not wrap    | `offset + size` (or `offset + ptr.w`) fits in `u32` for the ops listed below                     | any variant tag may be selected at runtime                                              |
-//! | Z3 | deep-copy slot offsets do not wrap        | `DeepCopyHeapPtrs`: `base + off` fits in `u32` for every `off`                                   |                                                                                         |
-//! | Z4 | enum fields skip the tag                  | every `Some(offset)` in enum field read/write/borrow tables has `offset >= ENUM_DATA_OFFSET` (8) | offsets include the tag                                                                 |
-//! | J1 | jumps stay in the function                | every jump `target < N`                                                                          |                                                                                         |
-//! | D1 | logical frame destinations do not overlap | all nonempty operand ranges with access `Write` or `ReadWrite` are pairwise disjoint             | a read/write operand contributes one destination; source/destination overlap is allowed |
-//! | B1 | borrowed locals are in the data region    | `SlotBorrow`: `local < S`                                                                        | the op carries no width, so only the base can be checked                                |
+//! | Id                        | Condition                                                                                        | Rationale                                                                               |
+//! |---------------------------|--------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|
+//! | `op-imm-divisor-nonzero`  | `DivU64Imm`, `ModU64Imm`: `imm != 0`                                                             | lowering emits the checked op when the immediate may be zero, so this is a lowering bug |
+//! | `op-imm-shift-in-range`   | `ShlU64Imm`, `ShrU64Imm`: `imm < 64`                                                             | lowering emits the checked op when the amount may be out of range                       |
+//! | `op-bitwise-unsigned`     | `IntBitAnd`, `IntBitOr`, `IntBitXor`: `rhs` is unsigned                                          | the bytecode verifier allows bitwise ops only on unsigned integers                      |
+//! | `op-shift-unsigned`       | `IntShl`, `IntShr`: `ty` is unsigned                                                             | the bytecode verifier allows shifts only on unsigned integers                           |
+//! | `op-negate-signed`        | `IntNegate`: `ty` is signed                                                                      | the bytecode verifier allows negation only on signed integers                           |
+//! | `op-copy-width-nonzero`   | `size > 0`, or `elem_size > 0`, for the ops listed below                                         | every Move value is at least one byte                                                   |
+//! | `op-heap-window-no-wrap`  | `offset + size` (or `offset + PTR.width`) fits in `u32` for the ops listed below                 | any variant tag may be selected at runtime                                              |
+//! | `op-deep-copy-no-wrap`    | `DeepCopyHeapPtrs`: `base + off` fits in `u32` for every `off` in `offsets`                      |                                                                                         |
+//! | `op-enum-field-skips-tag` | every `Some(offset)` in enum field read/write/borrow tables has `offset >= ENUM_DATA_OFFSET` (8) | offsets include the tag                                                                 |
+//! | `op-jump-in-code`         | every jump `target < code_len`                                                                   |                                                                                         |
+//! | `op-dests-disjoint`       | all nonempty operand ranges with access `Write` or `ReadWrite` are pairwise disjoint             | a read/write operand contributes one destination; source/destination overlap is allowed |
+//! | `op-borrow-in-data`       | `SlotBorrow`: `local < data_size`                                                                | the op carries no width, so only the base can be checked                                |
 //!
-//! - Z1 `size`: `Move`, `ReadRef`, `WriteRef`, `ReadRefOffset`, `WriteRefOffset`,
-//!   `HeapReadOffset`, `HeapWriteOffset`, `HeapMoveFrom`, `HeapMoveTo`,
-//!   `EnumReadVariantFieldByTag`, `EnumWriteVariantFieldByTag`. Z1 `elem_size`:
-//!   `VecPushBack`, `VecPopBack`, `VecLoadElem`, `VecStoreElem`, `VecSwap`,
-//!   `VecBorrow`, `VecPack`, `VecUnpack`.
-//! - Z2 `offset + size`: `HeapMoveFrom`, `HeapMoveTo`, `HeapReadOffset`,
-//!   `HeapWriteOffset`, `ReadRefOffset`, `WriteRefOffset`, and every `Some(offset)`
-//!   in the tables of `EnumReadVariantFieldByTag` and `EnumWriteVariantFieldByTag`.
-//!   Z2 `offset + ptr.w`: `HeapMoveFrom8`, `HeapMoveTo8`, `HeapMoveToImm8`.
-//! - D1 uses the operand schema for every op, including `VecUnpack.dsts` and
-//!   the read/write pointer slots of `DeepCopyHeapPtrs`. Heap destinations
-//!   reached through runtime pointers and internal GC stores are not included.
+//! - `op-copy-width-nonzero`, `size`: `Move`, `ReadRef`, `WriteRef`, `ReadRefOffset`,
+//!   `WriteRefOffset`, `HeapReadOffset`, `HeapWriteOffset`, `HeapMoveFrom`,
+//!   `HeapMoveTo`, `EnumReadVariantFieldByTag`, `EnumWriteVariantFieldByTag`.
+//!   `elem_size`: `VecPushBack`, `VecPopBack`, `VecLoadElem`, `VecStoreElem`,
+//!   `VecSwap`, `VecBorrow`, `VecPack`, `VecUnpack`.
+//! - `op-heap-window-no-wrap`, `offset + size`: `HeapMoveFrom`, `HeapMoveTo`,
+//!   `HeapReadOffset`, `HeapWriteOffset`, `ReadRefOffset`, `WriteRefOffset`, and
+//!   every `Some(offset)` in the tables of `EnumReadVariantFieldByTag` and
+//!   `EnumWriteVariantFieldByTag`. `offset + PTR.width`: `HeapMoveFrom8`,
+//!   `HeapMoveTo8`, `HeapMoveToImm8`.
+//! - `op-dests-disjoint` uses the operand schema for every op, including
+//!   `VecUnpack.dsts` and the read/write pointer slots of `DeepCopyHeapPtrs`.
+//!   Heap destinations reached through runtime pointers and internal GC stores
+//!   are not included.
 //!
 //! ## Descriptors
 //!
-//! | Id | Property                                    | Condition                                                                                                                                                    | Rationale                                                |
-//! |----|---------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
-//! | K1 | HeapNew allocates a struct or enum          | `desc(descriptor_id)` exists and is `Struct` or `Enum`                                                                                                       |                                                          |
-//! | K2 | EnumNew names a real variant                | `desc(descriptor_id)` exists, is `Enum`, and `variant < len(variant_pointer_offsets)`                                                                        |                                                          |
-//! | K3 | vector descriptors match the element stride | `VecPushBack`, `VecPack`: `desc(descriptor_id)` exists and is `Trivial`, or `Vector` with non-empty `elem_pointer_offsets` and `elem_size` equal to the op's | the GC strides a vector by the descriptor's element size |
+//! | Id                             | Condition                                                                                                                                                    | Rationale                                                |
+//! |--------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
+//! | `desc-heap-new-struct-or-enum` | `HeapNew`: `desc(descriptor_id)` exists and is `Struct` or `Enum`                                                                                            |                                                          |
+//! | `desc-enum-new-variant-exists` | `EnumNew`: `desc(descriptor_id)` exists, is `Enum`, and `variant < len(variant_pointer_offsets)`                                                             |                                                          |
+//! | `desc-vec-stride-matches`      | `VecPushBack`, `VecPack`: `desc(descriptor_id)` exists and is `Trivial`, or `Vector` with non-empty `elem_pointer_offsets` and `elem_size` equal to the op's | the GC strides a vector by the descriptor's element size |
 //!
 //! ## Calls
 //!
-//! For `CallNative` with ABI `abi`, and `CallByPtr` or `CallByPtrExempt` to `callee`:
+//! For `CallNative`, where `abi` is the op's `NativeABI` (argument and return
+//! slots, `total_frame_size`, `heap_ptr_offsets`, `required_descriptors`), and
+//! for `CallByPtr` or `CallByPtrExempt` to `callee`:
 //!
-//! | Id | Property                                     | Condition                                                                                                                                 | Rationale                                                    |
-//! |----|----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
-//! | C1 | native frame fits                            | `S + M + abi.total_frame_size <= E`                                                                                                       |                                                              |
-//! | C2 | native pointer slots are real argument slots | every `o` in `abi.heap_ptr_offsets` has `o + ptr.w <= abi.total_frame_size`, `o mod ptr.a = 0`, and lies inside an argument slot of `abi` | the GC reads them with aligned `read_ptr` at the native's fp |
-//! | C3 | native descriptors exist                     | every `id` in `abi.required_descriptors` has `desc(id)`                                                                                   |                                                              |
-//! | C4 | callee fits the callee region                | `callee.P <= E - (S + M)` and every slot in `callee.rets` has `end <= E - (S + M)`                                                        | arguments and results pass through `Callee`                  |
+//! | Id                         | Condition                                                                                                                                                        | Rationale                                                    |
+//! |----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
+//! | `native-frame-fits`        | `frame_size + abi.total_frame_size <= ext_size`                                                                                                                  |                                                              |
+//! | `native-ptr-slots-in-args` | every `offset` in `abi.heap_ptr_offsets` has `offset + PTR.width <= abi.total_frame_size`, `offset mod PTR.align = 0`, and lies inside an argument slot of `abi` | the GC reads them with aligned `read_ptr` at the native's fp |
+//! | `native-descriptors-exist` | every `id` in `abi.required_descriptors` has `desc(id)`                                                                                                          |                                                              |
+//! | `call-callee-fits`         | `callee.param_size <= ext_size - frame_size` and every slot in `callee.rets` has `end <= ext_size - frame_size`                                                  | arguments and results pass through `Callee`                  |
 //!
-//! C4 relies on the callee having passed its own signature checks before
-//! publication. The final return slot bounds all returns, so C4 is O(1).
+//! `call-callee-fits` relies on the callee having passed its own checks.
 //!
 //! ## Closures
 //!
-//! For `PackClosure` with `mask`, `cdd` (`captured_data_descriptor_id`), `cl` (`captured_layout_id`), `values_size`, `captured`, and for `CallClosure` with `closure_src`, `provided_args`:
+//! For `PackClosure` with `mask`, `captured_desc`
+//! (`captured_data_descriptor_id`), `captured_layout` (`captured_layout_id`),
+//! `values_size` and `captured`, and for `CallClosure` with `closure_src` and
+//! `provided_args`:
 //!
-//! | Id  | Property                                             | Condition                                                                                                                                             | Rationale                                                                          |
-//! |-----|------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|
-//! | L1  | captured data exists iff something is captured       | `cdd` is `Some` iff `captured` is non-empty                                                                                                           |                                                                                    |
-//! | L2  | captured-data descriptor is the right kind           | if `cdd = Some(id)`, `desc(id)` exists and is `Trivial` or `CapturedData`                                                                             |                                                                                    |
-//! | L3  | captured-data pointers lie inside the values         | if `desc(id)` is `CapturedData { pointer_offsets }`, every `off` has `off + ptr.w <= values_size`                                                     | these descriptors are shared across closures of different sizes                    |
-//! | L4  | captured slots are well-formed                       | every slot in `captured` is well-formed                                                                                                               | its alignment drives `align_up`, undefined for 0 or non-powers of two              |
-//! | L5  | captured count matches the mask                      | `len(captured) = popcount(mask)`                                                                                                                      |                                                                                    |
-//! | L6  | mask fits the callee                                 | if `func_ref = Resolved(callee)`: `len(callee.params) <= u64::BITS` and `mask >> len(callee.params) = 0`                                              |                                                                                    |
-//! | L7  | captured values match the callee's parameters        | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, `captured[k].w = callee.params[i].w` and `captured[k].a = callee.params[i].a` | a captured value is written with its own `(w, a)` and read back at the parameter's |
-//! | L8  | values size matches the captured layout              | the aligned packed size of `captured` fits in `u32` and equals `values_size`, with no final padding                                                   | checked arithmetic; source frame offsets do not affect the packed layout           |
-//! | L9  | provided arguments are well-formed                   | every slot in `provided_args` is well-formed                                                                                                          |                                                                                    |
-//! | L10 | provided arguments lie in caller data                | every slot in `provided_args` has `end <= S`                                                                                                          | interleaved callee writes must not clobber later sources                           |
-//! | L11 | closure pointer lies in caller data                  | `closure_src + ptr.w <= S`                                                                                                                            | the pointer is re-read from its root slot after the callee is resolved             |
-//! | L12 | captured layout exists iff something is captured     | `cl` is `Some` iff `captured` is non-empty                                                                                                            | the captured-data object records the layout of its values                          |
-//! | L13 | captured layout is a struct over the captures        | if `cl = Some(id)`: the layout `id` exists, is a struct, and has `len(captured)` fields                                                               |                                                                                    |
-//! | L14 | captured layout matches the packed values            | its size equals `values_size`; field `k` is at the packed offset of `captured[k]`, and its layout has `captured[k].w` and `captured[k].a`             | serialization and equality read the captures through this layout                   |
-//! | L15 | the GC traces exactly the layout's pointers          | the layout's pointer offsets equal the `pointer_offsets` of `desc(cdd)`, or are empty when it is `Trivial`                                            | a pointer the GC misses dangles after a collection                                 |
-//! | L16 | captured layout matches the callee's parameter types | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, field `k` has the layout id of `callee.param_tys[i]`                          |                                                                                    |
+//! | Id                                    | Condition                                                                                                                                                | Rationale                                                                                       |
+//! |---------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
+//! | `closure-desc-iff-captures`           | `captured_desc` is `Some` iff `captured` is non-empty                                                                                                    |                                                                                                 |
+//! | `closure-desc-kind`                   | if `captured_desc = Some(id)`, `desc(id)` exists and is `Trivial` or `CapturedData`                                                                      |                                                                                                 |
+//! | `closure-desc-ptrs-in-values`         | if `desc(id)` is `CapturedData {{ pointer_offsets }}`, every `offset` in it has `offset + PTR.width <= values_size`                                      | these descriptors are shared across closures of different sizes                                 |
+//! | `closure-captured-slots-well-formed`  | every slot in `captured` is well-formed                                                                                                                  | its alignment drives `align_up`, undefined for 0 or non-powers of two                           |
+//! | `closure-captured-count-matches-mask` | `len(captured) = popcount(mask)`                                                                                                                         |                                                                                                 |
+//! | `closure-mask-fits-callee`            | if `func_ref = Resolved(callee)`: `len(callee.params) <= u64::BITS` and `mask >> len(callee.params) = 0`                                                 |                                                                                                 |
+//! | `closure-captured-match-params`       | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, `captured[k]` and `callee.params[i]` have the same `width` and `align`           | a captured value is written with its own width and alignment and read back with the parameter's |
+//! | `closure-values-size-packed`          | `values_size` equals the size of `pack` over the `(width, align)` of `captured`                                                                          | the frame offsets the captures are read from play no part                                       |
+//! | `closure-layout-iff-captures`         | `captured_layout` is `Some` iff `captured` is non-empty                                                                                                  | the captured-data object records the layout of its values                                       |
+//! | `closure-layout-struct-over-captures` | if `captured_layout = Some(id)`: the layout `id` exists, is a struct, and has `len(captured)` fields                                                     |                                                                                                 |
+//! | `closure-layout-matches-values`       | the layout's size equals `values_size`; field `k` has the offset of slot `k` of that `pack`, and its layout has the `width` and `align` of `captured[k]` | serialization and equality read the captures through this layout                                |
+//! | `closure-layout-ptrs-traced`          | the layout's pointer offsets equal those of the `captured_desc` descriptor, or are empty when it is `Trivial`                                                | a pointer the GC misses dangles after a collection                                              |
+//! | `closure-layout-matches-param-types`  | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, field `k` has the layout id of `callee.param_tys[i]`                             |                                                                                                 |
+//! | `closure-args-well-formed`            | every slot in `provided_args` is well-formed                                                                                                             |                                                                                                 |
+//! | `closure-args-in-data`                | every slot in `provided_args` has `end <= data_size`                                                                                                     | interleaved callee writes must not clobber later sources                                        |
+//! | `closure-ptr-in-data`                 | `closure_src + PTR.width <= data_size`                                                                                                                   | the pointer is re-read from its root slot after the callee is resolved                          |
 //!
-//! With `func_ref = Unresolved(_)`, L6 and L7 are checked at call time against
-//! the resolved callee.
+//! With `func_ref = Unresolved(_)` the callee is not known here. At call time
+//! the runtime checks `closure-mask-fits-callee` and the total size of the
+//! captured values against the resolved callee; `closure-captured-match-params`
+//! and `closure-layout-matches-param-types` are not checked.
 //!
 //! # Out of scope
 //!
@@ -212,21 +234,23 @@
 //! - `elem_size` against a vector's real stride;
 //! - enum offset tables against the pointee's variant count;
 //! - whether a GC layout slot holds a pointer at a given pc, or whether
-//!   `base` within `[0, P)` matches the pointer positions of `param_tys`
-//!   (that walk lives in the specializer and is what derives `base`, so
-//!   re-running it here would check the specializer against itself);
+//!   `base` within `[0, param_size)` matches the pointer positions of
+//!   `param_tys` (that walk lives in the specializer and is what derives
+//!   `base`, so re-running it here would check the specializer against itself);
+//! - for a closure over an unresolved function, each captured value against
+//!   the callee's parameter (`closure-captured-match-params`,
+//!   `closure-layout-matches-param-types`);
 //! - write-before-read of slots.
 //!
 //! Descriptor contents are validated by `ObjectDescriptor`'s constructors at
 //! publish time. Branch gas fields are TODO(metering).
-
 use crate::{
     align::{is_valid_align, MAX_ALIGN},
     native::NativeABI,
     types::{view_type, view_type_list, InternedType, Type, PTR_SLOT},
     ClosureFuncRef, CodeOffset, ConstantPoolProvider, DescriptorId, DescriptorProvider,
     FrameOffset, Function, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner, OperandKind,
-    PackClosureOp, SizedSlot, UnknownOperandLayout, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET,
+    OperandLayoutError, PackClosureOp, SizedSlot, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET,
     FRAME_METADATA_SIZE,
 };
 use smallvec::SmallVec;
@@ -267,9 +291,15 @@ macro_rules! fail {
 /// Validate a single function against the providers. Returns an empty `Vec`
 /// on success.
 ///
+/// Every function pointer in `func` must point to a live `Function` for the
+/// duration of the call: the target of each `CallByPtr` and `CallByPtrExempt`,
+/// and the resolved target of each `PackClosure`. The checker reads the
+/// callee through it. The loader meets this by holding the execution guard,
+/// which keeps the global context alive.
+///
 /// Complexity: O(N * log(N)) in the size of the function: its ops and their
 /// operands, slot lists, and GC layouts.
-pub fn check_well_formedness<P, C>(
+pub fn check_function_well_formedness<P, C>(
     func: &Function,
     provider: &P,
     constants: &C,
@@ -289,16 +319,18 @@ where
     errors
 }
 
-/// Panics with the checker's findings unless `function` is well-formed.
+/// Panics with the checker's findings unless `function` is well-formed. Has
+/// the precondition of [`check_function_well_formedness`] on the function
+/// pointers in `function`.
 ///
 /// Complexity: O(N * log(N)) in the size of the function, as
-/// [`check_well_formedness`].
-pub fn assert_well_formed<P, C>(function: &Function, provider: &P, constants: &C)
+/// [`check_function_well_formedness`].
+pub fn assert_function_well_formed<P, C>(function: &Function, provider: &P, constants: &C)
 where
     P: DescriptorProvider + LayoutProvider + ?Sized,
     C: ConstantPoolProvider + ?Sized,
 {
-    let errors = check_well_formedness(function, provider, constants);
+    let errors = check_function_well_formedness(function, provider, constants);
     assert!(
         errors.is_empty(),
         "well-formedness check failed:\n{}",
@@ -332,15 +364,15 @@ where
     /// checked against the sorted GC layouts.
     fn run(&mut self) {
         let code = self.func.code.ops();
-        // [F1]
+        // [code-nonempty]
         if code.is_empty() {
             self.err(None, "code must be non-empty");
         }
-        // [F2]
-        if code.last().is_some_and(|last| !last.is_terminator()) {
+        // [code-last-op-no-fallthrough]
+        if code.last().is_some_and(MicroOp::falls_through) {
             self.err(
                 Some(code.len() - 1),
-                "last op must be a terminator (Return, Abort, AbortMsg, or Jump)",
+                "last op must not fall through to the next pc",
             );
         }
 
@@ -348,7 +380,7 @@ where
         self.check_param_and_return_slots();
         self.check_gc_layouts();
 
-        // [F7]
+        // [code-origins-match]
         let origins = self.func.code.origins();
         if !origins.is_empty() && origins.len() != code.len() {
             fail!(
@@ -360,8 +392,6 @@ where
             );
         }
 
-        // [O1-O6]
-        //
         // Operand accesses through the schema, then the op-specific checks.
         for (pc, instr) in code.iter().enumerate() {
             let safe_point = self
@@ -387,11 +417,11 @@ where
 
     fn check_frame_geometry(&mut self) {
         let func = self.func;
-        // [F3]
+        // [frame-holds-metadata]
         if func.frame_size() > func.extended_frame_size {
             fail!(self, None, "extended_frame_size ({}) must be >= frame_size() (param_and_local_sizes_sum {} + FRAME_METADATA_SIZE {} = {})", func.extended_frame_size, func.param_and_local_sizes_sum, FRAME_METADATA_SIZE, func.frame_size());
         }
-        // [F4]
+        // [frame-param-region-in-data]
         if func.param_region_size > func.param_and_local_sizes_sum {
             fail!(
                 self,
@@ -401,7 +431,7 @@ where
                 func.param_and_local_sizes_sum
             );
         }
-        // [F5]
+        // [frame-metadata-aligned]
         if !func.param_and_local_sizes_sum.is_multiple_of(MAX_ALIGN) {
             fail!(
                 self,
@@ -411,7 +441,7 @@ where
                 MAX_ALIGN
             );
         }
-        // [F6]
+        // [frame-callee-fp-aligned]
         if !func.frame_size().is_multiple_of(MAX_ALIGN) {
             fail!(
                 self,
@@ -425,25 +455,25 @@ where
 
     fn check_param_and_return_slots(&mut self) {
         let func = self.func;
-        let param_end = self.check_signature_slots(
+        let param_end = self.check_packed_slots(
             "param",
             &func.param_slots,
             &func.param_tys,
             "param_region_size",
             func.param_region_size,
         );
-        // [P5]
+        // [param-region-exact]
         if let Some(end) = param_end {
             if end as usize != func.param_region_size {
                 fail!(
                     self,
                     None,
-                    "param_region_size ({}) must equal parameter signature layout size ({end})",
+                    "param_region_size ({}) must equal the packed parameter size ({end})",
                     func.param_region_size
                 );
             }
         }
-        self.check_signature_slots(
+        self.check_packed_slots(
             "return",
             &func.return_slots,
             view_type_list(func.return_tys),
@@ -452,11 +482,10 @@ where
         );
     }
 
-    /// Slots match the signature's naturally aligned, contiguous layout at
-    /// base zero. Parameters and returns are checked independently because
-    /// they reuse storage. Returns the expected end, without trailing padding.
-    // [P1-P4, R1-R4]
-    fn check_signature_slots(
+    /// Checks `slots` against `pack(tys)`. Parameters and returns are checked
+    /// independently because they reuse storage. Returns the size of the
+    /// `pack`, if it is defined.
+    fn check_packed_slots(
         &mut self,
         kind: &str,
         slots: &[SizedSlot],
@@ -464,6 +493,7 @@ where
         region_name: &str,
         region_end: usize,
     ) -> Option<u32> {
+        // [param-one-slot-per-type, ret-one-slot-per-type]
         if slots.len() != tys.len() {
             fail!(
                 self,
@@ -476,6 +506,7 @@ where
         for (i, slot) in slots.iter().enumerate() {
             self.check_sized_slot(None, format_args!("{kind} slot {i}"), slot);
             let end = slot.end();
+            // [param-slots-in-param-region, ret-slots-in-data]
             if end > region_end {
                 fail!(
                     self,
@@ -485,6 +516,7 @@ where
                 );
             }
         }
+        // [param-slots-follow-convention, ret-slots-follow-convention]
         let mut cursor = Some(0);
         for (i, &ty) in tys.iter().enumerate() {
             let Some((size, align)) = self.provider.size_and_align(ty) else {
@@ -515,7 +547,7 @@ where
                             fail!(
                                 self,
                                 None,
-                                "{kind} slot {i}: offset {} != signature layout offset {offset}",
+                                "{kind} slot {i}: offset {} != packed offset {offset}",
                                 slot.offset.0
                             );
                         }
@@ -523,17 +555,18 @@ where
                     cursor = Some(end);
                 },
                 None => {
-                    fail!(self, None, "{kind} signature layout at type {i} has invalid size/alignment or exceeds u32");
+                    fail!(self, None, "{kind} type {i} has an invalid size/alignment or its packed slot exceeds u32");
                     cursor = None;
                 },
             }
         }
+        // [param-region-exact, ret-slots-in-data]
         if let Some(end) = cursor {
             if end as usize > region_end {
                 fail!(
                     self,
                     None,
-                    "{kind} signature layout size {end} exceeds {region_name} ({region_end})"
+                    "packed {kind} size {end} exceeds {region_name} ({region_end})"
                 );
             }
         }
@@ -541,7 +574,8 @@ where
     }
 
     /// Slot well-formedness.
-    // [P2, R2, L4, L9]
+    // [param-slots-well-formed, ret-slots-well-formed, closure-captured-slots-well-formed,
+    //  closure-args-well-formed]
     fn check_sized_slot(&mut self, pc: Option<usize>, what: fmt::Arguments<'_>, slot: &SizedSlot) {
         if slot.size == 0 {
             fail!(self, pc, "{what}: size must be > 0");
@@ -567,16 +601,15 @@ where
 
     /// Complexity: O(N * log(N)) in the number of layout slots: each safe-point
     /// slot is one binary search into `base`.
-    // [G1-G7]
     fn check_gc_layouts(&mut self) {
         let code = self.func.code.ops();
         let base_offsets = &self.func.frame_layout.heap_ptr_offsets;
         let safe_points = self.func.safe_point_layouts.entries();
 
-        // [G1, G2]
+        // [gc-base-slots-valid, gc-base-sorted]
         self.check_pointer_offsets(None, base_offsets);
 
-        // [G3]
+        // [gc-base-initialized-at-entry]
         for off in base_offsets {
             if (off.0 as usize) < self.func.param_region_size {
                 if !range_inside_slot(off.0, PTR_SLOT.0, &self.func.param_slots, |slot| {
@@ -593,7 +626,7 @@ where
                 fail!(self, None, "frame_layout names pointer slot {} beyond param_region_size ({}) but zero_frame is false", off.0, self.func.param_region_size);
             }
         }
-        // [G4]
+        // [gc-safe-points-sorted]
         if let Some(w) = safe_points
             .windows(2)
             .find(|w| w[0].code_offset.0 >= w[1].code_offset.0)
@@ -609,18 +642,18 @@ where
 
         for entry in safe_points {
             let co = entry.code_offset.0 as usize;
-            // [G5]
+            // [gc-safe-points-at-allocating-ops]
             match code.get(co) {
                 None => fail!(self, None, "safe_point_layouts: code_offset {co} out of bounds (code length {})", code.len()),
                 Some(op) if !op.is_allocating() => fail!(self, co, "safe_point_layouts: code_offset {co} is not at an allocating op; top-frame-only contract — see `SafePointEntry`"),
                 Some(_) => {},
             }
             let sp_offsets = &entry.layout.heap_ptr_offsets;
-            // [G6]
+            // [gc-safe-point-slots-valid]
             self.check_pointer_offsets(Some(co), sp_offsets);
-            // [G7]
+            // [gc-safe-points-disjoint-from-base]
             //
-            // `base` is strictly increasing (G2), so each safe-point offset is
+            // `base` is strictly increasing (`gc-base-sorted`), so each safe-point offset is
             // one binary search. If `base` is unsorted that is already
             // reported, and a duplicate missed here is moot.
             for sp in sp_offsets {
@@ -638,7 +671,7 @@ where
 
     /// Pointer offsets the GC reads with aligned `read_ptr`: each an in-frame,
     /// aligned pointer slot; the list strictly increasing.
-    // [G1, G2, G6]
+    // [gc-base-slots-valid, gc-base-sorted, gc-safe-point-slots-valid]
     fn check_pointer_offsets(&mut self, pc: Option<usize>, offsets: &[FrameOffset]) {
         for &off in offsets {
             self.check_frame_operand(pc, None, off, OperandKind::Ptr);
@@ -664,8 +697,12 @@ where
     /// containment, which uses binary search.
     fn check_instruction(&mut self, pc: usize, instr: &MicroOp) {
         use MicroOp::*;
+        // [operand-compared-type-has-layout, operand-compared-type-not-reference]
+        if let Some(ty) = instr.compared_type() {
+            self.check_value_type(pc, ty);
+        }
         match *instr {
-            // Fully described by the operand schema.
+            // Fully described by the operand schema, or by the check above.
             StoreImm1 { .. }
             | StoreImm2 { .. }
             | StoreImm4 { .. }
@@ -695,6 +732,8 @@ where
             | IntMod(_)
             | IntCast(_)
             | IntCmp(_)
+            | ValueCmp(_)
+            | ValueRefCmp(_)
             | BoolNot { .. }
             | BoolAnd { .. }
             | BoolOr { .. }
@@ -717,37 +756,37 @@ where
             | EnumTestTag { .. }
             | EnumCheckVariant { .. } => {},
 
-            // [I1]
+            // [op-imm-divisor-nonzero]
             DivU64Imm { imm, .. } | ModU64Imm { imm, .. } if imm == 0 => {
                 self.err(pc, "division by zero (imm)");
             },
             DivU64Imm { .. } | ModU64Imm { .. } => {},
-            // [I2]
+            // [op-imm-shift-in-range]
             ShlU64Imm { imm, .. } | ShrU64Imm { imm, .. } if imm >= 64 => {
                 fail!(self, pc, "shift amount {imm} exceeds 63 (imm)");
             },
             ShlU64Imm { .. } | ShrU64Imm { .. } => {},
 
-            // [I3]
+            // [op-bitwise-unsigned]
             IntBitAnd(ref op) | IntBitOr(ref op) | IntBitXor(ref op) if op.rhs.is_signed() => {
                 self.err(pc, "bitwise on signed type");
             },
             IntBitAnd(_) | IntBitOr(_) | IntBitXor(_) => {},
-            // [I4]
+            // [op-shift-unsigned]
             IntShl(op) | IntShr(op) if op.ty.is_signed() => {
                 self.err(pc, "shift on signed type");
             },
             IntShl(_) | IntShr(_) => {},
-            // [I5]
+            // [op-negate-signed]
             IntNegate(op) if !op.ty.is_signed() => {
                 self.err(pc, "negate on unsigned type");
             },
             IntNegate(_) => {},
 
-            // [Z1]
+            // [op-copy-width-nonzero]
             Move { size, .. } => self.check_nonzero_size(pc, size),
 
-            // [B1]
+            // [op-borrow-in-data]
             SlotBorrow { local, .. } if local.0 as usize >= self.func.param_and_local_sizes_sum => {
                 fail!(
                     self,
@@ -759,7 +798,7 @@ where
             },
             SlotBorrow { .. } => {},
 
-            // [J1]
+            // [op-jump-in-code]
             Jump { target, .. }
             | JumpNotZeroU64 { target, .. }
             | JumpNotZeroByte { target, .. }
@@ -772,30 +811,20 @@ where
             | JumpGreaterEqualU64 { target, .. }
             | JumpNotEqualU64 { target, .. } => self.check_jump(pc, target),
             JumpIntCmp(ref op) => self.check_jump(pc, op.target),
-            // [J1, O3]
-            JumpValueCmp(ref op) => {
-                self.check_value_type(pc, op.ty);
-                self.check_jump(pc, op.target);
-            },
-            JumpValueRefCmp(ref op) => {
-                self.check_value_type(pc, op.ty);
-                self.check_jump(pc, op.target);
-            },
-            // [O3]
-            ValueCmp(ref op) => self.check_value_type(pc, op.ty),
-            ValueRefCmp(ref op) => self.check_value_type(pc, op.ty),
+            JumpValueCmp(ref op) => self.check_jump(pc, op.target),
+            JumpValueRefCmp(ref op) => self.check_jump(pc, op.target),
 
-            // [C4]
+            // [call-callee-fits]
             CallByPtr { ref ptr } | CallByPtrExempt { ref ptr } => {
-                // SAFETY: the function pointer lives in the global context,
-                // which the caller's guard keeps alive during the check.
+                // SAFETY: live per the precondition of
+                // `check_function_well_formedness`.
                 let callee = unsafe { ptr.as_ref_unchecked() };
                 self.check_direct_callee(pc, callee);
             },
-            // [C1, C2, C3]
+            // [native-frame-fits, native-ptr-slots-in-args, native-descriptors-exist]
             CallNative { ref abi, .. } => self.check_native_abi(pc, abi),
 
-            // [Z1, Z2]
+            // [op-copy-width-nonzero, op-heap-window-no-wrap]
             HeapMoveFrom8 { offset, .. }
             | HeapMoveTo8 { offset, .. }
             | HeapMoveToImm8 { offset, .. } => {
@@ -828,7 +857,7 @@ where
                     self.check_enum_field_offset(pc, offset);
                 }
             },
-            // [Z3]
+            // [op-deep-copy-no-wrap]
             //
             // The schema reports the saturated slot; this reports the overflow
             // itself.
@@ -846,7 +875,7 @@ where
                 }
             },
 
-            // [Z1, K3]
+            // [op-copy-width-nonzero, desc-vec-stride-matches]
             VecPushBack {
                 elem_size,
                 descriptor_id,
@@ -866,7 +895,7 @@ where
             },
             VecUnpack(ref op) => self.check_nonzero_size(pc, op.elem_size),
 
-            // [K1]
+            // [desc-heap-new-struct-or-enum]
             HeapNew { descriptor_id, .. } => {
                 if let Some(inner) = self.descriptor_or_report(pc, "HeapNew", descriptor_id) {
                     if !matches!(
@@ -881,7 +910,7 @@ where
                     }
                 }
             },
-            // [K2]
+            // [desc-enum-new-variant-exists]
             EnumNew {
                 descriptor_id,
                 variant,
@@ -903,9 +932,8 @@ where
                 ),
                 None => {},
             },
-            // [L1-L8, L12-L16]
             PackClosure(ref op) => self.check_pack_closure(pc, op),
-            // [L9, L10, L11]
+            // [closure-args-well-formed, closure-args-in-data, closure-ptr-in-data]
             CallClosure(ref op) => {
                 let closure_end = op.closure_src.0 as u64 + PTR_SLOT.0 as u64;
                 if closure_end > self.func.param_and_local_sizes_sum as u64 {
@@ -949,7 +977,7 @@ where
             "reserved descriptor[{}] must be Closure",
             CLOSURE_DESCRIPTOR_ID
         );
-        // [L1, L2, L3]
+        // [closure-desc-iff-captures, closure-desc-kind, closure-desc-ptrs-in-values]
         match (op.captured_data_descriptor_id, op.captured.is_empty()) {
             (None, true) => {},
             (Some(id), false) => match self.descriptor_or_report(pc, "PackClosure", id) {
@@ -982,23 +1010,23 @@ where
             ),
         }
         let mut all_valid = true;
-        // [L4]
+        // [closure-captured-slots-well-formed]
         for (i, slot) in op.captured.iter().enumerate() {
             self.check_sized_slot(Some(pc), format_args!("PackClosure: captured[{i}]"), slot);
             all_valid &= slot.size > 0 && is_valid_align(slot.align as usize);
         }
         let captured_count = op.mask.count_ones() as usize;
-        // [L5]
+        // [closure-captured-count-matches-mask]
         if op.captured.len() != captured_count {
             fail!(self, pc, "PackClosure: captured list length {} does not match mask captured count {captured_count}", op.captured.len());
         }
         match &op.func_ref {
             ClosureFuncRef::Resolved(func_ptr) => {
-                // SAFETY: the function pointer lives in the global context,
-                // which the caller's guard keeps alive during the check.
+                // SAFETY: live per the precondition of
+                // `check_function_well_formedness`.
                 let callee = unsafe { func_ptr.as_ref_unchecked() };
                 let param_count = callee.param_slots.len();
-                // [L6]
+                // [closure-mask-fits-callee]
                 if param_count > u64::BITS as usize {
                     fail!(self, pc, "PackClosure: callee has {param_count} params, exceeds 64-bit mask capacity");
                 } else if op
@@ -1010,14 +1038,14 @@ where
                 }
                 // The captured list is in mask-bit-set order through the param
                 // list. Bounded to the 64 parameters a mask can address; more is
-                // already an L6 error.
+                // already a `closure-mask-fits-callee` error.
                 let captured_params = callee
                     .param_slots
                     .iter()
                     .take(u64::BITS as usize)
                     .enumerate()
                     .filter(|(i, _)| (op.mask >> i) & 1 != 0);
-                // [L7]
+                // [closure-captured-match-params]
                 for (k, ((i, param_slot), slot)) in captured_params.zip(&op.captured).enumerate() {
                     if slot.size != param_slot.size {
                         fail!(
@@ -1033,11 +1061,11 @@ where
                     }
                 }
             },
-            // Symbolic target: the callee-dependent checks run at call time
-            // against the resolved callee.
+            // Symbolic target: the callee is not known here. See the note under
+            // the closure checks in the module doc.
             ClosureFuncRef::Unresolved(_) => {},
         }
-        // [L8]
+        // [closure-values-size-packed]
         //
         // Skipped when a captured size/alignment is invalid (already reported),
         // since the layout is then undefined.
@@ -1057,7 +1085,7 @@ where
                 );
             }
         }
-        // [L12]
+        // [closure-layout-iff-captures]
         if op.captured_layout_id.is_some() == op.captured.is_empty() {
             fail!(
                 self,
@@ -1077,11 +1105,11 @@ where
     ///
     /// Complexity: linear in the captures and in the layout's pointer offsets.
     fn check_captured_layout(&mut self, pc: usize, op: &PackClosureOp, slots_valid: bool) {
-        // Presence is [L12], checked by the caller.
+        // Whether a layout must be present is checked by the caller.
         let Some(id) = op.captured_layout_id else {
             return;
         };
-        // [L13]
+        // [closure-layout-struct-over-captures]
         let Some(layout) = self.provider.layout(id) else {
             return fail!(self, pc, "PackClosure: unknown captured_layout_id {id:?}");
         };
@@ -1101,7 +1129,7 @@ where
                 op.captured.len()
             );
         }
-        // [L14]
+        // [closure-layout-matches-values]
         if layout.size != op.values_size {
             fail!(
                 self,
@@ -1148,10 +1176,10 @@ where
             }
         }
 
-        // [L16]
+        // [closure-layout-matches-param-types]
         if let ClosureFuncRef::Resolved(func_ptr) = &op.func_ref {
-            // SAFETY: the function pointer lives in the global context,
-            // which the caller's guard keeps alive during the check.
+            // SAFETY: live per the precondition of
+            // `check_function_well_formedness`.
             let callee = unsafe { func_ptr.as_ref_unchecked() };
             let captured_params = callee
                 .param_tys
@@ -1173,7 +1201,7 @@ where
             }
         }
 
-        // [L15]
+        // [closure-layout-ptrs-traced]
         let Some(expected) = self.provider.pointer_offsets(id) else {
             return fail!(
                 self,
@@ -1188,7 +1216,8 @@ where
         {
             Some(ObjectDescriptorInner::Trivial) => &[][..],
             Some(ObjectDescriptorInner::CapturedData { pointer_offsets }) => &pointer_offsets[..],
-            // A missing or wrong-kind descriptor is an L1 or L2 error.
+            // A missing or wrong-kind descriptor is reported by the
+            // `closure-desc-*` checks.
             _ => return,
         };
         if expected != traced {
@@ -1215,8 +1244,7 @@ where
     /// Checks one frame operand per the [`OperandKind`] schema and returns
     /// its width when known. `safe_point` is the layout at its pc, if any.
     ///
-    /// Complexity: O(log(N)) in the number of GC pointer slots (O6).
-    // [O1-O6]
+    /// Complexity: O(log(N)) in the number of GC pointer slots.
     fn check_frame_operand(
         &mut self,
         pc: Option<usize>,
@@ -1224,14 +1252,14 @@ where
         offset: FrameOffset,
         kind: OperandKind,
     ) -> Option<u32> {
-        // [O2, O4, O5]
+        // [operand-compared-type-has-layout, operand-constant-exists, operand-constant-has-layout]
         let (width, align) = match kind.width_and_align(self.provider, self.constants) {
             Ok(wa) => wa,
-            Err(UnknownOperandLayout::NoLayout(_)) => {
+            Err(OperandLayoutError::NoLayout(_)) => {
                 self.err(pc, "value comparison operand type has no published layout");
                 return None;
             },
-            Err(UnknownOperandLayout::NoConstant(idx)) => {
+            Err(OperandLayoutError::NoConstant(idx)) => {
                 fail!(
                     self,
                     pc,
@@ -1240,7 +1268,7 @@ where
                 );
                 return None;
             },
-            Err(UnknownOperandLayout::ConstantHasNoLayout(idx)) => {
+            Err(OperandLayoutError::ConstantHasNoLayout(idx)) => {
                 fail!(
                     self,
                     pc,
@@ -1251,7 +1279,7 @@ where
             },
         };
         self.check_access(pc, offset, width, align);
-        // [O6]
+        // [operand-scalar-not-gc-root]
         if let Some(range) = kind.non_pointer_range(self.provider, self.constants) {
             self.check_not_pointer_slot(
                 pc,
@@ -1266,8 +1294,9 @@ where
     /// `frame_layout` or in `safe_point`, the layout at the operand's pc.
     ///
     /// Complexity: O(log(N)) in the number of pointer slots: both lists are
-    /// strictly increasing (G2, G6), so each is one binary search.
-    // [O6]
+    /// strictly increasing (`gc-base-sorted`, `gc-safe-point-slots-valid`), so
+    /// each is one binary search.
+    // [operand-scalar-not-gc-root]
     fn check_not_pointer_slot(
         &mut self,
         pc: Option<usize>,
@@ -1303,7 +1332,7 @@ where
     }
 
     /// The access `(offset, size, align)` is valid.
-    // [O1]
+    // [operand-access-valid]
     fn check_access(&mut self, pc: Option<usize>, offset: FrameOffset, size: u32, align: u32) {
         let offset = offset.0 as usize;
         let Some(end) = offset.checked_add(size as usize) else {
@@ -1335,7 +1364,7 @@ where
         }
     }
 
-    // [O2, O3]
+    // [operand-compared-type-has-layout, operand-compared-type-not-reference]
     fn check_value_type(&mut self, pc: usize, ty: InternedType) {
         if self.provider.layout_by_ty(ty).is_none() {
             self.err(pc, "value comparison type has no published layout");
@@ -1347,7 +1376,7 @@ where
 
     /// Complexity: O(N * log(N)) in the number of destinations: they are
     /// sorted to find overlaps.
-    // [D1]
+    // [op-dests-disjoint]
     fn check_disjoint_destinations(&mut self, pc: usize, dsts: &mut [Range<u64>]) {
         dsts.sort_unstable_by_key(|range| range.start);
         if let Some(w) = dsts.windows(2).find(|w| w[0].end > w[1].start) {
@@ -1369,11 +1398,11 @@ where
 
     /// Complexity: O(N * log(N)) in the ABI's pointer offsets and argument
     /// slots: each offset binary-searches the sorted argument slots.
-    // [C1, C2, C3]
+    // [native-frame-fits, native-ptr-slots-in-args, native-descriptors-exist]
     fn check_native_abi(&mut self, pc: usize, abi: &NativeABI) {
         let base = self.func.frame_size();
         let total = abi.total_frame_size();
-        // [C1]
+        // [native-frame-fits]
         match base.checked_add(total as usize) {
             None => self.err(pc, "native slot region overflows usize"),
             Some(end) if end > self.func.extended_frame_size => fail!(
@@ -1384,7 +1413,7 @@ where
             ),
             Some(_) => {},
         }
-        // [C2]
+        // [native-ptr-slots-in-args]
         for &off in abi.heap_ptr_offsets() {
             let off_end = off.0 as u64 + PTR_SLOT.0 as u64;
             if off_end > total as u64 {
@@ -1419,7 +1448,7 @@ where
                 );
             }
         }
-        // [C3]
+        // [native-descriptors-exist]
         for (i, id) in abi.required_descriptors().iter().enumerate() {
             if self.provider.descriptor(*id).is_none() {
                 fail!(self, pc, "native required descriptor {i} ({id}) is unknown");
@@ -1427,7 +1456,7 @@ where
         }
     }
 
-    // [C4]
+    // [call-callee-fits]
     fn check_direct_callee(&mut self, pc: usize, callee: &Function) {
         let region = self
             .func
@@ -1472,7 +1501,7 @@ where
         inner
     }
 
-    // [K3]
+    // [desc-vec-stride-matches]
     fn check_vector_descriptor(
         &mut self,
         pc: usize,
@@ -1499,7 +1528,7 @@ where
     }
 
     // TODO(metering): validate branch gas fields are populated.
-    // [J1]
+    // [op-jump-in-code]
     fn check_jump(&mut self, pc: usize, target: CodeOffset) {
         let code_len = self.func.code.ops().len();
         if (target.0 as usize) >= code_len {
@@ -1512,21 +1541,21 @@ where
         }
     }
 
-    // [Z1]
+    // [op-copy-width-nonzero]
     fn check_nonzero_size(&mut self, pc: usize, size: u32) {
         if size == 0 {
             self.err(pc, "size must be > 0");
         }
     }
 
-    // [Z2]
+    // [op-heap-window-no-wrap]
     fn check_offset_size(&mut self, pc: usize, offset: u32, size: u32) {
         if offset.checked_add(size).is_none() {
             fail!(self, pc, "offset {offset} + size {size} overflows u32");
         }
     }
 
-    // [Z4]
+    // [op-enum-field-skips-tag]
     fn check_enum_field_offset(&mut self, pc: usize, offset: u32) {
         if offset < ENUM_DATA_OFFSET as u32 {
             fail!(
@@ -1538,9 +1567,10 @@ where
     }
 }
 
-/// Place a positive-sized value at its natural alignment, without final
-/// padding. Used for signature slots and captured payloads; all arithmetic
-/// stays checked in the u32 representation consumed by the micro-ops.
+/// One step of `pack`: places a positive-sized value at the next offset
+/// aligned for it and returns `(offset, end)`. Used for parameter, return and
+/// captured slots. All arithmetic is checked in the `u32` representation the
+/// micro-ops use.
 fn checked_packed_slot(cursor: u32, size: u32, align: u32) -> Option<(u32, u32)> {
     if size == 0 || !is_valid_align(align as usize) {
         return None;
@@ -1551,7 +1581,7 @@ fn checked_packed_slot(cursor: u32, size: u32, align: u32) -> Option<(u32, u32)>
 
 /// Whether a range fits within one slot of a sorted, disjoint slot list.
 /// Native ABIs guarantee that ordering at construction; malformed function
-/// parameter lists are independently rejected by the signature checks.
+/// parameter lists are independently rejected by the parameter slot checks.
 fn range_inside_slot<T>(
     start: u32,
     width: u32,

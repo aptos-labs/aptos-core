@@ -52,7 +52,11 @@ pub fn with_test_interpreter_using<R>(
         LoadingPolicy::Lazy(LoweringPolicy::Lazy),
         &NoNatives,
     );
-    mono_move_runtime::assert_well_formed(entry, &guard, &mono_move_core::types::EMPTY_LIST[..]);
+    mono_move_runtime::assert_function_well_formed(
+        entry,
+        &guard,
+        &mono_move_core::types::EMPTY_LIST[..],
+    );
     let mut interp = InterpreterContext::new(loader, gas_meter, resource_provider, &natives)
         .with_extensions(extensions);
     f(&mut interp, entry)

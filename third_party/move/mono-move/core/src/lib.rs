@@ -7,6 +7,7 @@ pub mod cell;
 mod error;
 mod framework_symbols;
 mod function;
+mod function_well_formedness;
 mod gas;
 mod instruction;
 pub mod interner;
@@ -20,7 +21,6 @@ pub mod types;
 pub mod value_format;
 pub mod value_layout;
 pub mod vm_error;
-mod well_formedness;
 
 pub use align::{
     align_max, align_up, align_up_u32, checked_align_max, checked_align_up, checked_align_up_u32,
@@ -32,16 +32,19 @@ pub use function::{
     BytecodeOffset, Code, FrameLayoutInfo, Function, FunctionPtr, SafePointEntry,
     SortedSafePointEntries,
 };
+pub use function_well_formedness::{
+    assert_function_well_formed, check_function_well_formedness, WellFormednessError,
+};
 pub use gas::{
     GasMeter, InterruptListener, InterruptSource, MeteringError, NoInterrupts,
     INTERRUPT_INTERVAL_GAS_UNITS,
 };
 pub use instruction::{
     captured_values_size, next_captured_value_offset, CallClosureOp, ClosureFuncRef, CmpKind,
-    CodeOffset, DescriptorId, FrameOffset, IntBinaryOp, IntCastOp, IntCmpOp, IntNegateOp,
-    IntOperand, IntShiftOp, IntTy, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, MicroOp,
-    OperandAccess, OperandKind, PackClosureOp, ShiftOperand, SizedSlot, UnknownOperandLayout,
-    ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
+    CodeOffset, DescriptorId, FrameOffset, FrameOperandAccess, IntBinaryOp, IntCastOp, IntCmpOp,
+    IntNegateOp, IntOperand, IntShiftOp, IntTy, IntWidth, JumpIntCmpOp, JumpValueCmpOp,
+    JumpValueRefCmpOp, MicroOp, OperandKind, OperandLayoutError, PackClosureOp, ShiftOperand,
+    SizedSlot, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
     CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
@@ -78,4 +81,3 @@ pub use value_layout::{
     LayoutProvider, ValueLayout, ValueLayoutTable, VariantValueLayout,
 };
 pub use vm_error::{CallFrame, ErrorLocation, VMInternalError, VMResult};
-pub use well_formedness::{assert_well_formed, check_well_formedness, WellFormednessError};

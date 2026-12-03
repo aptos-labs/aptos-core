@@ -838,7 +838,7 @@ impl ConstantPoolProvider for PreparedModule {
     }
 }
 
-/// A bare list of constant types, for functions built by hand in tests.
+/// A list of constant types, for functions built by hand in tests.
 impl ConstantPoolProvider for [InternedType] {
     fn constant_type(&self, idx: ConstantPoolIndex) -> Option<InternedType> {
         self.get(idx.0 as usize).copied()
