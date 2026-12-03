@@ -17,9 +17,10 @@ Any change that could break one needs a matching verifier check or a proof:
 1. **Frame metadata integrity** — saved `fp`/`pc`/`func_ptr` are written only by
    call/return (the call protocol also sets the checked-frame flag, packed into
    the `saved_pc` word), never by user micro-ops.
-2. **Pointer-slot accuracy** — `Function::frame_layout` and the matching
-   `safe_point_layouts` entries exactly describe the frame slots holding live
-   heap pointers. The GC trusts them to find roots.
+2. **Pointer-slot accuracy** — the pointer maps of `Function::frame_layout`
+   and the matching `safe_point_layouts` entries (with nested values read
+   through their layouts) exactly describe the frame slots holding live heap
+   pointers. The GC trusts them to find roots.
 3. **Object header integrity** — `descriptor_id` and `size_in_bytes` sit at
    `obj_ptr - 8` and `obj_ptr - 4`, written by the allocator. User micro-ops
    address only offsets `>= 0`, so they cannot reach the header.

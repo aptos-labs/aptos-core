@@ -1459,10 +1459,10 @@ mod tests {
             ADDRESS_LAYOUT_ID, BOOL_LAYOUT_ID, FUNCTION_LAYOUT_ID, SIGNER_LAYOUT_ID, U16_LAYOUT_ID,
             U64_LAYOUT_ID, U8_LAYOUT_ID,
         },
-        DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ObjectDescriptorTable,
-        ValueLayoutTable, VariantValueLayout, CAPTURED_DATA_BLOB_SIZE_OFFSET,
-        CAPTURED_DATA_VALUES_SIZE_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID,
-        CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
+        DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ValueLayoutTable,
+        VariantValueLayout, CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
+        CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID, CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT,
+        OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
     };
     use mono_move_global_context::{ExecutionGuard, GlobalContext};
     use move_core_types::{
@@ -2097,7 +2097,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        ValueLayout::struct_layout(ty, size, 8, const_bcs, flags, field_layouts)
+        ValueLayout::struct_layout(table, ty, size, 8, const_bcs, flags, field_layouts).unwrap()
     }
 
     /// Checks the walks for a fixed-size struct against the Rust oracle:
@@ -3226,8 +3226,6 @@ mod tests {
             table: &table,
             guard: &guard,
         };
-        let descriptors = ObjectDescriptorTable::new();
-
         let bytes = closure_wire(0b1, &[], &[(
             MoveTypeLayout::U64,
             bcs::to_bytes(&7u64).unwrap(),
@@ -3247,7 +3245,7 @@ mod tests {
             write_ptr(closure, CLOSURE_CAPTURED_DATA_PTR_OFFSET, materialized);
 
             let copy = heap
-                .try_deep_copy(&descriptors, NonNull::new(closure).unwrap())
+                .try_deep_copy(&guard, NonNull::new(closure).unwrap())
                 .unwrap();
             serialize_closure_value(&layouts, copy.as_ptr())
         };

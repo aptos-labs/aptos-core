@@ -54,9 +54,9 @@ use anyhow::Result;
 use dashmap::DashMap;
 use mono_move_alloc::{GlobalArenaPool, GlobalArenaPtr, GlobalArenaShard, MemoryRegion};
 use mono_move_core::{
-    reserved_layout_id, reserved_layouts, DescriptorId, DescriptorProvider, FrameOffset,
-    FrameworkSymbols, FunctionRef, Interner, LayoutId, LayoutProvider, ModuleId, ObjectDescriptor,
-    PerturbConfig, TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID,
+    reserved_layout_id, reserved_layouts, DescriptorId, DescriptorProvider, FrameworkSymbols,
+    FunctionRef, Interner, LayoutId, LayoutProvider, ModuleId, ObjectDescriptor, PerturbConfig,
+    PointerMap, TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID,
     TRIVIAL_DESCRIPTOR_ID,
 };
 use move_binary_format::{file_format::SignatureToken, CompiledModule};
@@ -164,8 +164,7 @@ struct Context {
 ///   `Vector` descriptor with that element type.
 /// - Entries are appended but never removed or reordered during the
 ///   execution phase; only [`MaintenanceGuard::reset_arena_pool`] clears
-///   the table. Reset drops every descriptor, freeing their heap-owning
-///   payloads (e.g. `Vec<u32>` offset lists).
+///   the table. Reset releases the descriptors and their pointer maps.
 /// - The type-keyed caches key on `InternedType` alone, with no module
 ///   version. This is sound only if the interner, descriptors, layouts and
 ///   module cache are reset together after every publish, before the next
@@ -181,16 +180,14 @@ struct Descriptors {
     // TODO(cleanup): unify the per-kind type-keyed caches (`vector_by_elem`,
     // `enum_by_type`, `struct_by_ty`) into one map keyed on the full
     // `InternedType` (`vector<T>` instead of `T`).
-    // `captured_data_by_pointer_offsets` is keyed by shape, not type, and
-    // stays separate.
+    // Captured-data descriptors use the pointer map as their key.
     vector_by_elem: DashMap<InternedType, DescriptorId, ahash::RandomState>,
     /// Enum-descriptor idempotency cache: `enum_ty -> id`. Mirrors
     /// `vector_by_elem` but keyed on the concrete enum type.
     enum_by_type: DashMap<InternedType, DescriptorId, ahash::RandomState>,
-    /// Captured-data idempotency cache: pointer-offset shape -> id. Captures
-    /// sharing a pointer shape share one descriptor. Pointer-free captures
-    /// bypass this cache for `TRIVIAL_DESCRIPTOR_ID`.
-    captured_data_by_pointer_offsets: DashMap<Vec<u32>, DescriptorId, ahash::RandomState>,
+    /// One captured-data descriptor per nonempty pointer map. Pointer-free captures
+    /// use `TRIVIAL_DESCRIPTOR_ID`.
+    captured_data_by_pointers: DashMap<PointerMap, DescriptorId, ahash::RandomState>,
     /// Struct-object idempotency cache: `struct_ty -> id`. Inline resources
     /// laid out as heap objects share one descriptor per type.
     struct_by_ty: DashMap<InternedType, DescriptorId, ahash::RandomState>,
@@ -206,7 +203,7 @@ impl Default for Descriptors {
         Self {
             vector_by_elem: DashMap::default(),
             enum_by_type: DashMap::default(),
-            captured_data_by_pointer_offsets: DashMap::default(),
+            captured_data_by_pointers: DashMap::default(),
             struct_by_ty: DashMap::default(),
             table: initial_descriptors(),
         }
@@ -222,13 +219,13 @@ impl Descriptors {
         let Self {
             vector_by_elem,
             enum_by_type,
-            captured_data_by_pointer_offsets,
+            captured_data_by_pointers,
             struct_by_ty,
             table,
         } = self;
         vector_by_elem.clear();
         enum_by_type.clear();
-        captured_data_by_pointer_offsets.clear();
+        captured_data_by_pointers.clear();
         struct_by_ty.clear();
         *table = initial_descriptors();
     }
@@ -673,12 +670,12 @@ impl<'ctx> ExecutionGuard<'ctx> {
         &self,
         elem_ty: InternedType,
         elem_size: u32,
-        elem_ptr_offsets: &[FrameOffset],
+        elem_pointers: PointerMap,
     ) -> DescriptorId {
-        if elem_ptr_offsets.is_empty() {
+        if elem_pointers.is_empty() {
             return TRIVIAL_DESCRIPTOR_ID;
         }
-        if elem_size == 8 && elem_ptr_offsets == [FrameOffset(0)] {
+        if elem_size == 8 && elem_pointers.nested().is_empty() && elem_pointers.slots() == [0] {
             return POINTER_VEC_DESCRIPTOR_ID;
         }
         // Fast path: existing entry returns without touching the shard
@@ -692,8 +689,7 @@ impl<'ctx> ExecutionGuard<'ctx> {
             .vector_by_elem
             .entry(elem_ty)
             .or_insert_with(|| {
-                let offsets: Vec<u32> = elem_ptr_offsets.iter().map(|o| o.0).collect();
-                let desc = ObjectDescriptor::new_vector(elem_size, offsets)
+                let desc = ObjectDescriptor::new_vector(elem_size, elem_pointers)
                     .unwrap_or_else(|e| panic!("publish_vec_descriptor: {e}"));
                 self.append_descriptor(desc)
             })
@@ -716,7 +712,7 @@ impl<'ctx> ExecutionGuard<'ctx> {
         &self,
         struct_ty: InternedType,
         size: u32,
-        ptr_offsets: &[FrameOffset],
+        pointers: PointerMap,
     ) -> DescriptorId {
         // Fast path: existing entry returns without touching the shard
         // write-lock.
@@ -729,8 +725,7 @@ impl<'ctx> ExecutionGuard<'ctx> {
             .struct_by_ty
             .entry(struct_ty)
             .or_insert_with(|| {
-                let offsets: Vec<u32> = ptr_offsets.iter().map(|o| o.0).collect();
-                let desc = ObjectDescriptor::new_struct(size, offsets)
+                let desc = ObjectDescriptor::new_struct(size, pointers)
                     .unwrap_or_else(|e| panic!("publish_struct_descriptor: {e}"));
                 self.append_descriptor(desc)
             })
@@ -745,10 +740,8 @@ impl<'ctx> ExecutionGuard<'ctx> {
             .map(|id| *id)
     }
 
-    /// Materializes an enum-object descriptor for `enum_ty` into the shared
-    /// arena and returns its assigned [`DescriptorId`]. Idempotent on
-    /// `enum_ty`. `variant_pointer_offsets[v]` are the heap-pointer byte
-    /// offsets (relative to the data region after the tag) for variant `v`.
+    /// Returns the shared descriptor for `enum_ty`, publishing it on first use.
+    /// Each `variant_pointers[v]` starts at the data region after the tag.
     ///
     /// TODO(correctness): keyed on `InternedType` alone, which is sound only
     /// if caches are reset after every publish; see [`Descriptors`].
@@ -756,7 +749,7 @@ impl<'ctx> ExecutionGuard<'ctx> {
         &self,
         enum_ty: InternedType,
         size: u32,
-        variant_pointer_offsets: Vec<Vec<u32>>,
+        variant_pointers: Vec<PointerMap>,
     ) -> DescriptorId {
         // Fast path: existing entry returns without touching the shard
         // write-lock.
@@ -769,7 +762,7 @@ impl<'ctx> ExecutionGuard<'ctx> {
             .enum_by_type
             .entry(enum_ty)
             .or_insert_with(|| {
-                let desc = ObjectDescriptor::new_enum(size, variant_pointer_offsets)
+                let desc = ObjectDescriptor::new_enum(size, variant_pointers)
                     .unwrap_or_else(|e| panic!("publish_enum_descriptor: {e}"));
                 self.append_descriptor(desc)
             })
@@ -782,38 +775,28 @@ impl<'ctx> ExecutionGuard<'ctx> {
         DescriptorId(u32::try_from(idx).expect("published descriptor count exceeds u32::MAX"))
     }
 
-    /// Returns the GC trace descriptor for a closure's captured-data object.
-    /// `values_size` is the byte width of the packed values region;
-    /// `pointer_offsets` are intra-values heap-pointer offsets.
-    ///
-    /// A pointer-free capture (no offsets) returns the reserved
-    /// [`TRIVIAL_DESCRIPTOR_ID`]. A pointer-bearing capture materializes (or
-    /// reuses) a `CapturedData` descriptor, idempotent on the pointer-offset
-    /// shape.
+    /// Returns the descriptor for `values_size` bytes of packed closure captures.
+    /// `pointers` is relative to the start of those values. Empty maps use
+    /// [`TRIVIAL_DESCRIPTOR_ID`]. Captures with the same nonempty map reuse one
+    /// descriptor, even when their values regions differ in size.
     pub fn publish_captured_data_descriptor(
         &self,
         values_size: u32,
-        pointer_offsets: &[FrameOffset],
+        pointers: &PointerMap,
     ) -> DescriptorId {
-        if pointer_offsets.is_empty() {
+        if pointers.is_empty() {
             return TRIVIAL_DESCRIPTOR_ID;
         }
-        let offsets: Vec<u32> = pointer_offsets.iter().map(|o| o.0).collect();
-        if let Some(id) = self
-            .ctx
-            .descriptors
-            .captured_data_by_pointer_offsets
-            .get(&offsets)
-        {
+        if let Some(id) = self.ctx.descriptors.captured_data_by_pointers.get(pointers) {
             return *id;
         }
         *self
             .ctx
             .descriptors
-            .captured_data_by_pointer_offsets
-            .entry(offsets.clone())
-            .or_insert_with(move || {
-                let desc = ObjectDescriptor::new_captured_data(values_size, offsets)
+            .captured_data_by_pointers
+            .entry(pointers.clone())
+            .or_insert_with(|| {
+                let desc = ObjectDescriptor::new_captured_data(values_size, pointers.clone())
                     .unwrap_or_else(|e| panic!("publish_captured_data_descriptor: {e}"));
                 self.append_descriptor(desc)
             })

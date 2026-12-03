@@ -216,6 +216,11 @@ fn make_func(op: MicroOp, lhs_width: usize, rhs_width: usize) -> Function {
             param_tys.push(operand_ty(width));
         }
     }
+    let param_region_size = param_slots
+        .iter()
+        .map(|slot| slot.offset.0 as usize + slot.size as usize)
+        .max()
+        .unwrap_or(0);
     Function {
         func_ref: crate::program_func_ref!("test", "op"),
         def_idx: FunctionDefinitionIndex(0),
@@ -227,7 +232,7 @@ fn make_func(op: MicroOp, lhs_width: usize, rhs_width: usize) -> Function {
         param_tys,
         return_slots: vec![],
         return_tys: EMPTY_TYPE_LIST,
-        param_region_size: FRAME_SIZE as usize,
+        param_region_size,
         param_and_local_sizes_sum: FRAME_SIZE as usize,
         extended_frame_size: FRAME_SIZE as usize + FRAME_METADATA_SIZE,
         zero_frame: false,

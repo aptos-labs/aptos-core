@@ -3,7 +3,9 @@
 
 //! Lowers stackless execution IR to monomorphized micro-ops.
 
-use mono_move_core::{native::NativeABIError, ExecutionErrorKind, IntoExecutionError};
+use mono_move_core::{
+    native::NativeABIError, ExecutionErrorKind, IntoExecutionError, PointerMapError,
+};
 use thiserror::Error;
 
 pub mod context;
@@ -37,23 +39,14 @@ enum LoweringError {
     ParallelCopyScratchOverflow,
 
     // ---- GC layout derivation ----
-    #[error("nominal type has no layout populated")]
-    LayoutNotPopulated,
-
-    #[error("type parameter reached gc_layout — try_build_context should have skipped")]
-    TypeParamReachedGcLayout,
-
     #[error("layout id does not resolve to a layout")]
     LayoutIdUnresolved,
 
     #[error("a layout published by type carries no type")]
     LayoutWithoutType,
 
-    #[error("gc_layout: field offset {field_offset} + inner offset {inner_offset} overflows u32")]
-    GcFieldOffsetOverflow {
-        field_offset: u32,
-        inner_offset: u32,
-    },
+    #[error("pointer map: {0}")]
+    PointerMap(#[from] PointerMapError),
 
     // ---- closures ----
     #[error("a closure's captured values have no derivable layout")]
@@ -210,11 +203,9 @@ impl IntoExecutionError for LoweringError {
             | TransferReadWithoutDef { .. }
             | ParallelCopyNoProgress
             | ParallelCopyScratchOverflow
-            | LayoutNotPopulated
-            | TypeParamReachedGcLayout
             | LayoutIdUnresolved
             | LayoutWithoutType
-            | GcFieldOffsetOverflow { .. }
+            | PointerMap(_)
             | CapturedLayoutNotDerivable
             | CapturedValuesOverflow
             | NoConcreteSize { .. }

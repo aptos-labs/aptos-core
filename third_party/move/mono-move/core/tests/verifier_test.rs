@@ -6,40 +6,21 @@
 use mono_move_alloc::GlobalArenaPtr;
 use mono_move_core::{
     interner::{FunctionRef, InternedFunctionRef, ModuleId},
+    native::{FrameSlot, NativeABI, NativeIdx},
     types::{InternedType, Type, EMPTY_TYPE_LIST, U32_TY, U64_TY},
     value_layout::{FUNCTION_LAYOUT_ID, U32_LAYOUT_ID, U64_LAYOUT_ID, U8_LAYOUT_ID},
-    verify_function, CallClosureOp, ClosureFuncRef, Code, CodeOffset as CO, DescriptorId,
-    DescriptorProvider, FieldValueLayout, FrameLayoutInfo, FrameOffset as FO, Function,
-    FunctionDefinitionIndex, FunctionPtr, LayoutFlags, LayoutId, LayoutProvider, MicroOp,
-    ObjectDescriptor, ObjectDescriptorTable, PackClosureOp, SafePointEntry, SizedSlot,
-    SortedSafePointEntries, ValueLayout, ValueLayoutTable, POINTER_VEC_DESCRIPTOR_ID,
-    TRIVIAL_DESCRIPTOR_ID,
+    verify_function, CallClosureOp, ClosureFuncRef, Code, CodeOffset as CO,
+    DescriptorAndLayoutTables, DescriptorId, FieldValueLayout, FrameLayoutInfo, FrameOffset as FO,
+    Function, FunctionDefinitionIndex, FunctionPtr, LayoutFlags, LayoutId, MicroOp,
+    ObjectDescriptor, ObjectDescriptorTable, OwnedPointers, PackClosureOp, PointerMap,
+    PointerMapBuilder, SafePointEntry, SizedSlot, SortedSafePointEntries, ValueLayout,
+    ValueLayoutTable, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
 use move_core_types::ability::AbilitySet;
 
-/// A descriptor table paired with a layout table, to satisfy the verifier's
-/// `DescriptorProvider + LayoutProvider` bound.
-struct VerifierProvider(ObjectDescriptorTable, ValueLayoutTable);
-
-impl DescriptorProvider for VerifierProvider {
-    fn descriptor(&self, id: DescriptorId) -> Option<&ObjectDescriptor> {
-        self.0.descriptor(id)
-    }
-}
-
-impl LayoutProvider for VerifierProvider {
-    fn layout(&self, id: LayoutId) -> Option<&ValueLayout> {
-        self.1.layout(id)
-    }
-
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
-        self.1.layout_id(ty)
-    }
-}
-
 /// Tables holding only the reserved descriptors and layouts.
-fn trivial_descriptors() -> VerifierProvider {
-    VerifierProvider(ObjectDescriptorTable::new(), ValueLayoutTable::new())
+fn trivial_descriptors() -> DescriptorAndLayoutTables {
+    DescriptorAndLayoutTables::default()
 }
 
 /// Interned function reference for hand-built test functions.
@@ -64,6 +45,11 @@ fn test_closure_ty() -> InternedType {
         abilities: AbilitySet::EMPTY,
     };
     GlobalArenaPtr::from_static(&TY)
+}
+
+/// A frame layout tracing an 8-byte pointer slot at each of `offsets`.
+fn pointer_slots(offsets: &[u32]) -> FrameLayoutInfo {
+    FrameLayoutInfo::new(PointerMap::from_slots(offsets.to_vec()).unwrap())
 }
 
 /// A minimal well-formed function: one `Return`, param_and_local_sizes_sum 8.
@@ -138,7 +124,7 @@ fn valid_with_vec_and_pointer_slots() {
         param_and_local_sizes_sum: 32,
         extended_frame_size: 56,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
@@ -159,10 +145,10 @@ fn valid_with_safe_point_at_call_closure() {
         param_and_local_sizes_sum: 16,
         extended_frame_size: 40,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         safe_point_layouts: SortedSafePointEntries::new(vec![SafePointEntry {
             code_offset: CO(0),
-            layout: FrameLayoutInfo::new(vec![FO(8)]),
+            layout: pointer_slots(&[8]),
         }]),
         ..minimal_func()
     };
@@ -283,7 +269,7 @@ fn origins_table_must_be_empty_or_match_code_length() {
 fn pointer_slots_offset_out_of_bounds() {
     let func = Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(100)]), // offset 100 + 8 > extended_frame_size 32
+        frame_layout: pointer_slots(&[104]), // offset 104 + 8 > extended_frame_size 32
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
@@ -298,7 +284,7 @@ fn pointer_slots_overlaps_metadata() {
     let func = Function {
         extended_frame_size: 40,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8)]), // offset 8 overlaps metadata [8, 32) since param_and_local_sizes_sum = 8
+        frame_layout: pointer_slots(&[8]), // offset 8 overlaps metadata [8, 32) since param_and_local_sizes_sum = 8
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
@@ -409,7 +395,7 @@ fn invalid_descriptor_id() {
         param_and_local_sizes_sum: 32,
         extended_frame_size: 56,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
@@ -466,7 +452,7 @@ fn zero_elem_size_vec_push() {
         param_and_local_sizes_sum: 32,
         extended_frame_size: 56,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
@@ -665,7 +651,7 @@ fn vec_pushback_func(descriptor_id: DescriptorId) -> Function {
         param_and_local_sizes_sum: 32,
         extended_frame_size: 56,
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         ..minimal_func()
     }
 }
@@ -682,12 +668,13 @@ fn vec_pushback_accepts_trivial_descriptor() {
 fn vec_pushback_rejects_non_vector_descriptor() {
     // A Struct descriptor is neither Trivial nor a Vector.
     let mut descriptors = ObjectDescriptorTable::new();
-    let struct_desc = descriptors.push(ObjectDescriptor::new_struct(8, vec![]).unwrap());
+    let struct_desc =
+        descriptors.push(ObjectDescriptor::new_struct(8, PointerMap::empty()).unwrap());
     let func = vec_pushback_func(struct_desc);
-    let errors = verify_function(
-        &func,
-        &VerifierProvider(descriptors, ValueLayoutTable::new()),
-    );
+    let errors = verify_function(&func, &DescriptorAndLayoutTables {
+        descriptors,
+        layouts: ValueLayoutTable::new(),
+    });
     assert!(errors.iter().any(|e| e.message.contains("VecPushBack")
         && e.message.contains("not a non-empty Vector or Trivial")));
 }
@@ -704,13 +691,63 @@ fn heap_new_rejects_vector_descriptor() {
             Return,
         ]),
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(0)]),
+        frame_layout: pointer_slots(&[0]),
         ..minimal_func()
     };
     let errors = verify_function(&func, &trivial_descriptors());
     assert!(errors
         .iter()
         .any(|e| e.message.contains("not a Struct or Enum")));
+}
+
+/// `HeapNew` must accept the descriptor with the layout table used to build it and
+/// reject it when the nested three-pointer struct's layout is missing.
+#[test]
+fn heap_new_checks_the_descriptor_pointer_map() {
+    use MicroOp::*;
+    let mut layouts = ValueLayoutTable::new();
+    let inner = push_captured_layout(&mut layouts, 24, &[
+        (0, FUNCTION_LAYOUT_ID),
+        (8, FUNCTION_LAYOUT_ID),
+        (16, FUNCTION_LAYOUT_ID),
+    ]);
+    let outer = push_captured_layout(&mut layouts, 48, &[(0, inner), (24, inner)]);
+    let pointers = PointerMap::of_value(&layouts, outer).unwrap();
+    assert_eq!(pointers.nested().len(), 2);
+
+    let mut descriptors = ObjectDescriptorTable::new();
+    let descriptor_id = descriptors.push(ObjectDescriptor::new_struct(48, pointers).unwrap());
+    let func = Function {
+        code: Code::from_vec(vec![
+            HeapNew {
+                dst: FO(0),
+                descriptor_id,
+            },
+            Return,
+        ]),
+        zero_frame: true,
+        frame_layout: pointer_slots(&[0]),
+        ..minimal_func()
+    };
+
+    let tables = DescriptorAndLayoutTables {
+        descriptors,
+        layouts,
+    };
+    let errors = verify_function(&func, &tables);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+
+    let tables = DescriptorAndLayoutTables {
+        descriptors: tables.descriptors,
+        layouts: ValueLayoutTable::new(),
+    };
+    let errors = verify_function(&func, &tables);
+    assert!(
+        errors.iter().any(|error| error.message.contains("HeapNew")
+            && error.message.contains("invalid pointer map")),
+        "errors: {:?}",
+        errors
+    );
 }
 
 /// `CallClosure` operands must lie in the data region `[0, 16)`: metadata is
@@ -759,7 +796,8 @@ fn call_closure_operands_confined_to_data_region() {
 // PackClosure captured layout
 // ---------------------------------------------------------------------------
 
-/// Publishes a captured-values layout with one field per `(offset, id)`.
+/// Publishes an anonymous struct layout, such as a closure's captured values,
+/// of `size` bytes with one field per `(offset, id)`.
 fn push_captured_layout(
     layouts: &mut ValueLayoutTable,
     size: u32,
@@ -773,14 +811,17 @@ fn push_captured_layout(
             name: GlobalArenaPtr::from_static("f"),
         })
         .collect::<Vec<_>>();
-    layouts.push_anonymous(ValueLayout::struct_layout(
+    let layout = ValueLayout::struct_layout(
+        &*layouts,
         None,
         size,
         8,
         None,
         LayoutFlags::empty(),
         fields.into_boxed_slice(),
-    ))
+    )
+    .unwrap();
+    layouts.push_anonymous(layout)
 }
 
 /// A `u64` capture from frame slot 0, then a `u8` capture from slot 8, packed
@@ -823,7 +864,7 @@ fn pack_op(
 fn pack_closure_func(op: PackClosureOp) -> Function {
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(16)]),
+        frame_layout: pointer_slots(&[16]),
         ..func_with_single_op(MicroOp::PackClosure(Box::new(op)))
     }
 }
@@ -832,7 +873,10 @@ fn pack_closure_func(op: PackClosureOp) -> Function {
 /// descriptors.
 fn verify_pack(op: PackClosureOp, layouts: ValueLayoutTable) -> Vec<String> {
     let func = pack_closure_func(op);
-    let provider = VerifierProvider(ObjectDescriptorTable::new(), layouts);
+    let provider = DescriptorAndLayoutTables {
+        descriptors: ObjectDescriptorTable::new(),
+        layouts,
+    };
     verify_function(&func, &provider)
         .into_iter()
         .map(|e| e.message)
@@ -919,12 +963,12 @@ fn pack_closure_rejects_captured_layout_size() {
 #[test]
 fn pack_closure_rejects_captured_layout_offset() {
     let mut layouts = ValueLayoutTable::new();
-    let id = push_captured_layout(&mut layouts, 9, &[(0, U64_LAYOUT_ID), (4, U8_LAYOUT_ID)]);
+    let id = push_captured_layout(&mut layouts, 16, &[(0, U64_LAYOUT_ID), (12, U8_LAYOUT_ID)]);
     let errors = verify_pack(
         pack_op(scalar_captures(), Some(id), TRIVIAL_DESCRIPTOR_ID, 9),
         layouts,
     );
-    assert_error(&errors, "field 1 at offset 4 != packed offset 8");
+    assert_error(&errors, "field 1 at offset 12 != packed offset 8");
 }
 
 #[test]
@@ -953,7 +997,55 @@ fn pack_closure_rejects_untraced_captured_pointer() {
         pack_op(captured, Some(id), TRIVIAL_DESCRIPTOR_ID, 8),
         layouts,
     );
-    assert_error(&errors, "pointer offsets [0] != descriptor offsets []");
+    assert_error(&errors, "captured layout pointer map");
+    assert_error(&errors, "!= descriptor pointer map");
+}
+
+/// The same field layout ID denotes a `u64` wrapper during construction and a
+/// function wrapper during verification. The capture map and `Trivial` descriptor
+/// agree, but both omit the function pointer. `PackClosure` must detect the
+/// mismatch with the field layout.
+#[test]
+fn pack_closure_rejects_a_captured_map_missing_a_field_pointer() {
+    let mut built = ValueLayoutTable::new();
+    let mut layouts = ValueLayoutTable::new();
+    let child = push_captured_layout(&mut built, 8, &[(0, U64_LAYOUT_ID)]);
+    assert_eq!(
+        push_captured_layout(&mut layouts, 8, &[(0, FUNCTION_LAYOUT_ID)]),
+        child
+    );
+    let field = FieldValueLayout {
+        offset: 0,
+        id: child,
+        name: GlobalArenaPtr::from_static("f"),
+    };
+    let captured_layout = ValueLayout::struct_layout(
+        &built,
+        None,
+        8,
+        8,
+        None,
+        LayoutFlags::empty(),
+        Box::new([field]),
+    )
+    .unwrap();
+    let id = layouts.push_anonymous(captured_layout);
+    let captured = vec![SizedSlot {
+        offset: FO(0),
+        size: 8,
+        align: 8,
+    }];
+    let errors = verify_pack(
+        pack_op(captured, Some(id), TRIVIAL_DESCRIPTOR_ID, 8),
+        layouts,
+    );
+    assert_error(&errors, "has a pointer map that differs from its fields");
+    assert!(
+        !errors
+            .iter()
+            .any(|error| error.contains("!= descriptor pointer map")),
+        "errors: {errors:?}"
+    );
 }
 
 /// A callee with one parameter of type `ty` in an 8-byte slot, so only its
@@ -999,4 +1091,290 @@ fn pack_closure_checks_resolved_param_layout() {
     assert!(errors.is_empty(), "errors: {:?}", errors);
     // SAFETY: nothing references the leaked callee any more.
     unsafe { callee.free_unchecked() };
+}
+
+// ---------------------------------------------------------------------------
+// Pointer maps with nested values
+// ---------------------------------------------------------------------------
+
+/// Publishes a 24-byte struct of three function pointers. Its 12 bytes of direct
+/// offsets exceed the 8-byte threshold for inlining a child map.
+fn three_pointer_tables() -> (DescriptorAndLayoutTables, LayoutId) {
+    let mut layouts = ValueLayoutTable::new();
+    let three = push_captured_layout(&mut layouts, 24, &[
+        (0, FUNCTION_LAYOUT_ID),
+        (8, FUNCTION_LAYOUT_ID),
+        (16, FUNCTION_LAYOUT_ID),
+    ]);
+    let tables = DescriptorAndLayoutTables {
+        descriptors: ObjectDescriptorTable::new(),
+        layouts,
+    };
+    (tables, three)
+}
+
+/// The pointer map of the values `(offset, layout)`, in ascending order.
+fn map_of_values(tables: &DescriptorAndLayoutTables, values: &[(u32, LayoutId)]) -> PointerMap {
+    let mut builder = PointerMapBuilder::new(tables);
+    for &(offset, id) in values {
+        builder.push_value(offset, id).unwrap();
+    }
+    builder.finish()
+}
+
+/// A frame layout holding the values `(offset, layout)`.
+fn frame_values(tables: &DescriptorAndLayoutTables, values: &[(u32, LayoutId)]) -> FrameLayoutInfo {
+    FrameLayoutInfo::new(map_of_values(tables, values))
+}
+
+/// A function with 64 bytes of locals (metadata at `[64, 88)`) whose frame
+/// map is `frame` and whose one safe point, at a `ForceGC`, is `safe_point`.
+fn safe_point_func(frame: FrameLayoutInfo, safe_point: FrameLayoutInfo) -> Function {
+    Function {
+        code: Code::from_vec(vec![MicroOp::ForceGC, MicroOp::Return]),
+        param_and_local_sizes_sum: 64,
+        extended_frame_size: 88,
+        zero_frame: true,
+        frame_layout: frame,
+        safe_point_layouts: SortedSafePointEntries::new(vec![SafePointEntry {
+            code_offset: CO(0),
+            layout: safe_point,
+        }]),
+        ..minimal_func()
+    }
+}
+
+fn messages(func: &Function, tables: &DescriptorAndLayoutTables) -> Vec<String> {
+    verify_function(func, tables)
+        .into_iter()
+        .map(|e| e.message)
+        .collect()
+}
+
+/// A safe-point slot at 16 overlaps the frame's nested struct `[0, 24)`. A slot at
+/// 24 is adjacent and valid.
+#[test]
+fn safe_point_slot_inside_a_frame_nested_value_is_rejected() {
+    let (tables, three) = three_pointer_tables();
+    let func = safe_point_func(frame_values(&tables, &[(0, three)]), pointer_slots(&[16]));
+    assert_error(
+        &messages(&func, &tables),
+        "safe_point_layouts: traced [16, 24) overlaps frame_layout [0, 24)",
+    );
+
+    let func = safe_point_func(frame_values(&tables, &[(0, three)]), pointer_slots(&[24]));
+    let errors = messages(&func, &tables);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+}
+
+/// The safe-point struct covers `[8, 32)`. Frame slots at 0 and 32 are disjoint
+/// from it, while the slot at 24 overlaps.
+#[test]
+fn frame_slot_inside_a_safe_point_nested_value_is_rejected() {
+    let (tables, three) = three_pointer_tables();
+    let func = safe_point_func(pointer_slots(&[24]), frame_values(&tables, &[(8, three)]));
+    assert_error(
+        &messages(&func, &tables),
+        "safe_point_layouts: traced [8, 32) overlaps frame_layout [24, 32)",
+    );
+
+    let func = safe_point_func(
+        pointer_slots(&[0, 32]),
+        frame_values(&tables, &[(8, three)]),
+    );
+    let errors = messages(&func, &tables);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+}
+
+/// Nested entries in the frame and safe-point maps may share a boundary in either
+/// order. Their byte ranges must be disjoint.
+#[test]
+fn nested_values_touching_at_a_boundary_are_accepted() {
+    let (tables, three) = three_pointer_tables();
+    for (frame_offset, safe_point_offset) in [(0, 24), (24, 0)] {
+        let func = safe_point_func(
+            frame_values(&tables, &[(frame_offset, three)]),
+            frame_values(&tables, &[(safe_point_offset, three)]),
+        );
+        let errors = messages(&func, &tables);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+    }
+
+    let func = safe_point_func(
+        frame_values(&tables, &[(0, three)]),
+        frame_values(&tables, &[(16, three)]),
+    );
+    assert_error(
+        &messages(&func, &tables),
+        "safe_point_layouts: traced [16, 40) overlaps frame_layout [0, 24)",
+    );
+}
+
+/// A 24-byte nested entry at 40 ends at the metadata boundary. At 48 it overlaps
+/// metadata. The same boundary applies to frame and safe-point entries.
+#[test]
+fn nested_value_reaching_into_metadata_is_rejected() {
+    let (tables, three) = three_pointer_tables();
+    let empty = FrameLayoutInfo::empty;
+    for (frame, safe_point) in [
+        (frame_values(&tables, &[(48, three)]), empty()),
+        (empty(), frame_values(&tables, &[(48, three)])),
+    ] {
+        let func = safe_point_func(frame, safe_point);
+        assert_error(
+            &messages(&func, &tables),
+            "access [48, 72) overlaps metadata [64, 88)",
+        );
+    }
+    for (frame, safe_point) in [
+        (frame_values(&tables, &[(40, three)]), empty()),
+        (empty(), frame_values(&tables, &[(40, three)])),
+    ] {
+        let func = safe_point_func(frame, safe_point);
+        let errors = messages(&func, &tables);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+    }
+}
+
+/// Builds a native call whose argument offsets are relative to the native frame
+/// starting at byte 32 of the caller.
+fn native_call_func(args: &[(u32, u32)], pointers: PointerMap) -> Function {
+    let args = args
+        .iter()
+        .map(|&(offset, size)| FrameSlot { offset, size })
+        .collect::<Vec<_>>();
+    let abi = NativeABI::new(args, vec![], pointers, vec![], vec![]).unwrap();
+    let extended_frame_size = 32 + abi.total_frame_size() as usize;
+    Function {
+        code: Code::from_vec(vec![
+            MicroOp::CallNative {
+                native_idx: NativeIdx(0),
+                ty_args: EMPTY_TYPE_LIST,
+                abi: Box::new(abi),
+            },
+            MicroOp::Return,
+        ]),
+        extended_frame_size,
+        ..minimal_func()
+    }
+}
+
+/// The arguments cover `[0, 8)` and `[16, 24)`. A pointer slot at 8 falls in the
+/// gap.
+#[test]
+fn native_map_slot_between_args_is_rejected() {
+    let (tables, _) = three_pointer_tables();
+    let args = [(0, 8), (16, 8)];
+    let func = native_call_func(&args, PointerMap::from_slots(vec![8]).unwrap());
+    assert_error(
+        &messages(&func, &tables),
+        "native ABI: pointer map traces [8, 16), which is not inside one arg",
+    );
+
+    let func = native_call_func(&args, PointerMap::from_slots(vec![0, 16]).unwrap());
+    let errors = messages(&func, &tables);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+}
+
+/// A 24-byte nested entry fits in the second argument at offset 8. At offset 0 it
+/// crosses the argument boundary.
+#[test]
+fn native_map_value_spanning_two_args_is_rejected() {
+    let (tables, three) = three_pointer_tables();
+    let args = [(0, 8), (8, 24)];
+    let func = native_call_func(&args, map_of_values(&tables, &[(0, three)]));
+    assert_error(
+        &messages(&func, &tables),
+        "native ABI: pointer map traces [0, 24), which is not inside one arg",
+    );
+
+    let func = native_call_func(&args, map_of_values(&tables, &[(8, three)]));
+    let errors = messages(&func, &tables);
+    assert!(errors.is_empty(), "errors: {errors:?}");
+}
+
+/// Both forms of `DeepCopyHeapPtrs` require an 8-byte-aligned base.
+#[test]
+fn deep_copy_with_a_misaligned_base_is_rejected() {
+    let (tables, three) = three_pointer_tables();
+    let func = |base: u32, pointers: OwnedPointers| Function {
+        code: Code::from_vec(vec![
+            MicroOp::DeepCopyHeapPtrs {
+                base: FO(base),
+                pointers,
+            },
+            MicroOp::Return,
+        ]),
+        param_and_local_sizes_sum: 40,
+        extended_frame_size: 64,
+        ..minimal_func()
+    };
+    let map = || OwnedPointers::Map(Box::new(map_of_values(&tables, &[(0, three)])));
+    for pointers in [OwnedPointers::OneSlot(0), map()] {
+        assert_error(
+            &messages(&func(4, pointers), &tables),
+            "DeepCopyHeapPtrs: base 4 is not 8-byte aligned",
+        );
+    }
+    for pointers in [OwnedPointers::OneSlot(0), map()] {
+        let errors = messages(&func(8, pointers), &tables);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+    }
+}
+
+/// The caller initializes the parameter at 0. The local at 8 requires frame zeroing
+/// before GC can safely trace it.
+#[test]
+fn traced_local_requires_zero_frame() {
+    let func = |zero_frame: bool, offsets: &[u32]| Function {
+        param_slots: vec![SizedSlot {
+            offset: FO(0),
+            size: 8,
+            align: 8,
+        }],
+        param_tys: vec![U64_TY],
+        param_region_size: 8,
+        param_and_local_sizes_sum: 16,
+        extended_frame_size: 40,
+        zero_frame,
+        frame_layout: pointer_slots(offsets),
+        ..minimal_func()
+    };
+    let tables = trivial_descriptors();
+    assert_error(
+        &messages(&func(false, &[0, 8]), &tables),
+        "frame_layout traces bytes up to 16 past the parameters ending at 8, but zero_frame is false",
+    );
+    for func in [func(true, &[0, 8]), func(false, &[0])] {
+        let errors = messages(&func, &tables);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+    }
+}
+
+/// A 16-byte parameter region with one 8-byte parameter leaves slot 8 uninitialized
+/// even with frame zeroing. Ending the region at 8 includes that slot in the zeroed
+/// locals.
+#[test]
+fn param_region_must_end_with_the_parameters() {
+    let func = |param_region_size: usize| Function {
+        param_slots: vec![SizedSlot {
+            offset: FO(0),
+            size: 8,
+            align: 8,
+        }],
+        param_tys: vec![U64_TY],
+        param_region_size,
+        param_and_local_sizes_sum: 16,
+        extended_frame_size: 40,
+        zero_frame: true,
+        frame_layout: pointer_slots(&[8]),
+        ..minimal_func()
+    };
+    let tables = trivial_descriptors();
+    assert_error(
+        &messages(&func(16), &tables),
+        "param_region_size (16) must equal the end of the parameter slots (8)",
+    );
+    let errors = messages(&func(8), &tables);
+    assert!(errors.is_empty(), "errors: {errors:?}");
 }

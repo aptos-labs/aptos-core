@@ -11,8 +11,8 @@ use crate::{
     global_storage::{EntryPtr, ResourceReadWriteSet},
     heap::{
         alloc_obj, alloc_or_gc, alloc_vec, deep_copy_batch_or_gc, deep_copy_or_gc,
-        deserialize_or_gc, heap_alloc, is_heap_ptr, poison_dead_elements, realloc_vec, Heap,
-        TopFrame,
+        deserialize_or_gc, for_each_pointer_slot, heap_alloc, is_heap_ptr, poison_dead_elements,
+        realloc_vec, Heap, TopFrame, TraceScratch,
     },
     interpreter::{frame_module, saved_return_pc, walk_callers},
     memory::{
@@ -34,8 +34,8 @@ use mono_move_core::{
     types::{view_name, view_type_list, InternedType, InternedTypeList},
     ClosureFuncRef, DescriptorId, DescriptorProvider, ExecutionErrorKind, FormatOptions, Function,
     Interner, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner, ResourceProvider,
-    VMResult, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE, OBJECT_HEADER_SIZE,
-    POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
+    VMInternalError, VMResult, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE,
+    OBJECT_HEADER_SIZE, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
 use mono_move_global_context::ExecutionGuard;
 use move_core_types::{account_address::AccountAddress, identifier::IdentStr};
@@ -519,28 +519,34 @@ impl NativeContext for ProductionNativeContext<'_> {
                 self.abi.args().len(),
             ))
         })?;
-        // The ABI's heap-pointer offsets are frame-relative and span all args;
-        // keep the ones inside this arg's slot and rebase them to the arg start.
+        // The verifier requires each map entry to fit in one argument. Select the
+        // slots in this argument's frame range and rebase them to its start.
+        let start = slot.offset;
+        let end = start.saturating_add(slot.size);
+        let mut offsets = Vec::new();
         self.abi
-            .heap_ptr_offsets()
-            .iter()
-            .map(|frame_off| frame_off.0)
-            .filter(|&frame_off| slot.offset <= frame_off && frame_off < slot.offset + slot.size)
-            .map(|frame_off| {
-                let off = frame_off - slot.offset;
-                let fits = off
-                    .checked_add(size_of::<*mut u8>() as u32)
-                    .is_some_and(|end| end <= slot.size);
-                if fits && off.is_multiple_of(align_of::<*mut u8>() as u32) {
-                    Ok(off)
-                } else {
-                    Err(native_invariant_violation(format!(
-                        "arg {i}: heap-pointer offset {off} is not a pointer slot of the {}-byte arg",
-                        slot.size,
-                    )))
-                }
-            })
-            .collect()
+            .pointers()
+            .flatten_into(self.guard, &mut Vec::new(), &mut offsets)
+            .map_err(RuntimeError::from)?;
+        offsets.retain(|offset| (start..end).contains(offset));
+        for offset in &mut offsets {
+            *offset -= start;
+        }
+        // Flattening visits direct slots first, so the combined offsets may be out
+        // of order.
+        offsets.sort_unstable();
+        for &off in &offsets {
+            let fits = off
+                .checked_add(size_of::<*mut u8>() as u32)
+                .is_some_and(|end| end <= slot.size);
+            if !fits || !off.is_multiple_of(align_of::<*mut u8>() as u32) {
+                return Err(native_invariant_violation(format!(
+                    "arg {i}: heap-pointer offset {off} is not a pointer slot of the {}-byte arg",
+                    slot.size,
+                )));
+            }
+        }
+        Ok(offsets)
     }
 
     fn caller_module(&self) -> Option<InternedModuleId> {
@@ -775,20 +781,18 @@ impl NativeContext for ProductionNativeContext<'_> {
                 "vector_write_elements_raw_test_only: unknown descriptor".into(),
             )
         })?;
-        let offsets = match desc.inner() {
+        match desc.inner() {
             // A pointer-free element type publishes as the trivial descriptor:
             // nothing to patch, so the copy alone makes the value independent.
-            ObjectDescriptorInner::Trivial => &[][..],
+            ObjectDescriptorInner::Trivial => {},
             ObjectDescriptorInner::Vector {
-                elem_size: stride,
-                elem_pointer_offsets,
+                elem_size: stride, ..
             } => {
                 if *stride != elem_size {
                     return Err(native_invariant_violation(
                         "vector_write_elements_raw_test_only: descriptor element size does not match".into(),
                     ));
                 }
-                elem_pointer_offsets.as_slice()
             },
             ObjectDescriptorInner::Struct { .. }
             | ObjectDescriptorInner::Enum { .. }
@@ -829,16 +833,27 @@ impl NativeContext for ProductionNativeContext<'_> {
         // does for a frame.
         let mut slots = vec![];
         let mut sources = vec![];
-        for index in 0..vector.len() as usize {
-            for &offset in offsets {
-                let at = VEC_DATA_OFFSET + index * elem_size as usize + offset as usize;
-                // SAFETY: the descriptor says this slot holds a heap pointer.
-                if let Some(src) = NonNull::new(unsafe { read_ptr(ptr, at) }) {
-                    slots.push(at);
-                    sources.push(src);
-                }
+        let collect_slot = |at: usize| -> Result<(), RuntimeError> {
+            // SAFETY: the descriptor says this slot holds a heap pointer.
+            if let Some(src) = NonNull::new(unsafe { read_ptr(ptr, at) }) {
+                slots.push(at);
+                sources.push(src);
             }
+            Ok(())
+        };
+        // SAFETY: `ptr` is a live vector object whose header names `desc`, and
+        // its elements, just written from `data`, are valid values of the
+        // element type by this function's contract.
+        unsafe {
+            for_each_pointer_slot(
+                desc,
+                self.guard,
+                ptr,
+                &mut TraceScratch::default(),
+                collect_slot,
+            )
         }
+        .map_err(VMInternalError::new)?;
         // SAFETY: by this function's contract every pointer in `data` is a live
         // object, and the copy above did not change that.
         let copies = unsafe {

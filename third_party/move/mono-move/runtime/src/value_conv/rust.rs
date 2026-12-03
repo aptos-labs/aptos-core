@@ -502,21 +502,22 @@ mod tests {
     }
 
     fn struct_layout(
+        layouts: &impl LayoutProvider,
         ty: Option<InternedType>,
         size: u32,
         align: u32,
         fields: Vec<FieldValueLayout>,
     ) -> ValueLayout {
-        ValueLayout::new(
+        ValueLayout::struct_layout(
+            layouts,
             ty,
             size,
             align,
             None,
             LayoutFlags::empty(),
-            LayoutKind::Struct {
-                fields: fields.into_boxed_slice(),
-            },
+            fields.into_boxed_slice(),
         )
+        .unwrap()
     }
 
     fn field(offset: u32, id: LayoutId) -> FieldValueLayout {
@@ -572,8 +573,10 @@ mod tests {
     ) -> InternedType {
         let ty = intern_type_tag(&tag("option", "Option", vec![elem_tag.clone()]), guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(ty, vec![
-            struct_layout(None, 0, 1, vec![]),
-            struct_layout(None, elem_size, elem_size.max(1), vec![field(0, elem_id)]),
+            struct_layout(guard, None, 0, 1, vec![]),
+            struct_layout(guard, None, elem_size, elem_size.max(1), vec![field(
+                0, elem_id,
+            )]),
         ]);
         guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
             descriptor_id: DescriptorId(0),
@@ -698,7 +701,7 @@ mod tests {
         let vec_u8 = publish_vector(&guard, &TypeTag::U8, reserved(&Type::U8));
         let vec_u8_id = guard.layout_id(vec_u8).unwrap();
         let string_ty = intern_type_tag(&tag("string", "String", vec![]), &guard).unwrap();
-        let layout = struct_layout(Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
+        let layout = struct_layout(&guard, Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
         guard.publish_layout(layout);
         check(&guard, string_ty, &"hello Move".to_string());
         check(&guard, string_ty, &String::new());
@@ -728,12 +731,12 @@ mod tests {
         let vec_u8 = publish_vector(&guard, &TypeTag::U8, reserved(&Type::U8));
         let vec_u8_id = guard.layout_id(vec_u8).unwrap();
         let string_ty = intern_type_tag(&tag("string", "String", vec![]), &guard).unwrap();
-        let layout = struct_layout(Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
+        let layout = struct_layout(&guard, Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
         guard.publish_layout(layout);
         let string_id = guard.layout_id(string_ty).unwrap();
 
         let ty = intern_type_tag(&tag("m", "Metadata", vec![]), &guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 56, 8, vec![
+        guard.publish_layout(struct_layout(&guard, Some(ty), 56, 8, vec![
             field(0, reserved(&Type::Address)),
             field(32, reserved(&Type::U64)),
             field(40, vec_u8_id),
@@ -757,7 +760,7 @@ mod tests {
         let ctx = GlobalContext::with_num_execution_workers(1);
         let guard = ctx.try_execution_context(0).unwrap();
         let ty = intern_type_tag(&tag("m", "Wrapper", vec![]), &guard).unwrap();
-        let layout = struct_layout(Some(ty), 8, 8, vec![field(0, reserved(&Type::U64))]);
+        let layout = struct_layout(&guard, Some(ty), 8, 8, vec![field(0, reserved(&Type::U64))]);
         guard.publish_layout(layout);
         check(&guard, ty, &Wrapper { inner: 7u64 });
     }
@@ -775,12 +778,12 @@ mod tests {
         let guard = ctx.try_execution_context(0).unwrap();
         let ty = intern_type_tag(&tag("m", "Protector", vec![]), &guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(ty, vec![
-            struct_layout(None, 8, 8, vec![field(0, reserved(&Type::U64))]),
-            struct_layout(None, 16, 8, vec![
+            struct_layout(&guard, None, 8, 8, vec![field(0, reserved(&Type::U64))]),
+            struct_layout(&guard, None, 16, 8, vec![
                 field(0, reserved(&Type::U64)),
                 field(8, reserved(&Type::U64)),
             ]),
-            struct_layout(None, 0, 1, vec![]),
+            struct_layout(&guard, None, 0, 1, vec![]),
         ]);
         guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
             descriptor_id: DescriptorId(0),
@@ -847,8 +850,8 @@ mod tests {
         // `Some` carries one field, but this enum's second variant has two.
         let ty = intern_type_tag(&tag("m", "Wrong", vec![]), &guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(ty, vec![
-            struct_layout(None, 0, 1, vec![]),
-            struct_layout(None, 16, 8, vec![
+            struct_layout(&guard, None, 0, 1, vec![]),
+            struct_layout(&guard, None, 16, 8, vec![
                 field(0, reserved(&Type::U64)),
                 field(8, reserved(&Type::U64)),
             ]),

@@ -544,21 +544,22 @@ mod tests {
     }
 
     fn struct_layout(
+        layouts: &impl LayoutProvider,
         ty: Option<InternedType>,
         size: u32,
         align: u32,
         fields: Vec<FieldValueLayout>,
     ) -> ValueLayout {
-        ValueLayout::new(
+        ValueLayout::struct_layout(
+            layouts,
             ty,
             size,
             align,
             None,
             LayoutFlags::empty(),
-            LayoutKind::Struct {
-                fields: fields.into_boxed_slice(),
-            },
+            fields.into_boxed_slice(),
         )
+        .unwrap()
     }
 
     fn field(offset: u32, id: LayoutId, name: &'static str) -> FieldValueLayout {
@@ -603,8 +604,8 @@ mod tests {
     ) -> InternedType {
         let ty = intern_type_tag(&tag("option", "Option", vec![elem_tag.clone()]), guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(ty, vec![
-            struct_layout(None, 0, 1, vec![]),
-            struct_layout(None, elem_size, elem_size.max(1), vec![field(
+            struct_layout(guard, None, 0, 1, vec![]),
+            struct_layout(guard, None, elem_size, elem_size.max(1), vec![field(
                 0, elem_id, "e",
             )]),
         ]);
@@ -618,7 +619,7 @@ mod tests {
 
     fn publish_string(guard: &ExecutionGuard<'_>, vec_u8_id: LayoutId) -> InternedType {
         let ty = intern_type_tag(&tag("string", "String", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 8, 8, vec![field(
+        guard.publish_layout(struct_layout(guard, Some(ty), 8, 8, vec![field(
             0, vec_u8_id, "bytes",
         )]));
         ty
@@ -632,7 +633,7 @@ mod tests {
 
     fn publish_point(guard: &ExecutionGuard<'_>) -> InternedType {
         let ty = intern_type_tag(&tag("m", "Point", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 16, 8, vec![
+        guard.publish_layout(struct_layout(guard, Some(ty), 16, 8, vec![
             field(0, reserved(&Type::U64), "x"),
             field(8, reserved(&Type::Bool), "y"),
         ]));
@@ -680,7 +681,7 @@ mod tests {
         let option_u64 = publish_option(guard, &TypeTag::U64, reserved(&Type::U64), 8);
 
         let nested = intern_type_tag(&tag("m", "Nested", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(nested), 32, 8, vec![
+        guard.publish_layout(struct_layout(guard, Some(nested), 32, 8, vec![
             field(0, guard.layout_id(point).unwrap(), "p"),
             field(16, guard.layout_id(vec_u64).unwrap(), "v"),
             field(24, guard.layout_id(string).unwrap(), "s"),
@@ -688,9 +689,9 @@ mod tests {
 
         let shape = intern_type_tag(&tag("m", "Shape", vec![]), guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(shape, vec![
-            struct_layout(None, 8, 8, vec![field(0, reserved(&Type::U64), "r")]),
-            struct_layout(None, 0, 1, vec![]),
-            struct_layout(None, 32, 8, vec![
+            struct_layout(guard, None, 8, 8, vec![field(0, reserved(&Type::U64), "r")]),
+            struct_layout(guard, None, 0, 1, vec![]),
+            struct_layout(guard, None, 32, 8, vec![
                 field(0, guard.layout_id(point).unwrap(), "p"),
                 field(16, guard.layout_id(string).unwrap(), "s"),
                 field(24, guard.layout_id(option_u64).unwrap(), "o"),
