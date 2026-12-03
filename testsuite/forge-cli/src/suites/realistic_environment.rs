@@ -124,6 +124,8 @@ pub(crate) fn get_realistic_env_test(
                     AccountType::SlhDsa,
                     "slh-dsa",
                 )
+            } else if let Some(params) = ConstLoadTestParams::parse(test_name) {
+                realistic_env_const_load_test(duration, params)
             } else {
                 return None; // The test name does not match a realistic-env test
             }
@@ -739,6 +741,140 @@ pub(crate) fn realistic_env_max_load_remote_emitters_test(
                     max_epoch_no_progress_secs: 30.0,
                     max_non_epoch_round_gap: 8,
                     max_epoch_round_gap: 8,
+                }),
+        )
+}
+
+/// The Forge runner's share of the load in a constant-load test with emitter pods. Half of
+/// it is the inner traffic, and half is the traffic that measures latency.
+const CONST_LOAD_RUNNER_TPS: usize = 20;
+
+/// The parameters of `realistic_env_const_load_test`, which come from the test name so that
+/// one build can run every variant.
+#[derive(Clone, Copy, Debug)]
+struct ConstLoadTestParams {
+    num_validators: usize,
+    /// The total rate of user transactions, from the Forge runner and the emitter pods.
+    tps: usize,
+    account_type: AccountType,
+    num_pods: usize,
+    slim_vote_msgs: bool,
+}
+
+impl ConstLoadTestParams {
+    /// Parses
+    /// `realistic_env_const_load_<validators>_validators_<tps>_tps_<key>_txns_<pods>_pods`,
+    /// with an optional `_slim` suffix. `<key>` is `ed25519`, `falcon`, or `slh_dsa`.
+    /// Only `slh_dsa` can have emitter pods.
+    fn parse(test_name: &str) -> Option<Self> {
+        let rest = test_name.strip_prefix("realistic_env_const_load_")?;
+        let (rest, slim_vote_msgs) = match rest.strip_suffix("_slim") {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        };
+        let (num_validators, rest) = rest.split_once("_validators_")?;
+        let (tps, rest) = rest.split_once("_tps_")?;
+        let (key, rest) = rest.split_once("_txns_")?;
+        let num_pods: usize = rest.strip_suffix("_pods")?.parse().ok()?;
+        let account_type = match key {
+            "ed25519" => AccountType::Local,
+            "falcon" => AccountType::FnDsa512,
+            "slh_dsa" => AccountType::SlhDsa,
+            _ => return None,
+        };
+        let params = Self {
+            num_validators: num_validators.parse().ok()?,
+            tps: tps.parse().ok()?,
+            account_type,
+            num_pods,
+            slim_vote_msgs,
+        };
+        let valid = params.num_validators > 0
+            && if num_pods == 0 {
+                params.tps > 0
+            } else {
+                // The pods need a rate of at least 1 TPS each.
+                matches!(account_type, AccountType::SlhDsa)
+                    && params.tps >= CONST_LOAD_RUNNER_TPS + num_pods
+            };
+        valid.then_some(params)
+    }
+}
+
+/// A constant rate of user transactions, for example the rate of mainnet. Use it to measure
+/// the network traffic and the latency of a build at a realistic load, not its maximum
+/// throughput. The success criteria are loose: this test measures, it does not gate.
+///
+/// The genesis is the one of the 50-validator max load tests. Without emitter pods, the
+/// Forge runner sends all transactions. With emitter pods, the Forge runner sends
+/// `CONST_LOAD_RUNNER_TPS` and the pods share the rest.
+fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams) -> ForgeConfig {
+    let ConstLoadTestParams {
+        num_validators,
+        tps,
+        account_type,
+        num_pods,
+        slim_vote_msgs,
+    } = params;
+    // A worker signs its whole batch before it submits, and one SLH-DSA signature takes
+    // tens of milliseconds.
+    let txn_expiration_time_secs = match account_type {
+        AccountType::SlhDsa => 120,
+        AccountType::Local | AccountType::Keyless | AccountType::FnDsa512 => 30,
+    };
+    let const_traffic = |tps: usize| {
+        EmitJobRequest::default()
+            .mode(EmitJobMode::ConstTps { tps })
+            .latency_polling_interval(Duration::from_millis(100))
+            .account_type(account_type)
+            .txn_expiration_time_secs(txn_expiration_time_secs)
+    };
+
+    let (test, runner_tps) = if num_pods == 0 {
+        (
+            wrap_with_realistic_env(num_validators, PerformanceBenchmark),
+            tps,
+        )
+    } else {
+        let test = RemoteEmittersTest::new(
+            num_pods,
+            REMOTE_EMITTER_CPU,
+            REMOTE_EMITTER_MEMORY_GIB,
+            "slh-dsa",
+            0,
+            // 100 million APT per pod. The emitter budgets the maximum gas per transaction.
+            10_000_000_000_000_000,
+            Duration::from_secs(180),
+            TwoTrafficsTest {
+                inner_traffic: const_traffic(CONST_LOAD_RUNNER_TPS / 2),
+                inner_success_criteria: SuccessCriteria::new(1),
+            },
+        )
+        .with_target_tps_per_pod((tps - CONST_LOAD_RUNNER_TPS) / num_pods);
+        (
+            wrap_with_realistic_env(num_validators, test),
+            CONST_LOAD_RUNNER_TPS / 2,
+        )
+    };
+
+    ForgeConfig::default()
+        .with_initial_validator_count(NonZeroUsize::new(num_validators).unwrap())
+        .add_network_test(test)
+        .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
+        .with_validator_override_node_config_fn(Arc::new(move |config, _| {
+            config.consensus.slim_vote_msgs = slim_vote_msgs;
+        }))
+        .with_emit_job(const_traffic(runner_tps))
+        .with_success_criteria(
+            // The TPS check applies to the Forge runner traffic only.
+            SuccessCriteria::new(runner_tps / 2)
+                .add_no_restarts()
+                .add_wait_for_catchup_s((duration.as_secs() / 10).max(60))
+                .add_chain_progress(StateProgressThreshold {
+                    max_non_epoch_no_progress_secs: 60.0,
+                    max_epoch_no_progress_secs: 60.0,
+                    max_non_epoch_round_gap: 16,
+                    max_epoch_round_gap: 16,
                 }),
         )
 }
@@ -1372,4 +1508,51 @@ pub fn wrap_with_realistic_env<T: NetworkTest + 'static>(
         MultiRegionNetworkEmulationTest::mainnet_calibrated_for_validator_count(num_validators),
         test,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_const_load_test_names() {
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods",
+        )
+        .unwrap();
+        assert_eq!(params.num_validators, 80);
+        assert_eq!(params.tps, 200);
+        assert!(matches!(params.account_type, AccountType::FnDsa512));
+        assert_eq!(params.num_pods, 0);
+        assert!(!params.slim_vote_msgs);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim",
+        )
+        .unwrap();
+        assert!(matches!(params.account_type, AccountType::SlhDsa));
+        assert_eq!(params.num_pods, 2);
+        assert!(params.slim_vote_msgs);
+
+        for bad_name in [
+            // Only SLH-DSA transactions can have emitter pods.
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_2_pods",
+            // The pods get no load.
+            "realistic_env_const_load_80_validators_20_tps_slh_dsa_txns_2_pods",
+            "realistic_env_const_load_80_validators_200_tps_rsa_txns_0_pods",
+            "realistic_env_const_load_0_validators_200_tps_falcon_txns_0_pods",
+            "realistic_env_max_load_50_validators",
+        ] {
+            assert!(ConstLoadTestParams::parse(bad_name).is_none(), "{bad_name}");
+        }
+
+        // The whole test builds for both run shapes.
+        for name in [
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods",
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods",
+        ] {
+            let params = ConstLoadTestParams::parse(name).unwrap();
+            realistic_env_const_load_test(Duration::from_secs(600), params);
+        }
+    }
 }

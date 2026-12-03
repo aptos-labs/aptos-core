@@ -31,6 +31,10 @@ const COINS_PER_ACCOUNT: u64 = 1_000_000_000;
 /// Maximum gas units of one emitter transaction.
 const MAX_GAS_PER_TXN: u64 = 100_000;
 
+/// Transactions that one account sends in each cycle of a constant-rate pod. This is the
+/// default of the emitter.
+const CONST_TPS_TRANSACTIONS_PER_ACCOUNT: usize = 10;
+
 pub struct RemoteEmittersTest {
     /// Number of emitter pods.
     pub num_pods: usize,
@@ -39,8 +43,11 @@ pub struct RemoteEmittersTest {
     pub memory_gib_per_pod: u32,
     /// The `--account-type` of `aptos-transaction-emitter`, for example `slh-dsa`.
     pub account_type: &'static str,
-    /// The `--mempool-backlog` of each pod.
+    /// The `--mempool-backlog` of each pod. Not used with `target_tps_per_pod`.
     pub mempool_backlog_per_pod: usize,
+    /// The `--target-tps` of each pod. With it, a pod emits at this constant rate and not
+    /// at the maximum load.
+    pub target_tps_per_pod: Option<usize>,
     /// Coins minted to the source account of each pod.
     pub coins_per_pod: u64,
     /// Time after the pods run and before the measurement starts, so that the pods create
@@ -74,10 +81,37 @@ impl RemoteEmittersTest {
             memory_gib_per_pod,
             account_type,
             mempool_backlog_per_pod,
+            target_tps_per_pod: None,
             coins_per_pod,
             warmup,
             inner,
             state: Mutex::new(None),
+        }
+    }
+
+    /// Makes each pod emit at a constant rate.
+    pub fn with_target_tps_per_pod(mut self, target_tps_per_pod: usize) -> Self {
+        self.target_tps_per_pod = Some(target_tps_per_pod);
+        self
+    }
+
+    /// The `aptos-transaction-emitter` arguments that set the load of one pod.
+    fn load_args(&self) -> Vec<String> {
+        match self.target_tps_per_pod {
+            Some(target_tps) => vec![
+                "--target-tps".to_string(),
+                target_tps.to_string(),
+                // The CLI derives the number of accounts from the rate.
+                "--max-transactions-per-account".to_string(),
+                CONST_TPS_TRANSACTIONS_PER_ACCOUNT.to_string(),
+            ],
+            None => vec![
+                "--mempool-backlog".to_string(),
+                self.mempool_backlog_per_pod.to_string(),
+                // One account per backlog slot keeps every account busy.
+                "--num-accounts".to_string(),
+                self.mempool_backlog_per_pod.to_string(),
+            ],
         }
     }
 
@@ -161,12 +195,10 @@ impl NetworkLoadTest for RemoteEmittersTest {
                     .context("encode source key")?,
                 "--account-type".to_string(),
                 self.account_type.to_string(),
-                "--mempool-backlog".to_string(),
-                self.mempool_backlog_per_pod.to_string(),
-                // The CLI needs either the number of accounts or the transactions per
-                // account. One account per backlog slot keeps every account busy.
-                "--num-accounts".to_string(),
-                self.mempool_backlog_per_pod.to_string(),
+            ]);
+            // The CLI needs either the number of accounts or the transactions per account.
+            args.extend(self.load_args());
+            args.extend([
                 // By default the CLI budgets the maximum gas for every transaction of the
                 // whole run, which needs far more coins than the source has.
                 "--coins-per-account-override".to_string(),
