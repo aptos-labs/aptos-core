@@ -2,8 +2,9 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    instruction::{CodeOffset, FrameOffset, MicroOp, SizedSlot, FRAME_METADATA_SIZE},
+    instruction::{CodeOffset, MicroOp, SizedSlot, FRAME_METADATA_SIZE},
     interner::{view_function_ref, InternedFunctionRef, InternedModuleId},
+    pointer_map::PointerMap,
     types::{InternedType, InternedTypeList},
 };
 use mono_move_alloc::LeakedBoxPtr;
@@ -71,38 +72,34 @@ impl Code {
 /// layout information in the future — e.g., slot type tags for stronger
 /// runtime verification or debugging.
 pub struct FrameLayoutInfo {
-    /// Frame byte-offsets of slots that may hold pointers (GC roots).
+    /// Frame-relative byte offsets of GC roots. Each traced 8-byte slot holds a
+    /// heap pointer, the base of a Move reference, or null. The GC ignores null and
+    /// pointers outside the heap. Nested entries locate roots through an inline
+    /// struct's layout.
     ///
-    /// Each entry is the offset of an 8-byte slot that holds a pointer
-    /// (heap pointer, or pointer to a stack local via a Move reference)
-    /// or null. The GC scans these slots and safely ignores any pointer
-    /// that does not point into the heap.
-    ///
-    /// For a 16-byte fat pointer `(base, offset)` at frame offset `X`,
-    /// list `X` here — the base is the pointer; `X+8` is a scalar
-    /// offset and is not listed.
-    ///
-    /// Offsets must not fall in the metadata segment
-    /// (`param_and_local_sizes_sum..param_and_local_sizes_sum + FRAME_METADATA_SIZE`).
-    pub heap_ptr_offsets: Vec<FrameOffset>,
+    /// For a 16-byte Move reference `(base, offset)`, only the base word is traced.
+    /// Every map entry must lie outside frame metadata
+    /// (`param_and_local_sizes_sum..param_and_local_sizes_sum +
+    /// FRAME_METADATA_SIZE`).
+    pub pointers: PointerMap,
 }
 
 impl FrameLayoutInfo {
-    /// Creates frame layout information from a vector of pointer offsets.
-    pub fn new(heap_ptr_offsets: Vec<FrameOffset>) -> Self {
-        Self { heap_ptr_offsets }
+    /// Creates frame layout information from a map of frame offsets.
+    pub fn new(pointers: PointerMap) -> Self {
+        Self { pointers }
     }
 
     /// Creates empty frame layout information.
     pub fn empty() -> Self {
         Self {
-            heap_ptr_offsets: vec![],
+            pointers: PointerMap::empty(),
         }
     }
 }
 
 /// At specific safepoints, this entry supplements the base `frame_layout` with
-/// additional pointer offsets that are only valid at that PC.
+/// additional pointer slots that are only valid at that PC.
 ///
 /// Top-frame-only contract: this entry is consulted by the GC only when (a)
 /// this function is the top stack frame and (b) its current PC equals
@@ -126,8 +123,8 @@ pub struct SortedSafePointEntries {
 impl SortedSafePointEntries {
     /// Creates safe point entries.
     ///
-    /// The caller must ensure entries are strictly sorted by `code_offset`
-    /// and that pointer offsets are disjoint from `frame_layout`.
+    /// Entries must be strictly ordered by `code_offset`. The ranges covered by
+    /// each entry must be disjoint from those in `frame_layout`.
     pub fn new(entries: Vec<SafePointEntry>) -> Self {
         Self { entries }
     }
@@ -216,12 +213,9 @@ pub struct Function {
     // `safe_point_layouts` doesn't need zeroing — each entry already
     // pins which slots hold valid pointers at that PC.
     pub zero_frame: bool,
-    /// Base frame layout — pointer offsets that are valid at every point
-    /// in the function's execution. The GC always scans these.
-    ///
-    /// Offsets span `[0..extended_frame_size)` — they may reference the
-    /// data segment AND the callee arg/return region beyond the
-    /// metadata, but must NOT fall in the metadata segment itself.
+    /// Pointer slots valid at every PC. The GC scans this map for every active
+    /// frame. Entries must fit in the data segment or the callee argument and
+    /// return region beyond the frame metadata.
     ///
     /// Invariants:
     ///
@@ -233,9 +227,8 @@ pub struct Function {
     ///   overwritten with another valid heap pointer (or null). The
     ///   specializer must guarantee this.
     ///
-    /// Callee-region offsets (≥ `frame_size()`) should go in
-    /// `safe_point_layouts` (top-frame-only), not here, unless the
-    /// value is pointer-shaped at every PC.
+    /// A callee-region slot at or beyond `frame_size()` belongs in a safe-point map
+    /// unless it holds a valid pointer or null at every PC.
     pub frame_layout: FrameLayoutInfo,
     /// Per-safe-point frame layouts.
     ///
@@ -249,10 +242,8 @@ pub struct Function {
     /// [`MicroOp::is_allocating`] returns `true` — the only PCs at
     /// which a top-frame consultation can occur.
     ///
-    /// The offsets in each safe-point entry must be disjoint from
-    /// `frame_layout.heap_ptr_offsets` — a slot that is always a
-    /// pointer belongs in `frame_layout`, not in individual safe-point
-    /// entries.
+    /// Each safe-point map must be disjoint from `frame_layout.pointers`, including
+    /// the full byte range of every nested value.
     ///
     /// This supplements `frame_layout` for slots whose pointer status
     /// changes across the function — typically shared callee arg/ret
@@ -313,13 +304,7 @@ impl fmt::Display for Function {
         if !entries.is_empty() {
             writeln!(f, "  safe_point_layouts:")?;
             for entry in entries {
-                let offsets: Vec<String> = entry
-                    .layout
-                    .heap_ptr_offsets
-                    .iter()
-                    .map(|o| o.0.to_string())
-                    .collect();
-                writeln!(f, "    {}: [{}]", entry.code_offset.0, offsets.join(", "))?;
+                writeln!(f, "    {}: {}", entry.code_offset.0, entry.layout.pointers)?;
             }
         }
         writeln!(f, "}}")

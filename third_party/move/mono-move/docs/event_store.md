@@ -53,11 +53,11 @@ EventEntry                        Heap (boxed value)
 
 Descriptor summary:
 
-- EventStore: `Struct { size = 16, pointer_offsets = [0, 8] }`.
-- entries vector: `Vector { elem_size = 16, elem_pointer_offsets = [8] }` — `ty` is an arena pointer into the long-lived global type DAG (not on the heap), so only `value` is listed as a heap pointer.
-- checkpoints vector: `Vector { elem_size = 4, elem_pointer_offsets = [] }`.
+- EventStore: `Struct { size = 16, pointers = slots [0, 8] }`.
+- entries vector: `Vector { elem_size = 16, elem_pointers = slots [8] }` — `ty` is an arena pointer into the long-lived global type DAG (not on the heap), so only `value` is listed as a heap pointer.
+- checkpoints vector: `Vector { elem_size = 4, elem_pointers = empty }`.
 - Boxed value: a fresh heap chunk allocated at emit time. Its descriptor depends on the source value's runtime layout.
-    - **Heap struct** — the box holds just a pointer to the source's existing heap chunk. Descriptor: `Struct { size = 8, pointer_offsets = [0] }`.
+    - **Heap struct** — the box holds just a pointer to the source's existing heap chunk. Descriptor: `Struct { size = 8, pointers = slots [0] }`.
     - **Inline struct** — descriptor marks the inline struct's pointer fields — effectively promoting the inline struct to the heap.
 
 `module_id` is derivable from `ty` (`Type::Nominal { module_id, .. }`), so the entry doesn't carry it separately.

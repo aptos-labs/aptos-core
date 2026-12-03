@@ -77,11 +77,11 @@ However, the benefits may not justify the complexity:
 
 The garbage collector needs to find all live heap pointers on the call stack. The runtime uses a two-level scheme:
 
-1. **`frame_layout`** (`FrameLayoutInfo`) — a per-function list of frame byte-offsets that *always* hold heap pointers, regardless of the current PC. The GC scans these offsets in every live frame.
+1. **`frame_layout`** (`FrameLayoutInfo`) — a per-function pointer map (see [Pointer Maps](heap_and_gc.md#pointer-maps)) of the frame slots that *always* hold heap pointers, regardless of the current PC. The GC scans these slots in every live frame.
 
-2. **`safe_point_layouts`** (`[SafePointEntry]`) — per-safe-point lists of *additional* frame offsets that hold heap pointers at specific code offsets. The GC looks up the entry matching the frame's current PC (via binary search) and scans those offsets too.
+2. **`safe_point_layouts`** (`[SafePointEntry]`) — per-safe-point pointer maps of *additional* frame slots that hold heap pointers at specific code offsets. The GC looks up the entry matching the frame's current PC (via binary search) and scans those slots too.
 
-At any given safe point, the full set of GC roots on the frame is the union of `frame_layout.heap_ptr_offsets` and the matching safe-point entry's `heap_ptr_offsets` (if any).
+At any given safe point, the full set of GC roots on the frame is the union of what `frame_layout.pointers` and the matching safe-point entry's `pointers` (if any) trace.
 
 **Safe points** are the only instructions where GC can trigger:
 
