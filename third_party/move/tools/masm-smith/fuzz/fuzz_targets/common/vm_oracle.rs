@@ -27,7 +27,10 @@ use masm_smith::{
 use move_core_types::vm_status::{
     StatusCode, INVARIANT_VIOLATION_STATUS_MAX_CODE, INVARIANT_VIOLATION_STATUS_MIN_CODE,
 };
-use move_transactional_test_runner::vm_test_harness::{self, TestRunConfig};
+use move_transactional_test_runner::{
+    framework::{BaselineTarget, UpdatePolicy},
+    vm_test_harness::{self, TestRunConfig},
+};
 use move_vm_runtime::config::VMConfig;
 use serde_json::json;
 use std::{collections::BTreeSet, fmt, io::Write, path::Path, str::FromStr, sync::LazyLock};
@@ -81,8 +84,6 @@ pub static PRIMARY: LazyLock<RunConfig> = LazyLock::new(|| {
     // SAFETY: runs once, before any runner reads the environment, and no other thread reads
     // or writes it.
     unsafe {
-        // Makes the runner write captured output to the `.exp` sidecar instead of diffing it.
-        std::env::set_var("UPDATE_BASELINE", "1");
         // Includes the VM error message in the captured output.
         std::env::set_var("MOVE_TEST_DEBUG", "1");
     }
@@ -222,21 +223,26 @@ fn check_rewrite(test: &MasmTest, text: &str, primary: &str) -> Option<(Rewrite,
 /// Runs `text` under `run_config` and returns the captured output. `label` names the run in
 /// panic messages.
 fn run_text(run_config: &RunConfig, label: &str, text: &str) -> String {
-    let (result, output) = run_in_temp_file(text, "masm", |source, _| {
-        vm_test_harness::run_test_with_config(run_config.config.clone(), source)
+    let (result, output) = run_in_temp_file(text, "masm", |source, baseline| {
+        vm_test_harness::run_test_with_config_and_baseline(
+            run_config.config.clone(),
+            source,
+            baseline,
+        )
     });
     if let Err(err) = &result {
         panic!("vm_oracle: runner returned an error under {label}: {err}\n--full--\n{text}");
     }
-    output.unwrap_or_default()
+    output.unwrap_or_else(|| panic!("vm_oracle: the runner wrote no output under {label}"))
 }
 
-/// Writes `text` to a temporary `.{extension}` file and calls `run` with its path and the path
-/// of the `.exp` output next to it. Returns `run`'s result and the output it wrote, if any.
+/// Writes `text` to a temporary `.{extension}` file and calls `run` with its path and a baseline
+/// target that captures the run's output in the `.exp` file next to it. Returns `run`'s result and
+/// the output it wrote, if any.
 pub fn run_in_temp_file<E>(
     text: &str,
     extension: &str,
-    run: impl FnOnce(&Path, &Path) -> Result<(), E>,
+    run: impl FnOnce(&Path, &BaselineTarget) -> Result<(), E>,
 ) -> (Result<(), E>, Option<String>) {
     let mut source = tempfile::Builder::new()
         .suffix(&format!(".{extension}"))
@@ -245,36 +251,46 @@ pub fn run_in_temp_file<E>(
     source.write_all(text.as_bytes()).expect("write the source");
     source.flush().expect("flush the source");
     let exp_path = source.path().with_extension("exp");
-    let result = run(source.path(), &exp_path);
+    let result = run(
+        source.path(),
+        &BaselineTarget::at(&exp_path, UpdatePolicy::AlwaysWrite),
+    );
     let output = std::fs::read_to_string(&exp_path).ok();
     let _ = std::fs::remove_file(&exp_path);
     (result, output)
 }
 
-/// Adds `--gas-budget` to every `run` directive that lacks one, so all executions are metered.
+/// Adds `--gas-budget` to every `run` directive line that lacks one, so all executions are
+/// metered.
 pub fn with_gas_budget(text: &str) -> String {
     with_run_flag(text, "--gas-budget", GAS_BUDGET)
 }
 
-/// Appends `flag value` to every `run` directive that lacks `flag`.
-pub fn with_run_flag(text: &str, flag: &str, value: impl fmt::Display) -> String {
+/// Inserts `flag value` immediately after `run` on directive lines that do not already contain
+/// `flag`. This puts the option before any `--` terminator.
+fn with_run_flag(text: &str, flag: &str, value: impl fmt::Display) -> String {
     let mut out = String::with_capacity(text.len() + 256);
     for line in text.lines() {
-        out.push_str(line);
-        if is_run_directive(line) && !line.contains(flag) {
-            out.push_str(&format!(" {flag} {value}"));
+        match run_token_end(line) {
+            Some(run_end) if !line.contains(flag) => {
+                let (run, rest) = line.split_at(run_end);
+                out.push_str(&format!("{run} {flag} {value}{rest}"));
+            },
+            Some(_) | None => out.push_str(line),
         }
         out.push('\n');
     }
     out
 }
 
-/// Whether `line` is a `run` task directive.
-fn is_run_directive(line: &str) -> bool {
-    line.trim_start()
-        .strip_prefix("//#")
-        .and_then(|rest| rest.trim_start().strip_prefix("run"))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+/// The byte offset just past the `run` token in `line`, if `line` is a `run` task directive line.
+fn run_token_end(line: &str) -> Option<usize> {
+    let rest = line
+        .trim_start()
+        .strip_prefix("//#")?
+        .trim_start()
+        .strip_prefix("run")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| line.len() - rest.len())
 }
 
 fn alternate_index(text: &str) -> usize {

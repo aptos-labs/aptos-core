@@ -8,11 +8,15 @@
 //! Function and script run tasks execute on MonoVM and render
 //! outcomes in V1's baseline format.
 
-use crate::transactional_session::{
-    ArgumentError, PublishError, RunError, RunOutcome, RunReport, TransactionalSession,
+use crate::{
+    perturb,
+    transactional_session::{
+        ArgumentError, PublishError, RunError, RunOutcome, RunReport, TransactionalSession,
+    },
 };
 use anyhow::{bail, Result};
 use legacy_move_compiler::shared::known_attributes::KnownAttribute;
+use mono_move_core::PerturbConfig;
 use mono_move_output::v1_error::{v1_vm_error, MonoFailure};
 use move_binary_format::{
     errors::{set_stable_test_display, Location, PartialVMError, VMError},
@@ -104,7 +108,7 @@ impl<'a> MoveTestAdapter<'a> for MonoVMTestAdapter<'a> {
         task_opt: Option<TaskInput<(InitCommand, EmptyCommand)>>,
     ) -> (Self, Option<String>) {
         set_stable_test_display();
-        let mut session = TransactionalSession::new(&run_config.vm_config);
+        let mut session = TransactionalSession::new(&run_config.vm_config, run_perturb(None));
         session.commit(stage_precompiled_stdlib(
             session.storage(),
             pre_compiled_deps_v2,
@@ -170,6 +174,7 @@ impl<'a> MoveTestAdapter<'a> for MonoVMTestAdapter<'a> {
             &signers,
             &args,
             extra_args.heap_size,
+            run_perturb(extra_args.perturb.as_deref()),
         );
         let effects = self.effects_report(&result);
         let output = self
@@ -206,6 +211,7 @@ impl<'a> MoveTestAdapter<'a> for MonoVMTestAdapter<'a> {
             &signers,
             &args,
             extra_args.heap_size,
+            run_perturb(extra_args.perturb.as_deref()),
         );
         let effects = self.effects_report(&result);
         let output = match self.run_result(
@@ -324,6 +330,13 @@ impl MonoVMTestAdapter<'_> {
     }
 }
 
+/// Resolves the task's perturbations. Adapter entry points cannot propagate a
+/// configuration error separately from test output. Panicking keeps that error
+/// out of the baseline.
+fn run_perturb(explicit: Option<&str>) -> PerturbConfig {
+    perturb::resolve(explicit).unwrap_or_else(|err| panic!("{err:#}"))
+}
+
 /// Rejects gas budgets when callers bypass `supports_source`. Unmetered
 /// execution may not terminate where V1 stops with `OUT_OF_GAS`.
 fn gas_budget_error(gas_budget: Option<u64>) -> Option<String> {
@@ -356,6 +369,9 @@ pub fn run_transactional_test(
     path: &Path,
     baseline: &BaselineTarget,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Reports a `MONO_PERTURB` that does not parse or is refused as an error
+    // rather than as a panic in the adapter.
+    perturb::resolve(None)?;
     run_test_impl_with_baseline::<MonoVMTestAdapter>(
         config,
         path,

@@ -11,10 +11,10 @@ use crate::{
     },
     global_storage::{EntryPtr, ResourceReadWriteSet},
     heap::{
-        alloc_or_gc, deep_copy_batch_or_gc, deep_copy_or_gc, deserialize_or_gc,
+        alloc_or_gc, check_heap_guards, deep_copy_batch_or_gc, deep_copy_or_gc, deserialize_or_gc,
         evacuate_session_roots,
         macros::{alloc_captured_data, alloc_obj, alloc_vec, gc_collect, grow_vec_ref},
-        FrozenHeap, Heap, TopFrame,
+        poison_dead_elements, FrozenHeap, Heap, TopFrame,
     },
     invariant_violation,
     memory::{
@@ -25,6 +25,7 @@ use crate::{
         MemoryRegion,
     },
     native_context::{LoaderAccess, ProductionNativeContext, ProductionNativeRegistry},
+    poison,
     reentrancy::ReentrancyState,
     types::{
         ABORT_MESSAGE_SIZE_LIMIT, DEFAULT_HEAP_SIZE, DEFAULT_STACK_SIZE, META_SAVED_FP_OFFSET,
@@ -57,9 +58,9 @@ use mono_move_core::{
     BytecodeOffset, CallClosureOp, CallFrame, CmpKind, CodeOffset, ConstantPoolIndex,
     ErrorLocation, FrameOffset, Function, FunctionDefinitionIndex, FunctionRef, GasMeter,
     IntBinaryOp, IntCastOp, IntNegateOp, IntOperand, IntShiftOp, IntTy, LayoutId, LayoutKind,
-    LayoutProvider, MicroOp, PackClosureOp, PreparedModule, ResourceProvider, ShiftOperand,
-    VMInternalError, VMResult, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
-    CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
+    LayoutProvider, MicroOp, PackClosureOp, PerturbConfig, PerturbCounter, PreparedModule,
+    ResourceProvider, ShiftOperand, VMInternalError, VMResult, VecPackOp, VecUnpackOp,
+    CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID, CLOSURE_FUNC_REF_OFFSET,
@@ -516,6 +517,9 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
             ));
         }
         self.interp.prepare_call(self.func);
+        if self.interp.perturb.heap_guard() {
+            return self.interp.run_checking_heap_guards();
+        }
         self.interp.run()
     }
 }
@@ -850,6 +854,10 @@ pub struct InterpreterContext<'guard> {
     rng: StdRng,
     /// See [`InterpreterOptions::enable_debugging`].
     enable_debugging: bool,
+    /// The perturbations this context runs under, from the execution guard.
+    perturb: PerturbConfig,
+    /// Stream counter for frame poison fills.
+    poison_fills: PerturbCounter,
 }
 
 /// Construction options for an [`InterpreterContext`].
@@ -914,7 +922,13 @@ impl<'guard> InterpreterContext<'guard> {
         // INVARIANT: the root frame's metadata sits below every frame, so no
         // call writes it. It is written explicitly below.
         let stack = loader.guard().take_region(DEFAULT_STACK_SIZE);
-        let heap = Heap::from_region(loader.guard().take_region(options.heap_size));
+        let perturb = loader.guard().perturb();
+        let mut heap = if perturb.heap_guard() {
+            Heap::with_guard_room(loader.guard(), options.heap_size)
+        } else {
+            Heap::from_region(loader.guard().take_region(options.heap_size))
+        };
+        heap.set_perturb(perturb);
 
         // Built before the metadata writes below: it asserts the region is
         // large enough to hold them.
@@ -949,6 +963,8 @@ impl<'guard> InterpreterContext<'guard> {
             reentrancy: ReentrancyState::new(),
             rng: StdRng::seed_from_u64(0),
             enable_debugging: options.enable_debugging,
+            perturb,
+            poison_fills: PerturbCounter::ZERO,
         }
     }
 
@@ -1154,6 +1170,8 @@ impl<'guard> InterpreterContext<'guard> {
             reentrancy: _,
             rng: _,
             enable_debugging: _,
+            perturb,
+            poison_fills: _,
         } = self;
 
         // The call stack is gone and every handle is scoped to one allocation,
@@ -1162,6 +1180,12 @@ impl<'guard> InterpreterContext<'guard> {
         // original with a forwarding marker.
         if root_pool.has_live_roots() {
             invariant_violation!(LiveRootAtSessionEnd);
+        }
+
+        if perturb.heap_guard() {
+            // Check guards before resource comparison and evacuation. An out-of-bounds
+            // write could corrupt a value used by the comparison or a header used by GC.
+            check_heap_guards(&heap)?;
         }
 
         let guard = loader.guard();
@@ -1218,9 +1242,18 @@ impl<'guard> InterpreterContext<'guard> {
             write_ptr(base, META_SAVED_FUNC_PTR_OFFSET, null());
         }
 
-        // Zero everything beyond parameters (locals, metadata, callee
-        // arg/return region) so pointer slots start as null.
-        if func.zero_frame {
+        // Initialize everything beyond the parameters (locals, metadata,
+        // callee arg/return region) so pointer slots start as null: under
+        // `poison` fill it with poison and null the pointer slots, otherwise
+        // zero it if `func.zero_frame` asks for it.
+        if let Some(seed) = self.perturb.poison_seed() {
+            // SAFETY: `VMRegisters::new` set `fp` to the root frame base, the
+            // frame pointer of `func`, and `build_call` checked that the root
+            // frame's extended frame fits on the stack from there. There is no
+            // caller. The call takes `&mut self`, so no reference derived from
+            // `self`, including one into the stack, is live across it.
+            unsafe { self.poison_new_frame(self.registers.fp, func, None, seed) };
+        } else if func.zero_frame {
             unsafe {
                 std::ptr::write_bytes(
                     self.registers.fp.add(func.param_region_size),
@@ -1229,6 +1262,97 @@ impl<'guard> InterpreterContext<'guard> {
                 );
             }
         }
+    }
+
+    /// Poisons `func`'s extended frame past its parameters, including locals,
+    /// metadata, and the callee argument and return area. Clears pointer slots
+    /// in that range listed by either `func.frame_layout` or the immediate
+    /// caller's `frame_layout`. GC scans those slots at every collection, so an
+    /// unwritten slot must contain null. A slot listed only at a safe point stays
+    /// poisoned until written and is diagnosed if GC scans it first.
+    ///
+    /// The collector also scans older frames. The specializer builds their
+    /// frame layouts from home slots only, which lie below their callee
+    /// regions.
+    ///
+    /// # Safety
+    ///
+    /// `fp` must be a frame pointer for `func` whose extended frame lies in
+    /// the stack, the frame of `caller`, if any, must end at `fp`, and no
+    /// reference may borrow the bytes of `func`'s extended frame past its
+    /// parameters.
+    #[cold]
+    #[inline(never)]
+    unsafe fn poison_new_frame(
+        &mut self,
+        fp: *mut u8,
+        func: &Function,
+        caller: Option<&Function>,
+        seed: u64,
+    ) {
+        let stream = self.poison_fills.advance();
+        // SAFETY: the range is `func`'s extended frame past its parameters,
+        // which lies in the stack and which no reference borrows (this
+        // function's contract).
+        unsafe {
+            poison::poison_frame(
+                fp,
+                func.param_region_size,
+                func.extended_frame_size,
+                &func.frame_layout.heap_ptr_offsets,
+                seed,
+                stream,
+            )
+        };
+        if let Some(caller) = caller {
+            let caller_frame_size = caller.frame_size();
+            // SAFETY: the caller's frame ends at `fp` (this function's
+            // contract), so its frame pointer is `caller_frame_size` below,
+            // and the range is the one just poisoned, as offsets from that
+            // frame pointer: in the stack, and borrowed by no reference.
+            unsafe {
+                poison::null_slots(
+                    fp.sub(caller_frame_size),
+                    caller_frame_size.saturating_add(func.param_region_size),
+                    caller_frame_size.saturating_add(func.extended_frame_size),
+                    &caller.frame_layout.heap_ptr_offsets,
+                )
+            };
+        }
+    }
+
+    /// Poisons `[start, end)` relative to the caller's `fp`, clearing its
+    /// `frame_layout` pointer slots in that range. The range covers the callee
+    /// area beyond the returned values, or a native's return area beyond its
+    /// arguments.
+    ///
+    /// # Safety
+    ///
+    /// `fp` must be the frame pointer of `caller`, `[fp + start, fp + end)`
+    /// must lie in the stack, and no reference may borrow it.
+    #[cold]
+    #[inline(never)]
+    unsafe fn poison_callee_range(
+        &mut self,
+        caller: &Function,
+        fp: *mut u8,
+        start: usize,
+        end: usize,
+        seed: u64,
+    ) {
+        let stream = self.poison_fills.advance();
+        // SAFETY: forwarded from this function's contract: `[fp + start,
+        // fp + end)` lies in the stack and no reference borrows it.
+        unsafe {
+            poison::poison_frame(
+                fp,
+                start,
+                end,
+                &caller.frame_layout.heap_ptr_offsets,
+                seed,
+                stream,
+            )
+        };
     }
 
     /// Wipes the transaction state but reuses the allocated buffers, so a
@@ -1871,6 +1995,17 @@ impl InterpreterContext<'_> {
         unsafe { walk_stack_trace(&self.stack, self.registers) }
     }
 
+    /// Checks every heap guard after [`Self::run`] returns, even on error. This
+    /// catches guard damage after the last collection. A guard error takes
+    /// precedence over the call's result.
+    #[cold]
+    #[inline(never)]
+    fn run_checking_heap_guards(&mut self) -> VMResult<RuntimeStatus> {
+        let result = self.run();
+        check_heap_guards(&self.heap)?;
+        result
+    }
+
     fn run(&mut self) -> VMResult<RuntimeStatus> {
         if self.registers.is_idle() {
             invariant_violation!(Unreachable(
@@ -2276,6 +2411,33 @@ impl InterpreterContext<'_> {
                         regs.func = NonNull::new_unchecked(caller as *mut Function);
                         regs.pc = pc;
                         regs.fp = read_ptr(meta, META_SAVED_FP_OFFSET);
+                        if let Some(seed) = self.perturb.poison_seed() {
+                            let caller = &*caller;
+                            let returns_end = func
+                                .return_slots
+                                .iter()
+                                .map(|slot| {
+                                    usize::from(slot.offset).saturating_add(slot.size as usize)
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            // Return slot offsets are relative to the callee's
+                            // frame, which starts where the caller's ends.
+                            let start = caller.frame_size().saturating_add(returns_end);
+                            // SAFETY: `regs` now name the live caller frame,
+                            // and the range ends with its extended frame,
+                            // which is in the stack. The call takes
+                            // `&mut self`, so no reference derived from
+                            // `self`, including one into the stack, is live
+                            // across it.
+                            self.poison_callee_range(
+                                caller,
+                                regs.fp,
+                                start,
+                                caller.extended_frame_size,
+                                seed,
+                            );
+                        }
                         continue;
                     },
 
@@ -2563,6 +2725,11 @@ impl InterpreterContext<'_> {
                             elem_size as usize,
                         );
                         write_u64(vec_ptr, VEC_LENGTH_OFFSET, new_len);
+                        if self.perturb.heap_dead() {
+                            // SAFETY: the popped slot lies in the vector's
+                            // capacity, and its element was copied out.
+                            poison_dead_elements(&mut self.heap, vec_ptr, new_len, 1, elem_size);
+                        }
                     },
 
                     MicroOp::VecLoadElem {
@@ -3917,12 +4084,21 @@ impl InterpreterContext<'_> {
     ) -> VMResult<()> {
         // Charge the callee's entry block before any of its instructions run.
         self.charge_gas(callee.entry_gas)?;
+        // SAFETY: `new_fp` starts the callee's extended frame, which fits on
+        // the stack, and `regs` are the caller's, whose frame ends at `new_fp`
+        // (this function's contract). `poison_new_frame` takes `&mut self`, so
+        // no reference derived from `self`, including one into the stack, is
+        // live across it.
         unsafe {
-            // Zero everything beyond parameters (locals, metadata, callee
-            // arg/return region) so pointer slots start as null.
+            // Initialize everything beyond the parameters (locals, metadata,
+            // callee arg/return region) so pointer slots start as null: under
+            // `poison` fill it with poison and null the pointer slots,
+            // otherwise zero it if `callee.zero_frame` asks for it.
             // The parameter region (0..param_region_size) was already
             // written by the caller as call arguments.
-            if callee.zero_frame {
+            if let Some(seed) = self.perturb.poison_seed() {
+                self.poison_new_frame(new_fp, callee, Some(caller), seed);
+            } else if callee.zero_frame {
                 let zero_size = callee.extended_frame_size - callee.param_region_size;
                 std::ptr::write_bytes(new_fp.add(callee.param_region_size), 0, zero_size);
             }
@@ -3985,14 +4161,36 @@ impl InterpreterContext<'_> {
         // as some natives may want to inspect the call stack.
         unsafe { self.write_frame_metadata(caller, &regs, FrameFlag::Unchecked) };
 
-        // Zero out return-slot bytes that extend past the args, for extra safety.
+        // Initialize only the return bytes beyond the arguments so the native can
+        // still read its inputs. Under `poison`, unwritten return bytes are detectable.
         if abi.total_frame_size() > abi.args_end() {
-            unsafe {
-                std::ptr::write_bytes(
-                    new_fp.add(abi.args_end() as usize),
-                    0,
-                    (abi.total_frame_size() - abi.args_end()) as usize,
-                );
+            if let Some(seed) = self.perturb.poison_seed() {
+                // The native's frame starts where the caller's frame ends.
+                let native_fp_offset = caller.frame_size();
+                // SAFETY: `regs.fp` is the frame pointer of `caller`, and
+                // `check_stack_for_call` checked that the native's frame, which
+                // holds the range, fits on the stack. The call takes
+                // `&mut self`, so no reference derived from `self`, including
+                // one into the stack, is live across it.
+                unsafe {
+                    self.poison_callee_range(
+                        caller,
+                        regs.fp,
+                        native_fp_offset.saturating_add(abi.args_end() as usize),
+                        native_fp_offset.saturating_add(abi.total_frame_size() as usize),
+                        seed,
+                    )
+                };
+            } else {
+                // SAFETY: `check_stack_for_call` checked that the native's
+                // frame, which holds the range, fits on the stack.
+                unsafe {
+                    std::ptr::write_bytes(
+                        new_fp.add(abi.args_end() as usize),
+                        0,
+                        (abi.total_frame_size() - abi.args_end()) as usize,
+                    );
+                }
             }
         }
 
@@ -4041,6 +4239,34 @@ impl InterpreterContext<'_> {
             func(&ctx)
         };
         self.registers.fp = saved_fp;
+        if let Some(seed) = self.perturb.poison_seed() {
+            if matches!(result, Ok(NativeStatus::Success)) {
+                // Return slot offsets are relative to the native's frame,
+                // which starts where the caller's frame ends.
+                let returns_end = abi
+                    .returns()
+                    .iter()
+                    .map(|slot| (slot.offset as usize).saturating_add(slot.size as usize))
+                    .max()
+                    .unwrap_or(0);
+                let start = caller.frame_size().saturating_add(returns_end);
+                // SAFETY: `regs.fp` is the frame pointer of `caller`, and the
+                // range ends with its extended frame, which is in the stack.
+                // The native call has returned and its context is out of scope,
+                // so it holds no borrow of the range. The call takes
+                // `&mut self`, so no other reference derived from `self` is
+                // live across it either.
+                unsafe {
+                    self.poison_callee_range(
+                        caller,
+                        regs.fp,
+                        start,
+                        caller.extended_frame_size,
+                        seed,
+                    )
+                };
+            }
+        }
 
         result.map(|status| match status {
             NativeStatus::Success => None,

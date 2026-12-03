@@ -10,16 +10,16 @@ use crate::{
 };
 use bytes::Bytes;
 use mono_move_core::{
-    intern_type_tag, nominal_tag,
+    intern_type_tag, nominal_tag, run_with_limit_rule,
     storage::resource_provider::InMemoryStorageKey,
     type_tag_of,
     types::{is_signer_or_signer_immut_ref, InternedType},
     BytecodeOffset, CallFrame, Function, FunctionDefinitionIndex, GasMeter, Interner,
-    VMInternalError,
+    PerturbConfig, VMInternalError,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
-use mono_move_output::{gap::gap, v1_return_bcs};
+use mono_move_output::{gap::gap, v1_error::resource_limit, v1_return_bcs};
 use mono_move_runtime::{
     serialize, CompletedCall, InterpreterContext, InterpreterOptions, RuntimeError, RuntimeStatus,
     SessionEffects, WriteClass,
@@ -58,6 +58,9 @@ pub struct TransactionalSession {
     ctx: GlobalContext,
     storage: InMemoryStorage,
     module_provider: InMemoryModuleProvider,
+    /// The perturbation configuration publishing loads modules under. Each
+    /// run brings its own.
+    perturb: PerturbConfig,
 }
 
 /// Failure in V1 publishing checks or MonoVM loading.
@@ -154,7 +157,9 @@ impl From<VMInternalError> for RunError {
 }
 
 impl TransactionalSession {
-    pub fn new(vm_config: &VMConfig) -> Self {
+    /// A session whose publishing loads modules under the perturbation
+    /// configuration `perturb`.
+    pub fn new(vm_config: &VMConfig, perturb: PerturbConfig) -> Self {
         Self {
             ctx: GlobalContext::with_num_execution_workers(1),
             storage: InMemoryStorage::new_with_runtime_environment(create_runtime_environment(
@@ -164,6 +169,7 @@ impl TransactionalSession {
                 vm_config.deserializer_config.clone(),
                 vm_config.verifier_config.clone(),
             ),
+            perturb,
         }
     }
 
@@ -196,11 +202,10 @@ impl TransactionalSession {
         Ok(())
     }
 
-    /// Runs `module::function<ty_args>` on MonoVM, unmetered, with `signers`
-    /// and BCS `args` placed positionally as V1 places them (signers first).
-    /// Commits resource writes on success. Aborts and execution errors discard writes;
-    /// a storage commit error may leave partial writes. `heap_size` overrides the heap's
-    /// default capacity in bytes.
+    /// Runs `module::function<ty_args>` unmetered with `signers` before BCS `args`,
+    /// as in V1. `heap_size` overrides the default capacity in bytes.
+    /// [`run_with_limit_rule`] may retry unperturbed. Only a successful execution
+    /// produces writes to commit. A storage commit error can leave partial writes.
     pub fn run(
         &mut self,
         module: &ModuleId,
@@ -209,6 +214,7 @@ impl TransactionalSession {
         signers: &[AccountAddress],
         args: &[Vec<u8>],
         heap_size: Option<usize>,
+        perturb: PerturbConfig,
     ) -> Result<RunReport, RunError> {
         self.run_callee(
             Callee::Function { module, function },
@@ -216,13 +222,14 @@ impl TransactionalSession {
             signers,
             args,
             heap_size,
+            perturb,
         )
     }
 
-    /// Runs the serialized `script` on MonoVM with `ty_args`, unmetered.
-    /// Links against published modules and places `signers` before BCS `args`.
-    /// Commits writes after successful execution; a commit error may leave partial writes.
-    /// `heap_size` overrides the heap's default capacity in bytes.
+    /// Runs `script` unmetered with `ty_args`, linking against published modules
+    /// and placing `signers` before BCS `args`. `heap_size` overrides the default
+    /// capacity in bytes. [`run_with_limit_rule`] may retry unperturbed. Writes
+    /// are committed after success, and a commit error can leave partial writes.
     pub fn run_script(
         &mut self,
         script: &[u8],
@@ -230,10 +237,45 @@ impl TransactionalSession {
         signers: &[AccountAddress],
         args: &[Vec<u8>],
         heap_size: Option<usize>,
+        perturb: PerturbConfig,
     ) -> Result<RunReport, RunError> {
-        self.run_callee(Callee::Script(script), ty_args, signers, args, heap_size)
+        self.run_callee(
+            Callee::Script(script),
+            ty_args,
+            signers,
+            args,
+            heap_size,
+            perturb,
+        )
     }
 
+    /// Returns the outcome of one `module::function<ty_args>` execution under
+    /// `perturb`, without retrying or committing writes. Tests use this to observe
+    /// the perturbed outcome directly.
+    pub fn run_attempt(
+        &mut self,
+        module: &ModuleId,
+        function: &IdentStr,
+        ty_args: &[TypeTag],
+        signers: &[AccountAddress],
+        args: &[Vec<u8>],
+        heap_size: Option<usize>,
+        perturb: PerturbConfig,
+    ) -> Result<RunOutcome, RunError> {
+        self.execute_once(
+            Callee::Function { module, function },
+            ty_args,
+            signers,
+            args,
+            heap_size,
+            perturb,
+        )
+        .map(|(outcome, _, _)| outcome)
+    }
+
+    /// Each attempt executes against the same storage. After [`run_with_limit_rule`]
+    /// selects an outcome, commits only that attempt's writes. Aborts produce no
+    /// writes, and execution errors return before the commit.
     fn run_callee(
         &mut self,
         callee: Callee<'_>,
@@ -241,37 +283,22 @@ impl TransactionalSession {
         signers: &[AccountAddress],
         args: &[Vec<u8>],
         heap_size: Option<usize>,
+        perturb: PerturbConfig,
     ) -> Result<RunReport, RunError> {
-        let mut options = InterpreterOptions::default();
-        if let Some(heap_size) = heap_size {
-            options.heap_size = heap_size;
-        }
-        let (outcome, writes, gc_count) =
-            with_guard(&mut self.ctx, |guard| -> Result<_, RunError> {
-                let natives = build_natives();
-                let resources = storage_resource_provider(guard, &self.storage);
-                let loader = Loader::new_with_policy(
-                    guard,
-                    &self.module_provider,
-                    LoadingPolicy::Lazy(LoweringPolicy::Lazy),
-                    natives,
-                );
-                let mut interp = InterpreterContext::new_with_options(
-                    loader,
-                    GasMeter::with_max_budget(),
-                    &resources,
-                    natives,
-                    options,
-                )
-                .with_extensions(seed_extensions(false));
-                let outcome = execute(guard, &mut interp, callee, ty_args, signers, args)?;
-                let gc_count = interp.gc_count();
-                let writes = match &outcome {
-                    RunOutcome::Success { .. } => resource_changes(guard, &interp.finish()?)?,
-                    RunOutcome::Aborted { .. } => ChangeSet::new(),
-                };
-                Ok((outcome, writes, gc_count))
-            })?;
+        let (outcome, writes, gc_count) = run_with_limit_rule(
+            perturb,
+            |config| self.execute_once(callee, ty_args, signers, args, heap_size, config),
+            |executed| match executed {
+                Err(RunError::Vm(err)) => resource_limit(err),
+                Ok(_)
+                | Err(
+                    RunError::Arguments(_)
+                    | RunError::VmUnsupported(_)
+                    | RunError::Unsupported(_)
+                    | RunError::Commit(_),
+                ) => None,
+            },
+        )?;
         // TODO(correctness): `InMemoryStorage::apply` is not atomic. It applies
         // changes key by key and stops at the first error, so a `Commit` error
         // leaves the earlier writes in storage. Stage the changes on a copy and
@@ -283,6 +310,48 @@ impl TransactionalSession {
             outcome,
             writes,
             gc_count,
+        })
+    }
+
+    /// Runs `callee` under `perturb` without committing: returns the outcome,
+    /// the writes to commit and the collection count.
+    fn execute_once(
+        &mut self,
+        callee: Callee<'_>,
+        ty_args: &[TypeTag],
+        signers: &[AccountAddress],
+        args: &[Vec<u8>],
+        heap_size: Option<usize>,
+        perturb: PerturbConfig,
+    ) -> Result<(RunOutcome, ChangeSet, usize), RunError> {
+        let mut options = InterpreterOptions::default();
+        if let Some(heap_size) = heap_size {
+            options.heap_size = heap_size;
+        }
+        with_guard(&mut self.ctx, perturb, |guard| -> Result<_, RunError> {
+            let natives = build_natives();
+            let resources = storage_resource_provider(guard, &self.storage);
+            let loader = Loader::new_with_policy(
+                guard,
+                &self.module_provider,
+                LoadingPolicy::Lazy(LoweringPolicy::Lazy),
+                natives,
+            );
+            let mut interp = InterpreterContext::new_with_options(
+                loader,
+                GasMeter::with_max_budget(),
+                &resources,
+                natives,
+                options,
+            )
+            .with_extensions(seed_extensions(false));
+            let outcome = execute(guard, &mut interp, callee, ty_args, signers, args)?;
+            let gc_count = interp.gc_count();
+            let writes = match &outcome {
+                RunOutcome::Success { .. } => resource_changes(guard, &interp.finish()?)?,
+                RunOutcome::Aborted { .. } => ChangeSet::new(),
+            };
+            Ok((outcome, writes, gc_count))
         })
     }
 
@@ -304,7 +373,7 @@ impl TransactionalSession {
         for (id, bytes) in modules {
             provider.add_module_bytes(*id.address(), id.name().to_owned(), bytes.clone());
         }
-        with_guard(&mut self.ctx, |guard| {
+        with_guard(&mut self.ctx, self.perturb, |guard| {
             let loader = Loader::new_with_policy(
                 guard,
                 &provider,
@@ -330,9 +399,15 @@ impl TransactionalSession {
     }
 }
 
-/// Runs `operation` under a fresh execution guard, then resets the context's
-/// caches and arenas so nothing arena-bound outlives the operation.
-fn with_guard<T>(ctx: &mut GlobalContext, operation: impl FnOnce(&ExecutionGuard<'_>) -> T) -> T {
+/// Runs `operation` under a fresh execution guard and the perturbation
+/// configuration `perturb`, then resets the context's caches and arenas so
+/// nothing arena-bound outlives the operation.
+fn with_guard<T>(
+    ctx: &mut GlobalContext,
+    perturb: PerturbConfig,
+    operation: impl FnOnce(&ExecutionGuard<'_>) -> T,
+) -> T {
+    ctx.set_perturb_config(perturb);
     let result = {
         let guard = ctx
             .try_execution_context(0)
@@ -344,6 +419,7 @@ fn with_guard<T>(ctx: &mut GlobalContext, operation: impl FnOnce(&ExecutionGuard
 }
 
 /// A published function or serialized script to execute.
+#[derive(Clone, Copy)]
 enum Callee<'a> {
     Function {
         module: &'a ModuleId,

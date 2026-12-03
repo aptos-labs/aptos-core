@@ -4,11 +4,24 @@
 //! Fuzz target: runs each test on V1 and on MonoMove and reports where they disagree (see
 //! [`mono_oracle`]).
 //!
-//! Inputs are encoded tests, mutated as in `run_vm_mutate`. An input that is the text of a
-//! transactional test (Move or assembly) runs as is, so corpus sources and reduced findings can
-//! be replayed.
+//! Accepts encoded tests (mutated as in `run_vm_mutate`) and transactional Move or assembly
+//! source. The oracle strips literal `--heap-size` and `--perturb` run flags before choosing its
+//! configurations. To replay a perturbed finding, use the saved source and the recorded
+//! environment settings, such as `MASM_SMITH_DIFF_PERTURB=layout=7`.
 //!
 //! Run with `-max_len` above the default 4096: encoded tests reach several KiB.
+//!
+//! To sweep a corpus after a campaign, replay it once in the sweep mode, which skips V1 and runs
+//! MonoMove under several perturbed configurations per input:
+//!
+//! ```sh
+//! MASM_SMITH_DIFF_SWEEP=8 MASM_SMITH_DIFF_FINDINGS=<dir> MASM_SMITH_STATS=<file> \
+//!     cargo fuzz run run_vm_diff <corpus dir> -- -runs=0 -max_len=65536
+//! ```
+//!
+//! The sweep runs v2 unmetered and skips V1, so V1's gas limit cannot bound a task. A libFuzzer
+//! `-timeout` stops the entire process. To cover the remaining inputs, set the timed-out input
+//! aside and restart, or sweep separate corpus directories in separate processes.
 
 #![no_main]
 
@@ -18,6 +31,8 @@
 mod mono_allowlist;
 #[path = "common/mono_oracle.rs"]
 mod mono_oracle;
+#[path = "common/mono_perturb.rs"]
+mod mono_perturb;
 #[path = "common/mutation.rs"]
 mod mutation;
 #[path = "common/state_feedback.rs"]
@@ -31,7 +46,7 @@ mod vm_oracle;
 
 use libfuzzer_sys::{fuzz_crossover, fuzz_mutator, fuzz_target};
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: mono_oracle::init(), |data: &[u8]| {
     if let Some(text) = source_text(data) {
         mono_oracle::run_source(text, source_extension(text));
         return;

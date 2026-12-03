@@ -56,7 +56,8 @@ use mono_move_alloc::{GlobalArenaPool, GlobalArenaPtr, GlobalArenaShard, MemoryR
 use mono_move_core::{
     reserved_layout_id, reserved_layouts, DescriptorId, DescriptorProvider, FrameOffset,
     FrameworkSymbols, FunctionRef, Interner, LayoutId, LayoutProvider, ModuleId, ObjectDescriptor,
-    TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
+    PerturbConfig, TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID,
+    TRIVIAL_DESCRIPTOR_ID,
 };
 use move_binary_format::{file_format::SignatureToken, CompiledModule};
 use shared_dsa::UnorderedMap;
@@ -148,6 +149,8 @@ struct Context {
     /// would expose an ordering based on `TypeId`, which depends on the
     /// compiler.
     preinstalled: UnorderedMap<TypeId, Box<dyn Any + Send + Sync>>,
+    /// Perturbations shared by all executions on this context. Arena resets preserve them.
+    perturb: PerturbConfig,
 }
 
 /// Storage for the published object-descriptor set.
@@ -376,6 +379,7 @@ impl GlobalContext {
                 descriptors: Descriptors::default(),
                 layouts: Layouts::default(),
                 preinstalled: UnorderedMap::new(),
+                perturb: PerturbConfig::NONE,
             },
             global_arena: GlobalArenaPool::with_num_arenas(num_workers),
             maintenance_config,
@@ -393,6 +397,24 @@ impl GlobalContext {
         self.ctx
             .preinstalled
             .insert(TypeId::of::<T>(), Box::new(value));
+    }
+
+    /// Sets the perturbations for subsequent executions. Changing the configuration
+    /// resets the arena pool, invalidating prepared code and dropping values
+    /// preinstalled by the client. Reapplying the current configuration keeps both.
+    /// See [`MaintenanceGuard::reset_arena_pool`].
+    pub fn set_perturb_config(&mut self, perturb: PerturbConfig) {
+        if self.ctx.perturb == perturb {
+            return;
+        }
+        self.maintenance_context().reset_arena_pool();
+        self.ctx.perturb = perturb;
+    }
+
+    /// The perturbations executions on this context run under.
+    #[inline]
+    pub fn perturb_config(&self) -> PerturbConfig {
+        self.ctx.perturb
     }
 
     /// Transitions to maintenance mode by obtaining a [`MaintenanceGuard`]
@@ -515,6 +537,13 @@ impl<'ctx> ExecutionGuard<'ctx> {
     pub fn framework_symbols(&self) -> &'ctx FrameworkSymbols {
         self.preinstalled::<FrameworkSymbols>()
             .expect("the framework symbols are installed at construction and after every reset")
+    }
+
+    /// The perturbations this execution runs under, set by
+    /// [`GlobalContext::set_perturb_config`].
+    #[inline]
+    pub fn perturb(&self) -> PerturbConfig {
+        self.ctx.perturb
     }
 
     /// Inserts a loaded module into the cache, keyed by its interned ID.
@@ -1141,6 +1170,8 @@ impl<'ctx> MaintenanceGuard<'ctx> {
             descriptors,
             layouts,
             preinstalled,
+            // Configuration, not a cache: kept across resets.
+            perturb: _,
         } = self.ctx;
 
         identifiers.clear();

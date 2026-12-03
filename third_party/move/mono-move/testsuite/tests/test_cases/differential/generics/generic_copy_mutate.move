@@ -3,6 +3,8 @@
 // through one copy are not seen through the others, read back after a collection. In
 // `closure_box` one copy's function value is replaced; the source and the other copy keep
 // the original closure and its captured vector.
+//
+// `closure_box` uses `--perturb none` because skipping a pass can change what fits in 560 bytes.
 
 // RUN: publish
 module 0x42::gcm {
@@ -87,7 +89,7 @@ module 0x42::gcm {
 
 // 560 bytes is the smallest heap in which the three closure copies made after the forced
 // collection fit, so that collection is the only one.
-// RUN: execute 0x42::gcm::closure_box --args 5 --heap-size 560
+// RUN: execute 0x42::gcm::closure_box --args 5 --heap-size 560 --perturb none
 // CHECK: results: 105095, 95
 // CHECK-GC-COUNT: 1
 

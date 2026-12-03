@@ -28,7 +28,7 @@
 
 use mono_move_core::{
     BytecodeOffset, CallFrame, ErrorLocation, ExecutionErrorKind, IntTy, MeteringError,
-    VMInternalError,
+    ResourceLimit, VMInternalError,
 };
 use mono_move_loader::LoaderError;
 use mono_move_runtime::{ArithOp, GlobalStorageOp, ReportedIntValue, RuntimeError};
@@ -335,6 +335,61 @@ pub fn describe(err: &VMInternalError) -> V1Equivalent {
 /// Callers comparing with V1 must treat the fallback as a divergence.
 pub fn describe_or_fallback(err: &VMInternalError) -> V1ErrorInfo {
     fallback_info(err, describe(err))
+}
+
+/// Classifies errors that stop execution at a resource limit. Of the errors mapped
+/// to `MEMORY_LIMIT_EXCEEDED`, only heap exhaustion qualifies. `AllocationTooLarge`
+/// and `VecAllocSizeOverflow` depend on the size of a single allocation.
+pub fn resource_limit(err: &VMInternalError) -> Option<ResourceLimit> {
+    use RuntimeError as E;
+    if let Some(err) = err.downcast_ref::<MeteringError>() {
+        return match err {
+            MeteringError::OutOfGas => Some(ResourceLimit::Gas),
+            MeteringError::Interrupted => None,
+        };
+    }
+    match err.downcast_ref::<RuntimeError>()? {
+        E::StackOverflow => Some(ResourceLimit::Stack),
+        E::OutOfHeapMemory { .. } => Some(ResourceLimit::Heap),
+        E::ArgumentStorageRead(inner) => resource_limit(inner),
+        E::AllocationTooLarge { .. }
+        | E::VecAllocSizeOverflow
+        | E::ArithmeticOverflow { .. }
+        | E::ArithmeticUnderflow { .. }
+        | E::DivisionByZero { .. }
+        | E::ShiftAmountOutOfRange { .. }
+        | E::ArithmeticUnderOverflow { .. }
+        | E::DivisionOverflow { .. }
+        | E::NegateMinOverflow { .. }
+        | E::CastOutOfRange { .. }
+        | E::PopFromEmptyVector
+        | E::VecUnpackLengthMismatch { .. }
+        | E::VectorIndexOutOfBounds { .. }
+        | E::ResourceDoesNotExist { .. }
+        | E::ResourceAlreadyExists { .. }
+        | E::ReentrancyUnderModuleLock { .. }
+        | E::ResourceAccessDuringReentrancy { .. }
+        | E::EnumVariantMismatch { .. }
+        | E::InvalidAbortMessage { .. }
+        | E::AbortMessageTooLong { .. }
+        | E::StateKeyTypeTooDeep
+        | E::BCSEof
+        | E::BCSInvalidUleb
+        | E::BCSSequenceTooLong { .. }
+        | E::BCSRemainingInput { .. }
+        | E::BCSInvalidBool { .. }
+        | E::BCSSignerNotDeserializable
+        | E::BCSInvalidEnumTag { .. }
+        | E::BCSInvalidClosure(_)
+        | E::ValueNotSerializable(_)
+        | E::FunctionValuesNotOrdered
+        | E::MalformedStringArgument
+        | E::ObjectArgumentDoesNotExist
+        | E::ObjectArgumentLacksResource
+        | E::InvariantViolation(_)
+        | E::ResourceProvider(_)
+        | E::Unsupported(_) => None,
+    }
 }
 
 /// Returns details from `equivalent`, using a fallback if no V1 equivalent
@@ -891,6 +946,58 @@ mod tests {
         };
         assert_eq!(info.status, StatusCode::OUT_OF_GAS);
         assert_eq!(info.message, V1Message::Absent);
+    }
+
+    #[test]
+    fn resource_limits_are_stack_heap_and_gas_exhaustion() {
+        let limit_of = |err: VMInternalError| resource_limit(&err);
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::StackOverflow)),
+            Some(ResourceLimit::Stack)
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::OutOfHeapMemory {
+                requested: 64
+            })),
+            Some(ResourceLimit::Heap)
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::ArgumentStorageRead(
+                VMInternalError::new(RuntimeError::OutOfHeapMemory { requested: 64 })
+            ))),
+            Some(ResourceLimit::Heap)
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(MeteringError::OutOfGas)),
+            Some(ResourceLimit::Gas)
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(MeteringError::Interrupted)),
+            None
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::AllocationTooLarge {
+                requested: 1 << 40
+            })),
+            None
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::VecAllocSizeOverflow)),
+            None
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(RuntimeError::DivisionByZero {
+                op: ArithOp::Div
+            })),
+            None
+        );
+        assert_eq!(
+            limit_of(VMInternalError::new(LoaderError::ModuleNotFound {
+                address: AccountAddress::ONE,
+                name: "gone".to_string(),
+            })),
+            None
+        );
     }
 
     /// An interrupt gets V1's speculative-abort status, which is never kept.

@@ -1,0 +1,81 @@
+=== micro-ops ===
+// module 0x42::printed_first
+
+fun count() {
+  frame_data_size: 88
+  entry_gas: 12
+  code:
+    0: VecNew [8] @0
+    1: StoreImm8 [16] <- #0 @2
+    2: JumpGreaterEqualU64 @10 [16] >= [0] gas_taken=58 gas_fallthrough=113 @6
+    3: SlotBorrow [24] <- &[8] @8
+    4: StoreImmVec [40] <- const[0] @10
+    5: Move8 [56] <- [40] @11
+    6: Move8 [48] <- [16] @11
+    7: VecPushBack [24].push([48], size=16, desc=3) @12
+    8: AddU64Imm [16] <- [16] + #1 @15
+    9: Jump @2 gas=3 @17
+    10: SlotBorrow [64] <- &[8] @18
+    11: VecLen [80] <- vec_len([64]) @19
+    12: Move8 [0] <- [80] @20
+    13: Return @20
+  safe_point_layouts:
+    4: []
+    7: []
+}
+
+fun words() {
+  frame_data_size: 72
+  entry_gas: 12
+  code:
+    0: VecNew [8] @0
+    1: StoreImm8 [16] <- #0 @2
+    2: JumpGreaterEqualU64 @9 [16] >= [0] gas_taken=58 gas_fallthrough=104 @6
+    3: SlotBorrow [24] <- &[8] @8
+    4: AddU64Imm [40] <- [16] + #1 @12
+    5: VecPack [48] <- [[16], [40]] (size=8, desc=0) @13
+    6: VecPushBack [24].push([48], size=8, desc=2) @14
+    7: AddU64Imm [16] <- [16] + #1 @17
+    8: Jump @2 gas=3 @19
+    9: SlotBorrow [56] <- &[8] @20
+    10: VecLen [40] <- vec_len([56]) @21
+    11: Move8 [0] <- [40] @22
+    12: Return @22
+  safe_point_layouts:
+    5: []
+    6: []
+}
+=== micro-ops ===
+// module 0x42::printed_second
+
+fun lines() {
+  frame_data_size: 88
+  entry_gas: 12
+  code:
+    0: VecNew [8] @0
+    1: StoreImm8 [16] <- #0 @2
+    2: JumpGreaterEqualU64 @16 [16] >= [0] gas_taken=58 gas_fallthrough=8 @6
+    3: ModU64Imm [24] <- [16] % #2 @10
+    4: JumpIntCmp @10 [24] != u64 #0 gas_taken=102 gas_fallthrough=38 @11
+    5: SlotBorrow [32] <- &[8] @14
+    6: EnumNew [48] desc=4 tag #0 @15
+    7: VecPushBack [32].push([48], size=8, desc=2) @16
+    8: AddU64Imm [16] <- [16] + #1 @19
+    9: Jump @2 gas=3 @21
+    10: SlotBorrow [32] <- &[8] @22
+    11: VecPack [56] <- [[16]] (size=8, desc=0) @24
+    12: EnumNew [48] desc=4 tag #1 @25
+    13: HeapMoveTo8 [48]+8 <- [56] @25
+    14: VecPushBack [32].push([48], size=8, desc=2) @26
+    15: Jump @8 gas=7 @27
+    16: SlotBorrow [64] <- &[8] @28
+    17: VecLen [24] <- vec_len([64]) @29
+    18: Move8 [0] <- [24] @30
+    19: Return @30
+  safe_point_layouts:
+    6: []
+    7: []
+    11: []
+    12: []
+    14: []
+}

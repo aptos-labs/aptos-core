@@ -6,7 +6,7 @@
 
 use mono_move_core::{
     types::{view_type, Type},
-    Interner,
+    Interner, PerturbConfig,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use move_core_types::{account_address::AccountAddress, ident_str};
@@ -195,4 +195,78 @@ fn test_preinstalled_value_missing() {
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
     assert!(guard.preinstalled::<Missing>().is_none());
+}
+
+#[test]
+fn test_perturb_config_defaults_to_none() {
+    let ctx = GlobalContext::with_num_execution_workers(1);
+    assert_eq!(ctx.perturb_config(), PerturbConfig::NONE);
+    assert_eq!(
+        ctx.try_execution_context(0).unwrap().perturb(),
+        PerturbConfig::NONE
+    );
+}
+
+#[test]
+fn test_perturb_config_is_read_by_guards_and_survives_reset() {
+    if !PerturbConfig::AVAILABLE {
+        return;
+    }
+    let perturb = PerturbConfig::parse("poison=3,gc").unwrap();
+    let mut ctx = GlobalContext::with_num_execution_workers(2);
+    ctx.set_perturb_config(perturb);
+    assert_eq!(ctx.perturb_config(), perturb);
+    assert_eq!(ctx.try_execution_context(0).unwrap().perturb(), perturb);
+    assert_eq!(ctx.try_execution_context(1).unwrap().perturb(), perturb);
+
+    ctx.maintenance_context().reset_arena_pool();
+    assert_eq!(ctx.try_execution_context(0).unwrap().perturb(), perturb);
+
+    ctx.set_perturb_config(PerturbConfig::NONE);
+    assert_eq!(
+        ctx.try_execution_context(0).unwrap().perturb(),
+        PerturbConfig::NONE
+    );
+}
+
+/// A fresh context with one interned identifier and one preinstalled value on
+/// top of what it starts with. Returns the context and its starting
+/// identifier count.
+fn context_with_cached_state() -> (GlobalContext, usize) {
+    struct Marker;
+
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    let base_identifiers = ctx.maintenance_context().interned_identifiers_count();
+    ctx.try_execution_context(0)
+        .unwrap()
+        .identifier_of(ident_str!("foo"));
+    ctx.preinstall(Marker);
+    {
+        let guard = ctx.maintenance_context();
+        assert_eq!(guard.interned_identifiers_count(), base_identifiers + 1);
+        assert_eq!(guard.preinstalled_count(), 2);
+    }
+    (ctx, base_identifiers)
+}
+
+#[test]
+fn test_set_perturb_config_to_current_keeps_caches() {
+    let (mut ctx, base_identifiers) = context_with_cached_state();
+    ctx.set_perturb_config(ctx.perturb_config());
+    let guard = ctx.maintenance_context();
+    assert_eq!(guard.interned_identifiers_count(), base_identifiers + 1);
+    assert_eq!(guard.preinstalled_count(), 2);
+}
+
+#[test]
+fn test_set_perturb_config_to_different_resets_caches() {
+    if !PerturbConfig::AVAILABLE {
+        return;
+    }
+    let (mut ctx, base_identifiers) = context_with_cached_state();
+    ctx.set_perturb_config(PerturbConfig::parse("gc").unwrap());
+    let guard = ctx.maintenance_context();
+    assert_eq!(guard.interned_identifiers_count(), base_identifiers);
+    // Only the framework symbols, reinstalled by the reset.
+    assert_eq!(guard.preinstalled_count(), 1);
 }

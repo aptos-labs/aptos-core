@@ -177,6 +177,12 @@ fn check_overrides(override_root: &Path, expected: &[Override]) {
 }
 
 fn main() {
+    // One error for the whole run, rather than one per test, when
+    // `MONO_PERTURB` does not parse or is refused.
+    if let Err(err) = mono_move_testsuite::perturb::resolve(None) {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    }
     let override_root = workspace_root().join(OVERRIDE_ROOT);
     let mut tests = Vec::new();
     let mut overrides = Vec::new();

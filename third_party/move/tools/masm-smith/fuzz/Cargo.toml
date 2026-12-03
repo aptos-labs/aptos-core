@@ -15,6 +15,7 @@ arbitrary = { workspace = true, features = ["derive"] }
 either = { workspace = true }
 libfuzzer-sys = "0.4.9"
 masm-smith = { workspace = true }
+mono-move-core = { workspace = true }
 mono-move-testsuite = { workspace = true }
 move-asm = { workspace = true }
 move-binary-format = { workspace = true }

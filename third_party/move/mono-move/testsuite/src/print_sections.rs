@@ -13,6 +13,9 @@
 //! - `stackless`
 //! - `micro-ops`
 //! - `frame-layout`
+//!
+//! Output never depends on a perturbation configuration: modules are
+//! translated and lowered under [`PerturbConfig::NONE`].
 
 use crate::parser::PrintSection;
 use anyhow::{anyhow, Result};
@@ -21,7 +24,7 @@ use mono_move_core::{
     native::NoNatives,
     types::{InternedType, InternedTypeList, EMPTY_TYPE_LIST},
     DescriptorId, FrameOffset, FrameworkSymbols, Interner, LayoutId, LayoutProvider, NominalFields,
-    VMResult, ValueLayout,
+    PerturbConfig, VMResult, ValueLayout,
 };
 use mono_move_global_context::ExecutionGuard;
 use move_binary_format::{access::ModuleAccess, CompiledModule};
@@ -51,8 +54,8 @@ pub fn render(
             push_section(&mut out, "=== bytecode ===\n", &format_bytecode(module)?);
         }
         if want_stackless || want_micro_ops || want_frame_layout {
-            let module_ir =
-                destack(module.clone(), guard).map_err(|e| anyhow!("destack failed: {:#}", e))?;
+            let module_ir = destack(module.clone(), guard, PerturbConfig::NONE)
+                .map_err(|e| anyhow!("destack failed: {:#}", e))?;
             if want_stackless {
                 push_section(&mut out, "=== stackless ===\n", &module_ir.to_string());
             }
@@ -131,6 +134,7 @@ fn lower_functions(
                     guard,
                     descriptors,
                     &NoNatives,
+                    PerturbConfig::NONE,
                 )
             });
             (name, result)

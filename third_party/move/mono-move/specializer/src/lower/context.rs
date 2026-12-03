@@ -31,8 +31,8 @@ use mono_move_core::{
     value_layout::REF_LAYOUT_ID,
     Code, DescriptorId, FieldDecl, FieldValueLayout, FrameLayoutInfo, FrameOffset,
     FrameworkSymbols, Function, Interner, LayoutFlags, LayoutId, LayoutProvider, NominalFields,
-    PreparedModule, SizedSlot, SortedSafePointEntries, VMInternalError, VMResult, ValueLayout,
-    VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
+    PerturbConfig, PerturbRng, PreparedModule, SizedSlot, SortedSafePointEntries, VMInternalError,
+    VMResult, ValueLayout, VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
 };
 use move_binary_format::{
     access::ModuleAccess,
@@ -499,7 +499,8 @@ fn instantiate_callee_signature(
     ))
 }
 
-/// Try to build a [`LoweringContext`] for a monomorphic function.
+/// Try to build a [`LoweringContext`] for a monomorphic function. The home
+/// slot layout is randomized when `perturb` sets a layout seed.
 ///
 /// Returns:
 ///
@@ -515,6 +516,7 @@ pub fn try_build_context<'a>(
     layouts: &'a dyn LayoutProvider,
     descriptors: LoweringDescriptors,
     natives: &dyn NativeResolver,
+    perturb: PerturbConfig,
 ) -> VMResult<BuildContextOutcome<'a>> {
     // 1. Reject `ty_args` whose length doesn't match the declared type
     // parameter count.
@@ -549,7 +551,7 @@ pub fn try_build_context<'a>(
     // canonicalization step is pure overhead for this caller.
     let home_list = interner.type_list_of(&func_ir.home_slot_types);
     let home_list = interner.subst_type_list(home_list, ty_args)?;
-    let Some(home_slots) = layout_slots(layouts, 0, view_type_list(home_list)) else {
+    let Some(mut home_slots) = layout_slots(layouts, 0, view_type_list(home_list)) else {
         return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
     };
     // `frame_data_size` must be `FRAME_ALIGN`-aligned so that
@@ -560,6 +562,16 @@ pub fn try_build_context<'a>(
         home_slots.last().map(|s| s.offset.0 + s.size).unwrap_or(0),
         FRAME_ALIGN,
     );
+    // Keep the default layout if the randomized home region exceeds the allowed range.
+    if let Some(seed) = perturb.layout_seed()
+        && let Some(end) = randomize_home_layout(
+            &mut home_slots,
+            usize::from(func_ir.num_params),
+            PerturbRng::new(seed, u64::from(func_ir.def_idx.0)),
+        )
+    {
+        frame_data_size = end;
+    }
 
     // 3. Build `return_slots` from this function's own signature.
     let own_ret_list = module_ir
@@ -874,6 +886,66 @@ fn layout_slots(
     )
 }
 
+/// Shuffles and pads non-parameter home slots. Parameter offsets stay fixed so
+/// callers can place arguments using only the function signature. The returned
+/// end includes alignment to [`FRAME_ALIGN`] and random trailing padding.
+///
+/// If the computed end would reach or exceed [`RANDOMIZED_HOME_END_LIMIT`],
+/// returns `None` and preserves every slot offset.
+#[inline]
+fn randomize_home_layout(
+    slots: &mut [SizedSlot],
+    num_params: usize,
+    mut rng: PerturbRng,
+) -> Option<u32> {
+    // Parameters come first and are contiguous, so the last one ends them. Its
+    // end cannot overflow: `layout_slots` computed it.
+    let mut cursor = slots
+        .iter()
+        .take(num_params)
+        .next_back()
+        .map_or(0, |slot| slot.offset.0 + slot.size);
+    // Fisher-Yates shuffle of the non-parameter slots.
+    let mut order: Vec<usize> = (num_params..slots.len()).collect();
+    for position in (1..order.len()).rev() {
+        // Below `position + 1`, so the value fits in `usize`.
+        let other = rng.below(position as u64 + 1) as usize;
+        order.swap(position, other);
+    }
+    // The new offsets, in `order`, committed only once all of them fit.
+    let mut offsets = Vec::with_capacity(order.len());
+    for &index in &order {
+        let slot = &slots[index];
+        let padded = cursor.checked_add(random_padding(&mut rng))?;
+        let offset = checked_align_up_u32(padded, slot.align)?;
+        cursor = offset.checked_add(slot.size)?;
+        offsets.push(offset);
+    }
+    // Slots are placed at increasing offsets, so `cursor` is the largest end.
+    let end = checked_align_up_u32(cursor, FRAME_ALIGN)?.checked_add(random_padding(&mut rng))?;
+    if end >= RANDOMIZED_HOME_END_LIMIT {
+        return None;
+    }
+    for (index, offset) in order.into_iter().zip(offsets) {
+        slots[index].offset = FrameOffset(offset);
+    }
+    Some(end)
+}
+
+/// Exclusive upper bound on the randomized home region. Return slots overlap
+/// that region starting at offset zero. Lowering takes the larger end, then
+/// adds scratch slots, frame metadata, and callee slots with unchecked `u32`
+/// arithmetic. The bound leaves room for those additions.
+const RANDOMIZED_HOME_END_LIMIT: u32 = 1 << 30;
+
+/// Padding of a randomized slot layout: 0 to 3 times [`FRAME_ALIGN`], which
+/// keeps every offset's alignment.
+#[inline]
+fn random_padding(rng: &mut PerturbRng) -> u32 {
+    // At most 3, so neither the cast nor the product overflows.
+    rng.below(4) as u32 * FRAME_ALIGN
+}
+
 /// Provides context to specializer so it can obtain external information
 /// about types (e.g., their sizes, fields of structs if available) as well
 /// as publish new information about types discovered to the context.
@@ -1003,7 +1075,8 @@ fn captured_types_of(
     Ok(Some(interner.type_list_of(&captured)))
 }
 
-/// Attempts to lower a function.
+/// Attempts to lower a function. A layout seed in `perturb` randomizes the
+/// home slot layout.
 ///
 /// `descriptors` must contain an entry for every vector type, every resource
 /// type, and every capturing closure target mentioned in `func_ir` (produced
@@ -1026,6 +1099,7 @@ pub fn try_lower_function(
     layouts: &dyn LayoutProvider,
     descriptors: LoweringDescriptors,
     natives: &dyn NativeResolver,
+    perturb: PerturbConfig,
 ) -> VMResult<LoweringOutcome> {
     let ctx = match try_build_context(
         module_ir,
@@ -1035,6 +1109,7 @@ pub fn try_lower_function(
         layouts,
         descriptors,
         natives,
+        perturb,
     )? {
         BuildContextOutcome::Built(c) => c,
         BuildContextOutcome::Skipped(reason) => return Ok(LoweringOutcome::Skipped(reason)),
@@ -1878,5 +1953,180 @@ fn discover_type_metadata(
                 },
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mono_move_core::{
+        types::{ADDRESS_TY, BOOL_TY, U128_TY, U16_TY, U256_TY, U32_TY, U64_TY, U8_TY},
+        ValueLayoutTable,
+    };
+    use std::collections::BTreeSet;
+
+    /// Three parameters followed by locals of mixed sizes and alignments.
+    const NUM_PARAMS: usize = 3;
+    const HOME_TYPES: [InternedType; 12] = [
+        U8_TY, U64_TY, BOOL_TY, U128_TY, U8_TY, ADDRESS_TY, U16_TY, U32_TY, U64_TY, BOOL_TY,
+        U256_TY, U16_TY,
+    ];
+
+    fn default_slots(types: &[InternedType]) -> Vec<SizedSlot> {
+        layout_slots(&ValueLayoutTable::new(), 0, types).expect("primitive types are concrete")
+    }
+
+    /// The randomized layout of `types` for `seed` and `stream`: the slots and
+    /// the end of the home region.
+    fn randomized(
+        types: &[InternedType],
+        num_params: usize,
+        seed: u64,
+        stream: u64,
+    ) -> (Vec<SizedSlot>, u32) {
+        let mut slots = default_slots(types);
+        let end = randomize_home_layout(&mut slots, num_params, PerturbRng::new(seed, stream))
+            .expect("a small frame fits in u32");
+        (slots, end)
+    }
+
+    fn offsets(slots: &[SizedSlot]) -> Vec<u32> {
+        slots.iter().map(|slot| slot.offset.0).collect()
+    }
+
+    fn largest_end(slots: &[SizedSlot]) -> u32 {
+        slots
+            .iter()
+            .map(|slot| slot.offset.0 + slot.size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn randomized_layout_keeps_parameters_and_places_every_slot_validly() {
+        let default = default_slots(&HOME_TYPES);
+        let param_end = default[NUM_PARAMS - 1].offset.0 + default[NUM_PARAMS - 1].size;
+        for stream in 0..4 {
+            for seed in 0..256 {
+                let (slots, end) = randomized(&HOME_TYPES, NUM_PARAMS, seed, stream);
+                let context = format!("seed {seed}, stream {stream}");
+                assert_eq!(
+                    slots[..NUM_PARAMS],
+                    default[..NUM_PARAMS],
+                    "{context}: parameters moved"
+                );
+                assert!(end.is_multiple_of(FRAME_ALIGN), "{context}: unaligned end");
+                assert!(
+                    end <= align_up_u32(largest_end(&slots), FRAME_ALIGN) + 3 * FRAME_ALIGN,
+                    "{context}: more padding after the slots than allowed"
+                );
+                assert_eq!(slots.len(), HOME_TYPES.len());
+                for (index, (slot, default_slot)) in slots.iter().zip(&default).enumerate() {
+                    assert_eq!(
+                        (slot.size, slot.align),
+                        (default_slot.size, default_slot.align),
+                        "{context}: slot {index} is not the slot of its type"
+                    );
+                    assert!(
+                        slot.offset.0.is_multiple_of(slot.align),
+                        "{context}: slot {index} unaligned"
+                    );
+                    assert!(
+                        slot.offset.0 + slot.size <= end,
+                        "{context}: slot {index} ends past the region"
+                    );
+                    if index >= NUM_PARAMS {
+                        assert!(
+                            slot.offset.0 >= param_end,
+                            "{context}: slot {index} inside the parameters"
+                        );
+                    }
+                    for (other_index, other) in slots.iter().enumerate().skip(index + 1) {
+                        assert!(
+                            slot.offset.0 + slot.size <= other.offset.0
+                                || other.offset.0 + other.size <= slot.offset.0,
+                            "{context}: slots {index} and {other_index} overlap"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_layout_depends_only_on_the_seed_and_stream() {
+        let mut layouts = BTreeSet::new();
+        let mut shuffled = false;
+        let mut padded_end = false;
+        let mut streams_differ = false;
+        for seed in 0..32 {
+            let (slots, end) = randomized(&HOME_TYPES, NUM_PARAMS, seed, 0);
+            assert_eq!(
+                randomized(&HOME_TYPES, NUM_PARAMS, seed, 0),
+                (slots.clone(), end),
+                "seed {seed}"
+            );
+            streams_differ |= randomized(&HOME_TYPES, NUM_PARAMS, seed, 1) != (slots.clone(), end);
+            let local_offsets = &offsets(&slots)[NUM_PARAMS..];
+            shuffled |= local_offsets.windows(2).any(|pair| pair[0] > pair[1]);
+            padded_end |= end > align_up_u32(largest_end(&slots), FRAME_ALIGN);
+            layouts.insert(offsets(&slots));
+        }
+        assert!(layouts.len() > 1, "every seed gives the same layout");
+        assert!(streams_differ, "two streams of a seed give the same layout");
+        assert!(shuffled, "no seed reorders the locals");
+        assert!(padded_end, "no seed pads before the frame metadata");
+    }
+
+    #[test]
+    fn randomized_layout_of_parameters_only_or_no_slots() {
+        for seed in 0..16 {
+            let (slots, end) = randomized(&[U64_TY, U8_TY], 2, seed, 0);
+            assert_eq!(offsets(&slots), [0, 8]);
+            assert!(end >= 16 && end.is_multiple_of(FRAME_ALIGN), "seed {seed}");
+            let (slots, end) = randomized(&[], 0, seed, 0);
+            assert!(slots.is_empty());
+            assert!(end.is_multiple_of(FRAME_ALIGN), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn randomized_layout_gives_up_on_a_frame_at_or_beyond_the_limit() {
+        let slot = |offset: u32, size: u32| SizedSlot {
+            offset: FrameOffset(offset),
+            size,
+            align: 8,
+        };
+        let half = u32::MAX / 2 + 1;
+        // Parameter count and default layout of each case.
+        let too_large = [
+            // One parameter, then two locals that together exceed `u32::MAX`.
+            (1, vec![slot(0, 8), slot(8, half), slot(8 + half, half)]),
+            // One local that alone reaches the limit.
+            (0, vec![slot(0, RANDOMIZED_HOME_END_LIMIT)]),
+        ];
+        // One local that stays below the limit however much padding precedes
+        // and follows it.
+        let largest_fitting = [slot(0, RANDOMIZED_HOME_END_LIMIT - 64)];
+        for seed in 0..64 {
+            let rng = || PerturbRng::new(seed, 0);
+            for (case, (num_params, original)) in too_large.iter().enumerate() {
+                let mut slots = original.clone();
+                assert_eq!(
+                    randomize_home_layout(&mut slots, *num_params, rng()),
+                    None,
+                    "seed {seed}, case {case}"
+                );
+                assert_eq!(
+                    &slots, original,
+                    "seed {seed}, case {case}: slots changed on failure"
+                );
+            }
+            let mut slots = largest_fitting;
+            let end = randomize_home_layout(&mut slots, 0, rng())
+                .unwrap_or_else(|| panic!("seed {seed}: the frame is below the limit"));
+            assert!(end < RANDOMIZED_HOME_END_LIMIT, "seed {seed}");
+            assert!(slots[0].offset.0 + slots[0].size <= end, "seed {seed}");
+        }
     }
 }

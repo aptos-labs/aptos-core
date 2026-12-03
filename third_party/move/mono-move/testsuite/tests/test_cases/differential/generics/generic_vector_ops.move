@@ -1,5 +1,7 @@
 // Vector operations on `vector<T>` inside generic functions, instantiated with element types
-// of different sizes: `u8`, `u128`, a struct with mixed-width fields and `vector<u64>`.
+// of different sizes: `u8`, `u128`, a struct with mixed-width fields and `vector<u64>`. The
+// `run_vec` step uses `--perturb none` on its 288-byte heap because skipping a pass can
+// change how much space the vector operations need.
 
 // RUN: publish
 module 0x1::generic_vector_ops {
@@ -85,7 +87,7 @@ module 0x1::generic_vector_ops {
 // RUN: execute 0x1::generic_vector_ops::run_vec --args 7
 // CHECK: results: [3, 5], [7, 2], [1, 8], [7, 8], 22
 
-// RUN: execute 0x1::generic_vector_ops::run_vec --args 7 --heap-size 288
+// RUN: execute 0x1::generic_vector_ops::run_vec --args 7 --heap-size 288 --perturb none
 // CHECK: results: [3, 5], [7, 2], [1, 8], [7, 8], 22
 // CHECK-GC-COUNT: 1
 

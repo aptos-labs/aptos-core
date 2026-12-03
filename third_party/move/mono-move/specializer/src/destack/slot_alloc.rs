@@ -14,8 +14,8 @@ use crate::stackless_exec_ir::{
     BasicBlock, HomeIndex, NamedSlot, SsaSlot,
 };
 use mono_move_core::{
-    types::InternedType, ExecutionErrorKind, IntoExecutionError, PreparedModule, VMInternalError,
-    VMResult,
+    types::InternedType, ExecutionErrorKind, IntoExecutionError, OptPass, PerturbConfig,
+    PreparedModule, VMInternalError, VMResult,
 };
 use shared_dsa::UnorderedMap;
 use thiserror::Error;
@@ -178,6 +178,11 @@ impl SlotTable {
         self.home_slot_types.len() as u16
     }
 
+    /// Whether pinned locals and one fresh Home slot per SSA value fit in `u16`.
+    fn fits_without_reuse(&self) -> bool {
+        usize::from(self.num_pinned) + self.value_id_bindings.len() <= usize::from(u16::MAX)
+    }
+
     /// Consumes the table and returns the per-Home-slot type vector
     /// indexed by ordinal.
     fn into_home_slot_types(self) -> Vec<InternedType> {
@@ -200,9 +205,12 @@ impl SlotTable {
 ///      `ValueId(i)` to its type at index `i`.
 /// Post: all `ValueId`s replaced with `Home`/`Transfer` slots
 ///       (guaranteed by the output type).
+///
+/// Ignores the hints of the passes `perturb` skips (see [`allocate_block`]).
 pub(crate) fn allocate_slots(
     ssa: SSAFunction,
     module: &PreparedModule,
+    perturb: PerturbConfig,
 ) -> VMResult<AllocatedFunction> {
     let mut table = SlotTable::new(&ssa.local_types, ssa.value_id_types.len());
     let mut result_blocks = Vec::with_capacity(ssa.blocks.len());
@@ -224,6 +232,7 @@ pub(crate) fn allocate_slots(
             &mut free_pool,
             &ssa.value_id_types,
             &analysis,
+            perturb,
         )?);
     }
 
@@ -252,16 +261,23 @@ fn value_id_type(value_id: u16, value_id_types: &[InternedType]) -> VMResult<Int
 /// to the named-slot form, free dead defs.
 /// Allocation priority: transfer_precolor > stloc_targets > coalesce_to_local
 /// > type-keyed reuse > fresh.
+///
+/// Skipped coalescing passes fall through to the next allocation choice.
+/// Transfer precoloring always applies. Slot reuse also applies when the
+/// worst-case number of fresh slots exceeds `u16::MAX`.
 fn allocate_block(
     block: BasicBlock<SsaSlot>,
     table: &mut SlotTable,
     free_pool: &mut UnorderedMap<InternedType, Vec<NamedSlot>>,
     value_id_types: &[InternedType],
     analysis: &BlockAnalysis,
+    perturb: PerturbConfig,
 ) -> VMResult<BasicBlock<NamedSlot>> {
     table.start_block();
 
-    let instrs = block.instrs.try_map(|index, instr| -> VMResult<_> {
+    // A `move` closure holds `perturb` by value (zero-sized without debug
+    // assertions) instead of a pointer to it.
+    let instrs = block.instrs.try_map(move |index, instr| -> VMResult<_> {
         let (defs, uses) = collect_defs_and_uses(&instr);
 
         // Phase 1: Free use-slots whose last use is this instruction.
@@ -286,15 +302,23 @@ fn allocate_block(
             {
                 if let Some(&position) = analysis.transfer_precolor.get(def_slot) {
                     table.bind(*id, NamedSlot::Transfer(position));
-                } else if let Some(&home_idx) = analysis.stloc_targets.get(def_slot) {
+                } else if !perturb.skips(OptPass::StLocCoalesce)
+                    && let Some(&home_idx) = analysis.stloc_targets.get(def_slot)
+                {
                     table.bind(*id, NamedSlot::Home(home_idx));
-                } else if let Some(&home_idx) = analysis.coalesce_to_local.get(def_slot) {
+                } else if !perturb.skips(OptPass::LocalCoalesce)
+                    && let Some(&home_idx) = analysis.coalesce_to_local.get(def_slot)
+                {
                     table.bind(*id, NamedSlot::Home(home_idx));
                 } else {
                     // General case: reuse a same-typed slot from the pool,
                     // or mint a fresh one.
                     let ty = value_id_type(*id, value_id_types)?;
-                    if let Some(named_slot) = free_pool.get_mut(&ty).and_then(|slots| slots.pop()) {
+                    // Honor `skip=slot-reuse` only when even the worst-case slot count fits in `u16`.
+                    if (!perturb.skips(OptPass::SlotReuse) || !table.fits_without_reuse())
+                        && let Some(named_slot) =
+                            free_pool.get_mut(&ty).and_then(|slots| slots.pop())
+                    {
                         table.bind(*id, named_slot);
                     } else {
                         table.mint_fresh(*id, ty);
@@ -326,4 +350,18 @@ fn allocate_block(
         label: block.label,
         instrs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mono_move_core::types::U64_TY;
+
+    #[test]
+    fn skipping_reuse_is_limited_to_functions_whose_slot_count_fits() {
+        let locals = [U64_TY; 3];
+        let max_values = usize::from(u16::MAX) - locals.len();
+        assert!(SlotTable::new(&locals, max_values).fits_without_reuse());
+        assert!(!SlotTable::new(&locals, max_values + 1).fits_without_reuse());
+    }
 }

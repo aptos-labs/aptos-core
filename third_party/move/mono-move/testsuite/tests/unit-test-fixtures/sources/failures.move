@@ -44,6 +44,12 @@ module fixtures::failures {
     fun any_failure() {
         helper::divide(1, 0);
     }
+
+    #[test]
+    #[expected_failure(major_status = 4021, location = fixtures::helper)]
+    fun unbounded_recursion() {
+        helper::ping(0);
+    }
 }
 
 module fixtures::helper {
@@ -57,5 +63,19 @@ module fixtures::helper {
 
     public fun divide(a: u64, b: u64): u64 {
         a / b
+    }
+
+    /// `ping` and `pong` recurse until the stack overflows. Their frames have
+    /// different sizes, so randomizing the layout can change which function
+    /// reports the overflow.
+    public fun ping(n: u64): u64 {
+        pong(n + 1) + 1
+    }
+
+    fun pong(n: u64): u64 {
+        let a = n + 3;
+        let b = a + 5;
+        let c = b + 7;
+        ping(c) + a + b + c
     }
 }

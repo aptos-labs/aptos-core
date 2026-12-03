@@ -5,11 +5,12 @@
 
 use mono_move_core::{
     native::{NativeExtensions, NoNatives},
-    Function, GasMeter, NoModuleProvider, NoResourceProvider, ResourceProvider,
+    Function, GasMeter, NoModuleProvider, NoResourceProvider, PerturbConfig, ResourceProvider,
+    VMResult,
 };
-use mono_move_global_context::GlobalContext;
+use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
-use mono_move_runtime::{InterpreterContext, ProductionNativeRegistry};
+use mono_move_runtime::{InterpreterContext, InterpreterOptions, ProductionNativeRegistry};
 
 /// Runs `f` with a fresh [`InterpreterContext`] over an empty module provider
 /// and no natives, with `entry` verified. A fresh global context per call
@@ -42,20 +43,165 @@ pub fn with_test_interpreter_using<R>(
     f: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
 ) -> R {
     let ctx = GlobalContext::with_num_execution_workers(1);
-    let guard = ctx
-        .try_execution_context(0)
-        .expect("worker 0 arena is free in a fresh context");
+    let guard = test_guard(&ctx);
+    run_on_guard(
+        &guard,
+        entry,
+        gas_meter,
+        resource_provider,
+        extensions,
+        InterpreterOptions::default(),
+        f,
+    )
+}
+
+/// [`with_test_interpreter`] with unlimited gas and no extensions, on a global
+/// context that runs under `perturb`.
+#[allow(dead_code)]
+pub fn with_perturbed_test_interpreter<R>(
+    entry: &Function,
+    perturb: PerturbConfig,
+    body: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
+    with_perturbed_test_interpreter_sized(
+        entry,
+        perturb,
+        InterpreterOptions::default().heap_size,
+        body,
+    )
+}
+
+/// Builds the entry function on the execution guard used by the test, so
+/// `build_entry` can publish descriptors before the function is verified.
+#[allow(dead_code)]
+pub fn with_perturbed_test_interpreter_built<R>(
+    perturb: PerturbConfig,
+    build_entry: impl FnOnce(&ExecutionGuard<'_>) -> Function,
+    body: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    ctx.set_perturb_config(perturb);
+    let guard = test_guard(&ctx);
+    let entry = build_entry(&guard);
+    run_on_guard(
+        &guard,
+        &entry,
+        GasMeter::new(u64::MAX),
+        &NoResourceProvider,
+        NativeExtensions::new(),
+        InterpreterOptions::default(),
+        body,
+    )
+}
+
+/// [`with_perturbed_test_interpreter_built`] that then finishes the session:
+/// returns what `body` returns together with the result of
+/// [`InterpreterContext::finish`], whose effects are dropped.
+#[allow(dead_code)]
+pub fn with_perturbed_test_interpreter_finished<R>(
+    perturb: PerturbConfig,
+    build_entry: impl FnOnce(&ExecutionGuard<'_>) -> Function,
+    body: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> (R, VMResult<()>) {
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    ctx.set_perturb_config(perturb);
+    let guard = test_guard(&ctx);
+    let entry = build_entry(&guard);
+    build_on_guard(
+        &guard,
+        &entry,
+        GasMeter::new(u64::MAX),
+        &NoResourceProvider,
+        NativeExtensions::new(),
+        InterpreterOptions::default(),
+        |mut interp, entry| {
+            let result = body(&mut interp, entry);
+            (result, interp.finish().map(drop))
+        },
+    )
+}
+
+/// [`with_perturbed_test_interpreter`] with a heap of `heap_size` bytes.
+#[allow(dead_code)]
+pub fn with_perturbed_test_interpreter_sized<R>(
+    entry: &Function,
+    perturb: PerturbConfig,
+    heap_size: usize,
+    body: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
+    ctx.set_perturb_config(perturb);
+    let guard = test_guard(&ctx);
+    run_on_guard(
+        &guard,
+        entry,
+        GasMeter::new(u64::MAX),
+        &NoResourceProvider,
+        NativeExtensions::new(),
+        InterpreterOptions {
+            heap_size,
+            enable_debugging: false,
+        },
+        body,
+    )
+}
+
+/// The execution guard of worker 0 of a fresh `ctx`.
+fn test_guard(ctx: &GlobalContext) -> ExecutionGuard<'_> {
+    ctx.try_execution_context(0)
+        .expect("worker 0 arena is free in a fresh context")
+}
+
+/// Verifies `entry` and runs `body` on `guard` with the requested interpreter
+/// options and an empty module provider.
+fn run_on_guard<R>(
+    guard: &ExecutionGuard<'_>,
+    entry: &Function,
+    gas_meter: GasMeter,
+    resource_provider: &dyn ResourceProvider,
+    extensions: NativeExtensions,
+    options: InterpreterOptions,
+    body: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
+    build_on_guard(
+        guard,
+        entry,
+        gas_meter,
+        resource_provider,
+        extensions,
+        options,
+        |mut interp, entry| body(&mut interp, entry),
+    )
+}
+
+/// [`run_on_guard`] with `body` taking the [`InterpreterContext`] by value, so
+/// it can finish the session.
+fn build_on_guard<R>(
+    guard: &ExecutionGuard<'_>,
+    entry: &Function,
+    gas_meter: GasMeter,
+    resource_provider: &dyn ResourceProvider,
+    extensions: NativeExtensions,
+    options: InterpreterOptions,
+    body: impl for<'guard> FnOnce(InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
     let natives = ProductionNativeRegistry::new();
     let loader = Loader::new_with_policy(
-        &guard,
+        guard,
         &NoModuleProvider,
         LoadingPolicy::Lazy(LoweringPolicy::Lazy),
         &NoNatives,
     );
-    mono_move_runtime::assert_verified(entry, &guard);
-    let mut interp = InterpreterContext::new(loader, gas_meter, resource_provider, &natives)
-        .with_extensions(extensions);
-    f(&mut interp, entry)
+    mono_move_runtime::assert_verified(entry, guard);
+    let interp = InterpreterContext::new_with_options(
+        loader,
+        gas_meter,
+        resource_provider,
+        &natives,
+        options,
+    )
+    .with_extensions(extensions);
+    body(interp, entry)
 }
 
 /// Builds an interned function reference for hand-built test functions.
