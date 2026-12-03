@@ -18,6 +18,13 @@ pub struct FrameSlot {
     pub size: u32,
 }
 
+impl FrameSlot {
+    /// One past the slot's last byte.
+    pub fn end(&self) -> u32 {
+        self.offset + self.size
+    }
+}
+
 /// ABI descriptor for a native function: where its arguments and return
 /// values sit in the calling frame, plus a few derived offsets the
 /// interpreter consults on every dispatch.
@@ -82,8 +89,8 @@ impl NativeABI {
                 return_types: return_types.len(),
             });
         }
-        let args_end = args.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
-        let returns_end = returns.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
+        let args_end = args.iter().map(FrameSlot::end).max().unwrap_or(0);
+        let returns_end = returns.iter().map(FrameSlot::end).max().unwrap_or(0);
         Ok(Self {
             args,
             returns,
@@ -103,6 +110,11 @@ impl NativeABI {
     /// Type of the `i`-th return value.
     pub fn return_type(&self, i: usize) -> Option<InternedType> {
         self.return_types.get(i).copied()
+    }
+
+    /// All GC descriptors the native requires, in the order it expects.
+    pub fn required_descriptors(&self) -> &[DescriptorId] {
+        &self.required_descriptors
     }
 
     pub fn args(&self) -> &[FrameSlot] {
@@ -133,7 +145,7 @@ fn check_well_formed(slots: &[FrameSlot], kind: &'static str) -> Result<(), Nati
         if curr.offset <= prev.offset {
             return Err(NativeABIError::Unsorted { kind, idx: i });
         }
-        if prev.offset + prev.size > curr.offset {
+        if prev.end() > curr.offset {
             return Err(NativeABIError::Overlap { kind, idx: i });
         }
     }
