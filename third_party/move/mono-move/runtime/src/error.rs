@@ -5,7 +5,7 @@
 
 use mono_move_core::{
     BytecodeOffset, ExecutionErrorKind, FunctionDefinitionIndex, IntTy, IntoExecutionError,
-    ResourceProviderError, VMInternalError,
+    PointerMapError, ResourceProviderError, VMInternalError,
 };
 use move_core_types::{
     account_address::AccountAddress,
@@ -419,6 +419,12 @@ impl fmt::Display for GlobalStorageOp {
     }
 }
 
+impl From<PointerMapError> for RuntimeError {
+    fn from(err: PointerMapError) -> Self {
+        RuntimeError::InvariantViolation(RuntimeInvariantViolation::PointerMap(err))
+    }
+}
+
 /// Conditions that should never occur if the compiler, verifier, and
 /// runtime maintain their invariants. Surfaced rather than panicked so
 /// callers can produce a clean per-transaction outcome and alert
@@ -442,6 +448,11 @@ pub enum RuntimeInvariantViolation {
 
     #[error("descriptor {descriptor_id} not found in descriptor table")]
     DescriptorNotFound { descriptor_id: u32 },
+
+    /// The runtime could not build or traverse a pointer map, for example because a
+    /// nested layout is missing.
+    #[error("pointer map: {0}")]
+    PointerMap(PointerMapError),
 
     #[error("type has no published layout")]
     ValueLayoutNotFound,

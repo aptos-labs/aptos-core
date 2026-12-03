@@ -8,13 +8,14 @@
 
 use super::{
     CallClosureOp, FrameOffset, IntBinaryOp, IntCastOp, IntCmpOp, IntNegateOp, IntShiftOp,
-    IntWidth, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, MicroOp, PackClosureOp,
-    ShiftOperand, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp,
+    IntWidth, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, MicroOp, OwnedPointers,
+    PackClosureOp, ShiftOperand, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp,
 };
 use crate::{
+    pointer_map::MapEntry,
     prepared_module::ConstantPoolProvider,
     types::{int_slot_size_and_align, InternedType, ADDRESS_SLOT, PTR_SLOT, REF_SLOT},
-    value_layout::{LayoutKind, LayoutProvider},
+    value_layout::{LayoutId, LayoutKind, LayoutProvider},
 };
 use move_binary_format::file_format::ConstantPoolIndex;
 use std::ops::Range;
@@ -43,6 +44,9 @@ pub enum OperandKind {
     Int(IntWidth),
     /// An aligned 8-byte heap pointer.
     Ptr,
+    /// An inline struct whose layout identifies its heap pointers. The operand
+    /// spans the whole struct and requires pointer alignment.
+    NestedPtrs(LayoutId),
     /// An aligned 16-byte reference `(base, byte_offset)`.
     FatPtr,
     /// An inline `address` or `signer`.
@@ -62,6 +66,8 @@ pub enum OperandKind {
 pub enum OperandLayoutError {
     /// A `Value(ty)` whose type has no layout.
     NoLayout(InternedType),
+    /// A `NestedPtrs(id)` whose layout id is unknown.
+    UnknownLayout(LayoutId),
     /// A `Constant(idx)` that is not in the constant pool.
     NoConstant(ConstantPoolIndex),
     /// A `Constant(idx)` whose type has no layout.
@@ -70,8 +76,8 @@ pub enum OperandLayoutError {
 
 impl OperandKind {
     /// `(width, align)` of the interpreter's access to this operand. Fixed by
-    /// the slot convention for every kind except `Value`, which looks up the
-    /// type's layout, and `Constant`, which looks up the constant's type and
+    /// the slot convention for every kind except `NestedPtrs` and `Value`, which
+    /// look up a layout, and `Constant`, which looks up the constant's type and
     /// then its layout.
     pub fn width_and_align(
         self,
@@ -83,6 +89,10 @@ impl OperandKind {
             Bool => int_slot_size_and_align(1),
             Int(w) => int_slot_size_and_align(w.num_bytes()),
             Ptr => PTR_SLOT,
+            NestedPtrs(id) => layouts
+                .layout(id)
+                .map(|layout| (layout.size, PTR_SLOT.1))
+                .ok_or(OperandLayoutError::UnknownLayout(id))?,
             FatPtr => REF_SLOT,
             Address => ADDRESS_SLOT,
             Bytes(n) => (n, 1),
@@ -116,7 +126,7 @@ impl OperandKind {
             Int(w) => return Some(0..w.num_bytes()),
             Address => return Some(0..ADDRESS_SLOT.0),
             FatPtr => return Some(PTR_SLOT.0..REF_SLOT.0),
-            Ptr | Bytes(_) => return None,
+            Ptr | NestedPtrs(_) | Bytes(_) => return None,
             Value(ty) => layouts.layout_by_ty(ty)?,
             Constant(idx) => layouts.layout_by_ty(constants.constant_type(idx)?)?,
         };
@@ -262,8 +272,8 @@ impl MicroOp {
                 EnumNew { dst; descriptor_id, variant } => [dst => (Ptr, Write)],
                 EnumReadVariantFieldByTag { dst, enum_ref, size; offsets } => [enum_ref => (FatPtr, Read), dst => (Bytes(size), Write)],
                 EnumWriteVariantFieldByTag { enum_ref, src, size; offsets } => [enum_ref => (FatPtr, Read), src => (Bytes(size), Read)],
-                // Reported below: each slot is `base + off`.
-                DeepCopyHeapPtrs { ; base, offsets } => [],
+                // `pointers` determines the number of operands, so report them below.
+                DeepCopyHeapPtrs { ; base, pointers } => [],
             }
             payloads: {
                 IntAdd, IntSub, IntMul, IntDiv, IntMod, IntBitAnd, IntBitOr, IntBitXor,
@@ -273,11 +283,23 @@ impl MicroOp {
                 VecPack, VecUnpack, PackClosure, CallClosure,
             }
         }
-        // Not expressible as a fixed field list: each owned pointer sits at
-        // `base + off`.
-        if let MicroOp::DeepCopyHeapPtrs { base, ref offsets } = *self {
-            for &off in offsets.iter() {
-                f(FrameOffset(base.0.saturating_add(off)), Ptr, ReadWrite);
+        // Each direct slot or nested struct contributes one read/write operand
+        // at `base + offset`.
+        if let MicroOp::DeepCopyHeapPtrs { base, ref pointers } = *self {
+            let mut report =
+                |off: u32, kind| f(FrameOffset(base.0.saturating_add(off)), kind, ReadWrite);
+            match pointers {
+                OwnedPointers::OneSlot(off) => report(*off, Ptr),
+                OwnedPointers::Map(map) => {
+                    for entry in map.entries() {
+                        match entry {
+                            MapEntry::Slot(off) => report(off, Ptr),
+                            MapEntry::Nested(value) => {
+                                report(value.offset, NestedPtrs(value.layout))
+                            },
+                        }
+                    }
+                },
             }
         }
     }
