@@ -7,6 +7,23 @@ use crate::source_package::parsed_manifest::PackageName;
 use anyhow::bail;
 use std::process::{Command, Stdio};
 
+/// Rejects a manifest-supplied value that `git` would parse as a command-line
+/// option rather than a positional repository URL or revision. Dependency
+/// manifests control these strings, and git treats any leading-dash positional
+/// (for example `--upload-pack=...` or `--config=...`) as an option, so a crafted
+/// `git`/`rev` entry would inject arbitrary git options into the child process.
+/// Legitimate URLs and revisions never begin with `-`.
+fn ensure_not_option_like(value: &str, kind: &str) -> anyhow::Result<()> {
+    if value.starts_with('-') {
+        bail!(
+            "refusing to pass {} '{}' to git: a leading '-' is parsed as a command-line option",
+            kind,
+            value
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn confirm_git_available() -> anyhow::Result<()> {
     match Command::new("git").arg("--version").output() {
         Ok(_) => Ok(()),
@@ -27,6 +44,7 @@ pub(crate) fn confirm_git_available() -> anyhow::Result<()> {
 }
 
 pub(crate) fn clone(url: &str, target_path: &str, dep_name: PackageName) -> anyhow::Result<()> {
+    ensure_not_option_like(url, "repository URL")?;
     let status = Command::new("git")
         .args(["clone", url, target_path])
         .stdout(Stdio::null())
@@ -46,6 +64,7 @@ pub(crate) fn clone(url: &str, target_path: &str, dep_name: PackageName) -> anyh
 }
 
 pub(crate) fn checkout(repo_path: &str, rev: &str, dep_name: PackageName) -> anyhow::Result<()> {
+    ensure_not_option_like(rev, "git revision")?;
     let status = Command::new("git")
         .args(["-C", repo_path, "checkout", rev])
         .stdout(Stdio::null())
@@ -127,6 +146,7 @@ pub(crate) fn reset_hard(repo_path: &str, rev: &str, dep_name: PackageName) -> a
 }
 
 pub(crate) fn find_rev(repo_path: &str, rev: &str) -> anyhow::Result<String> {
+    ensure_not_option_like(rev, "git revision")?;
     let output = Command::new("git")
         .args(["-C", repo_path, "rev-parse", "--verify", rev])
         .output()?;
@@ -139,6 +159,7 @@ pub(crate) fn find_rev(repo_path: &str, rev: &str) -> anyhow::Result<String> {
 }
 
 pub(crate) fn find_tag(repo_path: &str, rev: &str) -> anyhow::Result<String> {
+    ensure_not_option_like(rev, "git revision")?;
     let output = Command::new("git")
         .args(["-C", repo_path, "tag", "--list", rev])
         .output()?;
@@ -148,4 +169,41 @@ pub(crate) fn find_tag(repo_path: &str, rev: &str) -> anyhow::Result<String> {
     }
     String::from_utf8(output.stdout)
         .map_err(|_| anyhow::anyhow!("Stdout contains non-UTF8 symbols"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_not_option_like;
+
+    #[test]
+    fn rejects_values_git_would_read_as_options() {
+        // A dependency manifest controls these; git would parse each as an option.
+        assert!(
+            ensure_not_option_like("--upload-pack=touch /tmp/pwned", "repository URL").is_err()
+        );
+        assert!(
+            ensure_not_option_like("--config=protocol.ext.allow=always", "repository URL").is_err()
+        );
+        assert!(ensure_not_option_like("-c", "git revision").is_err());
+        assert!(ensure_not_option_like("--output=/tmp/x", "git revision").is_err());
+    }
+
+    #[test]
+    fn allows_legitimate_urls_and_revisions() {
+        for value in [
+            "https://github.com/aptos-labs/aptos-core.git",
+            "git@github.com:aptos-labs/aptos-core.git",
+            "ssh://git@example.com/repo.git",
+            "file:///tmp/local/repo",
+            "main",
+            "release-1.2",
+            "v1.2.3",
+            "0f1e2d3c4b5a69788",
+        ] {
+            assert!(
+                ensure_not_option_like(value, "value").is_ok(),
+                "rejected {value}"
+            );
+        }
+    }
 }
