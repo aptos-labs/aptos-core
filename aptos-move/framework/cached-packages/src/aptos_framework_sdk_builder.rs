@@ -968,6 +968,17 @@ pub enum EntryFunctionCall {
         _permissions_storage_addr: AccountAddress,
     },
 
+    /// Update the post-quantum network public keys for `pool_address`.
+    /// Takes effect on the next epoch boundary when `on_new_epoch` snapshots `ValidatorPqNetworkSet`.
+    /// Passing empty vectors clears the validator's published PQ keys (clean rollback path).
+    PqNetworkConfigUpdatePqNetworkKeys {
+        pool_address: AccountAddress,
+        validator_suite_ids: Vec<u16>,
+        validator_public_keys: Vec<Vec<u8>>,
+        fullnode_suite_ids: Vec<u16>,
+        fullnode_public_keys: Vec<Vec<u8>>,
+    },
+
     /// Creates a new resource account and rotates the authentication key to either
     /// the optional auth key if it is non-empty (though auth keys are 32-bytes)
     /// or the source accounts current auth key.
@@ -1857,6 +1868,19 @@ impl EntryFunctionCall {
             PermissionedSignerRevokePermissionStorageAddress {
                 _permissions_storage_addr,
             } => permissioned_signer_revoke_permission_storage_address(_permissions_storage_addr),
+            PqNetworkConfigUpdatePqNetworkKeys {
+                pool_address,
+                validator_suite_ids,
+                validator_public_keys,
+                fullnode_suite_ids,
+                fullnode_public_keys,
+            } => pq_network_config_update_pq_network_keys(
+                pool_address,
+                validator_suite_ids,
+                validator_public_keys,
+                fullnode_suite_ids,
+                fullnode_public_keys,
+            ),
             ResourceAccountCreateResourceAccount {
                 seed,
                 optional_auth_key,
@@ -4602,6 +4626,36 @@ pub fn permissioned_signer_revoke_permission_storage_address(
     ))
 }
 
+/// Update the post-quantum network public keys for `pool_address`.
+/// Takes effect on the next epoch boundary when `on_new_epoch` snapshots `ValidatorPqNetworkSet`.
+/// Passing empty vectors clears the validator's published PQ keys (clean rollback path).
+pub fn pq_network_config_update_pq_network_keys(
+    pool_address: AccountAddress,
+    validator_suite_ids: Vec<u16>,
+    validator_public_keys: Vec<Vec<u8>>,
+    fullnode_suite_ids: Vec<u16>,
+    fullnode_public_keys: Vec<Vec<u8>>,
+) -> TransactionPayload {
+    TransactionPayload::EntryFunction(EntryFunction::new(
+        ModuleId::new(
+            AccountAddress::new([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 1,
+            ]),
+            ident_str!("pq_network_config").to_owned(),
+        ),
+        ident_str!("update_pq_network_keys").to_owned(),
+        vec![],
+        vec![
+            bcs::to_bytes(&pool_address).unwrap(),
+            bcs::to_bytes(&validator_suite_ids).unwrap(),
+            bcs::to_bytes(&validator_public_keys).unwrap(),
+            bcs::to_bytes(&fullnode_suite_ids).unwrap(),
+            bcs::to_bytes(&fullnode_public_keys).unwrap(),
+        ],
+    ))
+}
+
 /// Creates a new resource account and rotates the authentication key to either
 /// the optional auth key if it is non-empty (though auth keys are 32-bytes)
 /// or the source accounts current auth key.
@@ -7157,6 +7211,22 @@ mod decoder {
         }
     }
 
+    pub fn pq_network_config_update_pq_network_keys(
+        payload: &TransactionPayload,
+    ) -> Option<EntryFunctionCall> {
+        if let TransactionPayload::EntryFunction(script) = payload {
+            Some(EntryFunctionCall::PqNetworkConfigUpdatePqNetworkKeys {
+                pool_address: bcs::from_bytes(script.args().get(0)?).ok()?,
+                validator_suite_ids: bcs::from_bytes(script.args().get(1)?).ok()?,
+                validator_public_keys: bcs::from_bytes(script.args().get(2)?).ok()?,
+                fullnode_suite_ids: bcs::from_bytes(script.args().get(3)?).ok()?,
+                fullnode_public_keys: bcs::from_bytes(script.args().get(4)?).ok()?,
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn resource_account_create_resource_account(
         payload: &TransactionPayload,
     ) -> Option<EntryFunctionCall> {
@@ -8287,6 +8357,10 @@ static SCRIPT_FUNCTION_DECODER_MAP: once_cell::sync::Lazy<EntryFunctionDecoderMa
         map.insert(
             "permissioned_signer_revoke_permission_storage_address".to_string(),
             Box::new(decoder::permissioned_signer_revoke_permission_storage_address),
+        );
+        map.insert(
+            "pq_network_config_update_pq_network_keys".to_string(),
+            Box::new(decoder::pq_network_config_update_pq_network_keys),
         );
         map.insert(
             "resource_account_create_resource_account".to_string(),
