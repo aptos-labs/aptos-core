@@ -80,6 +80,7 @@ pub enum NodeTool {
     #[clap(aliases = &["run-local-testnet"])]
     RunLocalnet(RunLocalnet),
     UpdateConsensusKey(UpdateConsensusKey),
+    UpdatePqNetworkKeys(UpdatePqNetworkKeys),
     UpdateValidatorNetworkAddresses(UpdateValidatorNetworkAddresses),
     ValidateDigestKey(ValidateDigestKey),
     ValidatePublicParameters(ValidatePublicParameters),
@@ -109,6 +110,7 @@ impl NodeTool {
                 .await
                 .map(|_| "".to_string()),
             UpdateConsensusKey(tool) => tool.execute_serialized().await,
+            UpdatePqNetworkKeys(tool) => tool.execute_serialized().await,
             UpdateValidatorNetworkAddresses(tool) => tool.execute_serialized().await,
             ValidateDigestKey(tool) => tool.execute_serialized().await,
             ValidatePublicParameters(tool) => tool.execute_serialized().await,
@@ -1159,6 +1161,66 @@ impl CliCommand<TransactionSummary> for UpdateValidatorNetworkAddresses {
                 // BCS encode, so that we can hide the original type
                 bcs::to_bytes(&validator_network_addresses)?,
                 bcs::to_bytes(&full_node_network_addresses)?,
+            ))
+            .await
+            .map(|inner| inner.into())
+    }
+}
+
+/// Update the current validator's post-quantum ML-KEM network public keys on-chain.
+///
+/// Stored separately from `stake::ValidatorConfig` in `0x1::pq_network_config` so legacy nodes
+/// remain unaffected. Takes effect at the next epoch boundary. Pass empty lists to clear keys.
+#[derive(Parser)]
+pub struct UpdatePqNetworkKeys {
+    #[clap(flatten)]
+    pub(crate) txn_options: TransactionOptions,
+    #[clap(flatten)]
+    pub(crate) operator_args: OperatorArgs,
+    /// Encoded validator PQ public keys (up to 2 for zero-downtime rotation, e.g. `pq-pub-0x...` or hex)
+    #[clap(long, value_delimiter = ',')]
+    pub(crate) validator_pq_public_keys: Vec<String>,
+    /// Encoded fullnode (VFN) PQ public keys (up to 2 for zero-downtime rotation)
+    #[clap(long, value_delimiter = ',')]
+    pub(crate) fullnode_pq_public_keys: Vec<String>,
+}
+
+#[async_trait]
+impl CliCommand<TransactionSummary> for UpdatePqNetworkKeys {
+    fn command_name(&self) -> &'static str {
+        "UpdatePqNetworkKeys"
+    }
+
+    async fn execute(mut self) -> CliTypedResult<TransactionSummary> {
+        use aptos_crypto::{ml_kem::PqPublicKey, ValidCryptoMaterialStringExt};
+
+        let parse_pq_keys = |inputs: &[String]| -> CliTypedResult<(Vec<u16>, Vec<Vec<u8>>)> {
+            let mut suites = Vec::with_capacity(inputs.len());
+            let mut keys = Vec::with_capacity(inputs.len());
+            for raw in inputs {
+                let pk = serde_json::from_str::<PqPublicKey>(&format!("\"{}\"", raw))
+                    .or_else(|_| PqPublicKey::from_encoded_string(raw))
+                    .map_err(|err| {
+                        CliError::CommandArgumentError(format!(
+                            "Invalid PQ public key '{}': {}",
+                            raw, err
+                        ))
+                    })?;
+                suites.push(pk.suite().as_u16());
+                keys.push(pk.as_bytes().to_vec());
+            }
+            Ok((suites, keys))
+        };
+
+        let address = self
+            .operator_args
+            .address_fallback_to_txn(&self.txn_options)?;
+        let (val_suites, val_keys) = parse_pq_keys(&self.validator_pq_public_keys)?;
+        let (fn_suites, fn_keys) = parse_pq_keys(&self.fullnode_pq_public_keys)?;
+
+        self.txn_options
+            .submit_transaction(aptos_stdlib::pq_network_config_update_pq_network_keys(
+                address, val_suites, val_keys, fn_suites, fn_keys,
             ))
             .await
             .map(|inner| inner.into())
