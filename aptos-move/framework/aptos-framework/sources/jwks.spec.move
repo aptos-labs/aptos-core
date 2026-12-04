@@ -103,6 +103,16 @@ spec aptos_framework::jwks {
         ensures exists<FederatedJWKs>(addr);
     }
 
+    /// An RSA JWK packs as the `RSA_JWK` variant, so its id can be decoded.
+    spec new_rsa_jwk(kid: String, alg: String, e: String, n: String): JWK {
+        aborts_if !string::spec_internal_check_utf8(b"RSA");
+        ensures result == JWK {
+            variant: copyable_any::pack(RSA_JWK { kid, kty: string::spec_utf8(b"RSA"), e, n, alg })
+        };
+        ensures result.variant.type_name.bytes == b"0x1::jwks::RSA_JWK";
+        ensures spec_jwk_id_decodable(result);
+    }
+
     spec get_patched_jwk(issuer: vector<u8>, jwk_id: vector<u8>): JWK {
         // Partial: the aborts of a missing JWK and of decoding JWK ids are not specified.
         pragma aborts_if_is_partial;
