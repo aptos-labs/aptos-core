@@ -567,6 +567,26 @@ spec aptos_framework::multisig_account {
         ensures option::is_some(multisig.signer_cap) && option::spec_borrow(multisig.signer_cap).account == multisig_address;
     }
 
+    /// Creates a multisig account owned by `owner` alone.
+    spec create(
+        owner: &signer,
+        num_signatures_required: u64,
+        metadata_keys: vector<String>,
+        metadata_values: vector<vector<u8>>,
+    ) {
+        use std::signer;
+        let owner_addr = signer::address_of(owner);
+        let additional_owners = vec<address>();
+        let owners = vec(owner_addr);
+        let multisig_address = spec_next_multisig_account_address(owner_addr);
+        include CreateMultisigAccountAbortsIfAndEnsures;
+        include CreateWithOwnersAbortsIf;
+        let post multisig = global<MultisigAccount>(multisig_address);
+        ensures multisig.last_executed_sequence_number == 0;
+        ensures multisig.next_sequence_number == 1;
+        ensures option::is_some(multisig.signer_cap) && option::spec_borrow(multisig.signer_cap).account == multisig_address;
+    }
+
     /// The aborts of creating a multisig account for `owner` and the other owners beyond the signature count.
     spec schema CreateWithOwnersAbortsIf {
         use std::signer;
@@ -669,6 +689,24 @@ spec aptos_framework::multisig_account {
         ensures option::is_none(account_resource.signer_capability_offer.for);
         /// [high-level-req-10.3]
         ensures option::is_none(account_resource.rotation_capability_offer.for);
+    }
+
+    /// Turns the calling account into a multisig account without a signer capability.
+    spec create_with_existing_account_call(
+        multisig_account: &signer,
+        owners: vector<address>,
+        num_signatures_required: u64,
+        metadata_keys: vector<String>,
+        metadata_values: vector<vector<u8>>,
+    ) {
+        use std::signer;
+        let multisig_address = signer::address_of(multisig_account);
+        include CreateWithOwnersInternalAbortsIf;
+        include CreateMultisigAccountAbortsIfAndEnsures;
+        let post multisig = global<MultisigAccount>(multisig_address);
+        ensures multisig.last_executed_sequence_number == 0;
+        ensures multisig.next_sequence_number == 1;
+        ensures option::is_none(multisig.signer_cap);
     }
 
     spec create_with_existing_account_and_revoke_auth_key_call(
