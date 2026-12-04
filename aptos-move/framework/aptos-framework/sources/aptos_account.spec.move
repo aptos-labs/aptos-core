@@ -184,20 +184,31 @@ spec aptos_framework::aptos_account {
     spec mint_to_fungible_store_for_gas(ref: &MintRef, account: address, amount: u64) {
         let store_addr = spec_apt_store_address(account);
         let existing = exists<fungible_asset::FungibleStore>(store_addr);
-        include amount != 0 ==> RegisterAptAbortsIf { owner: account };
-        include fungible_asset::IncreaseSupplyAbortsIf { metadata_addr: ref.metadata.inner };
-        aborts_if amount != 0 && existing && global<fungible_asset::FungibleStore>(store_addr).metadata != ref.metadata;
-        // A missing store is created with the APT metadata.
-        aborts_if amount != 0 && !existing && ref.metadata.inner != @aptos_fungible_asset;
-        include amount != 0 && existing ==> fungible_asset::UncheckedDepositAbortsIf {
-            store_addr, fa: FungibleAsset { metadata: ref.metadata, amount }
-        };
+        include MintToAptStoreAbortsIf;
         // A nonzero mint creates a missing store.
         ensures existing || amount != 0 ==> exists<fungible_asset::FungibleStore>(store_addr)
             && fungible_asset::spec_balance(store_addr)
                 == (if (existing) { old(fungible_asset::spec_balance(store_addr)) } else { 0 }) + amount;
         ensures amount != 0 ==> fungible_asset::spec_supply(ref.metadata.inner)
             == old(fungible_asset::spec_supply(ref.metadata.inner)) + amount;
+    }
+
+    /// Aborts of minting `amount` with `ref` into the APT primary store of `account`, created if missing.
+    spec schema MintToAptStoreAbortsIf {
+        ref: MintRef;
+        account: address;
+        amount: u64;
+        let apt_store_addr = spec_apt_store_address(account);
+        let apt_store_exists = exists<fungible_asset::FungibleStore>(apt_store_addr);
+        include amount != 0 ==> RegisterAptAbortsIf { owner: account };
+        include fungible_asset::IncreaseSupplyAbortsIf { metadata_addr: ref.metadata.inner };
+        aborts_if amount != 0 && apt_store_exists
+            && global<fungible_asset::FungibleStore>(apt_store_addr).metadata != ref.metadata;
+        // A missing store is created with the APT metadata.
+        aborts_if amount != 0 && !apt_store_exists && ref.metadata.inner != @aptos_fungible_asset;
+        include amount != 0 && apt_store_exists ==> fungible_asset::UncheckedDepositAbortsIf {
+            store_addr: apt_store_addr, fa: FungibleAsset { metadata: ref.metadata, amount }
+        };
     }
 
     /// Moves `amount` from the primary store of `from` into the primary store of `to`, creating the account if

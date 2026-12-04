@@ -157,8 +157,22 @@ spec aptos_framework::vesting {
     }
 
     spec total_accumulated_rewards(vesting_contract_address: address): u64 {
-        pragma aborts_if_is_partial;
         include TotalAccumulatedRewardsAbortsIf;
+        ensures result == spec_total_accumulated_rewards(vesting_contract_address);
+    }
+
+    /// The active stake minus the remaining grant and the unpaid commission.
+    spec fun spec_total_accumulated_rewards(vesting_contract_address: address): u64 {
+        let vesting_contract = global<VestingContract>(vesting_contract_address);
+        let staking_contract = simple_map::spec_get(
+            global<staking_contract::Store>(vesting_contract_address).staking_contracts,
+            vesting_contract.staking.operator
+        );
+        let stake_pool = global<stake::StakePool>(staking_contract.pool_address);
+        let total_active_stake = coin::value(stake_pool.active) + coin::value(stake_pool.pending_active);
+        let commission_amount = (total_active_stake - staking_contract.principal)
+            * staking_contract.commission_percentage / 100;
+        total_active_stake - vesting_contract.remaining_grant - commission_amount
     }
 
     spec schema TotalAccumulatedRewardsAbortsIf {
@@ -185,14 +199,21 @@ spec aptos_framework::vesting {
         aborts_if active + pending_active > MAX_U64;
         aborts_if total_active_stake < staking_contract.principal;
         aborts_if accumulated_rewards * staking_contract.commission_percentage > MAX_U64;
-        // The underflow when the unpaid commission exceeds the stake above the remaining grant is not specified.
         aborts_if total_active_stake < vesting_contract.remaining_grant;
+        aborts_if total_active_stake - vesting_contract.remaining_grant
+            < accumulated_rewards * staking_contract.commission_percentage / 100;
     }
 
     spec accumulated_rewards(vesting_contract_address: address, shareholder_or_beneficiary: address): u64 {
-        pragma aborts_if_is_partial;
-        // Partial: the result and the aborts of converting the shares to an amount are not specified.
         include TotalAccumulatedRewardsAbortsIf;
+        let total_rewards = spec_total_accumulated_rewards(vesting_contract_address);
+        let grant_pool = global<VestingContract>(vesting_contract_address).grant_pool;
+        let shares = pool_u64::spec_shares(
+            grant_pool, spec_shareholder(vesting_contract_address, shareholder_or_beneficiary)
+        );
+        aborts_if grant_pool.total_coins > 0 && grant_pool.total_shares > 0
+            && (shares * total_rewards) / grant_pool.total_shares > MAX_U64;
+        ensures result == pool_u64::spec_shares_to_amount_with_total_coins(grant_pool, shares, total_rewards);
     }
 
     spec shareholders(vesting_contract_address: address): vector<address> {

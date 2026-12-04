@@ -60,6 +60,15 @@ spec aptos_std::comparator {
                 (left_length > right_length)
         );
 
+        ensures (result.inner == GREATER) <==> spec_u8_vector_greater(left, right);
+
         ensures [abstract] result == spec_compare_u8_vector(left, right);
+    }
+
+    /// `left` is lexicographically greater than `right`.
+    spec fun spec_u8_vector_greater(left: vector<u8>, right: vector<u8>): bool {
+        (exists i: u64 where i < len(left) && i < len(right):
+            left[i] > right[i] && (forall j: u64 where j < i: left[j] == right[j]))
+            || (len(left) > len(right) && (forall j: u64 where j < len(right): left[j] == right[j]))
     }
 }
