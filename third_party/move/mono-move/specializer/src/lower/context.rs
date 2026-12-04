@@ -9,7 +9,7 @@
 use super::LoweringError;
 use crate::{
     lower::{
-        gc_layout::{derive_frame_layout, shifted_field_pointer_offsets, type_pointer_offsets},
+        gc_layout::{derive_frame_layout, pointer_map_of_types},
         translate::{lower_function, LoweredFunction},
     },
     stackless_exec_ir::{
@@ -31,8 +31,8 @@ use mono_move_core::{
     value_layout::REF_LAYOUT_ID,
     Code, DescriptorId, FieldDecl, FieldValueLayout, FrameLayoutInfo, FrameOffset,
     FrameworkSymbols, Function, Interner, LayoutFlags, LayoutId, LayoutProvider, NominalFields,
-    PerturbConfig, PerturbRng, PreparedModule, SizedSlot, SortedSafePointEntries, VMInternalError,
-    VMResult, ValueLayout, VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
+    PerturbConfig, PerturbRng, PointerMap, PreparedModule, SizedSlot, SortedSafePointEntries,
+    VMInternalError, VMResult, ValueLayout, VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
 };
 use move_binary_format::{
     access::ModuleAccess,
@@ -180,21 +180,22 @@ fn layout_type_args_for_native(
     Vec::new()
 }
 
-/// Publishes a struct descriptor for `ty`, recording it in `descriptors`.
-/// A no-op when `ty` is not sized.
+/// Records the struct descriptor for `ty`, reusing a published ID when available.
+/// An uncached type without a known size contributes no descriptor.
 fn publish_struct_descriptor_for(
     ctx: &impl SpecializerContext,
     ty: InternedType,
     descriptors: &mut UnorderedMap<InternedType, DescriptorId>,
 ) -> VMResult<()> {
+    if let Some(id) = ctx.struct_descriptor_for(ty) {
+        descriptors.insert(ty, id);
+        return Ok(());
+    }
     let Some((size, _)) = ctx.size_and_align(ty) else {
         return Ok(());
     };
-    let ptr_offsets = type_pointer_offsets(ctx, ty)?
-        .into_iter()
-        .map(FrameOffset)
-        .collect::<Vec<_>>();
-    let id = ctx.publish_struct_descriptor(ty, size, &ptr_offsets);
+    let pointers = PointerMap::of_type(ctx, ty).map_err(LoweringError::from)?;
+    let id = ctx.publish_struct_descriptor(ty, size, pointers);
     descriptors.insert(ty, id);
     Ok(())
 }
@@ -966,41 +967,35 @@ pub trait SpecializerContext: LayoutProvider {
         func_name: &InternedIdentifier,
     ) -> VMResult<bool>;
 
-    /// Publishes a vector descriptor for `elem_ty` (with byte width
-    /// `elem_size` and intra-element heap-pointer offsets
-    /// `elem_ptr_offsets`), returning the assigned [`DescriptorId`].
-    /// Idempotent on `elem_ty`: subsequent calls with the same element
-    /// type return the same id without appending.
+    /// Returns the descriptor for vectors of `elem_ty`, publishing it on first use.
+    /// `elem_size` gives the stride and `elem_pointers` describes one element.
     fn publish_vec_descriptor(
         &self,
         elem_ty: InternedType,
         elem_size: u32,
-        elem_ptr_offsets: &[FrameOffset],
+        elem_pointers: PointerMap,
     ) -> DescriptorId;
 
     /// Returns the already-published vector-descriptor id for `elem_ty`,
     /// or `None` if no descriptor has been published yet.
     fn vec_descriptor_for(&self, elem_ty: InternedType) -> Option<DescriptorId>;
 
-    /// Publishes an enum descriptor for `enum_ty` (byte width `size` and
-    /// per-variant heap-pointer offsets `variant_pointer_offsets`, each
-    /// relative to the data region after the 8-byte tag), returning the
-    /// assigned [`DescriptorId`]. Idempotent on `enum_ty`.
+    /// Returns the descriptor for `enum_ty`, publishing it on first use. `size`
+    /// includes the 8-byte tag. Each variant map starts immediately after the tag.
     fn publish_enum_descriptor(
         &self,
         enum_ty: InternedType,
         size: u32,
-        variant_pointer_offsets: Vec<Vec<u32>>,
+        variant_pointers: Vec<PointerMap>,
     ) -> DescriptorId;
 
-    /// GC trace descriptor for a captured-data object with values-region size
-    /// `values_size` and intra-values heap-pointer offsets `pointer_offsets`.
-    /// Pointer-free captures return `TRIVIAL_DESCRIPTOR_ID`; pointer-bearing
-    /// ones reuse-or-create a descriptor keyed on the pointer-offset shape.
+    /// Returns the descriptor for `values_size` bytes of captured values.
+    /// Pointer-free captures use `TRIVIAL_DESCRIPTOR_ID`. All other captures share
+    /// descriptors by pointer map.
     fn publish_captured_data_descriptor(
         &self,
         values_size: u32,
-        pointer_offsets: &[FrameOffset],
+        pointers: &PointerMap,
     ) -> DescriptorId;
 
     /// Publishes the layout of a closure's captured values, an anonymous struct
@@ -1034,15 +1029,17 @@ pub trait SpecializerContext: LayoutProvider {
         variants: Vec<ValueLayout>,
     ) -> Box<[LayoutId]>;
 
-    /// Publishes a struct descriptor for `struct_ty` (with payload size `size`
-    /// and intra-struct heap-pointer offsets `ptr_offsets`), returning the
-    /// assigned [`DescriptorId`]. Used for resources spilled to the heap by
-    /// `move_to`. Idempotent on `struct_ty`.
+    /// Looks up the published struct descriptor for `struct_ty`.
+    fn struct_descriptor_for(&self, struct_ty: InternedType) -> Option<DescriptorId>;
+
+    /// Returns the descriptor for a `struct_ty` resource stored on the heap by
+    /// `move_to`, publishing it on first use. `size` and `pointers` describe the
+    /// payload.
     fn publish_struct_descriptor(
         &self,
         struct_ty: InternedType,
         size: u32,
-        ptr_offsets: &[FrameOffset],
+        pointers: PointerMap,
     ) -> DescriptorId;
 }
 
@@ -1155,7 +1152,7 @@ pub fn try_lower_function(
         param_and_local_sizes_sum,
         extended_frame_size,
         zero_frame: derived.zero_frame,
-        frame_layout: FrameLayoutInfo::new(derived.heap_ptr_offsets),
+        frame_layout: FrameLayoutInfo::new(derived.pointers),
         safe_point_layouts: SortedSafePointEntries::new(safe_points),
     }))
 }
@@ -1418,7 +1415,7 @@ const CAPTURE_FIELD_NAMES: [&str; 64] = [
 ///
 /// Captured values are laid out at their natural alignment (see
 /// [`next_captured_value_offset`]) so heap pointers inside captures stay
-/// 8-aligned for the GC; `values_size` and the descriptor's `pointer_offsets`
+/// 8-aligned for the GC; `values_size` and the descriptor's pointer map
 /// reflect that padded layout.
 fn discover_captured_data_descriptor(
     ctx: &mut impl SpecializerContext,
@@ -1471,13 +1468,8 @@ fn discover_captured_data_descriptor(
             .ok_or(LoweringError::CapturedLayoutNotDerivable)?;
     let layout_id = ctx.publish_captured_values_layout(captured_list, layout);
     // The GC traces exactly the pointers the captured values' layout holds.
-    let pointer_offsets = ctx
-        .pointer_offsets(layout_id)
-        .ok_or(LoweringError::CapturedValuesOverflow)?
-        .into_iter()
-        .map(FrameOffset)
-        .collect::<Vec<_>>();
-    let descriptor_id = ctx.publish_captured_data_descriptor(values_size, &pointer_offsets);
+    let pointers = PointerMap::of_value(&*ctx, layout_id).map_err(LoweringError::from)?;
+    let descriptor_id = ctx.publish_captured_data_descriptor(values_size, &pointers);
     Ok(CapturedDataLayout::Capturing(ClosureCapturedInfo {
         descriptor_id,
         values_size,
@@ -1601,14 +1593,17 @@ fn try_build_inline_value_layout(
             flags |= LayoutFlags::ALL_BYTE_PATTERNS_VALID;
         }
     }
-    Ok(Some(ValueLayout::struct_layout(
+    let layout = ValueLayout::struct_layout(
+        ctx,
         ty,
         total,
         align,
         fixed_bcs_size,
         flags,
         layout_fields.into_boxed_slice(),
-    )))
+    )
+    .map_err(LoweringError::from)?;
+    Ok(Some(layout))
 }
 
 /// Invariant behind first-owner-only chain discovery: each later `path` owner
@@ -1733,11 +1728,9 @@ fn discover_type_metadata(
             let descriptor_id = if let Some(id) = ctx.vec_descriptor_for(*elem) {
                 Some(id)
             } else if let Some((elem_size, _)) = ctx.size_and_align(*elem) {
-                let ptr_offsets = type_pointer_offsets(&*ctx, *elem)?
-                    .into_iter()
-                    .map(FrameOffset)
-                    .collect::<Vec<_>>();
-                Some(ctx.publish_vec_descriptor(*elem, elem_size, &ptr_offsets))
+                let elem_pointers =
+                    PointerMap::of_type(&*ctx, *elem).map_err(LoweringError::from)?;
+                Some(ctx.publish_vec_descriptor(*elem, elem_size, elem_pointers))
             } else {
                 None
             };
@@ -1839,7 +1832,7 @@ fn discover_type_metadata(
                     // not yet account for enums.
                     let mut variant_layouts: Vec<Vec<VariantFieldLayout>> =
                         Vec::with_capacity(variants.len());
-                    let mut variant_ptr_offsets: Vec<Vec<u32>> = Vec::with_capacity(variants.len());
+                    let mut variant_pointers: Vec<PointerMap> = Vec::with_capacity(variants.len());
                     // One struct layout per variant body, for the enum value
                     // layout. Collected (not yet published) while every
                     // variant's fields have a published layout; abandoned on the
@@ -1875,9 +1868,8 @@ fn discover_type_metadata(
                         else {
                             return Ok(None);
                         };
-                        // GC pointer offsets: each field's inner pointer offsets
-                        // shifted by the field's offset within the data region.
-                        let ptr_offsets = shifted_field_pointer_offsets(
+                        // Offsets start after the enum tag.
+                        let pointers = pointer_map_of_types(
                             &*ctx,
                             variant_layout.iter().map(|field| (field.offset, field.ty)),
                         )?;
@@ -1901,7 +1893,7 @@ fn discover_type_metadata(
 
                         max_data_size = max_data_size.max(variant_size);
                         variant_layouts.push(variant_layout);
-                        variant_ptr_offsets.push(ptr_offsets);
+                        variant_pointers.push(pointers);
                     }
 
                     // Publish the enum descriptor + field layout only when the
@@ -1911,8 +1903,7 @@ fn discover_type_metadata(
                         .checked_add(max_data_size)
                         .and_then(|data_end| checked_align_up_u32(data_end, 8))
                     {
-                        let descriptor_id =
-                            ctx.publish_enum_descriptor(ty, size, variant_ptr_offsets);
+                        let descriptor_id = ctx.publish_enum_descriptor(ty, size, variant_pointers);
                         descriptors.enum_layouts.insert(ty, EnumLayout {
                             descriptor_id,
                             variants: variant_layouts,

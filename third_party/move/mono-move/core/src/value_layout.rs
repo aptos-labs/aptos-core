@@ -18,6 +18,7 @@
 
 use crate::{
     interner::{InternedIdentifier, Interner},
+    pointer_map::{PointerMap, PointerMapBuilder, PointerMapError},
     types::{
         intrinsic_slot_size_and_align, view_type, Alignment, InternedType, Size, Type, ADDRESS_TY,
         BOOL_TY, I128_TY, I16_TY, I256_TY, I32_TY, I64_TY, I8_TY, SIGNER_TY, U128_TY, U16_TY,
@@ -27,7 +28,7 @@ use crate::{
 };
 use bitflags::bitflags;
 use shared_dsa::UnorderedMap;
-use std::fmt;
+use std::{fmt, ops::Deref};
 
 /// Typed index into the program's [`ValueLayout`] table.
 #[repr(transparent)]
@@ -136,6 +137,30 @@ pub struct FieldValueLayout {
     pub name: InternedIdentifier,
 }
 
+/// Struct fields and the pointer map [`ValueLayout::struct_layout`] derives from
+/// their layouts at construction. Dereferences to the field list.
+pub struct StructFields {
+    fields: Box<[FieldValueLayout]>,
+    pointers: PointerMap,
+}
+
+impl StructFields {
+    /// Pointer slots relative to the start of the struct payload.
+    #[inline(always)]
+    pub fn pointers(&self) -> &PointerMap {
+        &self.pointers
+    }
+}
+
+impl Deref for StructFields {
+    type Target = [FieldValueLayout];
+
+    #[inline(always)]
+    fn deref(&self) -> &[FieldValueLayout] {
+        &self.fields
+    }
+}
+
 /// Layout information for one variant of an enum.
 pub struct VariantValueLayout {
     /// Declared variant name.
@@ -162,8 +187,9 @@ pub enum LayoutKind {
     /// descriptor is not stored here: it is published per type during
     /// lowering.
     Struct {
-        /// Byte offsets, names and IDs of each field within the struct payload.
-        fields: Box<[FieldValueLayout]>,
+        /// Field offsets, names, and layout IDs, with the derived payload pointer
+        /// map.
+        fields: StructFields,
     },
     /// A vector: an 8-byte heap-pointer slot. `elem_id` is the element layout
     /// (for the per-element walk); `descriptor_id` is the GC descriptor of the
@@ -379,28 +405,41 @@ impl ValueLayout {
         }
     }
 
-    /// Layout for a struct, or for an enum variant body, which has no type of
-    /// its own.
-    pub fn struct_layout(
+    /// Builds the layout and pointer map for a struct or an enum variant body. Each
+    /// field's layout ID must resolve in `layouts`.
+    ///
+    /// Fields must appear in offset order, fit within `size`, and occupy disjoint
+    /// ranges. Pointer-bearing fields require 8-byte alignment. A zero-sized field
+    /// may share its offset with the next field.
+    pub fn struct_layout<L: LayoutProvider + ?Sized>(
+        layouts: &L,
         ty: Option<InternedType>,
         size: u32,
         align: u32,
         fixed_bcs_size: Option<u32>,
         flags: LayoutFlags,
         fields: Box<[FieldValueLayout]>,
-    ) -> ValueLayout {
+    ) -> Result<ValueLayout, PointerMapError> {
         debug_assert!(
             align <= MAX_ALIGN as u32,
             "value alignment must not exceed MAX_ALIGN"
         );
-        Self {
+        let mut builder = PointerMapBuilder::new(layouts);
+        for field in fields.iter() {
+            builder.push_value(field.offset, field.id)?;
+        }
+        let fields = StructFields {
+            fields,
+            pointers: builder.finish_within(size)?,
+        };
+        Ok(Self {
             size,
             align,
             fixed_bcs_size,
             flags,
             kind: LayoutKind::Struct { fields },
             ty,
-        }
+        })
     }
 
     /// Layout for a frozen enum.
@@ -591,41 +630,6 @@ pub trait LayoutProvider {
         intrinsic_slot_size_and_align(view_type(ty))
             .or_else(|| self.layout_by_ty(ty).map(|l| (l.size, l.align)))
     }
-
-    /// Heap-pointer byte offsets within a value of layout `id`, relative to the
-    /// value's start, or [`None`] if a reachable layout is not published or an
-    /// offset overflows. A reference, vector, function or (frozen) enum slot
-    /// holds a pointer at relative offset 0; a struct recurses through its
-    /// fields; scalars hold none.
-    fn pointer_offsets(&self, id: LayoutId) -> Option<Vec<u32>> {
-        let mut out = vec![];
-        self.push_pointer_offsets(id, 0, &mut out)?;
-        Some(out)
-    }
-
-    /// Appends the heap-pointer offsets of layout `id`, shifted by `base`, to
-    /// `out`. See [`Self::pointer_offsets`].
-    //
-    // TODO(metering): rewrite without recursion or add a depth/visited bound.
-    fn push_pointer_offsets(&self, id: LayoutId, base: u32, out: &mut Vec<u32>) -> Option<()> {
-        match &self.layout(id)?.kind {
-            LayoutKind::Bool
-            | LayoutKind::UnsignedInt
-            | LayoutKind::SignedInt
-            | LayoutKind::Address
-            | LayoutKind::Signer => {},
-            LayoutKind::Ref
-            | LayoutKind::Vector { .. }
-            | LayoutKind::FrozenEnum { .. }
-            | LayoutKind::Function => out.push(base),
-            LayoutKind::Struct { fields } => {
-                for field in fields.iter() {
-                    self.push_pointer_offsets(field.id, base.checked_add(field.offset)?, out)?;
-                }
-            },
-        }
-        Some(())
-    }
 }
 
 /// In-memory layout table used by unit tests as a lightweight
@@ -680,8 +684,121 @@ impl LayoutProvider for ValueLayoutTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use mono_move_alloc::GlobalArenaPtr;
+
+    /// A struct layout of `size` bytes with one field per `(offset, id)`,
+    /// resolving the fields through `layouts`.
+    pub(crate) fn struct_layout<L: LayoutProvider + ?Sized>(
+        layouts: &L,
+        size: u32,
+        fields: &[(u32, LayoutId)],
+    ) -> Result<ValueLayout, PointerMapError> {
+        let fields = fields
+            .iter()
+            .map(|&(offset, id)| FieldValueLayout {
+                offset,
+                id,
+                name: GlobalArenaPtr::from_static("f"),
+            })
+            .collect::<Box<[_]>>();
+        ValueLayout::struct_layout(layouts, None, size, 8, None, LayoutFlags::empty(), fields)
+    }
+
+    #[test]
+    fn struct_layout_rejects_overlapping_fields() {
+        let table = ValueLayoutTable::new();
+        // Pointer fields in descending order.
+        assert_eq!(
+            struct_layout(&table, 16, &[
+                (8, FUNCTION_LAYOUT_ID),
+                (0, FUNCTION_LAYOUT_ID)
+            ])
+            .err(),
+            Some(PointerMapError::OutOfOrder { offset: 0, end: 16 })
+        );
+        // A scalar and a pointer at the same offset, in either order.
+        assert_eq!(
+            struct_layout(&table, 16, &[(0, U64_LAYOUT_ID), (0, FUNCTION_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutOfOrder { offset: 0, end: 8 })
+        );
+        assert_eq!(
+            struct_layout(&table, 16, &[(0, FUNCTION_LAYOUT_ID), (0, U64_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutOfOrder { offset: 0, end: 8 })
+        );
+        // Scalars in descending order, and a scalar starting inside the one
+        // before it.
+        assert_eq!(
+            struct_layout(&table, 16, &[(8, U64_LAYOUT_ID), (0, U64_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutOfOrder { offset: 0, end: 16 })
+        );
+        assert_eq!(
+            struct_layout(&table, 16, &[(0, U64_LAYOUT_ID), (4, U32_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutOfOrder { offset: 4, end: 8 })
+        );
+        // Adjacent fields are accepted.
+        let layout =
+            struct_layout(&table, 16, &[(0, U64_LAYOUT_ID), (8, FUNCTION_LAYOUT_ID)]).unwrap();
+        let LayoutKind::Struct { fields } = &layout.kind else {
+            panic!("expected a struct layout");
+        };
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields.pointers().slots(), [8]);
+    }
+
+    #[test]
+    fn struct_layout_rejects_a_field_past_the_end() {
+        let table = ValueLayoutTable::new();
+        // A scalar ending past the struct, and a pointer starting at its end.
+        assert_eq!(
+            struct_layout(&table, 12, &[(0, U32_LAYOUT_ID), (8, U64_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutsideRegion {
+                end: 16,
+                region_size: 12
+            })
+        );
+        assert_eq!(
+            struct_layout(&table, 8, &[(8, FUNCTION_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OutsideRegion {
+                end: 16,
+                region_size: 8
+            })
+        );
+        assert_eq!(
+            struct_layout(&table, u32::MAX, &[(u32::MAX - 3, U64_LAYOUT_ID)]).err(),
+            Some(PointerMapError::OffsetOverflow {
+                offset: u32::MAX - 3,
+                extent: 8
+            })
+        );
+        // A field ending exactly at the end is accepted.
+        assert!(struct_layout(&table, 16, &[(8, U64_LAYOUT_ID)]).is_ok());
+    }
+
+    #[test]
+    fn struct_layout_accepts_zero_sized_fields() {
+        let table = ValueLayoutTable::new();
+        let empty = ValueLayout::struct_layout(
+            &table,
+            None,
+            0,
+            1,
+            None,
+            LayoutFlags::empty(),
+            Box::new([]),
+        )
+        .unwrap();
+        let mut table = ValueLayoutTable::new();
+        let empty = table.push_anonymous(empty);
+        assert!(struct_layout(&table, 8, &[
+            (0, empty),
+            (0, U64_LAYOUT_ID),
+            (8, empty),
+            (8, empty)
+        ])
+        .is_ok());
+    }
 
     #[test]
     fn reserved_layouts_match_ids() {

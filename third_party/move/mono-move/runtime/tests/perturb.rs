@@ -22,9 +22,10 @@ use mono_move_core::{
     interner::ModuleId,
     types::{InternedType, Type, EMPTY_TYPE_LIST},
     CallClosureOp, ClosureFuncRef, Code, CodeOffset, DescriptorId, FrameLayoutInfo,
-    FrameOffset as FO, Function, FunctionDefinitionIndex, FunctionPtr, MicroOp, PackClosureOp,
-    PerturbConfig, SafePointEntry, SizedSlot, SortedSafePointEntries, VMInternalError,
-    FRAME_METADATA_SIZE, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID, VEC_DATA_OFFSET,
+    FrameOffset as FO, Function, FunctionDefinitionIndex, FunctionPtr, MicroOp, OwnedPointers,
+    PackClosureOp, PerturbConfig, PointerMap, SafePointEntry, SizedSlot, SortedSafePointEntries,
+    VMInternalError, FRAME_METADATA_SIZE, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
+    VEC_DATA_OFFSET,
 };
 use mono_move_global_context::ExecutionGuard;
 use mono_move_runtime::{
@@ -64,6 +65,11 @@ fn function(code: Vec<MicroOp>, data_size: usize, callee_region_size: usize) -> 
         frame_layout: FrameLayoutInfo::empty(),
         safe_point_layouts: SortedSafePointEntries::empty(),
     }
+}
+
+/// Builds a flat frame map from strictly increasing, 8-byte-aligned byte offsets.
+fn frame_slots(offsets: &[u32]) -> FrameLayoutInfo {
+    FrameLayoutInfo::new(PointerMap::from_slots(offsets.to_vec()).expect("valid slots"))
 }
 
 /// Runs `entry` to success under `perturb` and returns the first `size` bytes
@@ -230,14 +236,14 @@ fn vector_then_collect(unwritten_safe_point_slot: bool) -> Function {
     let safe_points = if unwritten_safe_point_slot {
         vec![SafePointEntry {
             code_offset: CodeOffset(5),
-            layout: FrameLayoutInfo::new(vec![FO(16)]),
+            layout: frame_slots(&[16]),
         }]
     } else {
         vec![]
     };
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8)]),
+        frame_layout: frame_slots(&[8]),
         safe_point_layouts: SortedSafePointEntries::new(safe_points),
         ..function(code, 56, 0)
     }
@@ -309,7 +315,7 @@ fn poisoning_a_callee_frame_nulls_the_caller_slots_in_it() {
     // starts at offset 32 and the pointer slot at 40 is the callee's offset 8.
     let entry = Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8 + FRAME_METADATA_SIZE as u32 + 8)]),
+        frame_layout: frame_slots(&[8 + FRAME_METADATA_SIZE as u32 + 8]),
         ..function(
             vec![MicroOp::CallByPtrExempt { ptr: callee }, MicroOp::Return],
             8,
@@ -361,7 +367,7 @@ fn gc_collects_before_every_allocation() {
     ]);
     let entry = Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vector_slots.map(FO).to_vec()),
+        frame_layout: frame_slots(&vector_slots),
         ..function(code, 64, 0)
     };
 
@@ -397,7 +403,11 @@ fn holder_descriptor(guard: &ExecutionGuard<'_>) -> DescriptorId {
         GlobalArenaPtr::from_static("Holder"),
         EMPTY_TYPE_LIST,
     );
-    guard.publish_struct_descriptor(ty, 16, &[FO(8)])
+    guard.publish_struct_descriptor(
+        ty,
+        16,
+        PointerMap::from_slots(vec![8]).expect("a valid slot"),
+    )
 }
 
 /// A function whose frame data takes `data_size` bytes, of which offset 8
@@ -409,7 +419,7 @@ fn function_with_root_at_8(
 ) -> Function {
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8)]),
+        frame_layout: frame_slots(&[8]),
         ..function(code, data_size, callee_region_size)
     }
 }
@@ -525,7 +535,7 @@ fn heap_keeps_a_non_capturing_closure_usable() {
             })),
             MicroOp::DeepCopyHeapPtrs {
                 base: FO(8),
-                offsets: Box::new([0]),
+                pointers: OwnedPointers::OneSlot(0),
             },
             MicroOp::ForceGC,
             MicroOp::CallClosure(Box::new(CallClosureOp {
@@ -603,7 +613,7 @@ fn heap_poison_copied_into_a_root_fails_the_collection() {
         ];
         Function {
             zero_frame: true,
-            frame_layout: FrameLayoutInfo::new(vec![FO(8), FO(16)]),
+            frame_layout: frame_slots(&[8, 16]),
             ..function(code, 24, 0)
         }
     };
@@ -835,7 +845,7 @@ fn write_past_holder_then_fail(guard: &ExecutionGuard<'_>) -> Function {
     ];
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8), FO(16)]),
+        frame_layout: frame_slots(&[8, 16]),
         ..function(code, 48, 0)
     }
 }
@@ -985,7 +995,7 @@ fn heap_guard_keeps_live_data_across_collections() {
     code.push(MicroOp::Return);
     let entry = Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vector_slots.map(FO).to_vec()),
+        frame_layout: frame_slots(&vector_slots),
         ..function(code, 96, 0)
     };
 
@@ -1026,7 +1036,7 @@ fn guard_size(perturb: PerturbConfig) -> usize {
     ];
     let entry = Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8), FO(16)]),
+        frame_layout: frame_slots(&[8, 16]),
         ..function(code, 48, 0)
     };
     let (bytes, _) = run(&entry, perturb, 24);
@@ -1077,7 +1087,7 @@ fn churn(rounds: u64) -> Function {
     code.push(MicroOp::Return);
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new(vec![FO(8), FO(16), FO(24), FO(32), FO(40)]),
+        frame_layout: frame_slots(&[8, 16, 24, 32, 40]),
         ..function(code, 136, 0)
     }
 }
@@ -1252,7 +1262,7 @@ fn stale_root_to_grown_vector_of_vectors(churn_rounds: u64) -> Function {
     ]);
     Function {
         zero_frame: true,
-        frame_layout: FrameLayoutInfo::new([outer, inner, kept, popped, scratch].map(FO).to_vec()),
+        frame_layout: frame_slots(&[outer, inner, kept, popped, scratch]),
         ..function(code, 136, 0)
     }
 }

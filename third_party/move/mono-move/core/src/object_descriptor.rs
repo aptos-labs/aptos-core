@@ -9,7 +9,11 @@
 //! user descriptors starting at [`RESERVED_DESCRIPTOR_COUNT`]; consumers
 //! (the runtime) look them up through a [`DescriptorProvider`].
 
-use crate::DescriptorId;
+use crate::{
+    types::InternedType,
+    value_layout::{LayoutId, LayoutProvider, ValueLayout, ValueLayoutTable},
+    DescriptorId, PointerMap,
+};
 
 // ---------------------------------------------------------------------------
 // Object descriptors (for GC tracing)
@@ -24,9 +28,9 @@ use crate::DescriptorId;
 /// [`Self::new_captured_data`]) which return `anyhow::Result`. `Trivial`
 /// and `Closure` aren't externally constructable; they live only at their
 /// reserved slots via [`TRIVIAL_DESCRIPTOR`] / [`CLOSURE_DESCRIPTOR`].
-/// Any `&ObjectDescriptor` flowing through the runtime is therefore
-/// self-sound by construction (nonzero size, in-bounds 8-byte-aligned
-/// strictly-sorted pointer offsets).
+/// These constructors validate the supplied region size and bound the map by its
+/// exclusive end. [`PointerMap`] construction enforces entry alignment, order, and
+/// disjointness.
 ///
 /// [`Self::inner`] exposes the internal variant for the runtime's GC and
 /// verifier to dispatch on. The opacity guarantee is "external code can
@@ -49,18 +53,17 @@ pub enum ObjectDescriptorInner {
         /// Size of each element in bytes.
         /// The address of element `i` is `data_start + i * elem_size`.
         elem_size: u32,
-        /// Byte offsets within each element that are heap pointers.
-        elem_pointer_offsets: Vec<u32>,
+        /// Pointer slots relative to the start of one vector element.
+        elem_pointers: PointerMap,
     },
 
     /// Fixed-size struct allocated on the heap.
     Struct {
         /// Total payload size in bytes (excluding the object header).
         size: u32,
-        /// Byte offsets within the payload that hold owned heap pointers.
-        /// Move forbids references inside structs, so these are always
-        /// 8-byte pointers to other heap objects (vectors, structs, etc.).
-        pointer_offsets: Vec<u32>,
+        /// Owned heap pointers relative to the start of the struct payload. Move
+        /// forbids reference fields in stored structs.
+        pointers: PointerMap,
     },
 
     /// Enum (tagged union) allocated on the heap.
@@ -68,24 +71,22 @@ pub enum ObjectDescriptorInner {
     Enum {
         /// Total payload size in bytes (tag + max variant fields, excluding header).
         size: u32,
-        /// Per-variant pointer layouts. `variant_pointer_offsets[tag]` gives
-        /// byte offsets (relative to `ENUM_DATA_OFFSET`) that hold heap
-        /// pointers for that variant.
-        variant_pointer_offsets: Vec<Vec<u32>>,
+        /// `variant_pointers[tag]` locates pointer slots relative to
+        /// `ENUM_DATA_OFFSET`, the start of the active variant's fields.
+        variant_pointers: Vec<PointerMap>,
     },
 
     /// `ClosureCapturedData` object holding decoded values.
     ///
     /// Data-region layout: `[tag: u8 @ 0] [pad(3)] [values_size: u32 @ 4]
     /// [blob_size: u32 @ 8] [layout_id: u32 @ 12] [values @ 16] [blob]`.
-    /// `pointer_offsets` are relative to the values region (i.e., excluding
-    /// the 16-byte prefix), so an offset of `0` names the first byte of the
-    /// first captured value. The prefix is added internally by the GC.
+    /// Pointer offsets start at the first captured value. The GC adds the 16-byte
+    /// prefix when tracing the object.
     /// Pointer-free captures carry no `CapturedData` descriptor: they share
     /// `Trivial`.
     CapturedData {
-        /// Byte offsets within the values region that hold heap pointers.
-        pointer_offsets: Vec<u32>,
+        /// Pointer slots relative to the start of the captured values.
+        pointers: PointerMap,
     },
 }
 
@@ -111,94 +112,84 @@ impl ObjectDescriptor {
     pub fn pointer_vec() -> Self {
         Self(ObjectDescriptorInner::Vector {
             elem_size: 8,
-            elem_pointer_offsets: vec![0],
+            elem_pointers: PointerMap::from_slots(vec![0])
+                .expect("a single slot at offset 0 is a valid map"),
         })
     }
 
     /// Construct a [`Vector`](ObjectDescriptorInner::Vector) descriptor.
     ///
-    /// Returns `Err` if `elem_size == 0`, `elem_pointer_offsets` is empty,
-    /// or any offset in `elem_pointer_offsets` is not 8-byte aligned, runs
-    /// past `elem_size`, or breaks strict ordering. A vector with no
-    /// pointer offsets is pointer-free and uses the reserved `Trivial`
+    /// Returns `Err` if `elem_size == 0`, `elem_pointers` is empty,
+    /// `elem_size` is not a multiple of 8, or `elem_pointers` traces past
+    /// `elem_size`. A vector without pointers uses the reserved `Trivial`
     /// descriptor instead.
-    pub fn new_vector(elem_size: u32, elem_pointer_offsets: Vec<u32>) -> anyhow::Result<Self> {
+    pub fn new_vector(elem_size: u32, elem_pointers: PointerMap) -> anyhow::Result<Self> {
         anyhow::ensure!(elem_size > 0, "Vector: elem_size must be > 0");
         anyhow::ensure!(
-            !elem_pointer_offsets.is_empty(),
-            "Vector: elem_pointer_offsets must be non-empty; pointer-free \
+            !elem_pointers.is_empty(),
+            "Vector: elem_pointers must be non-empty; pointer-free \
              vectors use the Trivial descriptor"
         );
-        check_pointer_offsets(
-            "Vector::elem_pointer_offsets",
-            &elem_pointer_offsets,
-            elem_size,
-        )?;
+        // An 8-byte-aligned stride keeps pointer slots aligned in every element.
+        anyhow::ensure!(
+            elem_size.is_multiple_of(8),
+            "Vector: elem_size {} of an element with pointers is not a multiple of 8",
+            elem_size
+        );
+        check_map_end("Vector::elem_pointers", &elem_pointers, elem_size)?;
         Ok(Self(ObjectDescriptorInner::Vector {
             elem_size,
-            elem_pointer_offsets,
+            elem_pointers,
         }))
     }
 
     /// Construct a [`Struct`](ObjectDescriptorInner::Struct) descriptor.
     ///
-    /// Returns `Err` if `size == 0` or any offset in `pointer_offsets`
-    /// is not 8-byte aligned, runs past `size`, or breaks strict
-    /// ordering.
-    pub fn new_struct(size: u32, pointer_offsets: Vec<u32>) -> anyhow::Result<Self> {
+    /// Returns `Err` if `size == 0` or `pointers` traces past `size`.
+    pub fn new_struct(size: u32, pointers: PointerMap) -> anyhow::Result<Self> {
         anyhow::ensure!(size > 0, "Struct: size must be > 0");
-        check_pointer_offsets("Struct::pointer_offsets", &pointer_offsets, size)?;
-        Ok(Self(ObjectDescriptorInner::Struct {
-            size,
-            pointer_offsets,
-        }))
+        check_map_end("Struct::pointers", &pointers, size)?;
+        Ok(Self(ObjectDescriptorInner::Struct { size, pointers }))
     }
 
     /// Construct an [`Enum`](ObjectDescriptorInner::Enum) descriptor.
     ///
-    /// Returns `Err` if `size == 0`, `size < 8` (cannot hold the 8-byte
-    /// tag), or any per-variant offset is not 8-byte aligned, runs past
-    /// `size - 8` (the variant region after the tag), or breaks strict
-    /// ordering within its variant.
-    pub fn new_enum(size: u32, variant_pointer_offsets: Vec<Vec<u32>>) -> anyhow::Result<Self> {
+    /// Returns `Err` if the payload cannot hold the 8-byte tag or a variant map
+    /// extends past the remaining `size - 8` bytes.
+    pub fn new_enum(size: u32, variant_pointers: Vec<PointerMap>) -> anyhow::Result<Self> {
         anyhow::ensure!(size > 0, "Enum: size must be > 0");
         // The 8-byte tag word lives at the start of the payload; variant
-        // pointer offsets are relative to the data region after the tag,
-        // so they must fit in `size - 8`.
+        // maps are relative to the data region after the tag, so they must
+        // fit in `size - 8`.
         let variant_region = size.checked_sub(8).ok_or_else(|| {
             anyhow::anyhow!("Enum: size {} too small to hold the 8-byte tag", size)
         })?;
-        for (variant, offsets) in variant_pointer_offsets.iter().enumerate() {
-            check_pointer_offsets_indexed(
-                "Enum::variant_pointer_offsets",
+        for (variant, pointers) in variant_pointers.iter().enumerate() {
+            anyhow::ensure!(
+                pointers.end() <= variant_region,
+                "Enum::variant_pointers[{}]: traced bytes end at {}, past the \
+                 {}-byte variant region",
                 variant,
-                offsets,
-                variant_region,
-            )?;
+                pointers.end(),
+                variant_region
+            );
         }
         Ok(Self(ObjectDescriptorInner::Enum {
             size,
-            variant_pointer_offsets,
+            variant_pointers,
         }))
     }
 
     /// Construct a [`CapturedData`](ObjectDescriptorInner::CapturedData)
-    /// descriptor. `values_size` is the byte width of the values region the
-    /// `pointer_offsets` are validated against.
+    /// descriptor. `values_size` is the byte width of the values region
+    /// `pointers` is validated against.
     ///
-    /// Returns `Err` if `values_size == 0` or any offset in `pointer_offsets`
-    /// is not 8-byte aligned, runs past `values_size`, or breaks strict
-    /// ordering.
-    pub fn new_captured_data(values_size: u32, pointer_offsets: Vec<u32>) -> anyhow::Result<Self> {
+    /// Returns `Err` if `values_size == 0` or `pointers` traces past
+    /// `values_size`.
+    pub fn new_captured_data(values_size: u32, pointers: PointerMap) -> anyhow::Result<Self> {
         anyhow::ensure!(values_size > 0, "CapturedData: values_size must be > 0");
-        check_pointer_offsets(
-            "CapturedData::pointer_offsets",
-            &pointer_offsets,
-            values_size,
-        )?;
-        Ok(Self(ObjectDescriptorInner::CapturedData {
-            pointer_offsets,
-        }))
+        check_map_end("CapturedData::pointers", &pointers, values_size)?;
+        Ok(Self(ObjectDescriptorInner::CapturedData { pointers }))
     }
 
     /// Access the inner variant for pattern matching by the GC and
@@ -217,7 +208,7 @@ pub const TRIVIAL_DESCRIPTOR_ID: DescriptorId = DescriptorId(0);
 pub const CLOSURE_DESCRIPTOR_ID: DescriptorId = DescriptorId(1);
 
 /// Reserved descriptor slot for a vector of bare heap pointers
-/// (`Vector { elem_size: 8, elem_pointer_offsets: [0] }`).
+/// (`Vector { elem_size: 8, elem_pointers: [0] }`).
 pub const POINTER_VEC_DESCRIPTOR_ID: DescriptorId = DescriptorId(2);
 
 /// Number of reserved descriptors that every provider exposes. User
@@ -304,71 +295,57 @@ impl DescriptorProvider for ObjectDescriptorTable {
 }
 
 // ---------------------------------------------------------------------------
+// DescriptorAndLayoutTables: both tables, for tests and benches
+// ---------------------------------------------------------------------------
+
+/// Pairs descriptor and layout tables for callers outside the global context. The
+/// GC, deep copy, and verifier resolve nested descriptor entries against the
+/// associated layout table.
+#[derive(Default)]
+pub struct DescriptorAndLayoutTables {
+    pub descriptors: ObjectDescriptorTable,
+    pub layouts: ValueLayoutTable,
+}
+
+impl DescriptorProvider for DescriptorAndLayoutTables {
+    fn descriptor(&self, id: DescriptorId) -> Option<&ObjectDescriptor> {
+        self.descriptors.descriptor(id)
+    }
+}
+
+impl LayoutProvider for DescriptorAndLayoutTables {
+    fn layout(&self, id: LayoutId) -> Option<&ValueLayout> {
+        self.layouts.layout(id)
+    }
+
+    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+        self.layouts.layout_id(ty)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Variant of [`check_pointer_offsets`] that defers the label allocation
-/// to the error path. Hot construction loops (e.g. enums with many
-/// variants) avoid the per-iteration `format!` on the success path.
-fn check_pointer_offsets_indexed(
-    label_prefix: &str,
-    index: usize,
-    offsets: &[u32],
-    region_size: u32,
-) -> anyhow::Result<()> {
-    check_pointer_offsets_with_label(
-        || format!("{}[{}]", label_prefix, index),
-        offsets,
-        region_size,
-    )
-}
-
-/// Check that each offset in `offsets` names an 8-byte pointer in-bounds of
-/// a region of `region_size` bytes (`off + 8 <= region_size`), is 8-byte
-/// aligned, and that the list is strictly sorted (non-overlap follows).
-fn check_pointer_offsets(label: &str, offsets: &[u32], region_size: u32) -> anyhow::Result<()> {
-    check_pointer_offsets_with_label(|| label.to_string(), offsets, region_size)
-}
-
-fn check_pointer_offsets_with_label(
-    label: impl Fn() -> String,
-    offsets: &[u32],
-    region_size: u32,
-) -> anyhow::Result<()> {
-    for &off in offsets {
-        anyhow::ensure!(
-            off % 8 == 0,
-            "{}: offset {} is not 8-byte aligned",
-            label(),
-            off
-        );
-        let end = off
-            .checked_add(8)
-            .ok_or_else(|| anyhow::anyhow!("{}: offset {} + 8 overflows", label(), off))?;
-        anyhow::ensure!(
-            end <= region_size,
-            "{}: pointer at offset {} (end {}) exceeds region size {}",
-            label(),
-            off,
-            end,
-            region_size
-        );
-    }
-    for w in offsets.windows(2) {
-        anyhow::ensure!(
-            w[0] < w[1],
-            "{}: offsets not strictly sorted ({} >= {})",
-            label(),
-            w[0],
-            w[1]
-        );
-    }
+/// Requires everything `pointers` traces to lie within `region_size` bytes.
+fn check_map_end(label: &str, pointers: &PointerMap, region_size: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pointers.end() <= region_size,
+        "{}: traced bytes end at {}, past the {}-byte region",
+        label,
+        pointers.end(),
+        region_size
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slots(offsets: &[u32]) -> PointerMap {
+        PointerMap::from_slots(offsets.to_vec()).unwrap()
+    }
 
     #[test]
     fn new_has_reserved_entries() {
@@ -386,16 +363,16 @@ mod tests {
             t.descriptor(POINTER_VEC_DESCRIPTOR_ID).map(|d| d.inner()),
             Some(ObjectDescriptorInner::Vector {
                 elem_size: 8,
-                elem_pointer_offsets,
-            }) if elem_pointer_offsets.as_slice() == [0]
+                elem_pointers,
+            }) if elem_pointers.slots() == [0] && elem_pointers.nested().is_empty()
         ));
     }
 
     #[test]
     fn push_returns_increasing_ids() {
         let mut t = ObjectDescriptorTable::new();
-        let a = t.push(ObjectDescriptor::new_vector(8, vec![0]).unwrap());
-        let b = t.push(ObjectDescriptor::new_struct(16, vec![]).unwrap());
+        let a = t.push(ObjectDescriptor::new_vector(8, slots(&[0])).unwrap());
+        let b = t.push(ObjectDescriptor::new_struct(16, PointerMap::empty()).unwrap());
         assert_eq!(a, DescriptorId(RESERVED_DESCRIPTOR_COUNT));
         assert_eq!(b, DescriptorId(RESERVED_DESCRIPTOR_COUNT + 1));
         assert_eq!(t.len(), RESERVED_DESCRIPTOR_COUNT as usize + 2);
@@ -409,86 +386,102 @@ mod tests {
 
     #[test]
     fn vector_zero_elem_size_errors() {
-        assert!(err_msg(ObjectDescriptor::new_vector(0, vec![])).contains("elem_size"));
+        assert!(err_msg(ObjectDescriptor::new_vector(0, slots(&[0]))).contains("elem_size"));
     }
 
     #[test]
     fn struct_zero_size_errors() {
-        assert!(err_msg(ObjectDescriptor::new_struct(0, vec![])).contains("Struct: size"));
-    }
-
-    #[test]
-    fn enum_zero_size_errors() {
-        assert!(err_msg(ObjectDescriptor::new_enum(0, vec![vec![]])).contains("Enum: size"));
-    }
-
-    #[test]
-    fn captured_data_zero_size_errors() {
-        assert!(err_msg(ObjectDescriptor::new_captured_data(0, vec![]))
-            .contains("CapturedData: values_size"));
-    }
-
-    // ----- Pointer offsets -----
-
-    #[test]
-    fn struct_pointer_out_of_bounds_errors() {
-        // 16 + 8 = 24 > 16
-        assert!(err_msg(ObjectDescriptor::new_struct(16, vec![16])).contains("exceeds region size"));
-    }
-
-    #[test]
-    fn struct_pointer_partially_out_of_bounds_errors() {
-        // size 20 (allowed; runtime rounds up). Pointer at aligned offset
-        // 16 starts in-bounds but `16 + 8 = 24 > 20`.
-        assert!(err_msg(ObjectDescriptor::new_struct(20, vec![16])).contains("exceeds region size"));
-    }
-
-    #[test]
-    fn misaligned_pointer_offset_errors() {
-        assert!(err_msg(ObjectDescriptor::new_struct(24, vec![3])).contains("8-byte aligned"));
-    }
-
-    #[test]
-    fn unsorted_pointer_offsets_errors() {
         assert!(
-            err_msg(ObjectDescriptor::new_struct(32, vec![16, 8])).contains("not strictly sorted")
+            err_msg(ObjectDescriptor::new_struct(0, PointerMap::empty())).contains("Struct: size")
         );
     }
 
     #[test]
-    fn vector_pointer_out_of_bounds_errors() {
-        // 8 + 8 = 16 > 8
-        assert!(err_msg(ObjectDescriptor::new_vector(8, vec![8])).contains("exceeds region size"));
+    fn enum_zero_size_errors() {
+        assert!(
+            err_msg(ObjectDescriptor::new_enum(0, vec![PointerMap::empty()]))
+                .contains("Enum: size")
+        );
     }
 
     #[test]
-    fn vector_empty_pointer_offsets_errors() {
+    fn captured_data_zero_size_errors() {
+        assert!(
+            err_msg(ObjectDescriptor::new_captured_data(0, PointerMap::empty()))
+                .contains("CapturedData: values_size")
+        );
+    }
+
+    // ----- Region bounds -----
+
+    #[test]
+    fn struct_pointer_out_of_bounds_errors() {
+        // A slot at 16 ends at 24, past a 16-byte struct.
+        assert!(err_msg(ObjectDescriptor::new_struct(16, slots(&[16]))).contains("past the"));
+    }
+
+    #[test]
+    fn struct_pointer_partially_out_of_bounds_errors() {
+        // Size 20 is allowed (the runtime rounds up), but a slot at 16 ends at
+        // 24.
+        assert!(err_msg(ObjectDescriptor::new_struct(20, slots(&[16]))).contains("past the"));
+    }
+
+    #[test]
+    fn struct_pointer_ending_at_size_is_accepted() {
+        assert!(ObjectDescriptor::new_struct(24, slots(&[8, 16])).is_ok());
+    }
+
+    #[test]
+    fn vector_pointer_out_of_bounds_errors() {
+        // A slot at 8 ends at 16, past an 8-byte element.
+        assert!(err_msg(ObjectDescriptor::new_vector(8, slots(&[8]))).contains("past the"));
+    }
+
+    #[test]
+    fn vector_elem_size_not_a_multiple_of_8_errors() {
+        // A 12-byte stride puts element 1's slot at 12.
+        assert!(err_msg(ObjectDescriptor::new_vector(12, slots(&[0]))).contains("multiple of 8"));
+        assert!(ObjectDescriptor::new_vector(16, slots(&[0])).is_ok());
+    }
+
+    #[test]
+    fn vector_empty_pointer_map_errors() {
         // Pointer-free vectors are non-canonical as a Vector descriptor; they
         // use the reserved Trivial descriptor instead.
-        assert!(err_msg(ObjectDescriptor::new_vector(8, vec![])).contains("non-empty"));
+        assert!(
+            err_msg(ObjectDescriptor::new_vector(8, PointerMap::empty())).contains("non-empty")
+        );
     }
 
     // ----- Enum tag accounting -----
 
     #[test]
     fn enum_size_smaller_than_tag_errors() {
-        assert!(err_msg(ObjectDescriptor::new_enum(4, vec![vec![]])).contains("8-byte tag"));
+        assert!(
+            err_msg(ObjectDescriptor::new_enum(4, vec![PointerMap::empty()]))
+                .contains("8-byte tag")
+        );
     }
 
     #[test]
     fn enum_variant_pointer_out_of_bounds_errors() {
-        // size 16 = tag(8) + variant region(8). Pointer at variant offset 8
-        // means 8 + 8 = 16 > 8 (variant region).
+        // Size 16 is the tag plus an 8-byte variant region, so a slot at
+        // variant offset 8 ends past it.
+        let message = err_msg(ObjectDescriptor::new_enum(16, vec![
+            PointerMap::empty(),
+            slots(&[8]),
+        ]));
+        assert!(message.contains("variant_pointers[1]"), "{message}");
         assert!(
-            err_msg(ObjectDescriptor::new_enum(16, vec![vec![], vec![8]]))
-                .contains("exceeds region size")
+            message.contains("past the 8-byte variant region"),
+            "{message}"
         );
     }
 
     #[test]
     fn captured_data_pointer_out_of_bounds_errors() {
-        // 8 + 8 = 16 > 8
-        assert!(err_msg(ObjectDescriptor::new_captured_data(8, vec![8]))
-            .contains("exceeds region size"));
+        // A slot at 8 ends at 16, past an 8-byte values region.
+        assert!(err_msg(ObjectDescriptor::new_captured_data(8, slots(&[8]))).contains("past the"));
     }
 }

@@ -8,31 +8,33 @@
 
 use crate::{
     error::{RuntimeError, RuntimeInvariantViolation},
-    heap::{heap_alloc, AllocationError, AllocationResult, Heap},
-    memory::{read_descriptor, read_obj_size, read_ptr, read_u64, read_vec_len, write_ptr},
-    types::VEC_DATA_OFFSET,
+    heap::{
+        heap_alloc,
+        trace::{can_use_scratch, for_each_pointer_slot, TraceScratch},
+        AllocationResult, Heap,
+    },
+    memory::{read_descriptor, read_obj_size, read_ptr, write_ptr},
 };
 use mono_move_core::{
-    DescriptorId, DescriptorProvider, ObjectDescriptorInner, CAPTURED_DATA_VALUES_OFFSET,
-    CLOSURE_CAPTURED_DATA_PTR_OFFSET, ENUM_DATA_OFFSET, ENUM_TAG_OFFSET, OBJECT_HEADER_SIZE,
+    DescriptorId, DescriptorProvider, LayoutProvider, ObjectDescriptor, ObjectDescriptorInner,
+    OBJECT_HEADER_SIZE,
 };
 use std::ptr::NonNull;
 
 impl Heap {
-    /// Single-pass deep copy of the value tree rooted at the given source.
-    /// Move values form a tree (no sharing, no cycles), so a tree copy is
-    /// sufficient. Returns the data-region pointer of the freshly-allocated
-    /// root copy, or [`AllocationError::OutOfHeapMemory`] on the first
-    /// allocation that does not fit. There is no GC during copying: on
-    /// out-of-memory the caller may have to run GC and retry.
+    /// Copies the tree rooted at `src` and returns the new root's data pointer.
+    /// Move values have no shared owned children or cycles. On the first allocation
+    /// that does not fit, returns
+    /// [`AllocationError::OutOfHeapMemory`](super::AllocationError::OutOfHeapMemory).
+    /// The caller can collect and retry the entire copy.
     ///
     /// # Safety
     ///
     /// Source must point to the data region of a live object whose header is
     /// at `src - OBJECT_HEADER_SIZE` and is valid.
-    pub(crate) unsafe fn try_deep_copy<P: DescriptorProvider + ?Sized>(
+    pub(crate) unsafe fn try_deep_copy<P: DescriptorProvider + LayoutProvider + ?Sized>(
         &mut self,
-        descriptors: &P,
+        provider: &P,
         src: NonNull<u8>,
     ) -> AllocationResult<NonNull<u8>> {
         // SAFETY: caller's contract on `src`.
@@ -53,112 +55,75 @@ impl Heap {
                 src_size - OBJECT_HEADER_SIZE,
             );
         }
-        let desc = descriptors.descriptor(src_desc_id).ok_or_else(|| {
+        let desc = provider.descriptor(src_desc_id).ok_or_else(|| {
             RuntimeError::InvariantViolation(RuntimeInvariantViolation::DescriptorNotFound {
                 descriptor_id: src_desc_id.as_u32(),
             })
         })?;
 
-        // Walk pointer fields. The freshly-copied object still holds the old
-        // child pointers, so each child is deep-copied and the corresponding
-        // slot in the cloned object is patched with the new pointer.
-        match desc.inner() {
-            ObjectDescriptorInner::Trivial => {},
-            ObjectDescriptorInner::Struct {
-                pointer_offsets, ..
-            } => {
-                for &offset in pointer_offsets {
-                    self.try_deep_copy_at_offset(descriptors, new, offset as usize)?;
-                }
-            },
-            ObjectDescriptorInner::CapturedData { pointer_offsets } => {
-                for &offset in pointer_offsets {
-                    // Shared across objects of different `values_size`
-                    // (offset-shape dedup), so an offset isn't bounded by this
-                    // object's size; the layout guarantees `values_size >=
-                    // offset + 8`. Assert it for this object.
-                    debug_assert!(
-                        CAPTURED_DATA_VALUES_OFFSET + offset as usize + 8
-                            <= src_size - OBJECT_HEADER_SIZE,
-                        "captured-data pointer offset {offset} exceeds object payload"
-                    );
-                    self.try_deep_copy_at_offset(
-                        descriptors,
-                        new,
-                        CAPTURED_DATA_VALUES_OFFSET + offset as usize,
-                    )?;
-                }
-            },
-            ObjectDescriptorInner::Enum {
-                variant_pointer_offsets,
-                ..
-            } => {
-                // SAFETY: tag lives at `ENUM_TAG_OFFSET` of every enum
-                // payload.
-                let tag = unsafe { read_u64(new.as_ptr(), ENUM_TAG_OFFSET) } as usize;
-                if tag >= variant_pointer_offsets.len() {
-                    return Err(AllocationError::from(RuntimeError::InvariantViolation(
-                        RuntimeInvariantViolation::EnumTagOutOfRange {
-                            tag: tag as u64,
-                            variant_count: variant_pointer_offsets.len(),
-                        },
-                    )));
-                }
-                for &offset in &variant_pointer_offsets[tag] {
-                    self.try_deep_copy_at_offset(
-                        descriptors,
-                        new,
-                        ENUM_DATA_OFFSET + offset as usize,
-                    )?;
-                }
-            },
-            ObjectDescriptorInner::Vector {
-                elem_size,
-                elem_pointer_offsets,
-            } => {
-                // SAFETY: length lives at `VEC_LENGTH_OFFSET` of every
-                // vector payload.
-                let length = unsafe { read_vec_len(new.as_ptr()) as usize };
-                // Length comes from the GC-maintained object header, not from
-                // attacker-controlled bytes, so a debug assertion suffices
-                // (unlike the enum tag, which is validated unconditionally).
-                debug_assert!(
-                    VEC_DATA_OFFSET + length.saturating_mul(*elem_size as usize)
-                        <= src_size - OBJECT_HEADER_SIZE,
-                    "vector length {length} exceeds object payload"
-                );
-                let elem_size = *elem_size as usize;
-                for i in 0..length {
-                    for &offset in elem_pointer_offsets {
-                        let offset = VEC_DATA_OFFSET + i * elem_size + offset as usize;
-                        self.try_deep_copy_at_offset(descriptors, new, offset)?;
-                    }
-                }
-            },
-            ObjectDescriptorInner::Closure => {
-                self.try_deep_copy_at_offset(descriptors, new, CLOSURE_CAPTURED_DATA_PTR_OFFSET)?;
-            },
+        // A byte copy is complete for a pointer-free object such as a `vector<u8>`.
+        if let ObjectDescriptorInner::Trivial = desc.inner() {
+            return Ok(new);
         }
-
+        // SAFETY: `heap_alloc` gave `new` the source object's size and descriptor.
+        // Its payload now contains a byte-for-byte copy of the live source payload.
+        unsafe { self.copy_children(provider, desc, new)? };
         Ok(new)
+    }
+
+    /// Replaces each non-null child pointer in the new object's payload with a deep
+    /// copy of that child.
+    ///
+    /// # Safety
+    ///
+    /// `new` must point to the data region of a fresh byte-for-byte copy of
+    /// an object that `desc` describes, under a header with the same size and
+    /// descriptor.
+    // Keeping this out of line limits the stack frame used when copying a
+    // pointer-free child.
+    #[inline(never)]
+    unsafe fn copy_children<P: DescriptorProvider + LayoutProvider + ?Sized>(
+        &mut self,
+        provider: &P,
+        desc: &ObjectDescriptor,
+        new: NonNull<u8>,
+    ) -> AllocationResult<()> {
+        // Each active recursive traversal needs its own scratch buffers. Only
+        // descriptors with nested maps borrow from the pool, and the buffers return
+        // to it on both success and error.
+        let pooled = can_use_scratch(desc);
+        let mut scratch = if pooled {
+            self.deep_copy_scratch.pop().unwrap_or_default()
+        } else {
+            TraceScratch::default()
+        };
+        let copy_slot = |offset: usize| self.try_deep_copy_at_offset(provider, new, offset);
+        // SAFETY: `new` has a valid header and the same size, descriptor, and
+        // payload as its source.
+        let result =
+            unsafe { for_each_pointer_slot(desc, provider, new.as_ptr(), &mut scratch, copy_slot) };
+        if pooled {
+            self.deep_copy_scratch.push(scratch);
+        }
+        result
     }
 
     /// Deep-copy the parent's pointer at offset and patch it with the copied
     /// value.
-    fn try_deep_copy_at_offset<P: DescriptorProvider + ?Sized>(
+    fn try_deep_copy_at_offset<P: DescriptorProvider + LayoutProvider + ?Sized>(
         &mut self,
-        descriptors: &P,
+        provider: &P,
         parent: NonNull<u8>,
         offset: usize,
     ) -> AllocationResult<()> {
-        // SAFETY: parent's descriptor invariant says `field_off + 8`
-        // bytes are in-bounds of the parent's data region.
+        // SAFETY: traversal of the parent's descriptor supplied `offset` for an
+        // aligned 8-byte pointer slot within the payload.
         let Some(child_src) = NonNull::new(unsafe { read_ptr(parent.as_ptr(), offset) }) else {
             return Ok(());
         };
         // SAFETY: the parent's descriptor lists this offset as a heap pointer,
         // so `child_src` points to the data region of a live object.
-        let child_dst = unsafe { self.try_deep_copy(descriptors, child_src)? };
+        let child_dst = unsafe { self.try_deep_copy(provider, child_src)? };
         // SAFETY: same slot as the read above.
         unsafe {
             write_ptr(parent.as_ptr(), offset, child_dst.as_ptr());

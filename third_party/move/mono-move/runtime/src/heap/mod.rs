@@ -10,6 +10,7 @@
 //! heap.
 
 mod deep_copy;
+mod trace;
 
 use crate::{
     error::{RuntimeError, RuntimeInvariantViolation},
@@ -30,13 +31,14 @@ use mono_move_core::{
     align_max, checked_align_max,
     native::{NativeABI, NativeExtensions},
     types::InternedType,
-    DescriptorId, DescriptorProvider, FrameOffset, Function, ObjectDescriptorInner, PerturbCell,
-    PerturbConfig, PerturbCounter, PerturbStash, ReadPin, RootPool, VMInternalError, VMResult,
-    CAPTURED_DATA_VALUES_OFFSET, CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE,
-    ENUM_DATA_OFFSET, ENUM_TAG_OFFSET, FRAME_METADATA_SIZE, MAX_ALIGN, OBJECT_HEADER_SIZE,
+    DescriptorId, DescriptorProvider, Function, LayoutProvider, ObjectDescriptorInner, PerturbCell,
+    PerturbConfig, PerturbCounter, PerturbStash, PointerMap, PointerMapError, ReadPin, RootPool,
+    VMInternalError, VMResult, CAPTURED_DATA_VALUES_OFFSET, CLOSURE_CAPTURED_DATA_PTR_OFFSET,
+    CLOSURE_DATA_SIZE, FRAME_METADATA_SIZE, MAX_ALIGN, OBJECT_HEADER_SIZE,
 };
 use mono_move_global_context::ExecutionGuard;
 use std::{cell::RefCell, ptr::NonNull};
+pub(crate) use trace::{for_each_pointer_slot, TraceScratch};
 
 // ---------------------------------------------------------------------------
 // Macros
@@ -237,6 +239,9 @@ pub struct Heap {
     /// Evacuated semispace retained under `gc`. Its used bytes are scrubbed
     /// before the next collection reuses it as to-space.
     pub(crate) spare_space: PerturbStash<MemoryRegion>,
+    /// Reusable trace buffers for recursive deep copies. Each active copy with a
+    /// nested map uses a separate set. The pool starts empty.
+    pub(crate) deep_copy_scratch: Vec<TraceScratch>,
 }
 
 impl Heap {
@@ -260,6 +265,7 @@ impl Heap {
             logical_capacity: PerturbCell::new(None),
             guarded_objects: PerturbCell::new(0),
             spare_space: PerturbStash::EMPTY,
+            deep_copy_scratch: Vec::new(),
         }
     }
 
@@ -360,8 +366,10 @@ impl Heap {
 pub struct FrozenHeap(Heap);
 
 impl FrozenHeap {
-    /// Freezes a session heap.
-    pub fn new(heap: Heap) -> Self {
+    /// Releases the deep-copy buffers before freezing the heap so
+    /// [`Self::capacity`] accounts for the retained heap storage.
+    pub fn new(mut heap: Heap) -> Self {
+        heap.deep_copy_scratch = Vec::new();
         Self(heap)
     }
 
@@ -419,6 +427,12 @@ pub(crate) type AllocationResult<T> = Result<T, AllocationError>;
 impl From<RuntimeError> for AllocationError {
     fn from(err: RuntimeError) -> Self {
         Self::RuntimeError(err)
+    }
+}
+
+impl From<PointerMapError> for AllocationError {
+    fn from(err: PointerMapError) -> Self {
+        Self::from(RuntimeError::from(err))
     }
 }
 
@@ -1216,7 +1230,8 @@ pub(crate) unsafe fn realloc_vec(
         // `elem_size`-byte elements whose element storage no reference borrows
         // (this function's contract). The root gives its address after any
         // collection in `alloc_vec`, and a live object's header is valid.
-        unsafe { poison_abandoned_vector(heap, guard, old_handle.ptr(), elem_size) };
+        unsafe { poison_abandoned_vector(heap, guard, old_handle.ptr(), elem_size) }
+            .map_err(RuntimeError::from)?;
     }
     Ok(new_ptr)
 }
@@ -1228,6 +1243,9 @@ pub(crate) unsafe fn realloc_vec(
 /// A dead frame slot can still root the old buffer until the slot is cleared.
 /// Preserve its header, length, and element pointers so that the collector
 /// traces the same objects with and without `heap-dead`.
+///
+/// Flattening a nonempty vector's element map fails if a nested entry does
+/// not resolve to a struct or a slot offset exceeds `u32`.
 ///
 /// # Safety
 ///
@@ -1241,9 +1259,9 @@ unsafe fn poison_abandoned_vector(
     descriptors: &ExecutionGuard<'_>,
     vec_ptr: *mut u8,
     elem_size: u32,
-) {
+) -> Result<(), PointerMapError> {
     if vec_ptr.is_null() || !is_heap_ptr(heap, vec_ptr) {
-        return;
+        return Ok(());
     }
     // SAFETY: a live vector's header records its descriptor and its total
     // size, which covers the header and the length.
@@ -1254,14 +1272,11 @@ unsafe fn poison_abandoned_vector(
             DescriptorId(read_descriptor(vec_ptr)),
         )
     };
-    let pointer_offsets = match descriptors
+    let elem_pointers = match descriptors
         .descriptor(descriptor_id)
         .map(|desc| desc.inner())
     {
-        Some(ObjectDescriptorInner::Vector {
-            elem_pointer_offsets,
-            ..
-        }) => elem_pointer_offsets.as_slice(),
+        Some(ObjectDescriptorInner::Vector { elem_pointers, .. }) => Some(elem_pointers),
         Some(
             ObjectDescriptorInner::Trivial
             | ObjectDescriptorInner::Struct { .. }
@@ -1269,8 +1284,21 @@ unsafe fn poison_abandoned_vector(
             | ObjectDescriptorInner::Closure
             | ObjectDescriptorInner::CapturedData { .. },
         )
-        | None => &[][..],
+        | None => None,
     };
+    let mut pointer_offsets = Vec::new();
+    if let Some(elem_pointers) = elem_pointers {
+        // List the offsets of every pointer word in one element, including
+        // words inside nested structs. Skip an empty vector: it has no live
+        // pointers, and for a deeply nested element type the list can be
+        // exponentially long, so build it only when an element exists.
+        if len > 0 {
+            elem_pointers.flatten_into(descriptors, &mut Vec::new(), &mut pointer_offsets)?;
+            // Flattening lists direct slots before nested ones, but the fill
+            // below walks each element in byte order.
+            pointer_offsets.sort_unstable();
+        }
+    }
     let (seed, stream) = heap.next_dead_fill_pattern();
     let elem_size = elem_size as usize;
     // The elements lie in the vector, whose size the allocation bounded, so
@@ -1282,7 +1310,7 @@ unsafe fn poison_abandoned_vector(
             let elem_start = VEC_DATA_OFFSET + index * elem_size;
             let mut cursor = elem_start;
             // Pointer offsets are sorted and 8 bytes apart at least.
-            for &offset in pointer_offsets {
+            for &offset in &pointer_offsets {
                 let pointer_start = elem_start + offset as usize;
                 // SAFETY: the bytes lie in element `index` of the vector, which
                 // is in `heap`'s buffer (checked above), so they are writable
@@ -1303,6 +1331,7 @@ unsafe fn poison_abandoned_vector(
     // `heap`'s buffer (checked above), so it is writable memory of that
     // allocation. Nothing borrows it (this function's contract).
     unsafe { poison::fill_range(vec_ptr, live_end, data_size, seed, stream) };
+    Ok(())
 }
 
 /// For `heap-dead`, overwrites elements `[first, first + count)` of the vector
@@ -1435,7 +1464,7 @@ pub(crate) fn gc_collect(
     if poison::checks_roots(heap.perturb) {
         // SAFETY: the frames are the ones the collection below walks, under
         // the same assumptions.
-        unsafe { check_frame_roots_unpoisoned(frame_ptr, top_frame) }?;
+        unsafe { check_frame_roots_unpoisoned(guard, frame_ptr, top_frame) }?;
     }
     if heap.perturb.heap_guard() {
         check_heap_guards(heap)?;
@@ -1460,54 +1489,21 @@ pub(crate) fn gc_collect(
         guarded_copies: PerturbCell::new(0),
     };
 
-    // Phase 1a: scan roots from the call stack. The top frame is either a
-    // regular function (scanned via `frame_layout` plus the `safe_point_layouts`
-    // entry for its current pc, per `SafePointEntry`'s top-frame-only contract)
-    // or a native (scanned via the arg pointer slots in its ABI). Caller-below
-    // frames are always regular functions and use `frame_layout` alone.
-    match top_frame {
-        TopFrame::Function { func, pc } => {
-            // SAFETY: func is valid (caller's invariant).
-            let top_func = unsafe { func.as_ref() };
-            unsafe {
-                gc_scan_frame_roots(
-                    &mut scanner,
-                    frame_ptr,
-                    &top_func.frame_layout.heap_ptr_offsets,
-                );
-                if let Some(sp_layout) = top_func.safe_point_layout_at(pc) {
-                    gc_scan_frame_roots(&mut scanner, frame_ptr, &sp_layout.heap_ptr_offsets);
-                }
-            }
-        },
-        TopFrame::Native(abi) => {
-            // SAFETY: a native's arg slots hold the references passed to it.
-            unsafe {
-                gc_scan_frame_roots(&mut scanner, frame_ptr, abi.heap_ptr_offsets());
-            }
-        },
-    }
-
-    // Walk caller frames with frame_layout only.
-    let mut fp = frame_ptr;
-    loop {
-        // SAFETY: `fp.sub(FRAME_METADATA_SIZE)` reads metadata written
-        // by the call protocol when this frame's callee was created.
-        // Arena pointers are valid for the executable's lifetime.
-        let meta = unsafe { fp.sub(FRAME_METADATA_SIZE) };
-        let saved_func_ptr =
-            unsafe { read_ptr(meta, META_SAVED_FUNC_PTR_OFFSET) } as *const Function;
-        if saved_func_ptr.is_null() {
-            break;
-        }
-        fp = unsafe { read_ptr(meta, META_SAVED_FP_OFFSET) };
-        // SAFETY: non-null checked above.
-        let caller_func_ptr = unsafe { NonNull::new_unchecked(saved_func_ptr as *mut Function) };
-        let caller_func = unsafe { caller_func_ptr.as_ref() };
+    // Phase 1a: relocate the roots in the call stack and update their slots.
+    let relocate_root = |fp: *mut u8, offset: usize| -> Result<(), RuntimeError> {
+        // SAFETY: the frame walk supplies an aligned, initialized root slot
+        // that the collector can update in place.
         unsafe {
-            gc_scan_frame_roots(&mut scanner, fp, &caller_func.frame_layout.heap_ptr_offsets);
+            let old_ptr = read_ptr(fp, offset);
+            if let Some(new_ptr) = scanner.relocate(old_ptr) {
+                write_ptr(fp, offset, new_ptr);
+            }
         }
-    }
+        Ok(())
+    };
+    // SAFETY: the call metadata links live frames, and their maps identify
+    // the aligned root slots the collector may read and update.
+    unsafe { for_each_frame_root(guard, frame_ptr, top_frame, relocate_root) }?;
 
     // Phase 1b: scan the extra roots (the interpreter's pins or a native's
     // rooted handles).
@@ -1639,11 +1635,13 @@ pub(crate) fn check_heap_guards(heap: &Heap) -> VMResult<()> {
 /// Mutates only the scanner, so the caller decides what becomes of from-space
 /// afterwards: [`gc_collect`] adopts `to_space` in place of it, while
 /// [`evacuate_session_roots`] leaves it behind.
-fn gc_scan_to_space<P: DescriptorProvider + ?Sized>(
+fn gc_scan_to_space<P: DescriptorProvider + LayoutProvider + ?Sized>(
     provider: &P,
     scanner: &mut RootScanner<'_>,
     to_space: &MemoryRegion,
 ) -> VMResult<()> {
+    // Reuse the same trace buffers throughout the object scan.
+    let mut scratch = TraceScratch::default();
     // `scan_ptr` is a raw cursor — header start of the next object to scan.
     // Object pointers (data starts) are `scan_ptr + H`.
     let mut scan_ptr = to_space.as_ptr();
@@ -1664,7 +1662,13 @@ fn gc_scan_to_space<P: DescriptorProvider + ?Sized>(
             if descriptor_id == FORWARDED_MARKER {
                 invariant_violation!(GcForwardingMarkerInToSpace);
             }
-            gc_scan_object(provider, scanner, obj_ptr, DescriptorId(descriptor_id))?;
+            gc_scan_object(
+                provider,
+                scanner,
+                &mut scratch,
+                obj_ptr,
+                DescriptorId(descriptor_id),
+            )?;
 
             scan_ptr = scan_ptr.add(obj_size);
             if scanner.heap.perturb.heap_guard() {
@@ -1690,7 +1694,7 @@ fn gc_scan_to_space<P: DescriptorProvider + ?Sized>(
 /// `to_space` must hold at least `heap.used()` bytes, and at least
 /// [`MAX_ALIGN`] so a session that allocated nothing still has a buffer a bump
 /// pointer can legally address.
-pub(crate) fn evacuate_session_roots<P: DescriptorProvider + ?Sized>(
+pub(crate) fn evacuate_session_roots<P: DescriptorProvider + LayoutProvider + ?Sized>(
     heap: &Heap,
     to_space: MemoryRegion,
     provider: &P,
@@ -1731,6 +1735,7 @@ pub(crate) fn evacuate_session_roots<P: DescriptorProvider + ?Sized>(
         logical_capacity: PerturbCell::new(None),
         guarded_objects: scanner.guarded_copies,
         spare_space: PerturbStash::EMPTY,
+        deep_copy_scratch: Vec::new(),
     })
 }
 
@@ -1755,84 +1760,95 @@ pub(crate) fn is_heap_ptr(heap: &Heap, ptr: *const u8) -> bool {
     p >= start + OBJECT_HEADER_SIZE && p <= end
 }
 
-/// Scan a set of pointer offsets in a frame, copying any heap objects
-/// they reference into to-space (via `scanner`) and updating the frame
-/// slots.
+/// Calls `visit(fp, offset)` for each stack root, resolving nested struct
+/// entries through `layouts`. A regular top frame uses its frame map and any
+/// safe-point map for the current PC. A native top frame uses its ABI argument
+/// map. Each caller is a regular function and uses only its frame map.
+///
+/// Propagates the first visitor error. A missing or non-struct nested layout
+/// returns [`RuntimeInvariantViolation::PointerMap`].
 ///
 /// # Safety
 ///
-/// - `fp` must point to a valid frame.
-/// - Each entry in `offsets` must be a valid 8-byte-aligned offset within
-///   the frame's extended size.
-unsafe fn gc_scan_frame_roots(scanner: &mut RootScanner<'_>, fp: *mut u8, offsets: &[FrameOffset]) {
-    unsafe {
-        for &offset in offsets {
-            let old_ptr = read_ptr(fp, offset);
-            if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                write_ptr(fp, offset, new_ptr);
-            }
-        }
-    }
-}
-
-/// Rejects a poison-marked pointer in any frame slot that [`gc_collect`] will
-/// scan. The mark can come from an unwritten slot or a read of poisoned or
-/// scrubbed memory. Checking before relocation leaves the heap and its roots
-/// intact on this error.
-///
-/// # Safety
-///
-/// The assumptions of [`gc_collect`]: `frame_ptr` and `top_frame` describe
-/// the live top frame, and every frame below it is reachable through saved
-/// metadata.
-#[cold]
-#[inline(never)]
-unsafe fn check_frame_roots_unpoisoned(
+/// `frame_ptr` and `top_frame` must describe the live top frame. Saved
+/// metadata must link each frame to its live caller, ending with a null saved
+/// function pointer at the root. Each traced slot must be an initialized,
+/// 8-byte-aligned pointer word within its extended frame. The visitor may
+/// read or write that word.
+unsafe fn for_each_frame_root<L: LayoutProvider + ?Sized>(
+    layouts: &L,
     frame_ptr: *mut u8,
     top_frame: TopFrame<'_>,
+    mut visit: impl FnMut(*mut u8, usize) -> Result<(), RuntimeError>,
 ) -> VMResult<()> {
-    let check = |fp: *mut u8, offsets: &[FrameOffset]| -> VMResult<()> {
-        for &offset in offsets {
-            // SAFETY: `gc_scan_frame_roots` reads exactly these slots with the
-            // same aligned `read_ptr`, under the same contract.
-            let value = unsafe { read_ptr(fp, offset) } as u64;
-            if poison::is_poison(value) {
-                invariant_violation!(Unreachable(format!(
-                    "GC root at frame offset {} holds the poison value {value:#018x}",
-                    offset.0
-                )));
-            }
-        }
-        Ok(())
+    // All frames share this work list. Flat maps leave it empty.
+    let mut pending = Vec::new();
+    let mut scan = |fp: *mut u8, pointers: &PointerMap| -> VMResult<()> {
+        pointers
+            .for_each_slot(layouts, 0, &mut pending, |offset| visit(fp, offset))
+            .map_err(VMInternalError::new)
     };
     match top_frame {
         TopFrame::Function { func, pc } => {
             // SAFETY: func is valid (this function's contract).
             let top_func = unsafe { func.as_ref() };
-            check(frame_ptr, &top_func.frame_layout.heap_ptr_offsets)?;
+            scan(frame_ptr, &top_func.frame_layout.pointers)?;
             if let Some(sp_layout) = top_func.safe_point_layout_at(pc) {
-                check(frame_ptr, &sp_layout.heap_ptr_offsets)?;
+                scan(frame_ptr, &sp_layout.pointers)?;
             }
         },
-        TopFrame::Native(abi) => check(frame_ptr, abi.heap_ptr_offsets())?,
+        TopFrame::Native(abi) => scan(frame_ptr, abi.pointers())?,
     }
     let mut fp = frame_ptr;
     loop {
-        // SAFETY: the same metadata walk as `gc_collect`'s: each frame's
-        // metadata sits below it and was written by the call protocol.
+        // SAFETY: each live frame has a metadata block immediately below `fp`.
         let meta = unsafe { fp.sub(FRAME_METADATA_SIZE) };
+        // SAFETY: the call protocol saves the caller's function in this aligned
+        // field. Root frame initialization writes null here to end the walk.
         let saved_func_ptr =
             unsafe { read_ptr(meta, META_SAVED_FUNC_PTR_OFFSET) } as *const Function;
         if saved_func_ptr.is_null() {
             return Ok(());
         }
-        // SAFETY: reads the same metadata, written by the call protocol.
+        // SAFETY: for a non-root frame the call protocol also saves the
+        // caller's frame pointer in this aligned field.
         fp = unsafe { read_ptr(meta, META_SAVED_FP_OFFSET) };
         // SAFETY: non-null (checked above), and saved functions outlive their
         // frames.
         let caller_func = unsafe { &*saved_func_ptr };
-        check(fp, &caller_func.frame_layout.heap_ptr_offsets)?;
+        scan(fp, &caller_func.frame_layout.pointers)?;
     }
+}
+
+/// Rejects a frame root containing the poison mark before [`gc_collect`]
+/// relocates any objects or updates any roots. The mark can come from an
+/// unwritten slot or from reading poisoned or scrubbed memory.
+///
+/// # Safety
+///
+/// The frame chain and root slots must satisfy [`for_each_frame_root`]'s
+/// safety requirements.
+#[cold]
+#[inline(never)]
+unsafe fn check_frame_roots_unpoisoned<L: LayoutProvider + ?Sized>(
+    layouts: &L,
+    frame_ptr: *mut u8,
+    top_frame: TopFrame<'_>,
+) -> VMResult<()> {
+    let check_root = |fp: *mut u8, offset: usize| -> Result<(), RuntimeError> {
+        // SAFETY: the frame walk supplies an aligned, initialized pointer word.
+        let value = unsafe { read_ptr(fp, offset) } as u64;
+        if poison::is_poison(value) {
+            return Err(RuntimeError::InvariantViolation(
+                RuntimeInvariantViolation::Unreachable(format!(
+                    "GC root at frame offset {offset} holds the poison value {value:#018x}"
+                )),
+            ));
+        }
+        Ok(())
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { for_each_frame_root(layouts, frame_ptr, top_frame, check_root) }
 }
 
 /// Copy a single object from the old heap into to-space at `*free_ptr`,
@@ -1889,7 +1905,8 @@ fn gc_copy_object(old_ptr: *mut u8, free_ptr: &mut *mut u8) -> *mut u8 {
 }
 
 /// Scan a copied object in to-space for internal heap references and
-/// copy the referenced objects as well (Cheney forwarding).
+/// copy the referenced objects as well (Cheney forwarding). `scratch` is shared
+/// across objects to reuse nested-map traversal buffers.
 ///
 /// # Safety
 ///
@@ -1897,11 +1914,12 @@ fn gc_copy_object(old_ptr: *mut u8, free_ptr: &mut *mut u8) -> *mut u8 {
 /// - `descriptor_id` must match the object's actual type.
 /// - The `ObjectDescriptor` at `descriptor_id` must accurately describe
 ///   the reference layout of the object.
-/// - `free_ptr` must point to the next free byte in to-space with enough
-///   room for any objects that will be copied.
-fn gc_scan_object<P: DescriptorProvider + ?Sized>(
+/// - The scanner's free pointer must be at the next free byte in to-space,
+///   with room for every object copied during the scan.
+fn gc_scan_object<P: DescriptorProvider + LayoutProvider + ?Sized>(
     provider: &P,
     scanner: &mut RootScanner<'_>,
+    scratch: &mut TraceScratch,
     obj_ptr: *mut u8,
     descriptor_id: DescriptorId,
 ) -> VMResult<()> {
@@ -1912,109 +1930,19 @@ fn gc_scan_object<P: DescriptorProvider + ?Sized>(
         }),
     };
 
-    // All offsets below are relative to `obj_ptr` (the data-region
-    // start). Struct field offsets are used directly as obj_ptr-relative
-    // byte offsets; `ENUM_DATA_OFFSET` / `VEC_DATA_OFFSET` /
-    // `CAPTURED_DATA_VALUES_OFFSET` are the small fixed prefixes for the
-    // tag / length / tag+padding.
-    match desc.inner() {
-        ObjectDescriptorInner::Trivial => {},
-        ObjectDescriptorInner::Vector {
-            elem_size,
-            elem_pointer_offsets,
-        } => {
-            debug_assert!(*elem_size > 0, "elem_size must not be zero");
-            if elem_pointer_offsets.is_empty() {
-                return Ok(());
-            }
-            unsafe {
-                let length = read_u64(obj_ptr, VEC_LENGTH_OFFSET) as usize;
-                let data_start = obj_ptr.add(VEC_DATA_OFFSET);
-
-                for i in 0..length {
-                    let elem_base = data_start.add(i * (*elem_size as usize));
-                    for &ptr_off in elem_pointer_offsets {
-                        let old_ptr = read_ptr(elem_base, ptr_off as usize);
-                        if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                            write_ptr(elem_base, ptr_off as usize, new_ptr);
-                        }
-                    }
-                }
-            }
-        },
-        ObjectDescriptorInner::Struct {
-            pointer_offsets, ..
-        } => {
-            if pointer_offsets.is_empty() {
-                return Ok(());
-            }
-            unsafe {
-                for &off in pointer_offsets {
-                    let old_ptr = read_ptr(obj_ptr, off as usize);
-                    if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                        write_ptr(obj_ptr, off as usize, new_ptr);
-                    }
-                }
-            }
-        },
-        ObjectDescriptorInner::Enum {
-            variant_pointer_offsets,
-            ..
-        } => unsafe {
-            let tag = read_u64(obj_ptr, ENUM_TAG_OFFSET) as usize;
-            if tag >= variant_pointer_offsets.len() {
-                // A tag past the variant count means a corrupt object; surface
-                // it as an invariant violation.
-                invariant_violation!(EnumTagOutOfRange {
-                    tag: tag as u64,
-                    variant_count: variant_pointer_offsets.len(),
-                });
-            }
-            let pointer_offsets = &variant_pointer_offsets[tag];
-            if pointer_offsets.is_empty() {
-                return Ok(());
-            }
-            for &off in pointer_offsets {
-                let abs_off = ENUM_DATA_OFFSET + off as usize;
-                let old_ptr = read_ptr(obj_ptr, abs_off);
-                if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                    write_ptr(obj_ptr, abs_off, new_ptr);
-                }
-            }
-        },
-        ObjectDescriptorInner::Closure => unsafe {
-            // The closure's only heap pointer is `captured_data_ptr` at a
-            // fixed data-region offset.
-            let off = CLOSURE_CAPTURED_DATA_PTR_OFFSET;
-            let old_ptr = read_ptr(obj_ptr, off);
-            if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                write_ptr(obj_ptr, off, new_ptr);
-            }
-        },
-        ObjectDescriptorInner::CapturedData { pointer_offsets } => {
-            if pointer_offsets.is_empty() {
-                return Ok(());
-            }
-            unsafe {
-                for &off in pointer_offsets {
-                    let abs_off = CAPTURED_DATA_VALUES_OFFSET + off as usize;
-                    // Shared across objects of different `values_size`
-                    // (offset-shape dedup), so `off` isn't bounded by this
-                    // object's size; the layout guarantees `values_size >=
-                    // off + 8`. Assert it for this object.
-                    debug_assert!(
-                        abs_off + 8 <= read_obj_size(obj_ptr) as usize - OBJECT_HEADER_SIZE,
-                        "captured-data pointer offset {off} exceeds object payload"
-                    );
-                    let old_ptr = read_ptr(obj_ptr, abs_off);
-                    if let Some(new_ptr) = scanner.relocate(old_ptr) {
-                        write_ptr(obj_ptr, abs_off, new_ptr);
-                    }
-                }
-            }
-        },
-    }
-    Ok(())
+    let relocate_slot = |offset: usize| -> Result<(), RuntimeError> {
+        // SAFETY: `offset` names a pointer slot inside the object's payload.
+        let old_ptr = unsafe { read_ptr(obj_ptr, offset) };
+        if let Some(new_ptr) = scanner.relocate(old_ptr) {
+            // SAFETY: same slot as the read above.
+            unsafe { write_ptr(obj_ptr, offset, new_ptr) };
+        }
+        Ok(())
+    };
+    // SAFETY: caller guarantees `obj_ptr` is a fully-copied object with a
+    // valid header, described by `desc`.
+    unsafe { for_each_pointer_slot(desc, provider, obj_ptr, scratch, relocate_slot) }
+        .map_err(VMInternalError::new)
 }
 
 #[cfg(test)]
@@ -2024,8 +1952,10 @@ mod tests {
     use mono_move_alloc::GlobalArenaPtr;
     use mono_move_core::{
         storage::resource_provider::{InMemoryStorageKey, NoResourceProvider},
-        types::Type,
-        ObjectDescriptor, ObjectDescriptorTable, TRIVIAL_DESCRIPTOR_ID,
+        types::{Type, EMPTY_TYPE_LIST},
+        value_layout::FUNCTION_LAYOUT_ID,
+        DescriptorAndLayoutTables, FieldValueLayout, LayoutFlags, ModuleId, NestedValue,
+        ObjectDescriptor, PointerMap, PointerMapBuilder, ValueLayout, TRIVIAL_DESCRIPTOR_ID,
     };
     use mono_move_global_context::GlobalContext;
     use move_core_types::account_address::AccountAddress;
@@ -2048,7 +1978,8 @@ mod tests {
             .as_mut_ptr()
             .cast::<u8>()
             .wrapping_add(FRAME_METADATA_SIZE);
-        let abi = NativeABI::new(vec![], vec![], vec![], vec![], vec![]).expect("an empty ABI");
+        let abi = NativeABI::new(vec![], vec![], PointerMap::empty(), vec![], vec![])
+            .expect("an empty ABI");
         body(frame_ptr, TopFrame::Native(&abi))
     }
 
@@ -2272,6 +2203,122 @@ mod tests {
         assert_eq!(new_words, [100, 101, 102]);
     }
 
+    /// On growth, `heap-dead` must preserve the old vector's length and both
+    /// direct and nested pointer slots. In each element, only the word at
+    /// byte offset 32 should be poisoned.
+    #[test]
+    fn heap_dead_growth_keeps_pointers_inside_nested_element_values() {
+        if !PerturbConfig::AVAILABLE {
+            return;
+        }
+        const LEN: u64 = 2;
+        const ELEM_SIZE: u32 = 48;
+        const WORDS_PER_ELEM: usize = ELEM_SIZE as usize / 8;
+        const NON_POINTER_OFFSET: usize = 32;
+        static MODULE_ID: ModuleId =
+            ModuleId::new(AccountAddress::ONE, GlobalArenaPtr::from_static("test"));
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = test_guard(&ctx);
+        let nominal = |name: &'static str| {
+            guard.intern_nominal(
+                GlobalArenaPtr::from_static(&MODULE_ID),
+                GlobalArenaPtr::from_static(name),
+                EMPTY_TYPE_LIST,
+            )
+        };
+
+        let fields = (0..3)
+            .map(|index| FieldValueLayout {
+                offset: 8 * index,
+                id: FUNCTION_LAYOUT_ID,
+                name: GlobalArenaPtr::from_static("f"),
+            })
+            .collect::<Box<[_]>>();
+        let triple_layout = ValueLayout::struct_layout(
+            &guard,
+            Some(nominal("Triple")),
+            24,
+            8,
+            None,
+            LayoutFlags::empty(),
+            fields,
+        )
+        .expect("a valid struct layout");
+        let triple = guard
+            .publish_layout(triple_layout)
+            .expect("a nominal layout is published");
+
+        let mut builder = PointerMapBuilder::new(&guard);
+        for (offset, id) in [
+            (0, FUNCTION_LAYOUT_ID),
+            (8, triple),
+            (40, FUNCTION_LAYOUT_ID),
+        ] {
+            builder
+                .push_value(offset, id)
+                .expect("the values ascend without overlap");
+        }
+        let elem_pointers = builder
+            .finish_within(ELEM_SIZE)
+            .expect("the values fit in the element");
+        assert_eq!(elem_pointers.slots(), [0, 40]);
+        assert_eq!(elem_pointers.nested(), [NestedValue {
+            offset: 8,
+            layout: triple
+        }]);
+        let mut flattened = vec![];
+        elem_pointers
+            .flatten_into(&guard, &mut vec![], &mut flattened)
+            .expect("the nested layout is published");
+        assert_eq!(flattened, [0, 40, 8, 16, 24]);
+        let descriptor = guard.publish_vec_descriptor(nominal("Element"), ELEM_SIZE, elem_pointers);
+
+        let mut heap = Heap::new(4096);
+        heap.set_perturb(PerturbConfig::parse("heap-dead").expect("the spec is well formed"));
+        let old = alloc_vec_no_gc(&mut heap, descriptor, ELEM_SIZE, LEN)
+            .expect("heap has room for the vector");
+        let word_count = LEN as usize * WORDS_PER_ELEM;
+        for index in 0..word_count {
+            // SAFETY: the index stays within the old vector's aligned word storage.
+            unsafe { write_u64(old, VEC_DATA_OFFSET + index * 8, 100 + index as u64) };
+        }
+        with_empty_native_frame(|frame_ptr, top_frame| {
+            // SAFETY: `old` is a live vector of `ELEM_SIZE`-byte elements, and
+            // no reference borrows its element storage.
+            unsafe {
+                realloc_vec(
+                    &mut heap,
+                    &guard,
+                    &mut ResourceReadWriteSet::new(),
+                    &RootPool::new(),
+                    &NativeExtensions::new(),
+                    frame_ptr,
+                    top_frame,
+                    old,
+                    descriptor,
+                    ELEM_SIZE,
+                    LEN + 1,
+                )
+            }
+        })
+        .expect("the growth succeeds");
+        assert_eq!(heap.gc_count, 0, "the heap has room, so nothing moved");
+
+        // SAFETY: growth did not collect, so `old` still points to its original
+        // allocation. Its length and all element words are aligned and initialized.
+        unsafe {
+            assert_eq!(read_vec_len(old), LEN);
+            for index in 0..word_count {
+                let word = read_u64(old, VEC_DATA_OFFSET + index * 8);
+                if index % WORDS_PER_ELEM * 8 == NON_POINTER_OFFSET {
+                    assert!(poison::is_poison(word), "word {index}: {word:#018x}");
+                } else {
+                    assert_eq!(word, 100 + index as u64, "word {index}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[cfg(not(miri))]
     fn heap_guard_follows_every_object_and_is_checked() {
@@ -2363,12 +2410,14 @@ mod tests {
         const LIVE_PAYLOAD: usize = 16;
         const SENTINEL: u64 = 0x0102_0304_0506_0708;
 
-        let mut descriptors = ObjectDescriptorTable::new();
-        let garbage_id = descriptors.push(
-            ObjectDescriptor::new_struct(GARBAGE_PAYLOAD as u32, vec![]).expect("valid descriptor"),
+        let mut tables = DescriptorAndLayoutTables::default();
+        let garbage_id = tables.descriptors.push(
+            ObjectDescriptor::new_struct(GARBAGE_PAYLOAD as u32, PointerMap::empty())
+                .expect("valid descriptor"),
         );
-        let live_id = descriptors.push(
-            ObjectDescriptor::new_struct(LIVE_PAYLOAD as u32, vec![]).expect("valid descriptor"),
+        let live_id = tables.descriptors.push(
+            ObjectDescriptor::new_struct(LIVE_PAYLOAD as u32, PointerMap::empty())
+                .expect("valid descriptor"),
         );
 
         let mut heap = Heap::new(DEFAULT_HEAP_SIZE);
@@ -2388,14 +2437,9 @@ mod tests {
             .expect("the resource does not exist yet");
 
         let to_space = MemoryRegion::new_zeroed(heap.used().max(MAX_ALIGN));
-        let evacuated = evacuate_session_roots(
-            &heap,
-            to_space,
-            &descriptors,
-            &mut rws,
-            &NativeExtensions::new(),
-        )
-        .expect("evacuation succeeds");
+        let evacuated =
+            evacuate_session_roots(&heap, to_space, &tables, &mut rws, &NativeExtensions::new())
+                .expect("evacuation succeeds");
 
         // The copy is sized to what the session allocated, garbage included,
         // but only the live object is copied into it.

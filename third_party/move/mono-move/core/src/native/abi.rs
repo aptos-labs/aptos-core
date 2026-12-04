@@ -2,7 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    types::InternedType, DescriptorId, ExecutionErrorKind, FrameOffset, IntoExecutionError,
+    types::InternedType, DescriptorId, ExecutionErrorKind, IntoExecutionError, PointerMap,
 };
 use thiserror::Error;
 
@@ -22,18 +22,17 @@ pub struct FrameSlot {
 /// values sit in the calling frame, plus a few derived offsets the
 /// interpreter consults on every dispatch.
 ///
-/// Invariants (validated by [`Self::new`]): `args` and `returns` are each
-/// sorted by offset and non-overlapping, `heap_ptr_offsets` is sorted
-/// ascending, and `return_types` is parallel to `returns`.
+/// [`Self::new`] checks that each slot list is sorted and disjoint, the pointer map
+/// fits within `args_end`, and each return slot has a corresponding type.
 #[derive(Debug, Clone)]
 pub struct NativeABI {
     args: Vec<FrameSlot>,
     returns: Vec<FrameSlot>,
     args_end: u32,
     total_frame_size: u32,
-    /// Frame offsets of the pointer slots among the args, sorted ascending. The
-    /// GC scans these when a native is the top frame.
-    heap_ptr_offsets: Vec<FrameOffset>,
+    /// Argument pointer slots relative to the native frame. The GC scans them while
+    /// the native is the top frame.
+    pointers: PointerMap,
     /// GC descriptors required by the native, in the order it expects.
     required_descriptors: Vec<DescriptorId>,
     /// Type of each return value, parallel to `returns`. Natives that build an
@@ -49,33 +48,35 @@ pub enum NativeABIError {
     Overlap { kind: &'static str, idx: usize },
     #[error("{returns} return slots but {return_types} return types")]
     ReturnTypeCountMismatch { returns: usize, return_types: usize },
+    #[error("pointer map ends at {end}, past the end {args_end} of the args")]
+    PointersPastArgs { end: u32, args_end: u32 },
 }
 
 impl IntoExecutionError for NativeABIError {
     fn kind(&self) -> ExecutionErrorKind {
         use NativeABIError::*;
         match self {
-            Unsorted { .. } | Overlap { .. } | ReturnTypeCountMismatch { .. } => {
-                ExecutionErrorKind::InvariantViolation
-            },
+            Unsorted { .. }
+            | Overlap { .. }
+            | ReturnTypeCountMismatch { .. }
+            | PointersPastArgs { .. } => ExecutionErrorKind::InvariantViolation,
         }
     }
 }
 
 impl NativeABI {
-    /// Safe constructor for a NativeABI that also validates the ABI is well-formed.
-    /// `args` and `returns` must be sorted by offset and must not overlap, and
-    /// `return_types` must have one entry per return slot.
+    /// Validates the argument and return slot lists separately. Each must be
+    /// strictly ordered by offset and free of overlaps. The pointer map must fit
+    /// within the end of the arguments, and each return slot must have a type.
     pub fn new(
         args: Vec<FrameSlot>,
         returns: Vec<FrameSlot>,
-        heap_ptr_offsets: Vec<FrameOffset>,
+        pointers: PointerMap,
         required_descriptors: Vec<DescriptorId>,
         return_types: Vec<InternedType>,
     ) -> Result<Self, NativeABIError> {
         check_well_formed(&args, "arg")?;
         check_well_formed(&returns, "return")?;
-        check_sorted(&heap_ptr_offsets)?;
         if returns.len() != return_types.len() {
             return Err(NativeABIError::ReturnTypeCountMismatch {
                 returns: returns.len(),
@@ -84,12 +85,18 @@ impl NativeABI {
         }
         let args_end = args.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
         let returns_end = returns.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
+        if pointers.end() > args_end {
+            return Err(NativeABIError::PointersPastArgs {
+                end: pointers.end(),
+                args_end,
+            });
+        }
         Ok(Self {
             args,
             returns,
             args_end,
             total_frame_size: args_end.max(returns_end),
-            heap_ptr_offsets,
+            pointers,
             required_descriptors,
             return_types,
         })
@@ -98,6 +105,11 @@ impl NativeABI {
     /// The `i`-th GC descriptor the native requires.
     pub fn required_descriptor(&self, i: usize) -> Option<DescriptorId> {
         self.required_descriptors.get(i).copied()
+    }
+
+    /// Every GC descriptor the native requires, in the order it expects.
+    pub fn required_descriptors(&self) -> &[DescriptorId] {
+        &self.required_descriptors
     }
 
     /// Type of the `i`-th return value.
@@ -121,8 +133,9 @@ impl NativeABI {
         self.total_frame_size
     }
 
-    pub fn heap_ptr_offsets(&self) -> &[FrameOffset] {
-        &self.heap_ptr_offsets
+    /// Returns the argument pointer map relative to the native frame.
+    pub fn pointers(&self) -> &PointerMap {
+        &self.pointers
     }
 }
 
@@ -135,20 +148,6 @@ fn check_well_formed(slots: &[FrameSlot], kind: &'static str) -> Result<(), Nati
         }
         if prev.offset + prev.size > curr.offset {
             return Err(NativeABIError::Overlap { kind, idx: i });
-        }
-    }
-    Ok(())
-}
-
-/// The GC scans `heap_ptr_offsets` in order; they must be strictly ascending
-/// (hence also free of duplicates).
-fn check_sorted(offsets: &[FrameOffset]) -> Result<(), NativeABIError> {
-    for i in 1..offsets.len() {
-        if offsets[i].0 <= offsets[i - 1].0 {
-            return Err(NativeABIError::Unsorted {
-                kind: "heap pointer offset",
-                idx: i,
-            });
         }
     }
     Ok(())

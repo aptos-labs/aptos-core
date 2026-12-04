@@ -65,7 +65,7 @@ Owner region                       Heap
   8 bytes                   └──────────────────────────┘
 ```
 
-The `desc_id` indexes into the descriptor table so the GC knows which field offsets hold heap pointers (`ObjectDescriptor::Struct`).
+The `desc_id` indexes into the descriptor table so the GC knows where the payload's heap pointers are (`ObjectDescriptor::Struct`, which holds the struct's pointer map; see [Pointer Maps](heap_and_gc.md#pointer-maps)).
 
 For field alignment within heap structs, see [`memory_alignment.md`](memory_alignment.md).
 
@@ -91,7 +91,7 @@ Owner region                       Heap
   8 bytes                   └──────────────────────────┘
 ```
 
-The GC traces enums via `ObjectDescriptor::Enum`, which provides per-variant pointer offset lists indexed by the tag.
+The GC traces enums via `ObjectDescriptor::Enum`, which provides one pointer map per variant, indexed by the tag.
 
 The exact layout of heap enums is not fully settled. The current implementation pads all variants to the maximum variant size, but an alternative approach is to allocate a new heap object when switching from one variant to another, which would allow each variant to be sized exactly. For tag size and alignment, see [`memory_alignment.md`](memory_alignment.md).
 
@@ -119,7 +119,7 @@ The vector's metadata (length) lives on the heap alongside the element data. The
 
 A null pointer represents an empty vector with no heap allocation. `VecNew` writes null; the first `VecPushBack` allocates lazily.
 
-The `desc_id` tells the GC how to trace element pointers via `ObjectDescriptor::Vector`, which stores the element size and the byte offsets within each element that hold heap pointers.
+The `desc_id` tells the GC how to trace element pointers via `ObjectDescriptor::Vector`, which stores the element size and the pointer map of one element.
 
 For element alignment within vectors, see [`memory_alignment.md`](memory_alignment.md).
 
@@ -162,7 +162,7 @@ The ref                          Target memory
   16 bytes                       └────────┘
 ```
 
-The base pointer is what the GC tracks and updates during collection; the byte offset is a scalar that remains stable across GC moves. Only the base pointer half is listed in `pointer_offsets` for GC scanning.
+The base pointer is what the GC tracks and updates during collection; the byte offset is a scalar that remains stable across GC moves. Only the base pointer half is a pointer slot in the frame's pointer map.
 
 ### Reference to a stack local
 

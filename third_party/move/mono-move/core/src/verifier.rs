@@ -10,8 +10,10 @@
 //! is cached, so a rejected lowering never reaches the interpreter. The test
 //! harnesses that build `Function`s by hand call [`assert_verified`] instead.
 //!
-//! Descriptors themselves are not re-verified here; their soundness is
-//! enforced by [`crate::ObjectDescriptor`]'s constructors at publish time.
+//! Descriptor checks use the kind and size required by the instruction.
+//! [`PointerMap::check`] validates map entries against their region and resolves
+//! nested struct layouts. [`crate::ObjectDescriptor`] constructors enforce
+//! descriptor-specific size and map bounds at publication.
 //!
 //! TODO(cleanup):
 //! 1. Call this something other than verifier (well-formedness checker) to
@@ -22,13 +24,15 @@
 
 use crate::{
     captured_values_size,
-    native::NativeABI,
+    native::{FrameSlot, NativeABI},
     next_captured_value_offset,
     types::{view_type_list, InternedType},
     CallClosureOp, ClosureFuncRef, CodeOffset, DescriptorId, DescriptorProvider, FrameOffset,
-    Function, IntBinaryOp, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner,
-    PackClosureOp, ShiftOperand, CLOSURE_DESCRIPTOR_ID, FRAME_METADATA_SIZE,
+    Function, IntBinaryOp, LayoutId, LayoutKind, LayoutProvider, MapEntry, MicroOp,
+    ObjectDescriptorInner, OwnedPointers, PackClosureOp, PointerMap, ShiftOperand,
+    CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE,
 };
+use shared_dsa::UnorderedSet;
 use std::fmt;
 
 // ---------------------------------------------------------------------------
@@ -66,6 +70,10 @@ pub fn verify_function<P: DescriptorProvider + LayoutProvider + ?Sized>(
         func,
         provider,
         errors: &mut errors,
+        checked_maps: UnorderedSet::new(),
+        checked_layouts: UnorderedSet::new(),
+        frame_ranges: Vec::new(),
+        ranges: Vec::new(),
     };
     fv.verify();
     errors
@@ -92,13 +100,26 @@ struct FunctionVerifier<'a, P: DescriptorProvider + LayoutProvider + ?Sized> {
     func: &'a Function,
     provider: &'a P,
     errors: &'a mut Vec<VerificationError>,
+    /// Descriptor maps already checked for a given region size in this function.
+    /// Captured-data objects can share a descriptor across sizes. Only membership
+    /// matters, and the keys come from the lowered function's descriptors and
+    /// region sizes.
+    checked_maps: UnorderedSet<(DescriptorId, u32)>,
+    /// Struct layouts whose maps and reachable struct layouts passed
+    /// [`PointerMap::check`]. Only membership matters. The default hasher uses
+    /// table-assigned layout IDs.
+    checked_layouts: UnorderedSet<LayoutId>,
+    /// Frame-map ranges retained for overlap checks at every safe point.
+    frame_ranges: Vec<(usize, usize)>,
+    /// Scratch space for the current frame, safe-point, or native argument map.
+    ranges: Vec<(usize, usize)>,
 }
 
 impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
     fn verify(&mut self) {
         let code = self.func.code.ops();
 
-        let base_offsets = &self.func.frame_layout.heap_ptr_offsets;
+        let base_map = &self.func.frame_layout.pointers;
         let safe_point_layouts = self.func.safe_point_layouts.entries();
 
         // --- Function-level sanity ---
@@ -157,6 +178,25 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                 ),
             );
         }
+        // Frame zeroing starts at `param_region_size`. If it starts past the last
+        // parameter, the caller and the zeroing step both leave the gap
+        // uninitialized.
+        let params_end = self
+            .func
+            .param_slots
+            .iter()
+            .map(|slot| slot.offset.0 as usize + slot.size as usize)
+            .max()
+            .unwrap_or(0);
+        if self.func.param_region_size != params_end {
+            self.err(
+                None,
+                format!(
+                    "param_region_size ({}) must equal the end of the parameter slots ({})",
+                    self.func.param_region_size, params_end
+                ),
+            );
+        }
         // param_and_local_sizes_sum must be 8-byte aligned. The runtime writes
         // frame metadata (saved pc/fp/func_ptr) at `fp + param_and_local_sizes_sum`
         // via `write_u64`, which requires 8-byte alignment, and the callee
@@ -188,11 +228,26 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
             );
         }
 
-        // --- Base frame_layout: pointer offsets valid at every PC ---
-        // Each offset must be in-bounds, not overlap metadata, and sorted.
-        self.check_pointer_offsets(None, base_offsets);
+        // --- Base frame_layout: pointer slots valid at every PC ---
+        self.check_frame_map(None, "frame_layout", base_map);
+        // Keep the frame map's ranges for the safe-point overlap checks below.
+        std::mem::swap(&mut self.frame_ranges, &mut self.ranges);
+        // A base-map entry beyond the parameters is live from frame creation.
+        // Zeroing prevents GC from reading a stale pointer before the slot is
+        // written.
+        if !self.func.zero_frame && base_map.end() as usize > self.func.param_region_size {
+            self.err(
+                None,
+                format!(
+                    "frame_layout traces bytes up to {} past the parameters ending at {}, \
+                     but zero_frame is false",
+                    base_map.end(),
+                    self.func.param_region_size
+                ),
+            );
+        }
 
-        // --- Safe-point layouts: per-PC pointer offsets ---
+        // --- Safe-point layouts: per-PC pointer slots ---
 
         // Entries must be strictly sorted by code_offset.
         for w in safe_point_layouts.windows(2) {
@@ -209,8 +264,8 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
         }
 
         // Per-entry: valid code_offset, op-kind matches top-frame-only
-        // contract, pointer offsets in-bounds and sorted, disjoint
-        // from frame_layout.
+        // contract, a valid map within the frame, disjoint from
+        // frame_layout.
         for entry in safe_point_layouts {
             let co = entry.code_offset.0;
 
@@ -239,19 +294,16 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                 }
             }
 
-            let sp_offsets = &entry.layout.heap_ptr_offsets;
-            self.check_pointer_offsets(Some(co as usize), sp_offsets);
-
-            for &off in sp_offsets {
-                if base_offsets.contains(&off) {
-                    self.err(
-                        Some(co as usize),
-                        format!(
-                            "safe_point_layouts: offset {} duplicates frame_layout",
-                            off.0
-                        ),
-                    );
-                }
+            let sp_map = &entry.layout.pointers;
+            self.check_frame_map(Some(co as usize), "safe_point_layouts", sp_map);
+            if let Some((sp_range, base_range)) = first_overlap(&self.ranges, &self.frame_ranges) {
+                self.err(
+                    Some(co as usize),
+                    format!(
+                        "safe_point_layouts: traced [{}, {}) overlaps frame_layout [{}, {})",
+                        sp_range.0, sp_range.1, base_range.0, base_range.1
+                    ),
+                );
             }
         }
 
@@ -259,26 +311,6 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
         // Frame access bounds, jump targets, descriptor validity, etc.
         for (pc, instr) in code.iter().enumerate() {
             self.verify_instruction(pc, instr);
-        }
-    }
-
-    /// Validate a set of pointer offsets: each must be within the extended
-    /// frame, not overlap the metadata segment, and be strictly sorted.
-    fn check_pointer_offsets(&mut self, pc: Option<usize>, offsets: &[FrameOffset]) {
-        for &off in offsets {
-            self.check_frame_access(pc, off, 8);
-        }
-        for w in offsets.windows(2) {
-            if w[0].0 >= w[1].0 {
-                self.err(
-                    pc,
-                    format!(
-                        "pointer_offsets not strictly sorted ({} >= {})",
-                        w[0].0, w[1].0
-                    ),
-                );
-                break;
-            }
         }
     }
 
@@ -639,10 +671,50 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                 self.check_frame_access(Some(pc), value_slot, size);
             },
 
-            // Each owned heap pointer at `base + off` is an 8-byte frame slot.
-            MicroOp::DeepCopyHeapPtrs { base, ref offsets } => {
-                for &off in offsets.iter() {
-                    self.check_frame_access(Some(pc), FrameOffset(base.0.saturating_add(off)), 8);
+            MicroOp::DeepCopyHeapPtrs { base, ref pointers } => {
+                // Map offsets are multiples of eight, so `base` must also be
+                // aligned.
+                if !base.0.is_multiple_of(8) {
+                    self.err(
+                        Some(pc),
+                        format!("DeepCopyHeapPtrs: base {} is not 8-byte aligned", base.0),
+                    );
+                }
+                match pointers {
+                    OwnedPointers::OneSlot(offset) => {
+                        if !offset.is_multiple_of(8) {
+                            self.err(
+                                Some(pc),
+                                format!(
+                                    "DeepCopyHeapPtrs: offset {} is not 8-byte aligned",
+                                    offset
+                                ),
+                            );
+                        }
+                        match base.0.checked_add(*offset) {
+                            Some(slot) => self.check_frame_access(Some(pc), FrameOffset(slot), 8),
+                            None => self.err(
+                                Some(pc),
+                                format!(
+                                    "DeepCopyHeapPtrs: base {} + offset {} overflows",
+                                    base.0, offset
+                                ),
+                            ),
+                        }
+                    },
+                    // The map's full extent must fit in frame data accessible from
+                    // `base`.
+                    OwnedPointers::Map(pointers) => {
+                        self.check_frame_access(Some(pc), base, pointers.end());
+                        if let Err(err) =
+                            pointers.check(self.provider, pointers.end(), &mut self.checked_layouts)
+                        {
+                            self.err(
+                                Some(pc),
+                                format!("DeepCopyHeapPtrs: invalid pointer map: {}", err),
+                            );
+                        }
+                    },
                 }
             },
 
@@ -902,18 +974,16 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                         format!("PackClosure: unknown descriptor_id {}", id),
                     ),
                     Some(ObjectDescriptorInner::Trivial) => {},
-                    Some(ObjectDescriptorInner::CapturedData { pointer_offsets }) => {
-                        for &off in pointer_offsets {
-                            if off as u64 + 8 > op.values_size as u64 {
-                                self.err(
-                                    Some(pc),
-                                    format!(
-                                        "PackClosure: captured_data pointer offset {} out of bounds of values_size {}",
-                                        off, op.values_size
-                                    ),
-                                );
-                            }
-                        }
+                    Some(ObjectDescriptorInner::CapturedData { pointers }) => {
+                        // `check` also requires the map to end within the
+                        // values region.
+                        self.check_pointer_maps(
+                            pc,
+                            "PackClosure",
+                            id,
+                            std::slice::from_ref(pointers),
+                            op.values_size,
+                        );
                     },
                     Some(_) => self.err(
                         Some(pc),
@@ -1135,34 +1205,43 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
             }
         }
 
-        // The GC must trace exactly the pointers the layout holds: a pointer
-        // it misses dangles after a collection.
-        let Some(expected) = self.provider.pointer_offsets(id) else {
+        // A missed capture pointer can dangle after GC. Check the layout map
+        // against its fields and the descriptor map against that layout map.
+        if let Err(err) =
+            PointerMap::check_struct_layout(self.provider, id, &mut self.checked_layouts)
+        {
             self.err(
                 Some(pc),
                 format!(
-                    "PackClosure: captured layout {:?} has no pointer offsets",
-                    id
+                    "PackClosure: captured layout {:?} has an invalid pointer map: {}",
+                    id, err
                 ),
             );
-            return;
-        };
+        }
+        let empty = PointerMap::empty();
         let traced = match op
             .captured_data_descriptor_id
             .and_then(|desc_id| self.provider.descriptor(desc_id))
             .map(|desc| desc.inner())
         {
-            Some(ObjectDescriptorInner::Trivial) => &[][..],
-            Some(ObjectDescriptorInner::CapturedData { pointer_offsets }) => &pointer_offsets[..],
+            Some(ObjectDescriptorInner::Trivial) => &empty,
+            Some(ObjectDescriptorInner::CapturedData { pointers }) => pointers,
             // A missing or wrong-kind descriptor is reported by the caller.
-            _ => return,
+            Some(
+                ObjectDescriptorInner::Closure
+                | ObjectDescriptorInner::Vector { .. }
+                | ObjectDescriptorInner::Struct { .. }
+                | ObjectDescriptorInner::Enum { .. },
+            )
+            | None => return,
         };
-        if expected != traced {
+        if fields.pointers() != traced {
             self.err(
                 Some(pc),
                 format!(
-                    "PackClosure: captured layout pointer offsets {:?} != descriptor offsets {:?}",
-                    expected, traced
+                    "PackClosure: captured layout pointer map {:?} != descriptor pointer map {:?}",
+                    fields.pointers(),
+                    traced
                 ),
             );
         }
@@ -1226,7 +1305,11 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                 return;
             },
         };
+        self.check_frame_range(pc, offset, end);
+    }
 
+    /// Same as [`Self::check_frame_access`], for the bytes `[offset, end)`.
+    fn check_frame_range(&mut self, pc: Option<usize>, offset: usize, end: usize) {
         if end > self.func.extended_frame_size {
             self.err(
                 pc,
@@ -1296,8 +1379,37 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
         self.check_frame_access(Some(pc), offset, 1);
     }
 
-    /// Verify the native's slot region fits within the caller's extended frame.
+    /// Checks the native frame bound, verifies that each argument-map entry fits
+    /// inside one argument, and checks the maps of resolved descriptors where their
+    /// region sizes are known.
     fn check_native_abi(&mut self, pc: usize, abi: &NativeABI) {
+        let pointers = abi.pointers();
+        if let Err(err) = pointers.check(self.provider, abi.args_end(), &mut self.checked_layouts) {
+            self.err(
+                Some(pc),
+                format!("native ABI: invalid pointer map: {}", err),
+            );
+        }
+        // `NativeContext::arg_ptr_offsets` selects entries by argument. Each entry,
+        // including the full extent of a nested struct, must belong to one
+        // argument.
+        traced_ranges(self.provider, pointers, &mut self.ranges);
+        if let Some((start, end)) = first_range_outside(abi.args(), &self.ranges) {
+            self.err(
+                Some(pc),
+                format!(
+                    "native ABI: pointer map traces [{}, {}), which is not inside one arg",
+                    start, end
+                ),
+            );
+        }
+        for &descriptor_id in abi.required_descriptors() {
+            // The native ABI supplies descriptor IDs without expected kinds or
+            // sizes.
+            if let Some(desc) = self.provider.descriptor(descriptor_id) {
+                self.check_object_pointer_maps(pc, "CallNative", descriptor_id, desc.inner());
+            }
+        }
         let callee_base = self.func.frame_size();
         let end = match callee_base.checked_add(abi.total_frame_size() as usize) {
             Some(e) => e,
@@ -1351,9 +1463,9 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
             ),
             Some(ObjectDescriptorInner::Vector {
                 elem_size: descriptor_elem_size,
-                elem_pointer_offsets,
+                elem_pointers,
             }) => {
-                if elem_pointer_offsets.is_empty() {
+                if elem_pointers.is_empty() {
                     self.err(
                         Some(pc),
                         format!(
@@ -1368,6 +1480,14 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                             "{}: elem_size {} does not match Vector descriptor_id {} elem_size {}",
                             op, elem_size, descriptor_id, descriptor_elem_size
                         ),
+                    );
+                } else {
+                    self.check_pointer_maps(
+                        pc,
+                        op,
+                        descriptor_id,
+                        std::slice::from_ref(elem_pointers),
+                        elem_size,
                     );
                 }
             },
@@ -1387,9 +1507,9 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
         }
     }
 
-    /// Check that `descriptor_id` resolves and its variant satisfies `pred`.
-    /// `op` names the calling micro-op and `expected` names the expected
-    /// variant, both for the error message.
+    /// Check that `descriptor_id` resolves and its variant satisfies `pred`,
+    /// then check its pointer maps. `op` names the calling micro-op and
+    /// `expected` names the expected variant, both for the error message.
     fn check_descriptor_variant(
         &mut self,
         pc: usize,
@@ -1410,7 +1530,7 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                     op, descriptor_id, expected
                 ),
             ),
-            Some(_) => {},
+            Some(desc) => self.check_object_pointer_maps(pc, op, descriptor_id, desc.inner()),
         }
     }
 
@@ -1423,11 +1543,10 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                 format!("EnumNew: unknown descriptor_id {}", descriptor_id),
             ),
             Some(desc) => match desc.inner() {
-                ObjectDescriptorInner::Enum {
-                    variant_pointer_offsets,
-                    ..
+                inner @ ObjectDescriptorInner::Enum {
+                    variant_pointers, ..
                 } => {
-                    let variant_count = variant_pointer_offsets.len();
+                    let variant_count = variant_pointers.len();
                     if tag as usize >= variant_count {
                         self.err(
                             Some(pc),
@@ -1437,13 +1556,105 @@ impl<P: DescriptorProvider + LayoutProvider + ?Sized> FunctionVerifier<'_, P> {
                             ),
                         );
                     }
+                    self.check_object_pointer_maps(pc, "EnumNew", descriptor_id, inner);
                 },
-                _ => self.err(
+                ObjectDescriptorInner::Trivial
+                | ObjectDescriptorInner::Closure
+                | ObjectDescriptorInner::Vector { .. }
+                | ObjectDescriptorInner::Struct { .. }
+                | ObjectDescriptorInner::CapturedData { .. } => self.err(
                     Some(pc),
                     format!("EnumNew: descriptor_id {} is not an Enum", descriptor_id),
                 ),
             },
         }
+    }
+
+    /// Bounds struct maps by payload size, vector maps by element size, and enum
+    /// maps by the payload after the tag. A captured-data descriptor can serve
+    /// several values-region sizes, so its bound comes from the use site.
+    fn check_object_pointer_maps(
+        &mut self,
+        pc: usize,
+        op: &str,
+        descriptor_id: DescriptorId,
+        inner: &ObjectDescriptorInner,
+    ) {
+        match inner {
+            ObjectDescriptorInner::Struct { size, pointers } => self.check_pointer_maps(
+                pc,
+                op,
+                descriptor_id,
+                std::slice::from_ref(pointers),
+                *size,
+            ),
+            ObjectDescriptorInner::Vector {
+                elem_size,
+                elem_pointers,
+            } => self.check_pointer_maps(
+                pc,
+                op,
+                descriptor_id,
+                std::slice::from_ref(elem_pointers),
+                *elem_size,
+            ),
+            ObjectDescriptorInner::Enum {
+                size,
+                variant_pointers,
+            } => {
+                let variant_region = size.saturating_sub(ENUM_DATA_OFFSET as u32);
+                self.check_pointer_maps(pc, op, descriptor_id, variant_pointers, variant_region);
+            },
+            ObjectDescriptorInner::Trivial
+            | ObjectDescriptorInner::Closure
+            | ObjectDescriptorInner::CapturedData { .. } => {},
+        }
+    }
+
+    /// Runs [`PointerMap::check`] on the maps of descriptor `descriptor_id`
+    /// against a region of `region_size` bytes, unless this function already
+    /// checked them against that size.
+    fn check_pointer_maps(
+        &mut self,
+        pc: usize,
+        op: &str,
+        descriptor_id: DescriptorId,
+        maps: &[PointerMap],
+        region_size: u32,
+    ) {
+        if !self.checked_maps.insert((descriptor_id, region_size)) {
+            return;
+        }
+        for pointers in maps {
+            if let Err(err) = pointers.check(self.provider, region_size, &mut self.checked_layouts)
+            {
+                self.err(
+                    Some(pc),
+                    format!(
+                        "{}: descriptor_id {} has an invalid pointer map: {}",
+                        op, descriptor_id, err
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Validates the map against the extended frame and checks each entry against
+    /// frame access rules. Retains its ranges in `self.ranges`.
+    fn check_frame_map(&mut self, pc: Option<usize>, what: &str, map: &PointerMap) {
+        // A frame larger than `u32::MAX` bytes cannot be addressed by a
+        // `FrameOffset`; the access checks below report anything past the
+        // frame.
+        let region_size = u32::try_from(self.func.extended_frame_size).unwrap_or(u32::MAX);
+        if let Err(err) = map.check(self.provider, region_size, &mut self.checked_layouts) {
+            self.err(pc, format!("{}: invalid pointer map: {}", what, err));
+        }
+        traced_ranges(self.provider, map, &mut self.ranges);
+        let ranges = std::mem::take(&mut self.ranges);
+        for &(start, end) in &ranges {
+            self.check_frame_range(pc, start, end);
+        }
+        self.ranges = ranges;
     }
 
     // TODO(metering): validate branch gas fields are populated.
@@ -1493,4 +1704,62 @@ pub fn assert_verified<P: DescriptorProvider + LayoutProvider + ?Sized>(
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// Collects half-open entry ranges in offset order. A slot covers 8 bytes and a
+/// nested value covers its full layout. Missing layouts already produce a map
+/// validation error and are skipped here.
+fn traced_ranges<P: LayoutProvider + ?Sized>(
+    provider: &P,
+    map: &PointerMap,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    ranges.clear();
+    // Two `u32`s widened to `usize` cannot overflow on a 64-bit target.
+    ranges.extend(map.entries().filter_map(|entry| match entry {
+        MapEntry::Slot(offset) => Some((offset as usize, offset as usize + 8)),
+        MapEntry::Nested(value) => {
+            let layout = provider.layout(value.layout)?;
+            Some((
+                value.offset as usize,
+                value.offset as usize + layout.size as usize,
+            ))
+        },
+    }));
+}
+
+/// Returns the first overlapping pair. The ranges in `sorted` are ordered and
+/// disjoint. For each input range, only the first candidate ending after its start
+/// needs testing. If that candidate starts too late, every later one does too.
+fn first_overlap(
+    ranges: &[(usize, usize)],
+    sorted: &[(usize, usize)],
+) -> Option<((usize, usize), (usize, usize))> {
+    ranges.iter().find_map(|&range| {
+        let candidate = sorted.partition_point(|&(_, end)| end <= range.0);
+        sorted
+            .get(candidate)
+            .filter(|&&(start, _)| start < range.1)
+            .map(|&other| (range, other))
+    })
+}
+
+/// Returns the first range that falls outside a single argument slot. Both lists
+/// are ordered and disjoint within themselves, so the argument cursor only moves
+/// forward.
+fn first_range_outside(args: &[FrameSlot], ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let arg_end = |arg: &FrameSlot| arg.offset as usize + arg.size as usize;
+    let mut arg_index = 0;
+    for &(start, end) in ranges {
+        while args.get(arg_index).is_some_and(|arg| arg_end(arg) <= start) {
+            arg_index += 1;
+        }
+        let inside = args
+            .get(arg_index)
+            .is_some_and(|arg| arg.offset as usize <= start && end <= arg_end(arg));
+        if !inside {
+            return Some((start, end));
+        }
+    }
+    None
 }

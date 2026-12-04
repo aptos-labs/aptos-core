@@ -33,10 +33,9 @@ use mono_move_core::{
         infer_function_type_args, view_name, view_type, view_type_list, FunctionTypeMismatch,
         InternedType, InternedTypeList, Type, EMPTY_TYPE_LIST,
     },
-    verify_function, DescriptorId, ErrorLocation, ExecutionErrorKind, FrameOffset,
-    FrameworkSymbols, Function, FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider,
-    ModuleId, ModuleProvider, NominalFields, PreparedModule, VMInternalError, VMResult,
-    ValueLayout,
+    verify_function, DescriptorId, ErrorLocation, ExecutionErrorKind, FrameworkSymbols, Function,
+    FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider, ModuleId, ModuleProvider,
+    NominalFields, PointerMap, PreparedModule, VMInternalError, VMResult, ValueLayout,
 };
 use mono_move_global_context::{
     ArenaRef, ExecutionGuard, FunctionIrLookup, FunctionSlot, LoadedModule, LoadedModuleSlot,
@@ -1101,11 +1100,11 @@ impl SpecializerContext for LoweringContext<'_, '_, '_> {
         &self,
         elem_ty: InternedType,
         elem_size: u32,
-        elem_ptr_offsets: &[FrameOffset],
+        elem_pointers: PointerMap,
     ) -> DescriptorId {
         self.loader
             .guard
-            .publish_vec_descriptor(elem_ty, elem_size, elem_ptr_offsets)
+            .publish_vec_descriptor(elem_ty, elem_size, elem_pointers)
     }
 
     fn vec_descriptor_for(&self, elem_ty: InternedType) -> Option<DescriptorId> {
@@ -1116,21 +1115,21 @@ impl SpecializerContext for LoweringContext<'_, '_, '_> {
         &self,
         enum_ty: InternedType,
         size: u32,
-        variant_pointer_offsets: Vec<Vec<u32>>,
+        variant_pointers: Vec<PointerMap>,
     ) -> DescriptorId {
         self.loader
             .guard
-            .publish_enum_descriptor(enum_ty, size, variant_pointer_offsets)
+            .publish_enum_descriptor(enum_ty, size, variant_pointers)
     }
 
     fn publish_captured_data_descriptor(
         &self,
         values_size: u32,
-        pointer_offsets: &[FrameOffset],
+        pointers: &PointerMap,
     ) -> DescriptorId {
         self.loader
             .guard
-            .publish_captured_data_descriptor(values_size, pointer_offsets)
+            .publish_captured_data_descriptor(values_size, pointers)
     }
 
     fn publish_captured_values_layout(
@@ -1159,14 +1158,18 @@ impl SpecializerContext for LoweringContext<'_, '_, '_> {
         self.loader.guard.publish_variant_layouts(enum_ty, variants)
     }
 
+    fn struct_descriptor_for(&self, struct_ty: InternedType) -> Option<DescriptorId> {
+        self.loader.guard.struct_descriptor(struct_ty)
+    }
+
     fn publish_struct_descriptor(
         &self,
         struct_ty: InternedType,
         size: u32,
-        ptr_offsets: &[FrameOffset],
+        pointers: PointerMap,
     ) -> DescriptorId {
         self.loader
             .guard
-            .publish_struct_descriptor(struct_ty, size, ptr_offsets)
+            .publish_struct_descriptor(struct_ty, size, pointers)
     }
 }

@@ -86,6 +86,18 @@ The runtime uses a bump allocator for fast allocation. When the heap is full, a 
 
 In builds with debug assertions, `gc` (`PerturbConfig::gc_before_alloc`) collects before every allocation that may collect, and overwrites the used part of the evacuated space with `0xA5`, so a read through a pointer the collection missed or failed to update returns poison until the next collection copies into that space. Under `gc` the heap keeps the evacuated space from its first collection on: it becomes the next collection's to-space instead of going back to the region pool.
 
+### Pointer Maps
+
+Everything that tells the GC where pointers are holds a `PointerMap` (`core/src/pointer_map.rs`): frame layouts and safe-point entries, native ABIs, object descriptors, and the `DeepCopyHeapPtrs` operand. A map lists the offsets of 8-byte pointer slots and refers to inline struct values whose pointers their own layout's map lists:
+
+```text
+struct S0 { a: vector<u8>, b: vector<u8> }   // slots [0, 8]
+struct S1 { a: S0, b: S0 }                   // slots [0, 8, 16, 24]
+struct S2 { a: S1, b: S1 }                   // nested [S1 at 0, S1 at 32]
+```
+
+Each struct layout builds its map once from its fields' maps. A child's map is copied into the parent only when the copy is no bigger than a reference to it (two slots, or one nested value), so a map takes at most 8 bytes per field however deep the type is. The GC object scan, the frame root scan and the deep copy read every map through `PointerMap::for_each_slot`; a map without nested values is a plain loop over its slots. In builds with debug assertions, frame poisoning and the poisoned-root check also read frame maps through `for_each_slot`, and `heap-dead`, when a vector grows out of a non-empty buffer, expands the element map with `PointerMap::flatten_into` and sorts it.
+
 ### What a New Object Holds
 
 The allocator (`heap_alloc`) defines only the object header: the descriptor id and the aligned size. Every other byte of a new object must be written before it is read, except for what these allocation entry points define on top:
@@ -159,7 +171,7 @@ Violations would indicate serious bugs in the interpreter.
 All pointers must be updated after memory moves during GC. Missing a pointer leads to dangling references. The runtime's safety model depends on three invariants (see also `runtime/AGENTS.md`):
 
 1. **Frame metadata integrity** — saved `fp`/`pc`/`func_ptr` are written only by call/return, never by user micro-ops.
-2. **Pointer-slot accuracy** — `Function::frame_layout` (and, at safe points, the matching `safe_point_layouts` entry) together exactly match slots that hold live heap pointers.
+2. **Pointer-slot accuracy** — the pointer maps of `Function::frame_layout` (and, at safe points, the matching `safe_point_layouts` entry) together trace exactly the slots that hold live heap pointers, following nested values through their layouts.
 3. **Object header integrity** — `descriptor_id` and `size` live at fixed negative offsets (`obj_ptr - 8` and `obj_ptr - 4`) and are set by the allocator; user-emitted micro-ops only access offsets within the data region (≥ 0) so they cannot reach the header.
 
 ### Auxiliary GC Roots: `RootPool`
@@ -223,8 +235,8 @@ Stale pointers (logically dead but not yet overwritten) in the pointer region ca
 
 **Status:** Implemented as a hybrid of Approach A and B. Each `Function` declares two levels of pointer-slot information:
 
-1. `frame_layout: FrameLayoutInfo` — frame offsets that always hold heap pointers, scanned at every PC (Approach B).
-2. `safe_point_layouts: SortedSafePointEntries` — additional per-safe-point pointer offsets, scanned only when the frame's PC matches a safe-point entry (Approach A).
+1. `frame_layout: FrameLayoutInfo` — a pointer map of the frame slots that always hold heap pointers, scanned at every PC (Approach B).
+2. `safe_point_layouts: SortedSafePointEntries` — an additional pointer map per safe point, scanned only when the frame's PC matches a safe-point entry (Approach A).
 
 At any given safe point, the GC scans the union of both. When `zero_frame` is true, the runtime zeroes the region beyond args (`param_sizes_sum..extended_frame_size`) at when executing the call instruction so pointer slots start as null. Safe points are allocating instructions (at their own PC) and call return sites (`call_pc + 1`).
 

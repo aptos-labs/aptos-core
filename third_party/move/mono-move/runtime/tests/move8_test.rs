@@ -8,11 +8,11 @@ mod common;
 
 use mono_move_core::{
     native::NativeExtensions, types::EMPTY_TYPE_LIST, Code, FrameLayoutInfo, FrameOffset as FO,
-    Function, FunctionDefinitionIndex, MicroOp, SortedSafePointEntries, FRAME_METADATA_SIZE,
-    POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID, VEC_DATA_OFFSET,
+    Function, FunctionDefinitionIndex, MicroOp, PointerMap, SortedSafePointEntries,
+    FRAME_METADATA_SIZE, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID, VEC_DATA_OFFSET,
 };
 
-fn function(code: Vec<MicroOp>, frame_size: usize, pointer_slots: Vec<FO>) -> Function {
+fn function(code: Vec<MicroOp>, frame_size: usize, pointer_slots: Vec<u32>) -> Function {
     Function {
         func_ref: crate::program_func_ref!("test", "test"),
         def_idx: FunctionDefinitionIndex(0),
@@ -28,7 +28,7 @@ fn function(code: Vec<MicroOp>, frame_size: usize, pointer_slots: Vec<FO>) -> Fu
         param_and_local_sizes_sum: frame_size,
         extended_frame_size: frame_size + FRAME_METADATA_SIZE,
         zero_frame: !pointer_slots.is_empty(),
-        frame_layout: FrameLayoutInfo::new(pointer_slots),
+        frame_layout: FrameLayoutInfo::new(PointerMap::from_slots(pointer_slots).unwrap()),
         safe_point_layouts: SortedSafePointEntries::empty(),
     }
 }
@@ -63,7 +63,7 @@ fn move8_keeps_heap_pointer_usable() {
         VecLen { dst: FO(0), vec_ref: FO(48) },
         Return,
     ]);
-    let entry = function(code, 64, vec![FO(8), FO(40)]);
+    let entry = function(code, 64, vec![8, 40]);
     let len =
         common::with_test_interpreter(&entry, u64::MAX, NativeExtensions::new(), |ctx, entry| {
             ctx.build_call(entry).unwrap().run().unwrap();
@@ -95,7 +95,7 @@ fn heap_move8_keeps_heap_pointer_usable() {
         VecLen { dst: FO(0), vec_ref: FO(56) },
         Return,
     ]);
-    let entry = function(code, 72, vec![FO(8), FO(40), FO(48)]);
+    let entry = function(code, 72, vec![8, 40, 48]);
     let len =
         common::with_test_interpreter(&entry, u64::MAX, NativeExtensions::new(), |ctx, entry| {
             ctx.build_call(entry).unwrap().run().unwrap();

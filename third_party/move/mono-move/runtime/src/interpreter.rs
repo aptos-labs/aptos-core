@@ -58,9 +58,10 @@ use mono_move_core::{
     BytecodeOffset, CallClosureOp, CallFrame, CmpKind, CodeOffset, ConstantPoolIndex,
     ErrorLocation, FrameOffset, Function, FunctionDefinitionIndex, FunctionRef, GasMeter,
     IntBinaryOp, IntCastOp, IntNegateOp, IntOperand, IntShiftOp, IntTy, LayoutId, LayoutKind,
-    LayoutProvider, MicroOp, PackClosureOp, PerturbConfig, PerturbCounter, PreparedModule,
-    ResourceProvider, ShiftOperand, VMInternalError, VMResult, VecPackOp, VecUnpackOp,
-    CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
+    LayoutProvider, MicroOp, OwnedPointers, PackClosureOp, PerturbConfig, PerturbCounter,
+    PointerMap, PointerMapBuilder, PreparedModule, ResourceProvider, ShiftOperand, VMInternalError,
+    VMResult, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
+    CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID, CLOSURE_FUNC_REF_OFFSET,
@@ -516,7 +517,7 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
                 "not enough arguments for the function".to_string()
             ));
         }
-        self.interp.prepare_call(self.func);
+        self.interp.prepare_call(self.func)?;
         if self.interp.perturb.heap_guard() {
             return self.interp.run_checking_heap_guards();
         }
@@ -1228,7 +1229,7 @@ impl<'guard> InterpreterContext<'guard> {
 
     /// Set up the context for executing the given function, initializing the
     /// vm registers and the stack, while leaving the heap untouched.
-    fn prepare_call(&mut self, func: &Function) {
+    fn prepare_call(&mut self, func: &Function) -> VMResult<()> {
         let base = self.stack.as_ptr();
 
         self.registers = VMRegisters::new(&self.stack, func);
@@ -1252,7 +1253,7 @@ impl<'guard> InterpreterContext<'guard> {
             // frame's extended frame fits on the stack from there. There is no
             // caller. The call takes `&mut self`, so no reference derived from
             // `self`, including one into the stack, is live across it.
-            unsafe { self.poison_new_frame(self.registers.fp, func, None, seed) };
+            unsafe { self.poison_new_frame(self.registers.fp, func, None, seed) }?;
         } else if func.zero_frame {
             unsafe {
                 std::ptr::write_bytes(
@@ -1262,14 +1263,15 @@ impl<'guard> InterpreterContext<'guard> {
                 );
             }
         }
+        Ok(())
     }
 
-    /// Poisons `func`'s extended frame past its parameters, including locals,
-    /// metadata, and the callee argument and return area. Clears pointer slots
-    /// in that range listed by either `func.frame_layout` or the immediate
-    /// caller's `frame_layout`. GC scans those slots at every collection, so an
-    /// unwritten slot must contain null. A slot listed only at a safe point stays
-    /// poisoned until written and is diagnosed if GC scans it first.
+    /// Poisons `func`'s locals, metadata, and callee argument and return area.
+    /// Within that range, GC scans the slots in `func.frame_layout` and the
+    /// immediate caller's frame map at every collection. Clearing those slots,
+    /// including pointers inside nested structs, makes unwritten roots read
+    /// as null. Slots traced only at a safe point retain the poison so GC can
+    /// detect a scan before the first write.
     ///
     /// The collector also scans older frames. The specializer builds their
     /// frame layouts from home slots only, which lie below their callee
@@ -1289,21 +1291,17 @@ impl<'guard> InterpreterContext<'guard> {
         func: &Function,
         caller: Option<&Function>,
         seed: u64,
-    ) {
+    ) -> VMResult<()> {
         let stream = self.poison_fills.advance();
+        let start = func.param_region_size;
+        let end = func.extended_frame_size;
         // SAFETY: the range is `func`'s extended frame past its parameters,
         // which lies in the stack and which no reference borrows (this
         // function's contract).
         unsafe {
-            poison::poison_frame(
-                fp,
-                func.param_region_size,
-                func.extended_frame_size,
-                &func.frame_layout.heap_ptr_offsets,
-                seed,
-                stream,
-            )
-        };
+            poison::fill_range(fp, start, end, seed, stream);
+            self.null_pointer_slots(fp, start, end, &func.frame_layout.pointers)?;
+        }
         if let Some(caller) = caller {
             let caller_frame_size = caller.frame_size();
             // SAFETY: the caller's frame ends at `fp` (this function's
@@ -1311,14 +1309,15 @@ impl<'guard> InterpreterContext<'guard> {
             // and the range is the one just poisoned, as offsets from that
             // frame pointer: in the stack, and borrowed by no reference.
             unsafe {
-                poison::null_slots(
+                self.null_pointer_slots(
                     fp.sub(caller_frame_size),
-                    caller_frame_size.saturating_add(func.param_region_size),
-                    caller_frame_size.saturating_add(func.extended_frame_size),
-                    &caller.frame_layout.heap_ptr_offsets,
-                )
-            };
+                    caller_frame_size.saturating_add(start),
+                    caller_frame_size.saturating_add(end),
+                    &caller.frame_layout.pointers,
+                )?;
+            }
         }
+        Ok(())
     }
 
     /// Poisons `[start, end)` relative to the caller's `fp`, clearing its
@@ -1339,20 +1338,47 @@ impl<'guard> InterpreterContext<'guard> {
         start: usize,
         end: usize,
         seed: u64,
-    ) {
+    ) -> VMResult<()> {
         let stream = self.poison_fills.advance();
         // SAFETY: forwarded from this function's contract: `[fp + start,
         // fp + end)` lies in the stack and no reference borrows it.
         unsafe {
-            poison::poison_frame(
-                fp,
-                start,
-                end,
-                &caller.frame_layout.heap_ptr_offsets,
-                seed,
-                stream,
+            poison::fill_range(fp, start, end, seed, stream);
+            self.null_pointer_slots(fp, start, end, &caller.frame_layout.pointers)
+        }
+    }
+
+    /// Clears each traced pointer word wholly within the frame-relative byte
+    /// range `[start, end)`. Traversal fails if a nested entry does not
+    /// resolve to a struct layout.
+    ///
+    /// # Safety
+    ///
+    /// `[fp + start, fp + end)` must be writable stack memory that no reference
+    /// borrows.
+    unsafe fn null_pointer_slots(
+        &self,
+        fp: *mut u8,
+        start: usize,
+        end: usize,
+        pointers: &PointerMap,
+    ) -> VMResult<()> {
+        if start >= end || pointers.end() as usize <= start {
+            return Ok(());
+        }
+        pointers
+            .for_each_slot(
+                self.loader.guard(),
+                0,
+                &mut Vec::new(),
+                |slot| -> Result<(), RuntimeError> {
+                    // SAFETY: the caller provides exclusive write access to
+                    // the range. `null_slot` checks that the whole word fits.
+                    unsafe { poison::null_slot(fp, start, end, slot) };
+                    Ok(())
+                },
             )
-        };
+            .map_err(VMInternalError::new)
     }
 
     /// Wipes the transaction state but reuses the allocated buffers, so a
@@ -2436,7 +2462,7 @@ impl InterpreterContext<'_> {
                                 start,
                                 caller.extended_frame_size,
                                 seed,
-                            );
+                            )?;
                         }
                         continue;
                     },
@@ -3250,13 +3276,11 @@ impl InterpreterContext<'_> {
                         );
                     },
 
-                    MicroOp::DeepCopyHeapPtrs { base, ref offsets } => {
-                        // Pre-condition: each `base + off` holds a heap pointer
-                        // byte-copied from another value, so the pointee is still
-                        // shared with that value. Replace each non-null pointer
-                        // with a pointer to a fresh deep copy, making the value at
-                        // `base` independent (Move value semantics). Null (e.g. an
-                        // empty vector) stays null.
+                    MicroOp::DeepCopyHeapPtrs { base, ref pointers } => {
+                        // A shallow copy left the slots at `base` pointing to the
+                        // source's objects. Deep-copy each non-null pointee in
+                        // place so the two Move values can be mutated
+                        // independently. Null slots stay null.
                         //
                         // TODO(metering): the IR-level cost of the materializing
                         // instruction charges only the shallow byte move, not this
@@ -3269,30 +3293,19 @@ impl InterpreterContext<'_> {
                         // would drop the separate move and the re-read. It would
                         // need deep-copying variants of `ReadRef`, `Read*Field`,
                         // etc.
-                        if let &[off] = offsets.as_ref() {
-                            // Fast path for copying whole-enum / whole-vector /
-                            // aggregate with one heap backed field: a single owned
-                            // pointer at one offset. Uses single-root `deep_copy`,
-                            // avoiding the batch's per-op `Vec`s.
-                            if let Some(src) = NonNull::new(read_ptr(fp, (base.0 + off) as usize)) {
-                                let new = self.deep_copy(*regs, src)?;
-                                write_ptr(fp, (base.0 + off) as usize, new.as_ptr());
-                            }
-                        } else {
-                            let mut live_offsets: Vec<u32> = Vec::with_capacity(offsets.len());
-                            let mut sources: Vec<NonNull<u8>> = Vec::with_capacity(offsets.len());
-                            for &off in offsets.iter() {
-                                if let Some(src) =
-                                    NonNull::new(read_ptr(fp, (base.0 + off) as usize))
-                                {
-                                    live_offsets.push(off);
-                                    sources.push(src);
+                        match pointers {
+                            OwnedPointers::OneSlot(off) => {
+                                // Copying one root avoids allocating the temporary
+                                // vectors used by the batch path.
+                                let slot = (base.0 + off) as usize;
+                                if let Some(src) = NonNull::new(read_ptr(fp, slot)) {
+                                    let new = self.deep_copy(*regs, src)?;
+                                    write_ptr(fp, slot, new.as_ptr());
                                 }
-                            }
-                            let copies = self.deep_copy_batch(*regs, &sources)?;
-                            for (off, new) in live_offsets.iter().zip(copies) {
-                                write_ptr(fp, (base.0 + off) as usize, new.as_ptr());
-                            }
+                            },
+                            OwnedPointers::Map(pointers) => {
+                                self.exec_deep_copy_map(*regs, base, pointers)?;
+                            },
                         }
                     },
                 }
@@ -3440,6 +3453,54 @@ impl InterpreterContext<'_> {
         }
     }
 
+    /// Deep-copies each non-null root in the map and writes the copied roots back
+    /// to their frame slots. Keeping this out of line limits the size of the
+    /// one-slot dispatch path.
+    ///
+    /// # Safety
+    ///
+    /// Each mapped slot relative to `base` must belong to the current frame and
+    /// contain null or a pointer to a live heap object. The verifier checks the
+    /// bounds and the specializer guarantees the contents.
+    #[inline(never)]
+    unsafe fn exec_deep_copy_map(
+        &mut self,
+        regs: VMRegisters,
+        base: FrameOffset,
+        pointers: &PointerMap,
+    ) -> VMResult<()> {
+        let fp = regs.fp;
+        let capacity = pointers.slots().len();
+        let mut live_offsets: Vec<usize> = Vec::with_capacity(capacity);
+        let mut sources: Vec<NonNull<u8>> = Vec::with_capacity(capacity);
+        // Only nested entries need space in the traversal work list.
+        let mut pending = Vec::new();
+        pointers
+            .for_each_slot(
+                self.loader.guard(),
+                base.0 as usize,
+                &mut pending,
+                |offset| -> Result<(), RuntimeError> {
+                    // SAFETY: the caller guarantees `offset` names a pointer
+                    // slot of the current frame.
+                    if let Some(src) = NonNull::new(unsafe { read_ptr(fp, offset) }) {
+                        live_offsets.push(offset);
+                        sources.push(src);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(VMInternalError::new)?;
+        // SAFETY: every source was read from a pointer slot and is non-null, so
+        // it points to a live object.
+        let copies = unsafe { self.deep_copy_batch(regs, &sources) }?;
+        for (&offset, new) in live_offsets.iter().zip(copies) {
+            // SAFETY: the same slot the source was read from.
+            unsafe { write_ptr(fp, offset, new.as_ptr()) };
+        }
+        Ok(())
+    }
+
     /// Deep-copy each of `sources` into the local heap, returning the new root
     /// pointers in the same order.
     ///
@@ -3503,10 +3564,8 @@ impl InterpreterContext<'_> {
     /// - `regs.fp` is the current frame pointer.
     /// - Each `op.captured` slot is in-bounds for the current frame (the
     ///   verifier checks this).
-    /// - The closure descriptor must list `CLOSURE_CAPTURED_DATA_PTR_OFFSET`
-    ///   (relative to the data segment, so `32 - 8 = 24`) in its
-    ///   `pointer_offsets`, so GC traces the captured-data pointer after
-    ///   the closure is reachable via the frame slot.
+    /// - The closure descriptor must trace `CLOSURE_CAPTURED_DATA_PTR_OFFSET`
+    ///   so a frame root holding the closure keeps its captured data live.
     #[inline(never)]
     unsafe fn exec_pack_closure(&mut self, regs: VMRegisters, op: &PackClosureOp) -> VMResult<()> {
         let fp = regs.fp;
@@ -3921,7 +3980,7 @@ impl InterpreterContext<'_> {
         // traces exactly the pointers each capture's layout holds, as it does
         // for a packed closure's captures.
         let mut capture_layouts = Vec::with_capacity(mask.count_ones() as usize);
-        let mut pointer_offsets = vec![];
+        let mut pointers = PointerMapBuilder::new(guard);
         let mut values_size = 0usize;
         for (capture_idx, (param_idx, pslot)) in callee
             .param_slots
@@ -3948,12 +4007,12 @@ impl InterpreterContext<'_> {
             }
             let (offset, next) =
                 next_captured_value_offset(values_size, pslot.size as usize, pslot.align as usize);
-            if guard
-                .push_pointer_offsets(layout_id, offset as u32, &mut pointer_offsets)
-                .is_none()
-            {
-                invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
-            }
+            let offset = u32::try_from(offset).map_err(|_| {
+                VMInternalError::new(RuntimeError::AllocationTooLarge { requested: next })
+            })?;
+            pointers
+                .push_value(offset, layout_id)
+                .map_err(|err| VMInternalError::new(RuntimeError::from(err)))?;
             capture_layouts.push(layout_id);
             values_size = next;
         }
@@ -3962,14 +4021,10 @@ impl InterpreterContext<'_> {
                 requested: values_size,
             })
         })?;
-        let pointer_offsets = pointer_offsets
-            .into_iter()
-            .map(FrameOffset)
-            .collect::<Vec<_>>();
-        // TODO(metering): each distinct trace shape is a permanent descriptor.
-        // Shapes are bounded by the callees that can be loaded and lowered, so
-        // this adds nothing beyond what `try_lower_function` already allows.
-        let descriptor_id = guard.publish_captured_data_descriptor(values_size, &pointer_offsets);
+        // TODO(metering): account for cached captured-data descriptors. Different
+        // capture masks for the same callee can produce distinct nonempty pointer
+        // maps, each with its own descriptor.
+        let descriptor_id = guard.publish_captured_data_descriptor(values_size, &pointers.finish());
 
         // SAFETY: `closure_src` is a GC-traced frame slot holding a live
         // closure; rooting keeps it, and the captured data it points at, live
@@ -4097,7 +4152,7 @@ impl InterpreterContext<'_> {
             // The parameter region (0..param_region_size) was already
             // written by the caller as call arguments.
             if let Some(seed) = self.perturb.poison_seed() {
-                self.poison_new_frame(new_fp, callee, Some(caller), seed);
+                self.poison_new_frame(new_fp, callee, Some(caller), seed)?;
             } else if callee.zero_frame {
                 let zero_size = callee.extended_frame_size - callee.param_region_size;
                 std::ptr::write_bytes(new_fp.add(callee.param_region_size), 0, zero_size);
@@ -4180,7 +4235,7 @@ impl InterpreterContext<'_> {
                         native_fp_offset.saturating_add(abi.total_frame_size() as usize),
                         seed,
                     )
-                };
+                }?;
             } else {
                 // SAFETY: `check_stack_for_call` checked that the native's
                 // frame, which holds the range, fits on the stack.
@@ -4264,7 +4319,7 @@ impl InterpreterContext<'_> {
                         caller.extended_frame_size,
                         seed,
                     )
-                };
+                }?;
             }
         }
 

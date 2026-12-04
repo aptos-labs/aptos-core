@@ -101,22 +101,21 @@
 //! Frame slots that refer to heap objects store a raw pointer to the heap
 //! allocation. Every heap object has a header
 //! `[descriptor_id: u32 | size_in_bytes: u32]`.
-//! `descriptor_id` indexes into a table of `ObjectDescriptor` entries
-//! that tell the GC how to trace internal pointers. Three variants:
+//! `descriptor_id` selects the object's tracing descriptor. A `PointerMap` locates
+//! pointers by byte offset or by the layout of a nested inline struct.
 //!
 //! - **Trivial** — no internal heap pointers; GC just copies the blob.
-//! - **Struct** `{ size, ptr_offsets }` — fixed-size payload; `ptr_offsets`
-//!   lists byte offsets within the payload that hold heap pointers.
-//! - **Enum** `{ size, variants }` — like Struct but with per-variant
-//!   ptr_offsets, keyed by the tag value.
-//! - **Vector** `{ elem_size, elem_ptr_offsets }` — variable-length array;
-//!   `elem_ptr_offsets` lists byte offsets *within each element* that hold
-//!   heap pointers.
+//! - **Closure** has one pointer to the captured-data object.
+//! - **Struct** has one map relative to the start of the payload.
+//! - **Enum** uses the tag to select a map relative to the data after the tag.
+//! - **Vector** repeats its element map at each `elem_size` stride.
+//! - **CapturedData** has one map relative to the start of the captured values.
 
 use crate::{
     align::{align_up, MAX_ALIGN},
     interner::{view_function_ref, InternedFunctionRef, InternedIdentifier, InternedModuleId},
     native::{FrameSlot, NativeABI, NativeIdx},
+    pointer_map::PointerMap,
     types::{
         display_type, display_type_list, view_name, InternedType, InternedTypeList, VariantTag,
     },
@@ -166,7 +165,7 @@ impl From<CodeOffset> for usize {
 }
 
 /// Typed index into the program's object descriptor table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DescriptorId(pub u32);
 
 impl DescriptorId {
@@ -1323,23 +1322,49 @@ pub enum MicroOp {
         size: u32,
     },
 
-    /// Make a freshly byte-copied value at `base` independent: deep-copy each
-    /// owned heap-pointer in it. `base` is both source and destination (the
-    /// pointers are read from, and the fresh copies written back to, `base+off`
-    /// — an in-place fixup). `offsets` are the byte offsets, within the value at
-    /// `base`, of the owned heap pointers (an enum/vector value is one pointer
-    /// at offset 0; an inline aggregate has one per heap-backed field). Emitted
-    /// after any operation that materializes an owned copy of a heap-backed
-    /// value (`Copy`, `ReadRef`, `Read*Field`). **MAY TRIGGER GC.**
+    /// Deep-copies the objects referenced by a freshly byte-copied value. Each
+    /// non-null pointer at an offset relative to `base` is replaced in place with
+    /// its copy. Emitted for owned copies of heap-backed values (`Copy`, `ReadRef`,
+    /// `Read*Field`). **MAY TRIGGER GC.**
     ///
-    // TODO(perf): add a `DeepCopyHeapPtr { base }` specialization for the common
-    // whole-enum/vector copy (a single pointer at offset 0). It avoids both the
-    // boxed `offsets` slice and the per-op `Vec` allocations the batched path
-    // uses.
+    // TODO(perf): the `OwnedPointers::Map` form allocates per-op `Vec`s for the
+    // batched copy.
     DeepCopyHeapPtrs {
         base: FrameOffset,
-        offsets: Box<[u32]>,
+        pointers: OwnedPointers,
     },
+}
+
+/// Owned pointer slots for [`MicroOp::DeepCopyHeapPtrs`], relative to the start of
+/// the value. A vector or enum uses `OneSlot(0)`. A struct with one vector at
+/// offset 8 uses `OneSlot(8)`. This form avoids allocating a map or batching the
+/// roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedPointers {
+    /// Exactly one 8-byte pointer slot, at this offset.
+    OneSlot(u32),
+    /// The general pointer map, boxed to keep [`MicroOp`] small.
+    Map(Box<PointerMap>),
+}
+
+impl OwnedPointers {
+    /// Stores a single direct offset inline when the map has no nested entries.
+    pub fn from_map(pointers: PointerMap) -> Self {
+        match (pointers.slots(), pointers.nested()) {
+            (&[offset], []) => OwnedPointers::OneSlot(offset),
+            _ => OwnedPointers::Map(Box::new(pointers)),
+        }
+    }
+}
+
+/// Uses [`PointerMap`] notation, so `OneSlot(8)` prints as `[8]`.
+impl fmt::Display for OwnedPointers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OwnedPointers::OneSlot(offset) => write!(f, "[{}]", offset),
+            OwnedPointers::Map(pointers) => write!(f, "{}", pointers),
+        }
+    }
 }
 
 /// Write a comma-separated list of frame offsets as `[o0], [o1], ...`.
@@ -2108,11 +2133,11 @@ impl fmt::Display for MicroOp {
                     size, enum_ref.0, src.0, offsets
                 )
             },
-            MicroOp::DeepCopyHeapPtrs { base, offsets } => {
+            MicroOp::DeepCopyHeapPtrs { base, pointers } => {
                 write!(
                     f,
-                    "DeepCopyHeapPtrs [{}] deep-copy ptrs at {:?}",
-                    base.0, offsets
+                    "DeepCopyHeapPtrs [{}] deep-copy ptrs at {}",
+                    base.0, pointers
                 )
             },
         }
@@ -2607,10 +2632,14 @@ impl MicroOp {
         }
     }
 
-    /// Deep-copy the owned heap pointers at the given byte offsets within the
-    /// value at `base`, making a freshly byte-copied value independent.
-    pub fn deep_copy_heap_ptrs(base: FrameOffset, offsets: Box<[u32]>) -> Self {
-        MicroOp::DeepCopyHeapPtrs { base, offsets }
+    /// Deep-copy the owned heap pointers that `pointers` locates within the
+    /// value at `base`, making a freshly byte-copied value independent. Uses
+    /// [`OwnedPointers::OneSlot`] when `pointers` is a single slot.
+    pub fn deep_copy_heap_ptrs(base: FrameOffset, pointers: PointerMap) -> Self {
+        MicroOp::DeepCopyHeapPtrs {
+            base,
+            pointers: OwnedPointers::from_map(pointers),
+        }
     }
 }
 
