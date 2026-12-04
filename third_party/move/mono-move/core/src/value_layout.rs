@@ -82,17 +82,70 @@ bitflags! {
     }
 }
 
+/// The exact BCS size or a lower bound, in bytes, for values of a type.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BcsSize {
+    /// Every value encodes to exactly this many bytes.
+    Fixed(u32),
+    /// A lower bound that may be smaller than the shortest encoding.
+    AtLeast(u32),
+}
+
+impl BcsSize {
+    /// Returns the exact byte count for [`Self::Fixed`].
+    pub fn fixed(self) -> Option<u32> {
+        match self {
+            Self::Fixed(size) => Some(size),
+            Self::AtLeast(_) => None,
+        }
+    }
+
+    /// Returns a lower bound on the byte count of every encoding.
+    pub fn lower_bound(self) -> u32 {
+        match self {
+            Self::Fixed(size) | Self::AtLeast(size) => size,
+        }
+    }
+
+    /// Adds the sizes of consecutive encodings, such as struct fields.
+    /// The result is fixed only if both inputs are fixed and the sum fits in
+    /// a `u32`. Otherwise it is a lower bound saturated at `u32::MAX`.
+    pub fn followed_by(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Fixed(first), Self::Fixed(second)) => match first.checked_add(second) {
+                Some(total) => Self::Fixed(total),
+                None => Self::AtLeast(u32::MAX),
+            },
+            (Self::Fixed(_), Self::AtLeast(_))
+            | (Self::AtLeast(_), Self::Fixed(_) | Self::AtLeast(_)) => {
+                Self::AtLeast(self.lower_bound().saturating_add(next.lower_bound()))
+            },
+        }
+    }
+
+    /// Returns a lower bound for the enum, even if it has a single variant.
+    /// Adds one byte for the ULEB128 tag to the smallest variant body bound,
+    /// saturating at `u32::MAX`. With no variants, the bound is one byte.
+    pub fn enum_of_variants(variants: impl IntoIterator<Item = Self>) -> Self {
+        let smallest_body = variants
+            .into_iter()
+            .map(Self::lower_bound)
+            .min()
+            .unwrap_or(0);
+        Self::AtLeast(smallest_body.saturating_add(1))
+    }
+}
+
 /// Layout description of a value.
 pub struct ValueLayout {
     /// In-memory size in bytes.
     pub size: u32,
     /// In-memory alignment.
     pub align: u32,
-    /// Fixed BCS size in bytes, or [`None`] when data-dependent (e.g., for
-    /// vectors, enums, function values and anything that transitively owns
-    /// them). Also [`None`] for `signer`: the V1 VM returns `None` there, and
-    /// `constant_serialized_size` must agree.
-    pub fixed_bcs_size: Option<u32>,
+    /// BCS size metadata. For V1 parity, the `constant_serialized_size`
+    /// native returns `None` for vectors, enums, functions, and signers,
+    /// including when nested inside structs.
+    pub bcs_size: BcsSize,
     /// Flags with extra information about this layout / type.
     pub flags: LayoutFlags,
     /// Describes layout's shape.
@@ -200,7 +253,7 @@ impl ValueLayout {
         ty: Option<InternedType>,
         size: u32,
         align: u32,
-        fixed_bcs_size: Option<u32>,
+        bcs_size: BcsSize,
         flags: LayoutFlags,
         kind: LayoutKind,
     ) -> Self {
@@ -211,7 +264,7 @@ impl ValueLayout {
         Self {
             size,
             align,
-            fixed_bcs_size,
+            bcs_size,
             flags,
             kind,
             ty,
@@ -231,10 +284,14 @@ impl ValueLayout {
         self.flags.contains(LayoutFlags::ALL_BYTE_PATTERNS_VALID)
     }
 
-    /// The fixed BCS size of a value of this type, or [`None`] when
-    /// data-dependent or when the type reaches `signer`.
+    /// Returns the exact BCS byte count when the layout records one.
     pub fn fixed_serialized_size(&self) -> Option<u32> {
-        self.fixed_bcs_size
+        self.bcs_size.fixed()
+    }
+
+    /// Returns a lower bound on the BCS byte count of any value of this type.
+    pub fn min_serialized_size(&self) -> u32 {
+        self.bcs_size.lower_bound()
     }
 
     /// Layout of `bool`: a 1-byte `0`/`1` value.
@@ -242,7 +299,7 @@ impl ValueLayout {
         Self {
             size: 1,
             align: 1,
-            fixed_bcs_size: Some(1),
+            bcs_size: BcsSize::Fixed(1),
             flags: LayoutFlags::NO_POINTERS_NO_PADDING,
             kind: LayoutKind::Bool,
             ty: Some(BOOL_TY),
@@ -314,7 +371,7 @@ impl ValueLayout {
         Self {
             size: 32,
             align: MAX_ALIGN as u32,
-            fixed_bcs_size: Some(32),
+            bcs_size: BcsSize::Fixed(32),
             flags: LayoutFlags::NO_POINTERS_NO_PADDING | LayoutFlags::ALL_BYTE_PATTERNS_VALID,
             kind: LayoutKind::Address,
             ty: Some(ADDRESS_TY),
@@ -326,9 +383,10 @@ impl ValueLayout {
         Self {
             size: 32,
             align: MAX_ALIGN as u32,
-            // TODO(correctness): `None` for V1 parity; V1's signer had two encodings.
-            // Mono's is a fixed 32 bytes, so revisit once V1 does the same.
-            fixed_bcs_size: None,
+            // TODO(correctness): not `Fixed` for V1 parity: V1's
+            // `bcs::constant_serialized_size` returns `none` for `signer`, which has two
+            // encodings there. MonoMove's is always 32 bytes, so revisit if V1 fixes it.
+            bcs_size: BcsSize::AtLeast(32),
             // No `ALL_BYTE_PATTERNS_VALID`: without it deserialization takes the
             // per-byte path, which rejects `signer` instead of copying the bytes.
             flags: LayoutFlags::NO_POINTERS_NO_PADDING,
@@ -342,7 +400,8 @@ impl ValueLayout {
         Self {
             size: 16,
             align: MAX_ALIGN as u32,
-            fixed_bcs_size: None,
+            // References have no BCS encoding.
+            bcs_size: BcsSize::AtLeast(0),
             flags: LayoutFlags::empty(),
             kind: LayoutKind::Ref,
             ty: None,
@@ -351,10 +410,17 @@ impl ValueLayout {
 
     /// Layout shared by all function values (heap-pointer slot).
     pub fn function() -> Self {
+        /// The shortest decodable closure has empty module and function names,
+        /// no type arguments, and no captures. Its header contains the sequence
+        /// length (1 byte), version (2), module address (32), the lengths of
+        /// both names and the type argument list (1 each), and capture mask (8).
+        /// The runtime test `deserialize_vector_of_smallest_closure` builds this
+        /// closure and checks its length, so a wrong value fails it.
+        const MIN_BCS_SIZE: u32 = 1 + 2 + 32 + 1 + 1 + 1 + 8;
         Self {
             size: 8,
             align: MAX_ALIGN as u32,
-            fixed_bcs_size: None,
+            bcs_size: BcsSize::AtLeast(MIN_BCS_SIZE),
             flags: LayoutFlags::empty(),
             kind: LayoutKind::Function,
             ty: None,
@@ -366,7 +432,8 @@ impl ValueLayout {
         Self {
             size: 8,
             align: MAX_ALIGN as u32,
-            fixed_bcs_size: None,
+            // An empty vector encodes to a one-byte length prefix.
+            bcs_size: BcsSize::AtLeast(1),
             // Vectors are heap pointers, so their data can be bulk copied or
             // compared only if its element has no pointers or no padding, but
             // otherwise vectors do not qualify.
@@ -385,7 +452,7 @@ impl ValueLayout {
         ty: Option<InternedType>,
         size: u32,
         align: u32,
-        fixed_bcs_size: Option<u32>,
+        bcs_size: BcsSize,
         flags: LayoutFlags,
         fields: Box<[FieldValueLayout]>,
     ) -> ValueLayout {
@@ -396,24 +463,26 @@ impl ValueLayout {
         Self {
             size,
             align,
-            fixed_bcs_size,
+            bcs_size,
             flags,
             kind: LayoutKind::Struct { fields },
             ty,
         }
     }
 
-    /// Layout for a frozen enum.
+    /// Layout for a frozen enum. Compute `bcs_size` from the variant body
+    /// sizes with [`BcsSize::enum_of_variants`].
     pub fn frozen_enum(
         ty: InternedType,
         descriptor_id: DescriptorId,
         variants: Box<[VariantValueLayout]>,
         max_size_across_variants: u32,
+        bcs_size: BcsSize,
     ) -> ValueLayout {
         Self {
             size: 8,
             align: MAX_ALIGN as u32,
-            fixed_bcs_size: None,
+            bcs_size,
             flags: LayoutFlags::empty(),
             kind: LayoutKind::FrozenEnum {
                 descriptor_id,
@@ -439,7 +508,7 @@ impl ValueLayout {
         Self {
             size,
             align,
-            fixed_bcs_size: Some(size),
+            bcs_size: BcsSize::Fixed(size),
             flags: LayoutFlags::NO_POINTERS_NO_PADDING | LayoutFlags::ALL_BYTE_PATTERNS_VALID,
             kind,
             ty: Some(ty),
@@ -703,7 +772,7 @@ mod tests {
         for (id, width) in cases {
             let l = &layouts[id.as_usize()];
             assert_eq!(l.size, width);
-            assert_eq!(l.fixed_bcs_size, Some(width));
+            assert_eq!(l.bcs_size, BcsSize::Fixed(width));
             assert!(l.has_no_pointers_no_padding());
         }
 
@@ -722,19 +791,48 @@ mod tests {
 
         let r = &layouts[REF_LAYOUT_ID.as_usize()];
         assert_eq!(r.size, 16);
-        assert_eq!(r.fixed_bcs_size, None);
+        assert_eq!(r.bcs_size, BcsSize::AtLeast(0));
         assert!(matches!(r.kind, LayoutKind::Ref));
 
         let f = &layouts[FUNCTION_LAYOUT_ID.as_usize()];
         assert_eq!(f.size, 8);
+        assert_eq!(f.bcs_size, BcsSize::AtLeast(46));
         assert!(matches!(f.kind, LayoutKind::Function));
 
         let s = &layouts[SIGNER_LAYOUT_ID.as_usize()];
         assert_eq!(s.size, 32);
-        assert_eq!(s.fixed_bcs_size, None);
+        assert_eq!(s.bcs_size, BcsSize::AtLeast(32));
         assert!(s.has_no_pointers_no_padding());
         assert!(!s.all_byte_patterns_valid());
         assert!(matches!(s.kind, LayoutKind::Signer));
+    }
+
+    #[test]
+    fn bcs_size_followed_by() {
+        use BcsSize::{AtLeast, Fixed};
+        assert_eq!(Fixed(8).followed_by(Fixed(32)), Fixed(40));
+        assert_eq!(Fixed(8).followed_by(AtLeast(1)), AtLeast(9));
+        assert_eq!(AtLeast(1).followed_by(Fixed(8)), AtLeast(9));
+        assert_eq!(AtLeast(1).followed_by(AtLeast(32)), AtLeast(33));
+        assert_eq!(Fixed(u32::MAX).followed_by(Fixed(1)), AtLeast(u32::MAX));
+        assert_eq!(AtLeast(u32::MAX).followed_by(Fixed(1)), AtLeast(u32::MAX));
+    }
+
+    #[test]
+    fn bcs_size_enum_of_variants() {
+        use BcsSize::{AtLeast, Fixed};
+        assert_eq!(BcsSize::enum_of_variants([Fixed(0), Fixed(8)]), AtLeast(1));
+        assert_eq!(BcsSize::enum_of_variants([Fixed(8), Fixed(0)]), AtLeast(1));
+        assert_eq!(
+            BcsSize::enum_of_variants([Fixed(8), AtLeast(9)]),
+            AtLeast(9)
+        );
+        assert_eq!(BcsSize::enum_of_variants([Fixed(8)]), AtLeast(9));
+        assert_eq!(
+            BcsSize::enum_of_variants([AtLeast(u32::MAX)]),
+            AtLeast(u32::MAX)
+        );
+        assert_eq!(BcsSize::enum_of_variants([]), AtLeast(1));
     }
 
     #[test]
