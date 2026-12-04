@@ -93,6 +93,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Client {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let version_path_base = get_version_path_with_base(self.base_url.clone());
 
         Client {
