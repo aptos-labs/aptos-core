@@ -1801,7 +1801,7 @@ impl<'a> LoweringState<'a> {
                 self.emit(MicroOp::PackClosure(Box::new(PackClosureOp {
                     dst: dst_off,
                     func_ref: ClosureFuncRef::Unresolved(info.func_ref),
-                    mask: data.mask.bits(),
+                    mask: data.mask,
                     persistent: info.persistent,
                     captured_data_descriptor_id: info.captured_data_descriptor_id,
                     values_size: info.values_size,

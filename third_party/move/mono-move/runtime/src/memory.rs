@@ -12,6 +12,7 @@ use mono_move_core::{
     CLOSURE_FUNC_REF_OFFSET, CLOSURE_MASK_OFFSET, ENUM_TAG_OFFSET, FUNC_REF_PAYLOAD_OFFSET,
     FUNC_REF_TAG_OFFSET, FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED,
 };
+use move_core_types::function::ClosureMask;
 
 /// Reads a vector's length, treating the null pointer as the empty vector.
 ///
@@ -62,7 +63,7 @@ pub(crate) unsafe fn write_closure_func_ref_and_mask(
     closure: *mut u8,
     func_ref: &ClosureFuncRef,
     persistent: bool,
-    mask: u64,
+    mask: ClosureMask,
 ) {
     let (tag, payload) = match func_ref {
         ClosureFuncRef::Resolved(func_ptr) => (
@@ -85,7 +86,7 @@ pub(crate) unsafe fn write_closure_func_ref_and_mask(
             CLOSURE_FUNC_REF_OFFSET + FUNC_REF_PAYLOAD_OFFSET,
             payload,
         );
-        write_u64(closure, CLOSURE_MASK_OFFSET, mask);
+        write_u64(closure, CLOSURE_MASK_OFFSET, mask.bits());
     }
 }
 
@@ -98,6 +99,19 @@ pub(crate) unsafe fn write_closure_func_ref_and_mask(
 pub(crate) unsafe fn read_closure_persistent(closure: *const u8) -> bool {
     // SAFETY: a closure object carries its flags at a fixed offset.
     unsafe { *closure.add(CLOSURE_FLAGS_OFFSET) & CLOSURE_FLAG_PERSISTENT != 0 }
+}
+
+/// Reads a closure's capture mask.
+///
+/// # Safety
+///
+/// `closure` must point to the start of a live closure object's data region,
+/// and its mask field must be initialized.
+#[inline]
+pub(crate) unsafe fn read_closure_mask(closure: *const u8) -> ClosureMask {
+    // SAFETY: In a live closure, CLOSURE_MASK_OFFSET addresses an aligned
+    // `u64` field. The caller guarantees that the field is initialized.
+    ClosureMask::new(unsafe { read_u64(closure, CLOSURE_MASK_OFFSET) })
 }
 
 /// Pointer to the `idx`-th element inside a vector's data region.
