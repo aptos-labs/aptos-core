@@ -24,7 +24,8 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'mono-move') &&
         github.event.pull_request.head.repo.full_name == github.repository
       )
-    runs-on: benchmark-c3d-60
+    # A fresh on-demand AMD instance per run; spot capacity varies too much to benchmark on.
+    runs-on: runs-on,family=c7a.16xlarge,disk=large,spot=false,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
