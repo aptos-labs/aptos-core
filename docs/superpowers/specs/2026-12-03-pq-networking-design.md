@@ -66,8 +66,13 @@ pub enum PqNoiseSuite {
 }
 ```
 
-- **ML-KEM Crate Selection:** Use RustCrypto's pure-Rust FIPS 203 `ml-kem` crate (pinned in workspace `Cargo.toml` and `crates/aptos-crypto/Cargo.toml`), aligning with the workspace's existing RustCrypto stack (`slh-dsa`, `sha2`, `hkdf`, `aes-gcm`). During Phase 0 dependency vetting, validate NIST FIPS 203 KATs, constant-time properties, `zeroize` support, and workspace MSRV; if any audit or MSRV blocker arises, fall back to Cryspen's formally verified `libcrux-ml-kem` behind the same `crates/aptos-crypto/src/ml_kem.rs` abstraction.
-- **Private Key Format (64-Byte Seed):** Follow FIPS 203's seed representation (`(d, z)`, 64 bytes) for serialized static ML-KEM private keys (`PqPrivateKey`), expanding to the decapsulation key in memory via `ML-KEM.KeyGen_internal(d, z)`. This keeps YAML identity files and secure-storage/Vault entries compact (64 bytes + 2-byte suite tag rather than 2.4–3.2 KB) and matches IETF LAMPS seed key encoding.
+- **ML-KEM Crate Selection:** Use Cryspen's formally verified FIPS 203 `libcrux-ml-kem` crate (pinned `=0.0.12` in workspace `Cargo.toml` and `crates/aptos-crypto/Cargo.toml`), with target-gated hardware SIMD (`simd128` on `aarch64` NEON, `simd256` on `x86_64` AVX2 with automatic runtime CPU dispatch). Benchmark evaluation (`docs/superpowers/specs/2026-12-03-pq-noise-benchmark-report.md`) confirmed that `libcrux-ml-kem`:
+  - Is **2.5–3.6× faster** than pure-Rust `ml-kem` / `fips203` and PQClean C (full hybrid `pqIK` ML-KEM-768 = **337.7 µs**, +46% over classical 231.6 µs; ML-KEM-1024 = **384.3 µs**, +66%).
+  - Is formally verified via Hax/F* for functional correctness, panic freedom, and secret independence, while keeping `crates/aptos-crypto`'s own `#![forbid(unsafe_code)]` intact.
+  - Integrates with zero workspace conflicts (whereas RustCrypto `ml-kem 0.3.x` pulls `pkcs8 ^0.11`, breaking Aptos's existing `slh-dsa 0.2.0-rc.4`; `clatter` was also ruled out due to 10–33× slower steady-state transport, +1.2 KB S→C wire bloat, and lack of audit).
+  - If a future policy requires a zero-`unsafe` dependency crate over SIMD + formal verification, `fips203` (`0.5.0`) is the clean drop-in fallback behind the same `crates/aptos-crypto/src/ml_kem.rs` abstraction.
+- **Public Key Validation:** Call `libcrux_ml_kem::mlkem{768,1024}::validate_public_key` inside `PqPublicKey::from_bytes` and `Deserialize` to enforce FIPS 203 Section 7.2 encapsulation key modulus checks at parse time.
+- **Private Key Format (64-Byte Seed):** Follow FIPS 203's seed representation (`(d, z)`, 64 bytes) for serialized static ML-KEM private keys (`PqPrivateKey`), expanding to the decapsulation key in memory via `libcrux_ml_kem::mlkem{768,1024}::generate_key_pair(seed)`. This keeps YAML identity files and secure-storage/Vault entries compact (64 bytes + 2-byte suite tag rather than 2.4–3.2 KB) and matches IETF LAMPS seed key encoding.
 - **Key Hygiene:** Ephemeral and static ML-KEM private keys and shared secrets implement `ZeroizeOnDrop` and `SilentDebug`/`SilentDisplay` (never logged).
 
 ### 3.2 Hybrid `pqIK` Handshake Construction
