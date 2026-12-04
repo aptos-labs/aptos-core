@@ -2030,3 +2030,94 @@ pub fn forking_retrieval_test() {
         3,
     );
 }
+
+#[test]
+fn small_gap_state_sync_fallback_when_ancestors_pruned() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let local_config = ConsensusConfig {
+        skip_sync_small_gap_rounds: Some(20),
+        ..Default::default()
+    };
+    let mut nodes = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        4,
+        Some(vec![0, 1]),
+        None,
+        None,
+        Some(local_config),
+        None,
+        None,
+        false,
+    );
+    runtime.spawn(playground.start());
+
+    // Advance 15 rounds while node 3 is down so nodes 0..=2 commit past
+    // max_pruned_blocks_in_mem (10) and prune early ancestors, while the round gap
+    // stays within skip_sync_small_gap_rounds (20).
+    for i in 0..15u64 {
+        let next_proposer = i as usize % 2;
+        let prev_proposer = if i == 0 {
+            None
+        } else {
+            Some((i as usize - 1) % 2)
+        };
+        process_and_vote_on_proposal(
+            &runtime,
+            &mut nodes,
+            next_proposer,
+            &[3],
+            true,
+            prev_proposer,
+            true,
+            i + 1,
+            i.saturating_sub(1),
+            i.saturating_sub(2),
+        );
+    }
+
+    timed_block_on(&runtime, async {
+        let mut behind_node = nodes.pop().unwrap();
+        let peer_author = nodes[0].signer.author();
+        let node0_sync_info = nodes[0].block_store.sync_info();
+        // MockExecutionClient::commit_to_storage populates highest_commit_cert with
+        // VoteData::dummy(), whereas NodeSetup runs with order_vote_enabled = false;
+        // use highest_ordered_cert (which carries the matching VoteData) as the commit cert.
+        let sync_info = SyncInfo::new_decoupled(
+            node0_sync_info.highest_quorum_cert().clone(),
+            node0_sync_info.highest_ordered_cert().clone(),
+            node0_sync_info.highest_ordered_cert().clone(),
+            None,
+        );
+        let commit_round = sync_info.highest_commit_cert().commit_info().round();
+
+        assert_eq!(behind_node.block_store.ordered_root().round(), 0);
+        assert!(commit_round > 10 && commit_round <= 20);
+        // Initial check skips state sync because the round gap is within skip_sync_small_gap_rounds.
+        assert!(behind_node
+            .block_store
+            .need_sync_for_ledger_info(sync_info.highest_commit_cert().ledger_info())
+            .is_none());
+
+        // Drain any pending proposals on peers before starting the RPC responder.
+        for node in nodes.iter_mut() {
+            let _ = node.next_opt_or_normal_proposal().await;
+        }
+
+        let handle = start_replying_to_block_retreival(nodes);
+
+        // Block retrieval for pruned ancestors fails with IdNotFound, so add_certs must fall
+        // back to fast_forward_sync instead of failing and livelocking.
+        behind_node
+            .round_manager
+            .process_sync_info_msg(sync_info.clone(), peer_author)
+            .await
+            .unwrap();
+
+        assert_eq!(behind_node.block_store.commit_root().round(), commit_round);
+        assert!(behind_node.block_store.ordered_root().round() >= commit_round);
+
+        handle.join().await;
+    });
+}
