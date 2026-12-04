@@ -20,7 +20,7 @@ use mono_move_core::{
     SizedSlot, SortedSafePointEntries, ValueCmpOp, ValueLayout, ValueLayoutTable, ValueRefCmpOp,
     VecUnpackOp, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
-use move_core_types::ability::AbilitySet;
+use move_core_types::{ability::AbilitySet, function::ClosureMask};
 use std::sync::LazyLock;
 
 /// Published layouts and descriptors, including the reserved primitive layouts.
@@ -1532,7 +1532,7 @@ fn capturing_closure() -> PackClosureOp {
     PackClosureOp {
         dst: FO(0),
         func_ref: ClosureFuncRef::Resolved(shared_one_param_callee()),
-        mask: 0b1,
+        mask: ClosureMask::new(0b1),
         persistent: false,
         captured_data_descriptor_id: Some(TRIVIAL_DESCRIPTOR_ID),
         values_size: 8,
@@ -1552,7 +1552,7 @@ fn pack_closure_descriptor_and_captures_must_agree() {
         &pack_closure(PackClosureOp {
             captured: vec![],
             values_size: 0,
-            mask: 0,
+            mask: ClosureMask::empty(),
             ..capturing_closure()
         }),
         "provided but no captures",
@@ -1600,14 +1600,14 @@ fn pack_closure_captured_data_pointers_must_lie_inside_the_values() {
 fn pack_closure_mask_and_captured_list_must_match_the_callee() {
     assert_error_contains(
         &pack_closure(PackClosureOp {
-            mask: 0b11,
+            mask: ClosureMask::new(0b11),
             ..capturing_closure()
         }),
         "captured list length 1 does not match mask captured count 2",
     );
     assert_error_contains(
         &pack_closure(PackClosureOp {
-            mask: 0b10,
+            mask: ClosureMask::new(0b10),
             ..capturing_closure()
         }),
         "mask 0x2 sets bits beyond callee param count 1",
@@ -2247,7 +2247,8 @@ fn unresolved_capture(captured: Vec<SizedSlot>, values_size: u32) -> PackClosure
     PackClosureOp {
         dst: FO(0),
         func_ref: ClosureFuncRef::Unresolved(GlobalArenaPtr::from_static(&CALLEE_REF)),
-        mask: (1u64 << captured.len()) - 1,
+        mask: ClosureMask::new_for_leading(captured.len())
+            .expect("a mask covers at most 64 captures"),
         persistent: false,
         captured_data_descriptor_id: (!captured.is_empty()).then_some(TRIVIAL_DESCRIPTOR_ID),
         values_size,

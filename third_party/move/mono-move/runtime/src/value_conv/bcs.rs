@@ -26,8 +26,8 @@ use crate::{
         alloc_enum_no_gc, alloc_vec_no_gc, heap_alloc, AllocationError, AllocationResult, Heap,
     },
     memory::{
-        read_closure_persistent, read_enum_tag, read_ptr, read_u32, read_u64, read_vec_len,
-        write_closure_func_ref_and_mask, write_ptr, write_u32,
+        read_closure_mask, read_closure_persistent, read_enum_tag, read_ptr, read_u32,
+        read_vec_len, write_closure_func_ref_and_mask, write_ptr, write_u32,
     },
     types::VEC_DATA_OFFSET,
     value_conv::v1_layout::to_v1_type_layout,
@@ -43,9 +43,8 @@ use mono_move_core::{
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID,
-    CLOSURE_FUNC_REF_OFFSET, CLOSURE_MASK_OFFSET, ENUM_DATA_OFFSET, FUNC_REF_PAYLOAD_OFFSET,
-    FUNC_REF_TAG_OFFSET, FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED, OBJECT_HEADER_SIZE,
-    TRIVIAL_DESCRIPTOR_ID,
+    CLOSURE_FUNC_REF_OFFSET, ENUM_DATA_OFFSET, FUNC_REF_PAYLOAD_OFFSET, FUNC_REF_TAG_OFFSET,
+    FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
 };
 use move_core_types::{
     account_address::AccountAddress,
@@ -272,14 +271,14 @@ pub(crate) struct ClosureParts<'a> {
     pub(crate) func_ref: &'a FunctionRef,
     /// Whether the target is persistent, so the closure can be serialized.
     pub(crate) persistent: bool,
-    pub(crate) mask: u64,
+    pub(crate) mask: ClosureMask,
     /// The captured-data object, null when the mask captures nothing.
     pub(crate) captured_data: *const u8,
 }
 
 impl ClosureParts<'_> {
     pub(crate) fn captured_count(&self) -> usize {
-        self.mask.count_ones() as usize
+        usize::from(self.mask.captured_count())
     }
 }
 
@@ -323,8 +322,8 @@ pub(crate) unsafe fn closure_parts<'a>(base: *const u8) -> VMResult<ClosureParts
     // SAFETY: a closure object carries its flags and mask at fixed offsets,
     // and one with captures a non-null captured-data pointer.
     let persistent = unsafe { read_closure_persistent(closure) };
-    let mask = unsafe { read_u64(closure, CLOSURE_MASK_OFFSET) };
-    let captured_data = if mask == 0 {
+    let mask = unsafe { read_closure_mask(closure) };
+    let captured_data = if mask == ClosureMask::empty() {
         std::ptr::null()
     } else {
         let captured_data = unsafe { read_ptr(closure, CLOSURE_CAPTURED_DATA_PTR_OFFSET) };
@@ -498,8 +497,12 @@ pub(crate) unsafe fn emit_closure_captures<T: LayoutProvider + ?Sized>(
 /// Writes a closure's `5 + 2n` sequence prefix and its five header elements,
 /// `(format_version, module_id, fun_id, ty_args, mask)`. The `n` capture pairs
 /// follow and are written by the caller.
-fn serialize_closure_header(func_ref: &FunctionRef, mask: u64, out: &mut Vec<u8>) -> VMResult<()> {
-    write_uleb128_len(out, 5 + 2 * mask.count_ones() as u64);
+fn serialize_closure_header(
+    func_ref: &FunctionRef,
+    mask: ClosureMask,
+    out: &mut Vec<u8>,
+) -> VMResult<()> {
+    write_uleb128_len(out, 5 + 2 * u64::from(mask.captured_count()));
     out.extend_from_slice(&FUNCTION_DATA_SERIALIZATION_FORMAT_V1.to_le_bytes());
 
     let module_id = view_module_id(func_ref.module_id);
@@ -518,7 +521,7 @@ fn serialize_closure_header(func_ref: &FunctionRef, mask: u64, out: &mut Vec<u8>
     }
 
     // A `ClosureMask` is a newtype over `u64`.
-    out.extend_from_slice(&mask.to_le_bytes());
+    out.extend_from_slice(&mask.bits().to_le_bytes());
     Ok(())
 }
 
@@ -1074,12 +1077,7 @@ fn deserialize_closure<T: LayoutProvider + ?Sized>(
     //
     // SAFETY: the allocation covers a closure's whole data region.
     unsafe {
-        write_closure_func_ref_and_mask(
-            closure,
-            &ClosureFuncRef::Unresolved(func_ref),
-            true,
-            mask.bits(),
-        );
+        write_closure_func_ref_and_mask(closure, &ClosureFuncRef::Unresolved(func_ref), true, mask);
         write_ptr(closure, CLOSURE_CAPTURED_DATA_PTR_OFFSET, captured_data);
     }
     Ok(closure)
@@ -1447,7 +1445,7 @@ mod tests {
     use super::*;
     use crate::{
         heap::AllocationError,
-        memory::{write_u32, write_u64},
+        memory::{read_u64, write_u32, write_u64},
         value_cmp::{compare_impl, equals_impl},
     };
     use mono_move_alloc::GlobalArenaPtr;
@@ -1462,7 +1460,8 @@ mod tests {
         DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ObjectDescriptorTable,
         ValueLayoutTable, VariantValueLayout, CAPTURED_DATA_BLOB_SIZE_OFFSET,
         CAPTURED_DATA_VALUES_SIZE_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID,
-        CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
+        CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT, CLOSURE_MASK_OFFSET, OBJECT_HEADER_SIZE,
+        TRIVIAL_DESCRIPTOR_ID,
     };
     use mono_move_global_context::{ExecutionGuard, GlobalContext};
     use move_core_types::{

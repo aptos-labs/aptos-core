@@ -37,7 +37,9 @@ use mono_move_core::{
     POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
 use mono_move_global_context::ExecutionGuard;
-use move_core_types::{account_address::AccountAddress, identifier::IdentStr};
+use move_core_types::{
+    account_address::AccountAddress, function::ClosureMask, identifier::IdentStr,
+};
 use shared_dsa::{UnorderedMap, UnorderedSet};
 use std::{
     cell::{Cell, RefMut, UnsafeCell},
@@ -1110,7 +1112,12 @@ impl NativeContext for ProductionNativeContext<'_> {
         //
         // SAFETY: `obj` is a freshly allocated closure object.
         unsafe {
-            write_closure_func_ref_and_mask(obj, &ClosureFuncRef::Unresolved(func_ref), true, 0);
+            write_closure_func_ref_and_mask(
+                obj,
+                &ClosureFuncRef::Unresolved(func_ref),
+                true,
+                ClosureMask::empty(),
+            );
         }
         // SAFETY: `obj` is a live heap object.
         Ok(Ok(Boxed::from_handle(unsafe {
