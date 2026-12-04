@@ -20,6 +20,13 @@ spec aptos_framework::jwk_consensus_config {
         ensures result == JWKConsensusConfig { variant: copyable_any::pack(ConfigOff {}) };
     }
 
+    /// A V1 config watches the given list of providers.
+    spec new_v1(oidc_providers: vector<OIDCProvider>): JWKConsensusConfig {
+        // Partial: duplicate provider names are rejected inside a closure loop.
+        pragma aborts_if_is_partial;
+        ensures result == JWKConsensusConfig { variant: copyable_any::pack(ConfigV1 { oidc_providers }) };
+    }
+
     spec new_oidc_provider(name: String, config_url: String): OIDCProvider {
         pragma opaque;
         aborts_if false;

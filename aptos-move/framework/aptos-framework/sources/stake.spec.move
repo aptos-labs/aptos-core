@@ -552,6 +552,12 @@ spec aptos_framework::stake {
         ensures global<TransactionFeeConfig>(@aptos_framework) == config;
     }
 
+    spec set_transaction_fee_limit_per_epoch_per_pool(framework: &signer, limit_octa: u64) {
+        aborts_if !system_addresses::is_aptos_framework_address(signer::address_of(framework));
+        ensures global<TransactionFeeConfig>(@aptos_framework)
+            == TransactionFeeConfig::V0 { max_fee_octa_allowed_per_epoch_per_pool: limit_octa };
+    }
+
     spec record_fee(
         vm: &signer,
         fee_distribution_validator_indices: vector<u64>,
@@ -914,6 +920,18 @@ spec aptos_framework::stake {
         aborts_if !spec_has_stake_pool(pool_address);
         aborts_if !exists<ValidatorSet>(@aptos_framework);
         ensures result == spec_is_current_epoch_validator(pool_address);
+    }
+
+    /// Active and pending-inactive validators vote with their active and pending-inactive stake.
+    spec get_current_epoch_voting_power(pool_address: address): u64 {
+        let stake_pool = global<StakePool>(pool_address);
+        let voting = spec_is_current_epoch_validator(pool_address);
+        aborts_if !exists<StakePool>(pool_address);
+        aborts_if !exists<ValidatorSet>(@aptos_framework);
+        aborts_if voting && stake_pool.active.value + stake_pool.pending_inactive.value > MAX_U64;
+        ensures result == if (voting) {
+            stake_pool.active.value + stake_pool.pending_inactive.value
+        } else { 0 };
     }
 
     spec get_validator_state {
