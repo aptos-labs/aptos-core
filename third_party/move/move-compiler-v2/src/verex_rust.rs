@@ -172,6 +172,18 @@ pub(crate) fn compile_sources(
     Ok(elaboration)
 }
 
+/// Launch the driver in its Lake package environment. The native executable
+/// dynamically imports Lean modules, whose package roots Lake supplies through
+/// `LEAN_PATH`; launching it directly leaves only the Lean toolchain sysroot.
+fn rust_driver_command(executable: &Path) -> Command {
+    let Some(package) = package_root(executable) else {
+        return Command::new(executable);
+    };
+    let mut command = Command::new("lake");
+    command.arg("env").arg(executable).current_dir(package);
+    command
+}
+
 fn compile_source(
     executable: &Path,
     source: &str,
@@ -207,10 +219,7 @@ fn compile_source(
         .tempdir()
         .context("unable to create private XIR output directory")?;
     let _elaboration_permit = ElaborationPermit::acquire();
-    let mut command = Command::new(executable);
-    if let Some(package) = package_root(executable) {
-        command.current_dir(package);
-    }
+    let mut command = rust_driver_command(executable);
     // The driver builds the intrinsic crate with the Rust exporter's pinned
     // toolchain, which rustup reads from that crate's directory. This
     // compiler runs under a Cargo invocation of its own toolchain when it is
@@ -515,6 +524,26 @@ mod tests {
         assert!(sources[0].is_target);
         assert!(options.sources.is_empty());
         assert!(options.sources_deps.is_empty());
+    }
+
+    #[test]
+    fn rust_driver_uses_its_lake_package_environment() {
+        let directory = tempfile::Builder::new()
+            .prefix("verex-rust-package-")
+            .tempdir()
+            .expect("a private package directory");
+        let package = directory.path().join("package");
+        let executable = package.join(".lake/build/bin/verex-rust-move");
+        fs::create_dir_all(package.join("mv")).expect("the intrinsic crate directory exists");
+        fs::write(package.join("mv/Cargo.toml"), "[package]\n")
+            .expect("the intrinsic crate manifest exists");
+        let command = rust_driver_command(&executable);
+        assert_eq!(command.get_program(), Path::new("lake"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("env"), executable.as_os_str()]
+        );
+        assert_eq!(command.get_current_dir(), Some(package.as_path()));
     }
 
     #[test]
