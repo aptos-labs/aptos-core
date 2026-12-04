@@ -23,7 +23,7 @@ use aptos_consensus_types::{
     proof_of_store::{BatchInfo, BatchInfoExt, ProofOfStoreMsg, SignedBatchInfoMsg},
     proposal_msg::ProposalMsg,
     round_timeout::RoundTimeoutMsg,
-    slim_vote_msg::{SlimOrderVoteMsg, SlimVoteMsg, SyncInfoRequest},
+    slim_vote_msg::{SlimOrderVoteMsg, SlimRoundTimeoutMsg, SlimVoteMsg, SyncInfoRequest},
     sync_info::SyncInfo,
     vote_msg::VoteMsg,
 };
@@ -112,6 +112,8 @@ pub enum ConsensusMsg {
     SyncInfoRequest(Box<SyncInfoRequest>),
     /// EXPERIMENT ONLY. The post-quantum signature of a validator on a checkpoint.
     PqCheckpointVoteMsg(Box<PqCheckpointVote>),
+    /// EXPERIMENT ONLY. A round timeout without the highest QC and without the SyncInfo.
+    SlimRoundTimeoutMsg(Box<SlimRoundTimeoutMsg>),
 }
 
 /// Network type for consensus
@@ -150,6 +152,7 @@ impl ConsensusMsg {
             ConsensusMsg::SlimOrderVoteMsg(_) => "SlimOrderVoteMsg",
             ConsensusMsg::SyncInfoRequest(_) => "SyncInfoRequest",
             ConsensusMsg::PqCheckpointVoteMsg(_) => "PqCheckpointVoteMsg",
+            ConsensusMsg::SlimRoundTimeoutMsg(_) => "SlimRoundTimeoutMsg",
         }
     }
 }

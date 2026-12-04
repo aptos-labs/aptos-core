@@ -48,7 +48,7 @@ use aptos_consensus_types::{
     proposal_msg::ProposalMsg,
     quorum_cert::QuorumCert,
     round_timeout::{RoundTimeout, RoundTimeoutMsg, RoundTimeoutReason},
-    slim_vote_msg::{SlimOrderVoteMsg, SlimVoteMsg, SyncInfoRequest},
+    slim_vote_msg::{SlimOrderVoteMsg, SlimRoundTimeoutMsg, SlimVoteMsg, SyncInfoRequest},
     sync_info::SyncInfo,
     timeout_2chain::{TwoChainTimeout, TwoChainTimeoutCertificate},
     vote::Vote,
@@ -56,7 +56,7 @@ use aptos_consensus_types::{
     vote_msg::VoteMsg,
     wrapped_ledger_info::WrappedLedgerInfo,
 };
-use aptos_crypto::hash::CryptoHash;
+use aptos_crypto::{hash::CryptoHash, HashValue};
 use aptos_infallible::{checked, Mutex};
 use aptos_logger::prelude::*;
 #[cfg(test)]
@@ -98,6 +98,7 @@ pub enum UnverifiedEvent {
     OrderVoteMsg(Box<OrderVoteMsg>),
     SlimVoteMsg(Box<SlimVoteMsg>),
     SlimOrderVoteMsg(Box<SlimOrderVoteMsg>),
+    SlimRoundTimeoutMsg(Box<SlimRoundTimeoutMsg>),
     SyncInfoRequest(Box<SyncInfoRequest>),
     SyncInfo(Box<SyncInfo>),
     BatchMsg(Box<BatchMsg<BatchInfo>>),
@@ -220,6 +221,15 @@ impl UnverifiedEvent {
                 }
                 VerifiedEvent::SlimOrderVoteMsg(v)
             },
+            UnverifiedEvent::SlimRoundTimeoutMsg(v) => {
+                if !self_message {
+                    v.verify(peer_id, validator)?;
+                    counters::VERIFY_MSG
+                        .with_label_values(&["slim_timeout"])
+                        .observe(start_time.elapsed().as_secs_f64());
+                }
+                VerifiedEvent::SlimRoundTimeoutMsg(v)
+            },
             // The network authenticates the sender, and the request carries no claims to verify.
             UnverifiedEvent::SyncInfoRequest(r) => VerifiedEvent::SyncInfoRequest(r),
             UnverifiedEvent::SyncInfo(s) => VerifiedEvent::UnverifiedSyncInfo(s),
@@ -321,6 +331,7 @@ impl UnverifiedEvent {
             UnverifiedEvent::OrderVoteMsg(v) => Ok(v.epoch()),
             UnverifiedEvent::SlimVoteMsg(v) => Ok(v.epoch()),
             UnverifiedEvent::SlimOrderVoteMsg(v) => Ok(v.epoch()),
+            UnverifiedEvent::SlimRoundTimeoutMsg(t) => Ok(t.epoch()),
             UnverifiedEvent::SyncInfoRequest(r) => Ok(r.epoch()),
             UnverifiedEvent::SyncInfo(s) => Ok(s.epoch()),
             UnverifiedEvent::BatchMsg(b) => b.epoch(),
@@ -384,6 +395,13 @@ impl fmt::Display for UnverifiedEvent {
                 m.order_vote().ledger_info().commit_info().round(),
                 m.order_vote().author().short_str(),
             ),
+            UnverifiedEvent::SlimRoundTimeoutMsg(m) => write!(
+                f,
+                "SlimRoundTimeoutMsg(epoch={}, round={}, author={})",
+                m.epoch(),
+                m.round(),
+                m.author().short_str(),
+            ),
             UnverifiedEvent::SyncInfoRequest(m) => write!(
                 f,
                 "SyncInfoRequest(epoch={}, round={})",
@@ -443,6 +461,7 @@ impl From<ConsensusMsg> for UnverifiedEvent {
             ConsensusMsg::OrderVoteMsg(m) => UnverifiedEvent::OrderVoteMsg(m),
             ConsensusMsg::SlimVoteMsg(m) => UnverifiedEvent::SlimVoteMsg(m),
             ConsensusMsg::SlimOrderVoteMsg(m) => UnverifiedEvent::SlimOrderVoteMsg(m),
+            ConsensusMsg::SlimRoundTimeoutMsg(m) => UnverifiedEvent::SlimRoundTimeoutMsg(m),
             ConsensusMsg::SyncInfoRequest(m) => UnverifiedEvent::SyncInfoRequest(m),
             ConsensusMsg::SyncInfo(m) => UnverifiedEvent::SyncInfo(m),
             ConsensusMsg::BatchMsg(m) => UnverifiedEvent::BatchMsg(m),
@@ -467,6 +486,7 @@ pub enum VerifiedEvent {
     OrderVoteMsg(Box<OrderVoteMsg>),
     SlimVoteMsg(Box<SlimVoteMsg>),
     SlimOrderVoteMsg(Box<SlimOrderVoteMsg>),
+    SlimRoundTimeoutMsg(Box<SlimRoundTimeoutMsg>),
     SyncInfoRequest(Box<SyncInfoRequest>),
     UnverifiedSyncInfo(Box<SyncInfo>),
     BatchMsg(Box<BatchMsg<BatchInfoExt>>),
@@ -682,6 +702,7 @@ impl RoundManager {
             let epoch_state = self.epoch_state.clone();
             let network = self.network.clone();
             let sync_info = self.block_store.sync_info();
+            let slim_proposal_msgs = self.local_config.slim_proposal_msgs;
             let proposal_generator = self.proposal_generator.clone();
             let safety_rules = self.safety_rules.clone();
             let proposer_election = self.proposer_election.clone();
@@ -693,6 +714,7 @@ impl RoundManager {
                         new_round_event,
                         network,
                         sync_info,
+                        slim_proposal_msgs,
                         proposal_generator,
                         safety_rules,
                         proposer_election,
@@ -711,6 +733,7 @@ impl RoundManager {
         new_round_event: NewRoundEvent,
         network: Arc<NetworkSender>,
         sync_info: SyncInfo,
+        slim_proposal_msgs: bool,
         proposal_generator: Arc<ProposalGenerator>,
         safety_rules: Arc<Mutex<MetricsSafetyRules>>,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
@@ -720,6 +743,7 @@ impl RoundManager {
             epoch_state.clone(),
             new_round_event,
             sync_info,
+            slim_proposal_msgs,
             proposal_generator,
             safety_rules,
             proposer_election,
@@ -851,6 +875,7 @@ impl RoundManager {
             self.epoch_state.clone(),
             new_round_event,
             self.block_store.sync_info(),
+            self.local_config.slim_proposal_msgs,
             self.proposal_generator.clone(),
             self.safety_rules.clone(),
             self.proposer_election.clone(),
@@ -862,6 +887,7 @@ impl RoundManager {
         epoch_state: Arc<EpochState>,
         new_round_event: NewRoundEvent,
         sync_info: SyncInfo,
+        slim_proposal_msgs: bool,
         proposal_generator: Arc<ProposalGenerator>,
         safety_rules: Arc<Mutex<MetricsSafetyRules>>,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
@@ -881,7 +907,11 @@ impl RoundManager {
             ),
             "{}", signed_proposal
         );
-        Ok(ProposalMsg::new(signed_proposal, sync_info))
+        if slim_proposal_msgs && ProposalMsg::can_be_slim(&signed_proposal) {
+            Ok(ProposalMsg::new_slim(signed_proposal))
+        } else {
+            Ok(ProposalMsg::new(signed_proposal, sync_info))
+        }
     }
 
     async fn generate_opt_proposal(
@@ -941,14 +971,24 @@ impl RoundManager {
                 .unwrap_or(0),
         );
 
-        let in_correct_round = self
-            .ensure_round_and_sync_up(
-                proposal_msg.proposal().round(),
-                proposal_msg.sync_info(),
-                proposal_msg.proposer(),
-            )
-            .await
-            .context("[RoundManager] Process proposal")?;
+        let in_correct_round = match proposal_msg.sync_info() {
+            Some(sync_info) => {
+                self.ensure_round_and_sync_up(
+                    proposal_msg.proposal().round(),
+                    sync_info,
+                    proposal_msg.proposer(),
+                )
+                .await
+            },
+            None => {
+                self.ensure_round_and_sync_up_to_block_qc(
+                    proposal_msg.proposal(),
+                    proposal_msg.proposer(),
+                )
+                .await
+            },
+        }
+        .context("[RoundManager] Process proposal")?;
         if in_correct_round {
             self.process_proposal(proposal_msg.take_proposal()).await
         } else {
@@ -1121,6 +1161,30 @@ impl RoundManager {
         self.sync_up(&sync_info, proposer).await
     }
 
+    /// Syncs for a regular proposal that has no `SyncInfo`. The block carries the QC of the
+    /// previous round, which is all that this node needs to enter the round of the block.
+    /// Two or more rounds behind, this node also asks the proposer for its `SyncInfo`, which
+    /// carries the ordered and commit certificates.
+    async fn ensure_round_and_sync_up_to_block_qc(
+        &mut self,
+        proposal: &Block,
+        proposer: Author,
+    ) -> anyhow::Result<bool> {
+        let local_sync_info = self.block_store.sync_info();
+        let qc_round = proposal.quorum_cert().certified_block().round();
+        if qc_round >= local_sync_info.highest_certified_round() + SYNC_INFO_REQUEST_ROUND_GAP {
+            self.maybe_request_sync_info(proposer).await;
+        }
+        let sync_info = SyncInfo::new_decoupled(
+            proposal.quorum_cert().clone(),
+            local_sync_info.highest_ordered_cert(),
+            local_sync_info.highest_commit_cert().clone(),
+            None,
+        );
+        self.ensure_round_and_sync_up(proposal.round(), &sync_info, proposer)
+            .await
+    }
+
     /// Sync to the sync info sending from peer if it has newer certificates.
     async fn sync_up(&mut self, sync_info: &SyncInfo, author: Author) -> anyhow::Result<()> {
         let local_sync_info = self.block_store.sync_info();
@@ -1277,11 +1341,28 @@ impl RoundManager {
                 )
             };
 
+            // The first timeout message of a round is slim. A round that stays stuck sends
+            // the full message again, so a peer that cannot use the slim message catches up.
+            let first_timeout_of_round = !self.round_state.is_timeout_sent();
             self.round_state.record_round_timeout(timeout.clone());
-            let round_timeout_msg = RoundTimeoutMsg::new(timeout, self.block_store.sync_info());
-            self.network
-                .broadcast_round_timeout(round_timeout_msg)
-                .await;
+            if self.local_config.slim_round_timeout_msgs && first_timeout_of_round {
+                counters::SLIM_VOTE_MSGS
+                    .with_label_values(&["round_timeout", "sent_slim"])
+                    .inc();
+                self.network
+                    .broadcast_slim_round_timeout(SlimRoundTimeoutMsg::new(&timeout))
+                    .await;
+            } else {
+                if self.local_config.slim_round_timeout_msgs {
+                    counters::SLIM_VOTE_MSGS
+                        .with_label_values(&["round_timeout", "sent_full"])
+                        .inc();
+                }
+                let round_timeout_msg = RoundTimeoutMsg::new(timeout, self.block_store.sync_info());
+                self.network
+                    .broadcast_round_timeout(round_timeout_msg)
+                    .await;
+            }
             warn!(
                 round = round,
                 remote_peer = self.proposer_election.get_valid_proposer(round),
@@ -2111,6 +2192,12 @@ impl RoundManager {
 
     /// Asks `peer` for its `SyncInfo`, at most once per `SYNC_INFO_REQUEST_INTERVAL`.
     async fn maybe_request_sync_info(&mut self, peer: Author) {
+        self.maybe_request_sync_info_above(peer, self.round_state.current_round())
+            .await
+    }
+
+    /// Asks `peer` for its `SyncInfo`. The peer replies only if its round is above `round`.
+    async fn maybe_request_sync_info_above(&mut self, peer: Author, round: Round) {
         let now = Instant::now();
         if self
             .last_sync_info_request
@@ -2123,11 +2210,62 @@ impl RoundManager {
             .with_label_values(&["sync_info_request", "sent"])
             .inc();
         self.network
-            .send_sync_info_request(
-                SyncInfoRequest::new(self.epoch_state.epoch, self.round_state.current_round()),
-                peer,
-            )
+            .send_sync_info_request(SyncInfoRequest::new(self.epoch_state.epoch, round), peer)
             .await;
+    }
+
+    /// The verified QC that this node has for `block_id`.
+    fn local_quorum_cert(&self, block_id: HashValue) -> Option<Arc<QuorumCert>> {
+        self.block_store
+            .get_quorum_cert_for_block(block_id)
+            .or_else(|| {
+                let hqc = self.block_store.highest_quorum_cert();
+                (hqc.certified_block().id() == block_id).then_some(hqc)
+            })
+    }
+
+    /// Processes a round timeout that has no QC and no `SyncInfo`. The timeout uses the QC
+    /// that this node already has for the sender's highest certified block. Without that QC,
+    /// or for a later round, it waits in `pending_slim_votes`, and this node asks the sender
+    /// for its `SyncInfo`.
+    async fn process_slim_round_timeout_msg(
+        &mut self,
+        slim_timeout_msg: SlimRoundTimeoutMsg,
+    ) -> anyhow::Result<()> {
+        let round = slim_timeout_msg.round();
+        let current_round = self.round_state.current_round();
+        if round < current_round {
+            return Ok(());
+        }
+        if round == current_round {
+            if let Some(qc) = self.local_quorum_cert(slim_timeout_msg.hqc_block_id()) {
+                counters::SLIM_VOTE_MSGS
+                    .with_label_values(&["round_timeout", "processed"])
+                    .inc();
+                let timeout = slim_timeout_msg.to_round_timeout(qc.as_ref().clone())?;
+                return self
+                    .process_round_timeout(timeout)
+                    .await
+                    .context("[RoundManager] Add a new slim timeout");
+            }
+        }
+        let outcome = if self
+            .pending_slim_votes
+            .insert_timeout(current_round, slim_timeout_msg.clone())
+        {
+            "buffered"
+        } else {
+            "dropped"
+        };
+        counters::SLIM_VOTE_MSGS
+            .with_label_values(&["round_timeout", outcome])
+            .inc();
+        // The sender is in `round` and has the QC. Its round is above both rounds below, so
+        // it replies.
+        let request_round = std::cmp::min(current_round, slim_timeout_msg.hqc_round());
+        self.maybe_request_sync_info_above(slim_timeout_msg.author(), request_round)
+            .await;
+        Ok(())
     }
 
     /// Replies with this node's `SyncInfo` if this node is ahead of the requester, at most
@@ -2199,7 +2337,15 @@ impl RoundManager {
                 .take_ready_order_votes(highest_ordered_round, |block_id| {
                     block_store.get_quorum_cert_for_block(block_id).is_some()
                 });
-            if votes.is_empty() && order_votes.is_empty() {
+            let block_store = self.block_store.clone();
+            let timeouts = self
+                .pending_slim_votes
+                .take_ready_timeouts(current_round, |timeout| {
+                    let block_id = timeout.hqc_block_id();
+                    block_store.get_quorum_cert_for_block(block_id).is_some()
+                        || block_store.highest_quorum_cert().certified_block().id() == block_id
+                });
+            if votes.is_empty() && order_votes.is_empty() && timeouts.is_empty() {
                 return;
             }
             for vote in votes {
@@ -2219,6 +2365,14 @@ impl RoundManager {
                     .await
                 {
                     debug!("Failed to process a buffered slim order vote: {:#}", e);
+                }
+            }
+            for timeout in timeouts {
+                counters::SLIM_VOTE_MSGS
+                    .with_label_values(&["round_timeout", "replayed"])
+                    .inc();
+                if let Err(e) = self.process_slim_round_timeout_msg(timeout).await {
+                    debug!("Failed to process a buffered slim round timeout: {:#}", e);
                 }
             }
         }
@@ -2681,6 +2835,9 @@ impl RoundManager {
                         }
                         VerifiedEvent::SlimOrderVoteMsg(slim_order_vote_msg) => {
                             monitor!("process_slim_order_vote", self.process_slim_order_vote_msg(*slim_order_vote_msg).await)
+                        }
+                        VerifiedEvent::SlimRoundTimeoutMsg(slim_timeout_msg) => {
+                            monitor!("process_slim_round_timeout", self.process_slim_round_timeout_msg(*slim_timeout_msg).await)
                         }
                         VerifiedEvent::SyncInfoRequest(request) => {
                             monitor!("process_sync_info_request", self.process_sync_info_request(*request, peer_id).await)

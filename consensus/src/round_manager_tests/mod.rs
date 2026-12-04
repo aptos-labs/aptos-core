@@ -45,6 +45,7 @@ use aptos_consensus_types::{
     proof_of_store::{BatchInfo, BatchInfoExt},
     proposal_msg::ProposalMsg,
     round_timeout::RoundTimeoutMsg,
+    slim_vote_msg::SlimRoundTimeoutMsg,
     utils::PayloadTxnsSize,
     vote_msg::VoteMsg,
     wrapped_ledger_info::WrappedLedgerInfo,
@@ -193,6 +194,7 @@ pub struct NodeSetup {
     proposal_queue: VecDeque<ProposalMsg>,
     opt_proposal_queue: VecDeque<OptProposalMsg>,
     round_timeout_queue: VecDeque<RoundTimeoutMsg>,
+    slim_round_timeout_queue: VecDeque<SlimRoundTimeoutMsg>,
     commit_decision_queue: VecDeque<CommitDecision>,
     processed_opt_proposal_rx: aptos_channels::UnboundedReceiver<OptBlockData>,
     use_quorum_store_payloads: bool,
@@ -504,6 +506,7 @@ impl NodeSetup {
             proposal_queue: VecDeque::new(),
             opt_proposal_queue: VecDeque::new(),
             round_timeout_queue: VecDeque::new(),
+            slim_round_timeout_queue: VecDeque::new(),
             commit_decision_queue: VecDeque::new(),
             processed_opt_proposal_rx: opt_proposal_loopback_rx,
             use_quorum_store_payloads,
@@ -588,6 +591,9 @@ impl NodeSetup {
             ConsensusMsg::RoundTimeoutMsg(round_timeout) => {
                 self.round_timeout_queue.push_back(*round_timeout);
             },
+            ConsensusMsg::SlimRoundTimeoutMsg(round_timeout) => {
+                self.slim_round_timeout_queue.push_back(*round_timeout);
+            },
             ConsensusMsg::CommitDecisionMsg(commit_decision) => {
                 self.commit_decision_queue.push_back(*commit_decision);
             },
@@ -664,6 +670,13 @@ impl NodeSetup {
             self.next_network_message().await;
         }
         self.round_timeout_queue.pop_front().unwrap()
+    }
+
+    pub async fn next_slim_timeout(&mut self) -> SlimRoundTimeoutMsg {
+        while self.slim_round_timeout_queue.is_empty() {
+            self.next_network_message().await;
+        }
+        self.slim_round_timeout_queue.pop_front().unwrap()
     }
 
     pub async fn next_commit_decision(&mut self) -> CommitDecision {

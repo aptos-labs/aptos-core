@@ -183,6 +183,8 @@ pub struct BatchProofQueue {
     batch_expiry_gap_when_init_usecs: u64,
     /// The block byte limit does not count the certificate of a proof. This bounds those bytes.
     max_proofs_per_pull: Option<usize>,
+    /// EXPERIMENT ONLY. The block byte limit also counts the certificate of each proof.
+    count_proof_certificate_bytes: bool,
 
     // Incremental counters (Phase 1: Optimization 3)
     num_batches_without_proof_count: u64,
@@ -212,6 +214,7 @@ impl BatchProofQueue {
             remaining_local_proofs: 0,
             batch_expiry_gap_when_init_usecs,
             max_proofs_per_pull: None,
+            count_proof_certificate_bytes: false,
             num_batches_without_proof_count: 0,
             num_proofs_without_summary_count: 0,
             num_proofs_with_summary_count: 0,
@@ -222,6 +225,25 @@ impl BatchProofQueue {
     /// `0` means no limit.
     pub(crate) fn set_max_proofs_per_pull(&mut self, max_proofs_per_pull: usize) {
         self.max_proofs_per_pull = (max_proofs_per_pull > 0).then_some(max_proofs_per_pull);
+    }
+
+    pub(crate) fn set_count_proof_certificate_bytes(&mut self, enabled: bool) {
+        self.count_proof_certificate_bytes = enabled;
+    }
+
+    /// The size that `item` takes from the block limit. A proof puts its certificate in the
+    /// block too, and a post-quantum certificate is larger than most batches.
+    fn size_in_block(&self, item: &QueueItem) -> PayloadTxnsSize {
+        let certificate_bytes = match &item.proof {
+            Some(proof) if self.count_proof_certificate_bytes => {
+                bcs::serialized_size(proof.multi_signature()).unwrap_or(0) as u64
+            },
+            Some(_) | None => 0,
+        };
+        PayloadTxnsSize::new(
+            item.info.num_txns(),
+            item.info.num_bytes().saturating_add(certificate_bytes),
+        )
     }
 
     #[inline]
@@ -900,7 +922,8 @@ impl BatchProofQueue {
                                 });
 
                         let unique_txns = cur_unique_txns + new_unique;
-                        if cur_all_txns + batch.size() > max_txns
+                        let size_in_block = self.size_in_block(item);
+                        if cur_all_txns + size_in_block > max_txns
                             || unique_txns > max_txns_after_filtering
                             || max_batches.is_some_and(|max| result.len() >= max)
                         {
@@ -908,7 +931,7 @@ impl BatchProofQueue {
                             full = true;
                             continue;
                         }
-                        cur_all_txns += batch.size();
+                        cur_all_txns += size_in_block;
                         // Update per-kind counter
                         if let Some(kind) = batch.batch_kind() {
                             *cur_txns_per_kind.entry(kind).or_insert(0) += batch.num_txns();

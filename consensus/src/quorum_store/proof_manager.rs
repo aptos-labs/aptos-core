@@ -72,6 +72,12 @@ impl ProofManager {
         self
     }
 
+    pub fn with_count_proof_certificate_bytes(mut self, enabled: bool) -> Self {
+        self.batch_proof_queue
+            .set_count_proof_certificate_bytes(enabled);
+        self
+    }
+
     pub(crate) fn receive_proofs(&mut self, proofs: Vec<ProofOfStore<BatchInfoExt>>) {
         for proof in proofs.into_iter() {
             // Batch tracing (Prometheus histogram) — works on every node,

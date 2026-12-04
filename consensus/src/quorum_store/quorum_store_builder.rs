@@ -380,7 +380,8 @@ impl InnerBuilder {
             self.config.allow_batches_without_pos_in_proposal,
             self.config.batch_expiry_gap_when_init_usecs,
         )
-        .with_max_proofs_per_block(self.config.max_proofs_per_block);
+        .with_max_proofs_per_block(self.config.max_proofs_per_block)
+        .with_count_proof_certificate_bytes(self.config.count_proof_certificate_bytes);
         spawn_named!(
             "proof_manager",
             proof_manager.start(

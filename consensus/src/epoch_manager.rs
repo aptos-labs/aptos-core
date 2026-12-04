@@ -1932,6 +1932,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             | ConsensusMsg::SlimOrderVoteMsg(_)
             | ConsensusMsg::SyncInfoRequest(_)
             | ConsensusMsg::RoundTimeoutMsg(_)
+            | ConsensusMsg::SlimRoundTimeoutMsg(_)
             | ConsensusMsg::OrderVoteMsg(_)
             | ConsensusMsg::CommitVoteMsg(_)
             | ConsensusMsg::CommitDecisionMsg(_)

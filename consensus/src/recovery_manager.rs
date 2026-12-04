@@ -12,17 +12,23 @@ use crate::{
     pipeline::execution_client::TExecutionClient,
     round_manager::VerifiedEvent,
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use aptos_channels::aptos_channel;
 use aptos_consensus_types::{
-    common::Author, proposal_msg::ProposalMsg, sync_info::SyncInfo, vote_msg::VoteMsg,
+    common::Author, proposal_msg::ProposalMsg, slim_vote_msg::SyncInfoRequest, sync_info::SyncInfo,
+    vote_msg::VoteMsg,
 };
 use aptos_infallible::Mutex;
 use aptos_logger::prelude::*;
 use aptos_types::{block_info::Round, epoch_state::EpochState};
 use futures::{FutureExt, StreamExt};
 use futures_channel::oneshot;
-use std::{mem::Discriminant, process, sync::Arc};
+use std::{
+    mem::Discriminant,
+    process,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// If the node can't recover corresponding blocks from local storage, RecoveryManager is responsible
 /// for processing the events carrying sync info and use the info to retrieve blocks from peers
@@ -37,6 +43,7 @@ pub struct RecoveryManager {
     order_vote_enabled: bool,
     window_size: Option<u64>,
     pending_blocks: Arc<Mutex<PendingBlocks>>,
+    last_sync_info_request: Option<Instant>,
 }
 
 impl RecoveryManager {
@@ -63,6 +70,7 @@ impl RecoveryManager {
             order_vote_enabled,
             window_size,
             pending_blocks,
+            last_sync_info_request: None,
         }
     }
 
@@ -71,8 +79,27 @@ impl RecoveryManager {
         proposal_msg: ProposalMsg,
     ) -> Result<RecoveryData> {
         let author = proposal_msg.proposer();
-        let sync_info = proposal_msg.sync_info();
-        self.sync_up(sync_info, author).await
+        match proposal_msg.sync_info() {
+            Some(sync_info) => self.sync_up(sync_info, author).await,
+            None => self.request_sync_info(author).await,
+        }
+    }
+
+    /// Asks `peer` for its `SyncInfo`, at most once per second. Slim messages carry no
+    /// `SyncInfo`, so a node in recovery cannot sync from them.
+    async fn request_sync_info(&mut self, peer: Author) -> Result<RecoveryData> {
+        let now = Instant::now();
+        if self
+            .last_sync_info_request
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            self.last_sync_info_request = Some(now);
+            // Round 0 is below the round of every peer, so the peer replies.
+            self.network
+                .send_sync_info_request(SyncInfoRequest::new(self.epoch_state.epoch, 0), peer)
+                .await;
+        }
+        bail!("[RecoveryManager] The message has no SyncInfo; asked the sender for it")
     }
 
     pub async fn process_vote_msg(&mut self, vote_msg: VoteMsg) -> Result<RecoveryData> {
@@ -145,6 +172,12 @@ impl RecoveryManager {
                                 "process_recovery",
                                 self.sync_up(&sync_info, peer_id).await
                             )
+                        }
+                        VerifiedEvent::SlimVoteMsg(_)
+                        | VerifiedEvent::SlimOrderVoteMsg(_)
+                        | VerifiedEvent::SlimRoundTimeoutMsg(_)
+                        | VerifiedEvent::OptProposalMsg(_) => {
+                            self.request_sync_info(peer_id).await
                         }
                         unexpected_event => Err(anyhow!("Unexpected event: {:?}", unexpected_event)),
                     }

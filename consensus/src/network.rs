@@ -32,7 +32,7 @@ use aptos_consensus_types::{
     },
     proposal_msg::ProposalMsg,
     round_timeout::RoundTimeoutMsg,
-    slim_vote_msg::{SlimOrderVoteMsg, SlimVoteMsg, SyncInfoRequest},
+    slim_vote_msg::{SlimOrderVoteMsg, SlimRoundTimeoutMsg, SlimVoteMsg, SyncInfoRequest},
     sync_info::SyncInfo,
     vote_msg::VoteMsg,
 };
@@ -506,6 +506,12 @@ impl NetworkSender {
         self.broadcast(msg).await
     }
 
+    pub async fn broadcast_slim_round_timeout(&self, slim_round_timeout: SlimRoundTimeoutMsg) {
+        fail_point!("consensus::send::round_timeout", |_| ());
+        let msg = ConsensusMsg::SlimRoundTimeoutMsg(Box::new(slim_round_timeout));
+        self.broadcast(msg).await
+    }
+
     pub async fn broadcast_order_vote(&self, order_vote_msg: OrderVoteMsg) {
         fail_point!("consensus::send::order_vote", |_| ());
         let msg = ConsensusMsg::OrderVoteMsg(Box::new(order_vote_msg));
@@ -904,6 +910,7 @@ impl NetworkTask {
                         | ConsensusMsg::SlimOrderVoteMsg(_)
                         | ConsensusMsg::SyncInfoRequest(_)
                         | ConsensusMsg::RoundTimeoutMsg(_)
+                        | ConsensusMsg::SlimRoundTimeoutMsg(_)
                         | ConsensusMsg::OrderVoteMsg(_)
                         | ConsensusMsg::SyncInfo(_)
                         | ConsensusMsg::PqCheckpointVoteMsg(_)
@@ -1079,6 +1086,7 @@ impl NetworkTask {
                         | ConsensusMsg::OrderVoteMsg(_)
                         | ConsensusMsg::PqCheckpointVoteMsg(_)
                         | ConsensusMsg::RoundTimeoutMsg(_)
+                        | ConsensusMsg::SlimRoundTimeoutMsg(_)
                         | ConsensusMsg::SyncInfo(_)
                         | ConsensusMsg::EpochRetrievalRequest(_)
                         | ConsensusMsg::EpochChangeProof(_)

@@ -60,6 +60,11 @@ pub struct QuorumStoreConfig {
     /// block byte limit counts transaction bytes, not the certificate of each proof, and a
     /// post-quantum certificate is tens of KB. 0 means no limit.
     pub max_proofs_per_block: usize,
+    /// EXPERIMENT ONLY. A proof needs the voting power of f+1 validators instead of 2f+1,
+    /// so the proof has half the signers. All nodes must use the same value.
+    pub proof_minority_quorum: bool,
+    /// EXPERIMENT ONLY. The block byte limit also counts the certificate of each proof.
+    pub count_proof_certificate_bytes: bool,
     pub batch_generation_poll_interval_ms: usize,
     pub batch_generation_min_non_empty_interval_ms: usize,
     pub batch_generation_max_interval_ms: usize,
@@ -133,6 +138,8 @@ impl Default for QuorumStoreConfig {
             proof_timeout_ms: 10000,
             proof_broadcast_delay_ms: 0,
             max_proofs_per_block: 0,
+            proof_minority_quorum: false,
+            count_proof_certificate_bytes: false,
             batch_generation_poll_interval_ms: 25,
             batch_generation_min_non_empty_interval_ms: 50,
             batch_generation_max_interval_ms: 250,

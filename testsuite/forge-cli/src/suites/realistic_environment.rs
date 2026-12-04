@@ -764,6 +764,10 @@ struct ConstLoadTestParams {
     num_pods: usize,
     slim_vote_msgs: bool,
     slim_opt_proposal_msgs: bool,
+    /// Slim regular proposals, slim round timeouts, quorum store proofs with f+1 signers,
+    /// and a block byte limit that counts the certificate of each proof. It also turns on
+    /// `slim_vote_msgs` and `slim_opt_proposal_msgs`.
+    all_slim: bool,
     /// 0 broadcasts each quorum store proof at once.
     proof_broadcast_delay_ms: u64,
     /// 0 puts no limit on the number of quorum store proofs in a block.
@@ -781,6 +785,8 @@ impl ConstLoadTestParams {
     ///
     /// Optional suffixes, in this order, turn on the changes that lower the network traffic:
     /// `_slim` (slim votes), `_slim_proposals` (slim optimistic proposals),
+    /// `_all_slim` (replaces the two before it: every slim message, quorum store proofs
+    /// with f+1 signers, and certificate bytes in the block byte limit),
     /// `_proof_delay_<ms>ms` (delayed broadcast of quorum store proofs),
     /// `_max_<n>_proofs` (limit on the quorum store proofs in a block),
     /// `_block_<n>_txns` (limit on the transactions in a proposed block), and
@@ -819,13 +825,17 @@ impl ConstLoadTestParams {
             Some((rest, delay)) => (rest, delay.strip_suffix("ms")?.parse().ok()?),
             None => (rest, 0),
         };
-        let (rest, slim_opt_proposal_msgs) = match rest.strip_suffix("_slim_proposals") {
+        let (rest, all_slim) = match rest.strip_suffix("_all_slim") {
             Some(rest) => (rest, true),
             None => (rest, false),
         };
+        let (rest, slim_opt_proposal_msgs) = match rest.strip_suffix("_slim_proposals") {
+            Some(rest) => (rest, true),
+            None => (rest, all_slim),
+        };
         let (rest, slim_vote_msgs) = match rest.strip_suffix("_slim") {
             Some(rest) => (rest, true),
-            None => (rest, false),
+            None => (rest, all_slim),
         };
         let (num_validators, rest) = rest.split_once("_validators_")?;
         let (tps, rest) = rest.split_once("_tps_")?;
@@ -844,6 +854,7 @@ impl ConstLoadTestParams {
             num_pods,
             slim_vote_msgs,
             slim_opt_proposal_msgs,
+            all_slim,
             proof_broadcast_delay_ms,
             max_proofs_per_block,
             max_block_txns,
@@ -876,6 +887,7 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         num_pods,
         slim_vote_msgs,
         slim_opt_proposal_msgs,
+        all_slim,
         proof_broadcast_delay_ms,
         max_proofs_per_block,
         max_block_txns,
@@ -929,6 +941,10 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         .with_validator_override_node_config_fn(Arc::new(move |config, _| {
             config.consensus.slim_vote_msgs = slim_vote_msgs;
             config.consensus.slim_opt_proposal_msgs = slim_opt_proposal_msgs;
+            config.consensus.slim_proposal_msgs = all_slim;
+            config.consensus.slim_round_timeout_msgs = all_slim;
+            config.consensus.quorum_store.proof_minority_quorum = all_slim;
+            config.consensus.quorum_store.count_proof_certificate_bytes = all_slim;
             config.consensus.quorum_store.proof_broadcast_delay_ms = proof_broadcast_delay_ms;
             config.consensus.quorum_store.max_proofs_per_block = max_proofs_per_block;
             if let Some(max_block_txns) = max_block_txns {
@@ -1635,9 +1651,20 @@ mod tests {
         .unwrap();
         assert!(params.slim_vote_msgs);
         assert!(params.slim_opt_proposal_msgs);
+        assert!(!params.all_slim);
         assert_eq!(params.proof_broadcast_delay_ms, 2000);
         assert_eq!(params.max_proofs_per_block, 10);
         assert_eq!(params.round_initial_timeout_ms, None);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_all_slim_proof_delay_1000ms_max_20_proofs",
+        )
+        .unwrap();
+        assert!(params.all_slim);
+        assert!(params.slim_vote_msgs);
+        assert!(params.slim_opt_proposal_msgs);
+        assert_eq!(params.proof_broadcast_delay_ms, 1000);
+        assert_eq!(params.max_proofs_per_block, 20);
 
         let params = ConstLoadTestParams::parse(
             "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim_max_10_proofs_round_timeout_1500ms",

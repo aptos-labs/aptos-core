@@ -26,6 +26,7 @@ use aptos_bounded_executor::BoundedExecutor;
 use aptos_channels::aptos_channel::Receiver;
 use aptos_config::config::NodeConfig;
 use aptos_consensus_notifications::ConsensusNotificationSender;
+use aptos_consensus_types::proof_of_store::set_proof_minority_quorum;
 use aptos_event_notifications::{DbBackedOnChainConfig, ReconfigNotificationListener};
 use aptos_executor::block_executor::BlockExecutor;
 use aptos_logger::prelude::*;
@@ -54,6 +55,7 @@ pub fn start_consensus(
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
     num_worker_threads: usize,
 ) -> (Runtime, Arc<StorageWriteProxy>, Arc<QuorumStoreDB>) {
+    set_proof_minority_quorum(node_config.consensus.quorum_store.proof_minority_quorum);
     let runtime = aptos_runtimes::spawn_named_runtime("consensus".into(), Some(num_worker_threads));
     let storage = Arc::new(StorageWriteProxy::new(node_config, aptos_db.reader.clone()));
     let quorum_store_db = Arc::new(QuorumStoreDB::new(node_config.storage.dir()));
@@ -139,6 +141,8 @@ pub fn start_consensus_observer(
     aptos_db: DbReaderWriter,
     reconfig_events: Option<ReconfigNotificationListener<DbBackedOnChainConfig>>,
 ) {
+    set_proof_minority_quorum(node_config.consensus.quorum_store.proof_minority_quorum);
+
     // Create the (dummy) consensus network client
     let (self_sender, _self_receiver) =
         aptos_channels::new_unbounded(&counters::PENDING_SELF_MESSAGES);

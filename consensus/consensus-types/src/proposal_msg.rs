@@ -10,10 +10,15 @@ use std::fmt;
 
 /// ProposalMsg contains the required information for the proposer election protocol to make its
 /// choice (typically depends on round and proposer info).
+///
+/// EXPERIMENT ONLY. `sync_info` is optional. A proposal whose block extends the QC of the
+/// previous round can omit it: the block carries that QC, and the receiver needs nothing
+/// else to enter the round. A proposal after a timeout must carry it, because the receiver
+/// needs the timeout certificate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProposalMsg {
     proposal: Block,
-    sync_info: SyncInfo,
+    sync_info: Option<SyncInfo>,
 }
 
 impl ProposalMsg {
@@ -21,8 +26,27 @@ impl ProposalMsg {
     pub fn new(proposal: Block, sync_info: SyncInfo) -> Self {
         Self {
             proposal,
-            sync_info,
+            sync_info: Some(sync_info),
         }
+    }
+
+    /// Creates a new proposal without `SyncInfo`.
+    pub fn new_slim(proposal: Block) -> Self {
+        Self {
+            proposal,
+            sync_info: None,
+        }
+    }
+
+    /// True if the block extends the QC of the previous round, so no timeout certificate is
+    /// needed to justify the round of the block.
+    pub fn can_be_slim(proposal: &Block) -> bool {
+        proposal
+            .quorum_cert()
+            .certified_block()
+            .round()
+            .checked_add(1)
+            == Some(proposal.round())
     }
 
     pub fn epoch(&self) -> u64 {
@@ -49,26 +73,31 @@ impl ProposalMsg {
             "Proposal for {} has an incorrect round of 0",
             self.proposal,
         );
-        ensure!(
-            self.proposal.epoch() == self.sync_info.epoch(),
-            "ProposalMsg has different epoch number from SyncInfo"
-        );
-        ensure!(
-            self.proposal.parent_id()
-                == self.sync_info.highest_quorum_cert().certified_block().id(),
-            "Proposal HQC in SyncInfo certifies {}, but block parent id is {}",
-            self.sync_info.highest_quorum_cert().certified_block().id(),
-            self.proposal.parent_id(),
-        );
+        if let Some(sync_info) = &self.sync_info {
+            ensure!(
+                self.proposal.epoch() == sync_info.epoch(),
+                "ProposalMsg has different epoch number from SyncInfo"
+            );
+            ensure!(
+                self.proposal.parent_id() == sync_info.highest_quorum_cert().certified_block().id(),
+                "Proposal HQC in SyncInfo certifies {}, but block parent id is {}",
+                sync_info.highest_quorum_cert().certified_block().id(),
+                self.proposal.parent_id(),
+            );
+        }
         let previous_round = self
             .proposal
             .round()
             .checked_sub(1)
             .ok_or_else(|| anyhow!("proposal round overflowed!"))?;
 
+        // Without `SyncInfo` there is no timeout certificate, so the QC in the block must be
+        // for the previous round.
         let highest_certified_round = std::cmp::max(
             self.proposal.quorum_cert().certified_block().round(),
-            self.sync_info.highest_timeout_round(),
+            self.sync_info
+                .as_ref()
+                .map_or(0, |sync_info| sync_info.highest_timeout_round()),
         );
         ensure!(
             previous_round == highest_certified_round,
@@ -125,7 +154,11 @@ impl ProposalMsg {
         sig_result?;
 
         // if there is a timeout certificate, verify its signatures
-        if let Some(tc) = self.sync_info.highest_2chain_timeout_cert() {
+        if let Some(tc) = self
+            .sync_info
+            .as_ref()
+            .and_then(|sync_info| sync_info.highest_2chain_timeout_cert())
+        {
             tc.verify(validator).map_err(|e| format_err!("{:?}", e))?;
         }
         // Note that we postpone the verification of SyncInfo until it's being used.
@@ -140,8 +173,8 @@ impl ProposalMsg {
         self.proposal
     }
 
-    pub fn sync_info(&self) -> &SyncInfo {
-        &self.sync_info
+    pub fn sync_info(&self) -> Option<&SyncInfo> {
+        self.sync_info.as_ref()
     }
 
     pub fn proposer(&self) -> Author {

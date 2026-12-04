@@ -772,12 +772,13 @@ pub static ORDER_VOTE_ADDED: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Outcomes of received slim votes and slim order votes: processed at once, buffered,
-/// replayed from the buffer, or dropped.
+/// Outcomes of received slim votes, slim order votes and slim round timeouts: processed at
+/// once, buffered, replayed from the buffer, or dropped. For round timeouts, also the form
+/// that this node sent.
 pub static SLIM_VOTE_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_consensus_slim_vote_msgs",
-        "Count of received slim votes and slim order votes by outcome",
+        "Count of slim votes, slim order votes and slim round timeouts by outcome",
         &["type", "outcome"]
     )
     .unwrap()

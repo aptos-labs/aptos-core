@@ -17,7 +17,23 @@ use std::{
     fmt::{Debug, Display, Formatter},
     hash::Hash,
     ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+/// EXPERIMENT ONLY. Process-wide switch. When set, a `ProofOfStore` needs the voting power
+/// of f+1 validators instead of 2f+1. At least one honest validator still has the batch, and
+/// the proof has half the signers, which matters when the certificate is a list of
+/// post-quantum signatures. All nodes must use the same value.
+static PROOF_MINORITY_QUORUM: AtomicBool = AtomicBool::new(false);
+
+pub fn set_proof_minority_quorum(enabled: bool) {
+    PROOF_MINORITY_QUORUM.store(enabled, Ordering::Relaxed);
+}
+
+/// True if a `ProofOfStore` needs 2f+1 voting power. False if f+1 is enough.
+pub fn proof_needs_super_majority() -> bool {
+    !PROOF_MINORITY_QUORUM.load(Ordering::Relaxed)
+}
 
 pub trait TBatchInfo:
     Serialize + CryptoHash + Debug + Clone + Hash + Eq + PartialEq + Into<BatchInfoExt>
@@ -729,16 +745,25 @@ where
                 return Ok(());
             }
         }
+        let check_super_majority = proof_needs_super_majority();
         let result = if batch_info_ext.is_v2() {
             validator
-                .verify_multi_signatures(&batch_info_ext, &self.multi_signature)
+                .verify_multi_signatures_with_threshold(
+                    &batch_info_ext,
+                    &self.multi_signature,
+                    check_super_majority,
+                )
                 .context(format!(
                     "Failed to verify ProofOfStore for batch: {:?}",
                     self.info
                 ))
         } else {
             validator
-                .verify_multi_signatures(self.info.as_batch_info(), &self.multi_signature)
+                .verify_multi_signatures_with_threshold(
+                    self.info.as_batch_info(),
+                    &self.multi_signature,
+                    check_super_majority,
+                )
                 .context(format!(
                     "Failed to verify ProofOfStore for batch: {:?}",
                     self.info

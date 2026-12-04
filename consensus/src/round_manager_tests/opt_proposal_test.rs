@@ -343,6 +343,7 @@ fn test_one_proposal_per_round_honest_proposer() {
             new_round_event,
             network.clone(),
             sync_info.clone(),
+            false,
             proposal_generator.clone(),
             safety_rules.clone(),
             proposer_election.clone(),
@@ -363,6 +364,7 @@ fn test_one_proposal_per_round_honest_proposer() {
             new_round_event,
             network,
             sync_info,
+            false,
             proposal_generator,
             safety_rules,
             proposer_election,
@@ -409,8 +411,13 @@ fn test_process_either_optimistic_or_normal_proposal() {
             proposal_msg.proposal().quorum_cert().parent_block().clone(),
             genesis.quorum_cert().clone(),
         );
-        let opt_proposal_msg =
-            OptProposalMsg::new(opt_block_data, proposal_msg.sync_info().clone());
+        let opt_proposal_msg = OptProposalMsg::new(
+            opt_block_data,
+            proposal_msg
+                .sync_info()
+                .expect("A full proposal carries SyncInfo")
+                .clone(),
+        );
         node.round_manager
             .process_opt_proposal_msg(opt_proposal_msg)
             .await

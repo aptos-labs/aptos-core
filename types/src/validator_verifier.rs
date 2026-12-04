@@ -492,6 +492,17 @@ impl ValidatorVerifier {
         message: &T,
         multi_signature: &AggregateSignature,
     ) -> std::result::Result<(), VerifyError> {
+        self.verify_multi_signatures_with_threshold(message, multi_signature, true)
+    }
+
+    /// Verifies a multi-signature whose signers have 2f+1 voting power
+    /// (`check_super_majority`) or f+1 voting power.
+    pub fn verify_multi_signatures_with_threshold<T: CryptoHash + Serialize>(
+        &self,
+        message: &T,
+        multi_signature: &AggregateSignature,
+        check_super_majority: bool,
+    ) -> std::result::Result<(), VerifyError> {
         // Verify the number of signature is not greater than expected.
         Self::check_num_of_voters(self.len() as u16, multi_signature.get_signers_bitvec())?;
         let mut pub_keys = vec![];
@@ -505,7 +516,7 @@ impl ValidatorVerifier {
             pub_keys.push(validator.public_key());
         }
         // Verify the quorum voting power of the authors
-        self.check_voting_power(authors.iter(), true)?;
+        self.check_voting_power(authors.iter(), check_super_majority)?;
         #[cfg(any(test, feature = "fuzzing"))]
         {
             if self.quorum_voting_power == 0 {
@@ -1051,6 +1062,63 @@ mod tests {
             Err(VerifyError::TooLittleVotingPower {
                 voting_power: 0,
                 expected_voting_power: 1
+            })
+        );
+    }
+
+    #[test]
+    fn test_verify_multi_signatures_with_minority_quorum() {
+        const NUM_SIGNERS: u8 = 7;
+        let validator_signers: Vec<ValidatorSigner> = (0..NUM_SIGNERS)
+            .map(|i| ValidatorSigner::random([i; 32]))
+            .collect();
+        let dummy_struct = TestAptosCrypto("Hello, World".to_string());
+        let validator_infos = validator_signers
+            .iter()
+            .map(|validator| {
+                ValidatorConsensusInfo::new(validator.author(), validator.public_key(), 1)
+            })
+            .collect();
+        // The quorum is 5 of 7, so f+1 is 7 - 5 + 1 = 3.
+        let validator_verifier =
+            ValidatorVerifier::new_with_quorum_voting_power(validator_infos, 5)
+                .expect("Incorrect quorum size.");
+        let aggregate = |num_signers: usize| {
+            let mut partial_signature = PartialSignatures::empty();
+            for validator in validator_signers.iter().take(num_signers) {
+                partial_signature
+                    .add_signature(validator.author(), validator.sign(&dummy_struct).unwrap());
+            }
+            validator_verifier
+                .aggregate_signatures(partial_signature.signatures_iter())
+                .unwrap()
+        };
+
+        let three_signers = aggregate(3);
+        assert_eq!(
+            validator_verifier.verify_multi_signatures_with_threshold(
+                &dummy_struct,
+                &three_signers,
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validator_verifier.verify_multi_signatures(&dummy_struct, &three_signers),
+            Err(VerifyError::TooLittleVotingPower {
+                voting_power: 3,
+                expected_voting_power: 5
+            })
+        );
+        assert_eq!(
+            validator_verifier.verify_multi_signatures_with_threshold(
+                &dummy_struct,
+                &aggregate(2),
+                false
+            ),
+            Err(VerifyError::TooLittleVotingPower {
+                voting_power: 2,
+                expected_voting_power: 3
             })
         );
     }

@@ -9,16 +9,22 @@
 //! certificates without aggregation), these copies dominate network traffic.
 //!
 //! A receiver that is behind gets the missing certificates from proposals and timeout
-//! messages, which still carry a full `SyncInfo`, or asks a peer with a `SyncInfoRequest`.
+//! messages that carry a full `SyncInfo`, or asks a peer with a `SyncInfoRequest`.
+//!
+//! A `SlimRoundTimeoutMsg` applies the same idea to round timeouts.
 
 use crate::{
     common::{Author, Round},
     order_vote::OrderVote,
+    quorum_cert::QuorumCert,
+    round_timeout::{RoundTimeout, RoundTimeoutReason},
+    timeout_2chain::{TimeoutSigningRepr, TwoChainTimeout},
     vote::Vote,
 };
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use aptos_crypto::HashValue;
-use aptos_types::validator_verifier::ValidatorVerifier;
+use aptos_short_hex_str::AsShortHexStr;
+use aptos_types::{consensus_signature::ConsensusSignature, validator_verifier::ValidatorVerifier};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
@@ -134,5 +140,113 @@ impl SlimOrderVoteMsg {
             sender
         );
         self.order_vote.verify(validator)
+    }
+}
+
+/// A round timeout without the sender's highest QC and without its `SyncInfo`.
+///
+/// The timeout signature covers only the epoch, the round, and the round of the sender's
+/// highest QC. The message names the block that this QC certifies, and the receiver puts
+/// the QC back from its own block store. A receiver that does not have the QC asks the
+/// sender for its `SyncInfo`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct SlimRoundTimeoutMsg {
+    epoch: u64,
+    round: Round,
+    hqc_round: Round,
+    hqc_block_id: HashValue,
+    author: Author,
+    reason: RoundTimeoutReason,
+    signature: ConsensusSignature,
+}
+
+impl Display for SlimRoundTimeoutMsg {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "SlimRoundTimeoutMsg: [epoch: {}, round: {}, hqc_round: {}, author: {}, reason: {}]",
+            self.epoch,
+            self.round,
+            self.hqc_round,
+            self.author.short_str(),
+            self.reason
+        )
+    }
+}
+
+impl SlimRoundTimeoutMsg {
+    pub fn new(round_timeout: &RoundTimeout) -> Self {
+        let timeout = round_timeout.two_chain_timeout();
+        Self {
+            epoch: timeout.epoch(),
+            round: timeout.round(),
+            hqc_round: timeout.hqc_round(),
+            hqc_block_id: timeout.quorum_cert().certified_block().id(),
+            author: round_timeout.author(),
+            reason: round_timeout.reason().clone(),
+            signature: round_timeout.signature().clone(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn round(&self) -> Round {
+        self.round
+    }
+
+    pub fn hqc_round(&self) -> Round {
+        self.hqc_round
+    }
+
+    pub fn hqc_block_id(&self) -> HashValue {
+        self.hqc_block_id
+    }
+
+    pub fn author(&self) -> Author {
+        self.author
+    }
+
+    /// Verifies the timeout signature. The receiver checks the QC when it puts the QC back.
+    pub fn verify(&self, sender: Author, validator: &ValidatorVerifier) -> anyhow::Result<()> {
+        ensure!(
+            self.author == sender,
+            "Timeout author {:?} is different from the sender {:?}",
+            self.author,
+            sender,
+        );
+        ensure!(
+            self.hqc_round < self.round,
+            "Timeout round should be larger than the QC round"
+        );
+        validator
+            .verify(
+                self.author,
+                &TimeoutSigningRepr {
+                    epoch: self.epoch,
+                    round: self.round,
+                    hqc_round: self.hqc_round,
+                },
+                &self.signature,
+            )
+            .context("Failed to verify the signature of a slim round timeout")
+    }
+
+    /// Rebuilds the full round timeout with `quorum_cert`, which the caller already verified.
+    pub fn to_round_timeout(&self, quorum_cert: QuorumCert) -> anyhow::Result<RoundTimeout> {
+        ensure!(
+            quorum_cert.certified_block().round() == self.hqc_round
+                && quorum_cert.certified_block().id() == self.hqc_block_id,
+            "The QC for round {} does not match the slim round timeout (hqc_round {})",
+            quorum_cert.certified_block().round(),
+            self.hqc_round,
+        );
+        Ok(RoundTimeout::new(
+            TwoChainTimeout::new(self.epoch, self.round, quorum_cert),
+            self.author,
+            self.reason.clone(),
+            self.signature.clone(),
+        ))
     }
 }

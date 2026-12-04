@@ -58,10 +58,19 @@ async fn get_proposal(
     max_txns: u64,
     filter: &[BatchInfoExt],
 ) -> Payload {
+    get_proposal_with_max_bytes(proof_manager, max_txns, 1000000, filter).await
+}
+
+async fn get_proposal_with_max_bytes(
+    proof_manager: &mut ProofManager,
+    max_txns: u64,
+    max_bytes: u64,
+    filter: &[BatchInfoExt],
+) -> Payload {
     let (callback_tx, callback_rx) = oneshot::channel();
     let filter_set = HashSet::from_iter(filter.iter().cloned());
     let req = GetPayloadCommand::GetPayloadRequest(GetPayloadRequest {
-        max_txns: PayloadTxnsSize::new(max_txns, 1000000),
+        max_txns: PayloadTxnsSize::new(max_txns, max_bytes),
         max_txns_after_filtering: max_txns,
         soft_max_txns_after_filtering: max_txns,
         max_inline_txns: PayloadTxnsSize::new(max(max_txns / 2, 1), 100000),
@@ -355,4 +364,24 @@ async fn test_max_proofs_per_block() {
         num_proofs(&get_proposal(&mut limited, 100, &filter[..4]).await),
         1
     );
+}
+
+#[tokio::test]
+async fn test_count_proof_certificate_bytes() {
+    let author = PeerId::random();
+    let proofs: Vec<_> = (0..5).map(|i| create_proof(author, 10, i)).collect();
+    let certificate_bytes = bcs::serialized_size(proofs[0].multi_signature()).unwrap() as u64;
+    // Each batch has 1 byte. The limit has room for the batches of all proofs, but for the
+    // batches and certificates of only two proofs.
+    let max_bytes = max(2 * (1 + certificate_bytes), 5);
+
+    let mut uncounted = create_proof_manager();
+    uncounted.receive_proofs(proofs.clone());
+    let payload = get_proposal_with_max_bytes(&mut uncounted, 5, max_bytes, &[]).await;
+    assert_eq!(num_proofs(&payload), 5);
+
+    let mut counted = create_proof_manager().with_count_proof_certificate_bytes(true);
+    counted.receive_proofs(proofs);
+    let payload = get_proposal_with_max_bytes(&mut counted, 5, max_bytes, &[]).await;
+    assert_eq!(num_proofs(&payload), 2);
 }

@@ -538,8 +538,9 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
     fn try_aggregate(
         &mut self,
         verifier: &ValidatorVerifier,
+        check_super_majority: bool,
     ) -> Result<AggregateSignature, VerifyError> {
-        self.check_voting_power(verifier, true)?;
+        self.check_voting_power(verifier, check_super_majority)?;
 
         // Decompress each signature now that voting power has been checked.
         let all_signatures = self
@@ -565,9 +566,19 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         &mut self,
         verifier: &ValidatorVerifier,
     ) -> Result<(T, AggregateSignature), VerifyError> {
+        self.aggregate_and_verify_with_threshold(verifier, true)
+    }
+
+    /// Same as `aggregate_and_verify`, for 2f+1 voting power (`check_super_majority`) or
+    /// f+1 voting power.
+    pub fn aggregate_and_verify_with_threshold(
+        &mut self,
+        verifier: &ValidatorVerifier,
+        check_super_majority: bool,
+    ) -> Result<(T, AggregateSignature), VerifyError> {
         // Bail early — before the expensive per-signature pass — if we don't
         // yet have quorum voting power; more votes may still arrive.
-        self.check_voting_power(verifier, true)?;
+        self.check_voting_power(verifier, check_super_majority)?;
 
         // Optimistically aggregate the collected signatures and verify the
         // result. Two things can go wrong: aggregation itself can fail if a
@@ -578,11 +589,17 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         // individually, drop the invalid ones, and re-aggregate the remaining
         // valid set. This ensures a single bad signature can't poison the
         // accumulator and permanently block certificate formation for a digest.
-        let aggregated_sig = self.try_aggregate(verifier).and_then(|aggregated_sig| {
-            verifier
-                .verify_multi_signatures(&self.data, &aggregated_sig)
-                .map(|_| aggregated_sig)
-        });
+        let aggregated_sig =
+            self.try_aggregate(verifier, check_super_majority)
+                .and_then(|aggregated_sig| {
+                    verifier
+                        .verify_multi_signatures_with_threshold(
+                            &self.data,
+                            &aggregated_sig,
+                            check_super_majority,
+                        )
+                        .map(|_| aggregated_sig)
+                });
 
         match aggregated_sig {
             // We are not marking all the signatures as "verified" here, as two malicious
@@ -593,9 +610,13 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
                 // senders; below quorum yields TooLittleVotingPower, so we wait.
                 self.filter_invalid_signatures(verifier);
 
-                let aggregated_sig = self.try_aggregate(verifier)?;
+                let aggregated_sig = self.try_aggregate(verifier, check_super_majority)?;
                 // Fail closed: never return a certificate that doesn't verify.
-                verifier.verify_multi_signatures(&self.data, &aggregated_sig)?;
+                verifier.verify_multi_signatures_with_threshold(
+                    &self.data,
+                    &aggregated_sig,
+                    check_super_majority,
+                )?;
                 Ok((self.data.clone(), aggregated_sig))
             },
         }

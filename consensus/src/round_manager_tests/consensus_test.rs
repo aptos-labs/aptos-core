@@ -127,12 +127,12 @@ pub(super) fn process_and_vote_on_proposal(
                     info!("Processing proposal on {}", node.identity_desc());
 
                     assert_eq!(proposal_msg.proposal().round(), expected_round);
+                    let sync_info = proposal_msg
+                        .sync_info()
+                        .expect("A full proposal carries SyncInfo");
+                    assert_eq!(sync_info.highest_ordered_round(), expected_qc_ordered_round);
                     assert_eq!(
-                        proposal_msg.sync_info().highest_ordered_round(),
-                        expected_qc_ordered_round
-                    );
-                    assert_eq!(
-                        proposal_msg.sync_info().highest_commit_round(),
+                        sync_info.highest_commit_round(),
                         expected_qc_committed_round
                     );
 
@@ -1541,6 +1541,107 @@ fn echo_round_timeout_msg() {
                 .await
                 .unwrap();
         }
+    });
+}
+
+#[test]
+/// The first timeout message of a round has no QC and no SyncInfo. Receivers put the QC back
+/// from their block store and form a timeout certificate. A second timeout in the same round
+/// sends the full message.
+fn slim_round_timeout_forms_timeout_certificate() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let local_config = ConsensusConfig {
+        slim_round_timeout_msgs: true,
+        ..Default::default()
+    };
+    let mut nodes = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        4,
+        None,
+        None,
+        None,
+        Some(local_config),
+        None,
+        None,
+        false,
+    );
+    runtime.spawn(playground.start());
+    timed_block_on(&runtime, async {
+        // clear the message queue
+        for node in &mut nodes {
+            node.next_proposal().await;
+        }
+        for node in &mut nodes[1..] {
+            node.round_manager
+                .process_local_timeout(1)
+                .await
+                .unwrap_err();
+        }
+        let node_0 = &mut nodes[0];
+        assert_eq!(node_0.round_manager.round_state.current_round(), 1);
+        for i in 0..3 {
+            let slim_timeout = node_0.next_slim_timeout().await;
+            assert_eq!(slim_timeout.round(), 1);
+            assert_eq!(slim_timeout.hqc_round(), 0);
+            let result = node_0
+                .round_manager
+                .process_slim_round_timeout_msg(slim_timeout)
+                .await;
+            // The second message makes node 0 time out too, which is an error.
+            assert_eq!(result.is_err(), i == 1);
+        }
+        // Three timeouts of four validators form a timeout certificate.
+        assert_eq!(node_0.round_manager.round_state.current_round(), 2);
+
+        // A second timeout in the same round sends the full message.
+        let node_1 = &mut nodes[1];
+        node_1
+            .round_manager
+            .process_local_timeout(1)
+            .await
+            .unwrap_err();
+        let full_timeout = node_1.next_timeout().await;
+        assert_eq!(full_timeout.timeout().round(), 1);
+    });
+}
+
+#[test]
+/// A regular proposal that extends the QC of the previous round has no SyncInfo. The receiver
+/// enters the round with the QC in the block and votes.
+fn slim_proposal_has_no_sync_info() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let local_config = ConsensusConfig {
+        slim_proposal_msgs: true,
+        ..Default::default()
+    };
+    let mut nodes = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        1,
+        None,
+        None,
+        None,
+        Some(local_config),
+        None,
+        None,
+        false,
+    );
+    let node = &mut nodes[0];
+    timed_block_on(&runtime, async {
+        let proposal_msg = node.next_proposal().await;
+        assert!(proposal_msg.sync_info().is_none());
+        assert_eq!(proposal_msg.proposal().round(), 1);
+        proposal_msg.verify_well_formed().unwrap();
+        let proposal_id = proposal_msg.proposal().id();
+        node.round_manager
+            .process_proposal_msg(proposal_msg)
+            .await
+            .unwrap();
+        let vote_msg = node.next_vote().await;
+        assert_eq!(vote_msg.vote().vote_data().proposed().id(), proposal_id);
     });
 }
 
