@@ -13,7 +13,8 @@ use aptos_config::{
 };
 use aptos_logger::prelude::*;
 use aptos_storage_service_types::{
-    requests::StorageServiceRequest, responses::StorageServerSummary,
+    requests::StorageServiceRequest,
+    responses::{ProtocolMetadata, StorageServerSummary},
 };
 use aptos_time_service::TimeService;
 use dashmap::DashMap;
@@ -323,6 +324,37 @@ impl PeerStates {
 
     /// Updates the storage summary for the given peer
     pub fn update_summary(&self, peer: PeerNetworkId, storage_summary: StorageServerSummary) {
+        // Drop summaries that advertise a zero max chunk size. Those values
+        // cannot be used for streaming and must not raise the peer's score.
+        if protocol_metadata_has_zero_chunk_size(&storage_summary.protocol_metadata) {
+            warn!(
+                (LogSchema::new(LogEntry::StorageSummaryResponse)
+                    .event(LogEvent::ResponseError)
+                    .message("Dropping storage summary with a zero max chunk size")
+                    .peer(&peer))
+            );
+            // Ensure the peer exists, then score the invalid summary as an error
+            // using a single map lock so we never deadlock on DashMap.
+            {
+                let mut entry = self
+                    .peer_to_state
+                    .entry(peer)
+                    .or_insert(PeerState::new(self.data_client_config.clone()));
+                let old_score = entry.get_score();
+                entry.update_score_error(ErrorType::NotUseful);
+                let new_score = entry.get_score();
+                if old_score > IGNORE_PEER_THRESHOLD && new_score <= IGNORE_PEER_THRESHOLD {
+                    info!(
+                        (LogSchema::new(LogEntry::PeerStates)
+                            .event(LogEvent::PeerIgnored)
+                            .message("Peer will be ignored")
+                            .peer(&peer))
+                    );
+                }
+            }
+            return;
+        }
+
         self.peer_to_state
             .entry(peer)
             .or_insert(PeerState::new(self.data_client_config.clone()))
@@ -423,14 +455,20 @@ pub(crate) fn calculate_optimal_chunk_sizes(
     max_transaction_chunk_sizes: Vec<u64>,
     max_transaction_output_chunk_size: Vec<u64>,
 ) -> OptimalChunkSizes {
-    let epoch_chunk_size = median_or_max(max_epoch_chunk_sizes, config.max_epoch_chunk_size);
-    let state_chunk_size = median_or_max(max_state_chunk_sizes, config.max_state_chunk_size);
+    let epoch_chunk_size = median_or_max(
+        filter_zero_chunk_sizes(max_epoch_chunk_sizes),
+        config.max_epoch_chunk_size,
+    );
+    let state_chunk_size = median_or_max(
+        filter_zero_chunk_sizes(max_state_chunk_sizes),
+        config.max_state_chunk_size,
+    );
     let transaction_chunk_size = median_or_max(
-        max_transaction_chunk_sizes,
+        filter_zero_chunk_sizes(max_transaction_chunk_sizes),
         config.max_transaction_chunk_size,
     );
     let transaction_output_chunk_size = median_or_max(
-        max_transaction_output_chunk_size,
+        filter_zero_chunk_sizes(max_transaction_output_chunk_size),
         config.max_transaction_output_chunk_size,
     );
 
@@ -440,6 +478,19 @@ pub(crate) fn calculate_optimal_chunk_sizes(
         transaction_chunk_size,
         transaction_output_chunk_size,
     }
+}
+
+/// Drops zero max chunk sizes so they cannot become the selected median.
+fn filter_zero_chunk_sizes(values: Vec<u64>) -> Vec<u64> {
+    values.into_iter().filter(|value| *value > 0).collect()
+}
+
+/// Returns true iff any advertised max chunk size is zero.
+fn protocol_metadata_has_zero_chunk_size(metadata: &ProtocolMetadata) -> bool {
+    metadata.max_epoch_chunk_size == 0
+        || metadata.max_state_chunk_size == 0
+        || metadata.max_transaction_chunk_size == 0
+        || metadata.max_transaction_output_chunk_size == 0
 }
 
 /// Calculates the median of the given set of values (if it exists)
