@@ -9,7 +9,7 @@ use crate::{
         BlockReader,
     },
     counters,
-    payload_manager::TPayloadManager,
+    payload_manager::{PayloadAvailabilityError, TPayloadManager},
     persistent_liveness_storage::{
         PersistentLivenessStorage, RecoveryData, RootInfo, RootMetadata,
     },
@@ -20,7 +20,6 @@ use crate::{
     util::time_service::TimeService,
 };
 use anyhow::{bail, ensure, format_err, Context};
-use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
 use aptos_consensus_types::{
     block::Block,
@@ -619,7 +618,7 @@ impl BlockStore {
             .check_denied_inline_transactions(block, block_txn_filter_config)
     }
 
-    pub fn check_payload(&self, proposal: &Block) -> Result<(), BitVec> {
+    pub fn check_payload(&self, proposal: &Block) -> Result<(), PayloadAvailabilityError> {
         self.payload_manager.check_payload_availability(proposal)
     }
 

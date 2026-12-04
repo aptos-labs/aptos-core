@@ -25,6 +25,7 @@ use crate::{
     monitor,
     network::NetworkSender,
     network_interface::ConsensusMsg,
+    payload_manager::PayloadAvailabilityError,
     pending_order_votes::{OrderVoteReceptionResult, PendingOrderVotes},
     pending_votes::{VoteReceptionResult, VoteStatus},
     persistent_liveness_storage::PersistentLivenessStorage,
@@ -1095,12 +1096,13 @@ impl RoundManager {
 
         match self.block_store.get_block_for_round(round) {
             None => RoundTimeoutReason::ProposalNotReceived,
-            Some(block) => {
-                if let Err(missing_authors) = self.block_store.check_payload(block.block()) {
+            Some(block) => match self.block_store.check_payload(block.block()) {
+                Err(PayloadAvailabilityError::Missing(missing_authors)) => {
                     RoundTimeoutReason::PayloadUnavailable { missing_authors }
-                } else {
+                },
+                Err(PayloadAvailabilityError::AuthorMismatch { .. }) | Ok(()) => {
                     RoundTimeoutReason::Unknown
-                }
+                },
             },
         }
     }
@@ -1435,23 +1437,29 @@ impl RoundManager {
         }
 
         let block_store = self.block_store.clone();
-        if block_store.check_payload(&proposal).is_err() {
-            debug!("Payload not available locally for block: {}", proposal.id());
-            counters::CONSENSUS_PROPOSAL_PAYLOAD_AVAILABILITY
-                .with_label_values(&["missing"])
-                .inc();
-            let start_time = Instant::now();
-            let deadline = self.round_state.current_round_deadline();
-            let future = async move {
-                (
-                    block_store.wait_for_payload(&proposal, deadline).await,
-                    proposal,
-                    start_time,
-                )
-            }
-            .boxed();
-            self.futures.push(future);
-            return Ok(());
+        match block_store.check_payload(&proposal) {
+            Ok(()) => {},
+            Err(PayloadAvailabilityError::Missing(_)) => {
+                debug!("Payload not available locally for block: {}", proposal.id());
+                counters::CONSENSUS_PROPOSAL_PAYLOAD_AVAILABILITY
+                    .with_label_values(&["missing"])
+                    .inc();
+                let start_time = Instant::now();
+                let deadline = self.round_state.current_round_deadline();
+                let future = async move {
+                    (
+                        block_store.wait_for_payload(&proposal, deadline).await,
+                        proposal,
+                        start_time,
+                    )
+                }
+                .boxed();
+                self.futures.push(future);
+                return Ok(());
+            },
+            Err(error @ PayloadAvailabilityError::AuthorMismatch { .. }) => {
+                return Err(error.into());
+            },
         }
 
         counters::CONSENSUS_PROPOSAL_PAYLOAD_AVAILABILITY
