@@ -470,9 +470,6 @@ pub enum RuntimeInvariantViolation {
     #[error("CallClosure: closure_src object has descriptor {descriptor_id}, not the closure descriptor")]
     ClosureSrcNotClosure { descriptor_id: u32 },
 
-    #[error("CallClosure: callee has {num_params} params, exceeds 64-bit mask capacity")]
-    TooManyClosureParams { num_params: usize },
-
     #[error("CallClosure: mask {mask:#b} references parameters beyond callee's {num_params}")]
     ClosureMaskExceedsParams { mask: u64, num_params: usize },
 
