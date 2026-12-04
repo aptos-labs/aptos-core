@@ -216,15 +216,6 @@ jobs:
         shell: bash
         run: gcloud config set project aptos-forge-gcp-0
 
-      # Forge reads its cluster config from S3.
-      - name: Configure AWS credentials
-        if: ${{ !inputs.SKIP_JOB }}
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: arn:aws:iam::${{ secrets.ENV_ECR_AWS_ACCOUNT_NUM }}:role/github-actions-forge-config
-          aws-region: us-west-2
-          role-duration-seconds: ${{ steps.calculate-auth-duration.outputs.auth_duration }}
-
       - name: Check for Forge images
         if: ${{ !inputs.SKIP_JOB }}
         id: check-forge-images
