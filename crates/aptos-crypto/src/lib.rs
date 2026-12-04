@@ -21,6 +21,7 @@ pub mod input_secret;
 pub mod ml_kem;
 pub mod multi_ed25519;
 pub mod noise;
+pub mod noise_pq;
 pub mod player;
 pub mod poseidon_bn254;
 pub mod secp256k1_ecdsa;
