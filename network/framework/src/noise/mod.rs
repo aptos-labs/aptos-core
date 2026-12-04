@@ -108,5 +108,55 @@ pub mod stream;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 
+use aptos_crypto::ml_kem::PqNoiseSuite;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Negotiated Noise handshake cipher suite for a connection.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandshakeSuite {
+    /// Legacy `Noise_IK_25519_AESGCM_SHA256`.
+    #[default]
+    ClassicalX25519,
+    /// Hybrid `Noise_pqIK_X25519MLKEM768_AESGCM_SHA256`.
+    HybridX25519MlKem768,
+    /// Hybrid `Noise_pqIK_X25519MLKEM1024_AESGCM_SHA256`.
+    HybridX25519MlKem1024,
+}
+
+impl HandshakeSuite {
+    /// Convert from optional post-quantum suite (`None` => classical X25519).
+    pub fn from_pq_suite(suite: Option<PqNoiseSuite>) -> Self {
+        match suite {
+            None => Self::ClassicalX25519,
+            Some(PqNoiseSuite::X25519MlKem768AesGcmSha256) => Self::HybridX25519MlKem768,
+            Some(PqNoiseSuite::X25519MlKem1024AesGcmSha256) => Self::HybridX25519MlKem1024,
+        }
+    }
+
+    /// Return the static Prometheus / telemetry label string for this handshake suite.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ClassicalX25519 => "classical_x25519",
+            Self::HybridX25519MlKem768 => "hybrid_x25519_mlkem768",
+            Self::HybridX25519MlKem1024 => "hybrid_x25519_mlkem1024",
+        }
+    }
+
+    /// Returns true if this connection negotiated post-quantum hybrid protection.
+    pub fn is_post_quantum(&self) -> bool {
+        !matches!(self, Self::ClassicalX25519)
+    }
+}
+
+impl fmt::Display for HandshakeSuite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
 pub use error::NoiseHandshakeError;
-pub use handshake::{AntiReplayTimestamps, HandshakeAuthMode, NoiseUpgrader};
+pub use handshake::{
+    AntiReplayTimestamps, HandshakeAuthMode, NoiseUpgrader, PendingAntiReplayCommit, PQ_WIRE_MAGIC,
+};
