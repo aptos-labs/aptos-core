@@ -539,10 +539,10 @@ mod tests {
             .expect("the intrinsic crate manifest exists");
         let command = rust_driver_command(&executable);
         assert_eq!(command.get_program(), Path::new("lake"));
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            vec![std::ffi::OsStr::new("env"), executable.as_os_str()]
-        );
+        assert_eq!(command.get_args().collect::<Vec<_>>(), vec![
+            std::ffi::OsStr::new("env"),
+            executable.as_os_str()
+        ]);
         assert_eq!(command.get_current_dir(), Some(package.as_path()));
     }
 
