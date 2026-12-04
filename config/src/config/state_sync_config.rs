@@ -513,8 +513,73 @@ impl ConfigSanitizer for StateSyncConfig {
         node_type: NodeType,
         chain_id: Option<ChainId>,
     ) -> Result<(), Error> {
-        // Sanitize the state sync driver config
-        StateSyncDriverConfig::sanitize(node_config, node_type, chain_id)
+        // Sanitize the nested state sync configs
+        StateSyncDriverConfig::sanitize(node_config, node_type, chain_id)?;
+        StorageServiceConfig::sanitize(node_config, node_type, chain_id)?;
+        AptosDataClientConfig::sanitize(node_config, node_type, chain_id)
+    }
+}
+
+/// Rejects any advertised or requested max chunk size of 0. A zero chunk size
+/// cannot make sync progress and can stall downstream VFNs.
+fn sanitize_max_chunk_sizes(
+    sanitizer_name: String,
+    max_epoch_chunk_size: u64,
+    max_state_chunk_size: u64,
+    max_transaction_chunk_size: u64,
+    max_transaction_output_chunk_size: u64,
+) -> Result<(), Error> {
+    let chunk_sizes = [
+        ("max_epoch_chunk_size", max_epoch_chunk_size),
+        ("max_state_chunk_size", max_state_chunk_size),
+        ("max_transaction_chunk_size", max_transaction_chunk_size),
+        (
+            "max_transaction_output_chunk_size",
+            max_transaction_output_chunk_size,
+        ),
+    ];
+    for (field_name, chunk_size) in chunk_sizes {
+        if chunk_size < 1 {
+            return Err(Error::ConfigSanitizerFailed(
+                sanitizer_name,
+                format!("{} must be at least 1, but got {}", field_name, chunk_size),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ConfigSanitizer for StorageServiceConfig {
+    fn sanitize(
+        node_config: &NodeConfig,
+        _node_type: NodeType,
+        _chain_id: Option<ChainId>,
+    ) -> Result<(), Error> {
+        let storage_service_config = &node_config.state_sync.storage_service;
+        sanitize_max_chunk_sizes(
+            Self::get_sanitizer_name(),
+            storage_service_config.max_epoch_chunk_size,
+            storage_service_config.max_state_chunk_size,
+            storage_service_config.max_transaction_chunk_size,
+            storage_service_config.max_transaction_output_chunk_size,
+        )
+    }
+}
+
+impl ConfigSanitizer for AptosDataClientConfig {
+    fn sanitize(
+        node_config: &NodeConfig,
+        _node_type: NodeType,
+        _chain_id: Option<ChainId>,
+    ) -> Result<(), Error> {
+        let data_client_config = &node_config.state_sync.aptos_data_client;
+        sanitize_max_chunk_sizes(
+            Self::get_sanitizer_name(),
+            data_client_config.max_epoch_chunk_size,
+            data_client_config.max_state_chunk_size,
+            data_client_config.max_transaction_chunk_size,
+            data_client_config.max_transaction_output_chunk_size,
+        )
     }
 }
 
@@ -843,6 +908,91 @@ mod tests {
             StateSyncConfig::sanitize(&node_config, NodeType::Validator, Some(ChainId::testnet()))
                 .unwrap_err();
         assert!(matches!(error, Error::ConfigSanitizerFailed(_, _)));
+    }
+
+    #[test]
+    fn test_sanitize_default_chunk_sizes() {
+        let node_config = NodeConfig::default();
+        StateSyncConfig::sanitize(&node_config, NodeType::Validator, Some(ChainId::testnet()))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_sanitize_zero_storage_service_chunk_sizes() {
+        let setters: Vec<(&str, fn(&mut StorageServiceConfig))> = vec![
+            ("max_epoch_chunk_size", |config| {
+                config.max_epoch_chunk_size = 0
+            }),
+            ("max_state_chunk_size", |config| {
+                config.max_state_chunk_size = 0
+            }),
+            ("max_transaction_chunk_size", |config| {
+                config.max_transaction_chunk_size = 0
+            }),
+            ("max_transaction_output_chunk_size", |config| {
+                config.max_transaction_output_chunk_size = 0
+            }),
+        ];
+
+        for (field_name, setter) in setters {
+            let mut node_config = NodeConfig::default();
+            setter(&mut node_config.state_sync.storage_service);
+
+            let error = StateSyncConfig::sanitize(
+                &node_config,
+                NodeType::Validator,
+                Some(ChainId::testnet()),
+            )
+            .expect_err(&format!(
+                "sanitizer should reject storage_service.{} = 0",
+                field_name
+            ));
+            assert!(
+                matches!(error, Error::ConfigSanitizerFailed(_, _)),
+                "unexpected error for storage_service.{}: {:?}",
+                field_name,
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_zero_data_client_chunk_sizes() {
+        let setters: Vec<(&str, fn(&mut AptosDataClientConfig))> = vec![
+            ("max_epoch_chunk_size", |config| {
+                config.max_epoch_chunk_size = 0
+            }),
+            ("max_state_chunk_size", |config| {
+                config.max_state_chunk_size = 0
+            }),
+            ("max_transaction_chunk_size", |config| {
+                config.max_transaction_chunk_size = 0
+            }),
+            ("max_transaction_output_chunk_size", |config| {
+                config.max_transaction_output_chunk_size = 0
+            }),
+        ];
+
+        for (field_name, setter) in setters {
+            let mut node_config = NodeConfig::default();
+            setter(&mut node_config.state_sync.aptos_data_client);
+
+            let error = StateSyncConfig::sanitize(
+                &node_config,
+                NodeType::Validator,
+                Some(ChainId::testnet()),
+            )
+            .expect_err(&format!(
+                "sanitizer should reject aptos_data_client.{} = 0",
+                field_name
+            ));
+            assert!(
+                matches!(error, Error::ConfigSanitizerFailed(_, _)),
+                "unexpected error for aptos_data_client.{}: {:?}",
+                field_name,
+                error
+            );
+        }
     }
 
     /// Creates and returns a node config with the syncing modes set to execution
