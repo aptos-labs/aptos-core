@@ -5,7 +5,7 @@
 
 use mono_move_core::{
     BytecodeOffset, ExecutionErrorKind, FunctionDefinitionIndex, IntTy, IntoExecutionError,
-    ResourceProviderError, VMInternalError,
+    NoLayout, ResourceProviderError, VMInternalError,
 };
 use move_core_types::{
     account_address::AccountAddress,
@@ -228,7 +228,11 @@ impl RuntimeError {
             | ValueNotSerializable(_)
             | FunctionValuesNotOrdered
             | InvariantViolation(_)
-            | ResourceProvider(_)
+            | ResourceProvider(
+                ResourceProviderError::InvariantViolation(_)
+                | ResourceProviderError::Interrupted
+                | ResourceProviderError::TypeTooLarge,
+            )
             | Unsupported(_) => false,
         }
     }
@@ -595,6 +599,14 @@ pub enum RuntimeInvariantViolation {
 
     #[error("reentrancy checker: module lock counter underflow")]
     ReentrancyLockUnderflow,
+}
+
+/// Reports an oversized layout as `TypeTooLarge` and an unavailable layout as
+/// a `ValueLayoutNotFound` invariant violation.
+pub(crate) fn no_value_layout(no_layout: NoLayout) -> VMInternalError {
+    no_layout.into_error(RuntimeError::InvariantViolation(
+        RuntimeInvariantViolation::ValueLayoutNotFound,
+    ))
 }
 
 /// Successful terminal outcomes from `Interpreter::run`.

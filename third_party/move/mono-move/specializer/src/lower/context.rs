@@ -6,7 +6,7 @@
 //! Builds frame layout information (slot offsets/sizes) needed by the lowerer.
 //! All lookups are O(1) via indexed Vecs — no maps.
 
-use super::LoweringError;
+use super::{frame_too_large, LoweringError};
 use crate::{
     lower::{
         gc_layout::{derive_frame_layout, shifted_field_pointer_offsets, type_pointer_offsets},
@@ -20,7 +20,6 @@ use crate::{
     },
 };
 use mono_move_core::{
-    align_up_u32, checked_align_up_u32,
     interner::{InternedFunctionRef, InternedIdentifier, InternedModuleId, TypeSubstitutionError},
     native::{NativeIdx, NativeResolver},
     next_captured_value_offset,
@@ -30,9 +29,10 @@ use mono_move_core::{
     },
     value_layout::REF_LAYOUT_ID,
     Code, DescriptorId, FieldDecl, FieldValueLayout, FrameLayoutInfo, FrameOffset,
-    FrameworkSymbols, Function, Interner, LayoutFlags, LayoutId, LayoutProvider, NominalFields,
-    PreparedModule, SizedSlot, SortedSafePointEntries, VMInternalError, VMResult, ValueLayout,
-    VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
+    FrameworkSymbols, Function, Interner, LayoutCursor, LayoutFlags, LayoutId, LayoutLimitError,
+    LayoutProvider, NoLayout, NominalFields, PreparedModule, SizedSlot, SortedSafePointEntries,
+    TooLarge, VMInternalError, VMResult, ValueLayout, VariantValueLayout, ENUM_DATA_OFFSET,
+    FRAME_METADATA_SIZE, MAX_ALIGN,
 };
 use move_binary_format::{
     access::ModuleAccess,
@@ -44,30 +44,41 @@ use shared_dsa::{UnorderedMap, UnorderedSet};
 /// Alignment the frame's data region (params + locals + scratch) is rounded to.
 const FRAME_ALIGN: u32 = MAX_ALIGN as u32;
 
-/// Reserves `size` bytes for a scratch/box slot at the current end of the frame
-/// data region (rounded up to [`FRAME_ALIGN`]), advances `frame_data_size` past
-/// it, and returns the slot's offset.
-fn reserve_slot(frame_data_size: &mut u32, size: u32) -> FrameOffset {
-    let offset = align_up_u32(*frame_data_size, FRAME_ALIGN);
-    *frame_data_size = offset + size;
-    FrameOffset(offset)
+/// Appends a scratch slot aligned to [`FRAME_ALIGN`] and returns its frame offset.
+/// Returns `FrameTooLarge` if alignment or placement takes the end past `u32::MAX`.
+fn reserve_slot(frame: &mut LayoutCursor, size: u32) -> VMResult<FrameOffset> {
+    let offset = frame.place(size, FRAME_ALIGN).map_err(frame_too_large)?;
+    Ok(FrameOffset(offset))
 }
 
-/// Size in bytes of `ty`. Errors when the type is not sized; `label`
-/// identifies the value in the error message.
+/// Skip reason when lowering needs a size or layout that discovery could not resolve.
+const NOT_ALL_TYPES_CONCRETE: &str = "not all types are concrete";
+
+/// Classifies a missing descriptor or derived layout. Only a type recorded as
+/// too large ([`NoLayout::TooLarge`]) identifies a size limit.
+pub(crate) fn missing_layout_reason(layouts: &dyn LayoutProvider, ty: InternedType) -> NoLayout {
+    match layouts.layout_id(ty) {
+        Ok(_) => NoLayout::NotPublished,
+        Err(no_layout) => no_layout,
+    }
+}
+
+/// Returns the slot size in bytes. An oversized layout yields the type limit
+/// error when the slot needs that layout. An unavailable slot size is an
+/// invariant violation labeled with `label`.
 pub fn concrete_type_size(
     layouts: &dyn LayoutProvider,
     ty: InternedType,
     label: &'static str,
 ) -> VMResult<u32> {
-    let (size, _) = layouts
+    layouts
         .size_and_align(ty)
-        .ok_or(LoweringError::NoConcreteSize { label })?;
-    Ok(size)
+        .map(|(size, _)| size)
+        .map_err(|no_layout| no_layout.into_error(LoweringError::NoConcreteSize { label }))
 }
 
-/// Byte width of the pointee of reference type `ref_ty`. Errors when `ref_ty`
-/// is not a reference, or when its pointee is not sized.
+/// Returns the pointee's slot size via [`concrete_type_size`]. A non-reference
+/// `ref_ty` is an invariant violation.
 pub fn ref_pointee_size(layouts: &dyn LayoutProvider, ref_ty: InternedType) -> VMResult<u32> {
     let pointee = strip_ref(ref_ty).ok_or(LoweringError::ExpectedReferenceType)?;
     concrete_type_size(layouts, pointee, "ref pointee type")
@@ -180,15 +191,32 @@ fn layout_type_args_for_native(
     Vec::new()
 }
 
-/// Publishes a struct descriptor for `ty`, recording it in `descriptors`.
-/// A no-op when `ty` is not sized.
+/// Returns the type of the event payload retained for output serialization.
+//
+// TODO(completeness): Let natives declare which payload types need a layout for serialization.
+fn serialized_type_arg_for_native(
+    interner: &impl Interner,
+    module_id: InternedModuleId,
+    func_name: InternedIdentifier,
+    callee_ty_args: &[InternedType],
+) -> Option<InternedType> {
+    let ty = callee_ty_args.first().copied()?;
+    let event = interner.module_id_of(&AccountAddress::ONE, ident_str!("event"));
+    let keeps_value = module_id == event
+        && (func_name == interner.identifier_of(ident_str!("write_to_event_store"))
+            || func_name == interner.identifier_of(ident_str!("write_module_event_to_store")));
+    keeps_value.then_some(ty)
+}
+
+/// Publishes and records a GC descriptor for `ty` if its slot size is known.
 fn publish_struct_descriptor_for(
     ctx: &impl SpecializerContext,
     ty: InternedType,
     descriptors: &mut UnorderedMap<InternedType, DescriptorId>,
 ) -> VMResult<()> {
-    let Some((size, _)) = ctx.size_and_align(ty) else {
-        return Ok(());
+    let size = match ctx.size_and_align(ty) {
+        Ok((size, _)) => size,
+        Err(NoLayout::TooLarge | NoLayout::NotPublished) => return Ok(()),
     };
     let ptr_offsets = type_pointer_offsets(ctx, ty)?
         .into_iter()
@@ -233,18 +261,19 @@ pub struct DiscoveredClosurePack {
     pub persistent: bool,
 }
 
-/// Captured-data layout of one `PackClosure`. Distinguishes the three cases the
-/// build pass must act on, so it needn't re-derive them from the mask.
+/// Result of discovering the captured-data layout for one `PackClosure`.
 #[derive(Clone, Copy)]
 pub enum CapturedDataLayout {
     /// Closure captures nothing; no captured-data object is allocated.
     NonCapturing,
     /// Concrete capturing closure with its resolved captured-data layout.
     Capturing(ClosureCapturedInfo),
-    /// A captured type has no layout, which only an open type can lack. The
-    /// module-wide discovery pass walks generic functions and reaches it;
-    /// lowering an instantiated function never should.
+    /// A capture's layout is unresolved during discovery, for example in a generic
+    /// function. Lowering a fully instantiated function requires a resolved record.
     NotDerivable,
+    /// A capture has an oversized layout, or the combined capture region exceeds
+    /// `u32::MAX`. Discovery publishes no layout or descriptor for the capture region.
+    TooLarge,
 }
 
 /// One variant field's location within the enum data region. Offset is
@@ -361,8 +390,11 @@ pub struct LoweringContext<'a> {
     /// GC pointer offsets from here.
     pub layouts: &'a dyn LayoutProvider,
     pub home_slots: Vec<SizedSlot>,
-    /// End offset of the home-slot region; feeds `callee_base`.
+    /// Offset of frame metadata, after the overlapping home and return slots and
+    /// any resource-box or enum-pointer scratch slots.
     pub frame_data_size: u32,
+    /// Offset just past the frame metadata where callee argument and return slots begin.
+    pub callee_base: u32,
     /// In IR order; indexed by `LoweringState::call_site_cursor`.
     pub call_sites: Vec<CallSiteInfo>,
     /// Where `Instr::Ret` writes before the `Return` micro-op. Laid out
@@ -408,15 +440,11 @@ pub struct LoweringContext<'a> {
     /// micro-op (`EnumNew` is the only allocator and writes the pointer here
     /// after allocating), so it needs no GC tracking.
     pub enum_ptr_scratch: Option<FrameOffset>,
-    /// Concrete `vector<T>` -> the descriptor published for its element.
-    ///
-    /// Invariant: contains an entry for every vector type used in this
-    /// function.
+    /// GC descriptors for vector types whose element slots can be laid out.
+    /// Operations that need a descriptor check for an entry during lowering.
     pub vec_descriptors: UnorderedMap<InternedType, DescriptorId>,
-    /// Concrete resource or box type -> its struct descriptor.
-    ///
-    /// Invariant: contains an entry for every resource type used in this
-    /// function.
+    /// GC descriptors for resource or box types with a known slot layout.
+    /// A resource read can report absence without a descriptor.
     pub struct_descriptors: UnorderedMap<InternedType, DescriptorId>,
     /// Concrete enum type -> its descriptor + per-variant field layout.
     ///
@@ -454,9 +482,7 @@ impl LoweringContext<'_> {
 /// context was built, or the function is intentionally skipped with a
 /// human-readable reason for display in the snapshot baseline.
 ///
-/// Distinct from the `Err` return: internal-invariant violations stay on
-/// the `Err` path because they indicate a real bug. `Skipped` is reserved
-/// for "this function is out of scope for the current lowering, on purpose".
+/// Layout limit errors and invariant violations propagate through `Err`.
 pub enum BuildContextOutcome<'a> {
     Built(LoweringContext<'a>),
     Skipped(&'static str),
@@ -464,9 +490,8 @@ pub enum BuildContextOutcome<'a> {
 
 /// Outcome of attempting to lower a function: either a fully lowered
 /// [`Function`] was produced, or lowering was skipped for an
-/// out-of-scope feature. Mirrors [`BuildContextOutcome`]: `Skipped` is a
-/// non-fatal "not yet supported," while internal-invariant violations
-/// still travel on the `Err` path.
+/// unsupported case. As with [`BuildContextOutcome`], layout limits and
+/// invariant violations propagate through `Err`.
 pub enum LoweringOutcome {
     Built(Function),
     Skipped(&'static str),
@@ -504,9 +529,12 @@ fn instantiate_callee_signature(
 /// Returns:
 ///
 /// - `Ok(Built(ctx))` on success.
-/// - `Ok(Skipped(reason))` if any type can't be handled — the reason
-///   is a short label shown in the snapshot baseline.
-/// - `Err(_)` for internal-invariant failures (real bugs).
+/// - `Ok(Skipped(reason))` when lowering must defer or skip the function.
+///   The reason appears in the snapshot baseline.
+/// - [`LayoutLimitError::FrameTooLarge`] if the frame exceeds `u32::MAX`.
+/// - [`LayoutLimitError::TypeTooLarge`] if a required type or captured-data layout
+///   exceeds the `u32` limit.
+/// - Internal errors if lowering encounters inconsistent input or metadata.
 pub fn try_build_context<'a>(
     module_ir: &'a ModuleIR,
     func_ir: &FunctionIR,
@@ -549,17 +577,16 @@ pub fn try_build_context<'a>(
     // canonicalization step is pure overhead for this caller.
     let home_list = interner.type_list_of(&func_ir.home_slot_types);
     let home_list = interner.subst_type_list(home_list, ty_args)?;
-    let Some(home_slots) = layout_slots(layouts, 0, view_type_list(home_list)) else {
-        return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
+    let mut home_cursor = LayoutCursor::new();
+    let Some(home_slots) = layout_slots(layouts, &mut home_cursor, view_type_list(home_list))?
+    else {
+        return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
     };
     // `frame_data_size` must be `FRAME_ALIGN`-aligned so that
     // `callee_base = frame_data_size + FRAME_METADATA_SIZE` is also
     // aligned (the runtime writes saved pc/fp/func_id as `u64`s
     // starting at `frame_data_size`).
-    let mut frame_data_size = align_up_u32(
-        home_slots.last().map(|s| s.offset.0 + s.size).unwrap_or(0),
-        FRAME_ALIGN,
-    );
+    let home_end = home_cursor.align_to(FRAME_ALIGN).map_err(frame_too_large)?;
 
     // 3. Build `return_slots` from this function's own signature.
     let own_ret_list = module_ir
@@ -567,26 +594,16 @@ pub fn try_build_context<'a>(
         .function_signature_at(func_ir.handle_idx)
         .returns;
     let own_ret_list = interner.subst_type_list(own_ret_list, ty_args)?;
-    let Some(return_slots) = layout_slots(layouts, 0, view_type_list(own_ret_list)) else {
-        return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
+    let mut ret_cursor = LayoutCursor::new();
+    let Some(return_slots) = layout_slots(layouts, &mut ret_cursor, view_type_list(own_ret_list))?
+    else {
+        return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
     };
 
-    // The return values are written at offsets [0, ret_size) of the function's
-    // own frame. They share storage with the args/locals region (the calling
-    // convention reuses that space on return), so `args_and_locals_size` must
-    // be ≥ ret_size — otherwise the return writes would land in frame metadata.
-    // Leaf functions with no params/locals but a non-empty return signature
-    // trip this without the bump.
-    let ret_end = align_up_u32(
-        return_slots
-            .last()
-            .map(|s| s.offset.0 + s.size)
-            .unwrap_or(0),
-        FRAME_ALIGN,
-    );
-    if ret_end > frame_data_size {
-        frame_data_size = ret_end;
-    }
+    // Home and return slots share storage starting at offset zero. The larger
+    // aligned end keeps both regions clear of the frame metadata.
+    let ret_end = ret_cursor.align_to(FRAME_ALIGN).map_err(frame_too_large)?;
+    let mut frame = LayoutCursor::starting_at(home_end.max(ret_end));
 
     // 4. Verify that each resource op targets a struct in this module, as the
     //    runtime reentrancy check requires. Resource ops take local struct
@@ -612,7 +629,9 @@ pub fn try_build_context<'a>(
         }
         needs_resource_box_slot |= matches!(instr, Instr::MoveTo { .. } | Instr::MoveFrom { .. });
     }
-    let resource_box_slot = needs_resource_box_slot.then(|| reserve_slot(&mut frame_data_size, 8));
+    let resource_box_slot = needs_resource_box_slot
+        .then(|| reserve_slot(&mut frame, 8))
+        .transpose()?;
 
     // 5. Single IR pass over the function's enum ops: (1) verify each one's enum
     //    layout was derivable during discovery, and (2) detect whether
@@ -625,9 +644,12 @@ pub fn try_build_context<'a>(
         // Discovery keys `enum_layouts` by the substituted type.
         let enum_ty = interner.subst_type(enum_ty, ty_args)?;
         if !descriptors.enum_layouts.contains_key(&enum_ty) {
-            // Skip the whole function when any enum op references an enum whose
-            // layout was not derivable.
-            return Ok(BuildContextOutcome::Skipped("enum layout not derivable"));
+            return match missing_layout_reason(layouts, enum_ty) {
+                NoLayout::TooLarge => Err(LayoutLimitError::TypeTooLarge.into()),
+                NoLayout::NotPublished => {
+                    Ok(BuildContextOutcome::Skipped("enum layout not derivable"))
+                },
+            };
         }
         // Pack/unpack may need an 8-byte scratch to keep the enum pointer out of
         // an aliased field slot (resolved per-instruction in lowering; the exact
@@ -639,14 +661,30 @@ pub fn try_build_context<'a>(
             needs_enum_ptr_scratch = true;
         }
     }
-    let enum_ptr_scratch = needs_enum_ptr_scratch.then(|| reserve_slot(&mut frame_data_size, 8));
+    let enum_ptr_scratch = needs_enum_ptr_scratch
+        .then(|| reserve_slot(&mut frame, 8))
+        .transpose()?;
+
+    // The aligned home and return regions and the 8-byte scratch slots leave
+    // `frame_data_size` aligned for the frame metadata.
+    let frame_data_size = frame.end();
+    frame
+        .place(FRAME_METADATA_SIZE as u32, 1)
+        .map_err(frame_too_large)?;
+    let callee_base = frame.end();
+    let callee_slots = |list: InternedTypeList| {
+        layout_typed_slots_contiguously(
+            layouts,
+            &mut LayoutCursor::starting_at(callee_base),
+            view_type_list(list),
+        )
+    };
 
     // TODO(perf): we need to revisit the complexity and performance of this function
     // after support for generic monomorphization is in place.
     // 6. Lay out every callee-frame region in a single IR-order pass: regular
     //    calls (`Call`) and closures (`PackClosure`/`CallClosure`) are disjoint
     //    instruction kinds writing disjoint outputs, so one walk serves both.
-    let callee_base = frame_data_size + FRAME_METADATA_SIZE as u32;
     let mut call_sites = Vec::new();
     let mut closure_pack_sites = Vec::new();
     let mut closure_call_sites: Vec<Vec<TypedSlot>> = Vec::new();
@@ -702,10 +740,14 @@ pub fn try_build_context<'a>(
                         info.values_size,
                         Some(info.layout_id),
                     ),
-                    // Discovery ran under this function's type arguments, so
-                    // every capture type is closed and its layout derivable.
+                    // Instantiated captures must have a published layout record.
                     CapturedDataLayout::NotDerivable => {
                         return Err(LoweringError::CapturedLayoutNotDerivable.into());
+                    },
+                    // A capture can fit in its home slot and still have no value layout,
+                    // as with a vector whose element type is too large.
+                    CapturedDataLayout::TooLarge => {
+                        return Err(LayoutLimitError::TypeTooLarge.into());
                     },
                 };
                 closure_pack_sites.push(ClosurePackInfo {
@@ -724,10 +766,8 @@ pub fn try_build_context<'a>(
                     ));
                 };
                 let ret_list = interner.subst_type_list(*results, ty_args)?;
-                let Some(ret_slots) =
-                    layout_typed_slots_contiguously(layouts, callee_base, view_type_list(ret_list))
-                else {
-                    return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
+                let Some(ret_slots) = callee_slots(ret_list)? else {
+                    return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
                 };
                 closure_call_sites.push(ret_slots);
                 continue;
@@ -735,15 +775,11 @@ pub fn try_build_context<'a>(
             _ => continue,
         };
 
-        let Some(arg_slots) =
-            layout_typed_slots_contiguously(layouts, callee_base, view_type_list(param_list))
-        else {
-            return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
+        let Some(arg_slots) = callee_slots(param_list)? else {
+            return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
         };
-        let Some(ret_slots) =
-            layout_typed_slots_contiguously(layouts, callee_base, view_type_list(ret_list))
-        else {
-            return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
+        let Some(ret_slots) = callee_slots(ret_list)? else {
+            return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
         };
         let (callee_module_id, callee_func_name) = callee_identity(&module_ir.module, handle_idx);
         // TODO(correctness): choose `CallNative` from the callee definition's
@@ -754,6 +790,24 @@ pub fn try_build_context<'a>(
         // `check_natives_do_not_shadow`. Checking the definition changes which
         // modules are loaded and their gas charges.
         let native_idx = natives.resolve(callee_module_id, callee_func_name, call_ty_args);
+        // Check the event payload layout before execution can retain the value
+        // for output serialization.
+        if native_idx.is_some() {
+            if let Some(ty) = serialized_type_arg_for_native(
+                interner,
+                callee_module_id,
+                callee_func_name,
+                view_type_list(call_ty_args),
+            ) {
+                match layouts.layout_id(ty) {
+                    Ok(_) => {},
+                    Err(NoLayout::NotPublished) => {
+                        return Ok(BuildContextOutcome::Skipped(NOT_ALL_TYPES_CONCRETE));
+                    },
+                    Err(NoLayout::TooLarge) => return Err(LayoutLimitError::TypeTooLarge.into()),
+                }
+            }
+        }
         // Descriptor IDs for the native's resource types (published by the
         // discovery pass, keyed on the concrete type); e.g. `add_box` uses its
         // entry to box the inserted value.
@@ -814,6 +868,7 @@ pub fn try_build_context<'a>(
         layouts,
         home_slots,
         frame_data_size,
+        callee_base,
         call_sites,
         return_slots,
         return_types: own_ret_list,
@@ -829,20 +884,23 @@ pub fn try_build_context<'a>(
     }))
 }
 
-/// Lays out a contiguous sequence of typed slots starting at `base`,
-/// padding each to its natural alignment.
-///
-/// Returns `None` if any type is not sized.
+/// Places naturally aligned slots in order. On failure, the cursor still holds
+/// the end of the last successful placement. An unavailable slot size returns
+/// `Ok(None)`. An oversized slot layout returns `TypeTooLarge`. Overflow during
+/// placement returns `FrameTooLarge`.
 fn layout_typed_slots_contiguously(
     layouts: &dyn LayoutProvider,
-    base: u32,
+    cursor: &mut LayoutCursor,
     types: &[InternedType],
-) -> Option<Vec<TypedSlot>> {
+) -> VMResult<Option<Vec<TypedSlot>>> {
     let mut slots = Vec::with_capacity(types.len());
-    let mut offset = base;
     for &ty in types {
-        let (size, align) = layouts.size_and_align(ty)?;
-        offset = align_up_u32(offset, align);
+        let (size, align) = match layouts.size_and_align(ty) {
+            Ok(size_and_align) => size_and_align,
+            Err(NoLayout::NotPublished) => return Ok(None),
+            Err(NoLayout::TooLarge) => return Err(LayoutLimitError::TypeTooLarge.into()),
+        };
+        let offset = cursor.place(size, align).map_err(frame_too_large)?;
         slots.push(TypedSlot {
             slot: SizedSlot {
                 offset: FrameOffset(offset),
@@ -851,9 +909,8 @@ fn layout_typed_slots_contiguously(
             },
             ty,
         });
-        offset += size;
     }
-    Some(slots)
+    Ok(Some(slots))
 }
 
 /// Discards the type tags from [`layout_typed_slots_contiguously`].
@@ -863,15 +920,11 @@ fn layout_typed_slots_contiguously(
 /// non-contiguous strategy without affecting arg/ret callers.
 fn layout_slots(
     layouts: &dyn LayoutProvider,
-    base: u32,
+    cursor: &mut LayoutCursor,
     types: &[InternedType],
-) -> Option<Vec<SizedSlot>> {
-    Some(
-        layout_typed_slots_contiguously(layouts, base, types)?
-            .into_iter()
-            .map(|ts| ts.slot)
-            .collect(),
-    )
+) -> VMResult<Option<Vec<SizedSlot>>> {
+    Ok(layout_typed_slots_contiguously(layouts, cursor, types)?
+        .map(|slots| slots.into_iter().map(|ts| ts.slot).collect()))
 }
 
 /// Provides context to specializer so it can obtain external information
@@ -943,10 +996,13 @@ pub trait SpecializerContext: LayoutProvider {
         layout: ValueLayout,
     ) -> LayoutId;
 
-    /// Publishes `layout` for the type it was built for and returns its
-    /// assigned id. Idempotent. [`None`] if the layout carries no type, which
-    /// only variant bodies and the reserved reference and function layouts do.
+    /// Publishes a typed layout or reuses its existing ID. Returns `None` for
+    /// an anonymous layout or a type already recorded as oversized.
     fn publish_layout(&self, layout: ValueLayout) -> Option<LayoutId>;
+
+    /// Records the closed type `ty` as too large only if it has no record yet.
+    /// [`LayoutProvider::layout_id`] then returns [`NoLayout::TooLarge`].
+    fn publish_too_large(&self, ty: InternedType);
 
     /// The framework symbols, interned once per context.
     fn framework_symbols(&self) -> &FrameworkSymbols;
@@ -1005,9 +1061,9 @@ fn captured_types_of(
 
 /// Attempts to lower a function.
 ///
-/// `descriptors` must contain an entry for every vector type, every resource
-/// type, and every capturing closure target mentioned in `func_ir` (produced
-/// by the discovery pass; see [`LoweringDescriptors`]).
+/// `descriptors` must come from discovery for `func_ir` and `ty_args`. It
+/// contains the available vector and resource descriptors and the discovery
+/// outcome for each closure pack.
 ///
 /// Returns:
 ///
@@ -1017,7 +1073,10 @@ fn captured_types_of(
 ///   this: today, the loader surfaces it as a load-time error while
 ///   keeping any side-effects (side-loaded dependencies, gas charges)
 ///   that earlier phases already committed to the read-set.
-/// - `Err(_)` for internal-invariant violations and other real bugs.
+/// - [`LayoutLimitError::FrameTooLarge`] if the frame exceeds `u32::MAX`.
+/// - [`LayoutLimitError::TypeTooLarge`] if a required type or captured-data layout
+///   exceeds the `u32` limit.
+/// - Internal errors if lowering encounters inconsistent input or metadata.
 pub fn try_lower_function(
     module_ir: &ModuleIR,
     func_ir: &FunctionIR,
@@ -1085,17 +1144,12 @@ pub fn try_lower_function(
     }))
 }
 
-/// Walks every type reachable from each function in `module_ir` and publishes
-/// the layout metadata lowering needs:
-///   - type sizes, alignments,
-///   - field offsets for structs,
-///   - vector descriptors (one per unique `vector<T>` element type).
+/// Discovers lowering metadata for each function in `module_ir`. Publishes
+/// type layout records and returns the available descriptors, enum field
+/// layouts, and captured-data outcomes.
 ///
-/// Returns the `InternedType -> DescriptorId` map for any vector types
-/// encountered.
-///
-/// Note that generic types or types from out-of-scope modules may remain
-/// unresolved, in which case the corresponding layouts simply aren't published.
+/// Open types and types from unloaded modules may remain unresolved. Discovery
+/// records a type known to exceed the layout limit as too large.
 pub fn try_discover_types_for_lowering_in_module(
     ctx: &mut impl SpecializerContext,
     interner: &impl Interner,
@@ -1140,9 +1194,9 @@ pub fn try_discover_types_for_lowering_in_function(
     Ok(descriptors)
 }
 
-/// Publishes the layout and struct descriptor of the resource type `ty`, so a
-/// global-storage read of it can be materialized outside lowered code.
-/// Returns whether the layout could be published.
+/// Publishes metadata for reading resource `ty` outside lowered code. A sized
+/// resource gets a layout and a struct descriptor. An oversized resource is
+/// only recorded as too large. Returns `false` if `ty` is unresolved.
 pub fn publish_resource_type(
     ctx: &mut impl SpecializerContext,
     interner: &impl Interner,
@@ -1158,12 +1212,11 @@ pub fn publish_resource_type(
         &mut visited,
         &mut descriptors,
     )?;
-    Ok(layout.is_some())
+    Ok(!matches!(layout, Discovered::Deferred))
 }
 
-/// Discovers the layout of the resource type `ty` under `ty_args` and
-/// publishes its struct descriptor, so a global-storage read of it can be
-/// materialized as a GC-traceable heap object.
+/// Discovers the resource's layout record under `ty_args` and publishes its GC
+/// descriptor when the slot size is known.
 fn discover_resource_type(
     ctx: &mut impl SpecializerContext,
     interner: &impl Interner,
@@ -1171,7 +1224,7 @@ fn discover_resource_type(
     ty_args: InternedTypeList,
     visited: &mut UnorderedSet<InternedType>,
     descriptors: &mut LoweringDescriptors,
-) -> VMResult<Option<LayoutId>> {
+) -> VMResult<Discovered> {
     let layout = discover_type_metadata(ctx, interner, ty, ty_args, visited, descriptors)?;
     let ty = interner.subst_type(ty, ty_args)?;
     publish_struct_descriptor_for(ctx, ty, &mut descriptors.structs)?;
@@ -1345,6 +1398,9 @@ const CAPTURE_FIELD_NAMES: [&str; 64] = [
 /// [`next_captured_value_offset`]) so heap pointers inside captures stay
 /// 8-aligned for the GC; `values_size` and the descriptor's `pointer_offsets`
 /// reflect that padded layout.
+///
+/// An oversized capture yields [`CapturedDataLayout::TooLarge`] even when
+/// another capture's layout remains unresolved.
 fn discover_captured_data_descriptor(
     ctx: &mut impl SpecializerContext,
     interner: &impl Interner,
@@ -1358,47 +1414,61 @@ fn discover_captured_data_descriptor(
     let Some(captured_list) = captured_types_of(interner, module_ir, fhi, mask, ty_args)? else {
         return Ok(CapturedDataLayout::NonCapturing);
     };
-    let mut cursor = 0usize;
-    let mut max_align = 1u32;
-    let mut fields = vec![];
-    let mut field_ids = vec![];
-    for (i, &ty) in view_type_list(captured_list).iter().enumerate() {
+    let captured = view_type_list(captured_list);
+    let mut field_ids = Vec::with_capacity(captured.len());
+    let mut too_large = false;
+    let mut deferred = false;
+    for &ty in captured {
         // The capture types are already substituted, so the walk needs no
         // further type arguments. Everything below reads the layout it
         // publishes.
-        let Some(id) =
-            discover_type_metadata(ctx, interner, ty, EMPTY_TYPE_LIST, visited, descriptors)?
-        else {
-            return Ok(CapturedDataLayout::NotDerivable);
-        };
+        match discover_type_metadata(ctx, interner, ty, EMPTY_TYPE_LIST, visited, descriptors)? {
+            Discovered::Sized(id) => field_ids.push(id),
+            Discovered::TooLarge => too_large = true,
+            Discovered::Deferred => deferred = true,
+        }
+    }
+    if too_large {
+        return Ok(CapturedDataLayout::TooLarge);
+    }
+    if deferred {
+        return Ok(CapturedDataLayout::NotDerivable);
+    }
+
+    let mut cursor = 0usize;
+    let mut max_align = 1u32;
+    let mut fields = Vec::with_capacity(captured.len());
+    for (index, (&ty, &id)) in captured.iter().zip(&field_ids).enumerate() {
         let layout = ctx.layout(id).ok_or(LoweringError::LayoutIdUnresolved)?;
         let (size, align) = (layout.size, layout.align);
         let (offset, next) = next_captured_value_offset(cursor, size as usize, align as usize);
         // Captures have no names, so they are named by position.
         let name = CAPTURE_FIELD_NAMES
-            .get(i)
+            .get(index)
             .copied()
             .ok_or(LoweringError::CapturedValuesOverflow)?;
+        let Ok(offset) = u32::try_from(offset) else {
+            return Ok(CapturedDataLayout::TooLarge);
+        };
         fields.push(VariantFieldLayout {
-            offset: u32::try_from(offset).map_err(|_| LoweringError::CapturedValuesOverflow)?,
+            offset,
             size,
             ty,
             name: InternedIdentifier::from_static(name),
         });
-        field_ids.push(Some(id));
         max_align = max_align.max(align);
         cursor = next;
     }
-    let values_size = u32::try_from(cursor).map_err(|_| LoweringError::CapturedValuesOverflow)?;
-    // Every field has a layout, so the aggregate always builds.
+    let Ok(values_size) = u32::try_from(cursor) else {
+        return Ok(CapturedDataLayout::TooLarge);
+    };
     let layout =
-        try_build_inline_value_layout(&*ctx, None, &fields, &field_ids, values_size, max_align)?
-            .ok_or(LoweringError::CapturedLayoutNotDerivable)?;
+        try_build_inline_value_layout(&*ctx, None, &fields, &field_ids, values_size, max_align)?;
     let layout_id = ctx.publish_captured_values_layout(captured_list, layout);
     // The GC traces exactly the pointers the captured values' layout holds.
     let pointer_offsets = ctx
         .pointer_offsets(layout_id)
-        .ok_or(LoweringError::CapturedValuesOverflow)?
+        .ok_or(LoweringError::LayoutIdUnresolved)?
         .into_iter()
         .map(FrameOffset)
         .collect::<Vec<_>>();
@@ -1428,70 +1498,61 @@ fn subst_field_decls(
         .collect()
 }
 
-/// Accumulate the inline byte layout of `decls` (in declaration order): (each
-/// field's variant field layout, the region's total size, and its max
-/// alignment).
-/// Returns `None` if any field type is not sized or the running
-/// offset/total overflows `u32`.
-///
-/// Invariant: fields are laid out in declaration order, by the same rule as
-/// call arguments and returns. `Pack`/`Unpack` lowering relies on this to emit
-/// copies in forward or reverse order.
-///
-/// Note: If we ever end up reordering fields in the future, we may need to
-/// lower `Pack`/`Unpack` with `parallel_copy::emit_parallel_copy`; otherwise
-/// valid code fails with `NotOverlapSafe`.
+/// Returns the field layouts, padded region size, and maximum field alignment.
+/// Fields follow declaration order and the same alignment rules as call
+/// arguments and returns. `Pack` and `Unpack` rely on that order to copy
+/// forward or backward without overwriting unread fields.
+/// An unavailable field slot propagates its [`NoLayout`] error. Overflow in
+/// placement or trailing padding returns [`NoLayout::TooLarge`].
 fn layout_inline_fields(
     layouts: &dyn LayoutProvider,
     decls: &[FieldDecl],
-) -> Option<(Vec<VariantFieldLayout>, u32, u32)> {
-    let mut offset = 0u32;
-    let mut max_align = 1u32;
+) -> Result<(Vec<VariantFieldLayout>, u32, u32), NoLayout> {
+    let mut cursor = LayoutCursor::new();
     let mut fields = Vec::with_capacity(decls.len());
     for decl in decls {
         let (size, align) = layouts.size_and_align(decl.ty)?;
-        offset = checked_align_up_u32(offset, align)?;
-        max_align = max_align.max(align);
+        let offset = cursor.place(size, align)?;
         fields.push(VariantFieldLayout {
             offset,
             size,
             ty: decl.ty,
             name: decl.name,
         });
-        offset = offset.checked_add(size)?;
     }
-    let total = checked_align_up_u32(offset, max_align)?;
-    Some((fields, total, max_align))
+    let max_align = cursor.max_align();
+    let total = cursor.align_to(max_align)?;
+    Ok((fields, total, max_align))
 }
 
-/// Builds the [`ValueLayout`] for an inline aggregate — a struct, or one enum
-/// variant body — from its field layouts and the published layout id of each
-/// field. `ty` is the struct's type, or [`None`] for a variant body.
-/// `total`/`align` are the aggregate's in-memory size and alignment.
+/// Builds the inline layout of a struct, an enum variant body, or a closure's
+/// captures from the fields and their layout IDs. Only a struct has its own `ty`.
+/// `total` and `align` describe the aggregate in memory.
 ///
-/// Returns `Ok(None)` when any field's layout is not yet published (the
-/// aggregate is deferred, mirroring a deferred struct). Errors only on an
-/// internal inconsistency (a published id that does not resolve to a layout).
+/// Each field must have one ID that resolves to its layout.
 fn try_build_inline_value_layout(
     ctx: &impl SpecializerContext,
     ty: Option<InternedType>,
     field_layouts: &[VariantFieldLayout],
-    field_ids: &[Option<LayoutId>],
+    field_ids: &[LayoutId],
     total: u32,
     align: u32,
-) -> VMResult<Option<ValueLayout>> {
+) -> VMResult<ValueLayout> {
+    if field_layouts.len() != field_ids.len() {
+        return Err(VMInternalError::new(
+            LoweringError::FieldLayoutIdCountMismatch {
+                fields: field_layouts.len(),
+                ids: field_ids.len(),
+            },
+        ));
+    }
     let mut layout_fields = Vec::with_capacity(field_layouts.len());
     let mut fixed_bcs_total: u64 = 0;
     let mut data_dependent = false;
     let mut packed_size: u64 = 0;
     let mut fields_no_pointers_no_padding = true;
     let mut all_bytes_valid = true;
-    for (field, &fid) in field_layouts.iter().zip(field_ids) {
-        // A field can be sized yet still lack a published layout (e.g. a
-        // `vector<T>` whose element layout is deferred). Defer the aggregate.
-        let Some(id) = fid else {
-            return Ok(None);
-        };
+    for (field, &id) in field_layouts.iter().zip(field_ids) {
         let Some(child) = ctx.layout(id) else {
             return Err(VMInternalError::new(LoweringError::LayoutIdUnresolved));
         };
@@ -1509,6 +1570,10 @@ fn try_build_inline_value_layout(
         all_bytes_valid &= child.all_byte_patterns_valid();
     }
 
+    debug_assert!(
+        fixed_bcs_total <= u64::from(total),
+        "a field's fixed BCS size exceeds its in-memory size"
+    );
     let fixed_bcs_size = if data_dependent || fixed_bcs_total > u32::MAX as u64 {
         None
     } else {
@@ -1526,14 +1591,14 @@ fn try_build_inline_value_layout(
             flags |= LayoutFlags::ALL_BYTE_PATTERNS_VALID;
         }
     }
-    Ok(Some(ValueLayout::struct_layout(
+    Ok(ValueLayout::struct_layout(
         ty,
         total,
         align,
         fixed_bcs_size,
         flags,
         layout_fields.into_boxed_slice(),
-    )))
+    ))
 }
 
 /// Invariant behind first-owner-only chain discovery: each later `path` owner
@@ -1589,14 +1654,32 @@ fn discover_object_resource_types(
     Ok(())
 }
 
-/// Recursive post-order DFS that visits every nominal reachable from the given
-/// type and, as a side effect, publishes its GC vector descriptors and
-/// `ValueLayout`s. Returns the type's [`LayoutId`] when one could be built, or
-/// `None` when it is deferred.
+/// What discovery learned about a type's layout.
+enum Discovered {
+    /// The type's published layout.
+    Sized(LayoutId),
+    /// The type is recorded as too large.
+    TooLarge,
+    /// Discovery cannot resolve the layout yet.
+    Deferred,
+}
+
+impl From<Result<LayoutId, NoLayout>> for Discovered {
+    fn from(layout: Result<LayoutId, NoLayout>) -> Self {
+        match layout {
+            Ok(id) => Discovered::Sized(id),
+            Err(NoLayout::TooLarge) => Discovered::TooLarge,
+            Err(NoLayout::NotPublished) => Discovered::Deferred,
+        }
+    }
+}
+
+/// Discovers child types before publishing the type's layout record. Returns
+/// [`Discovered::TooLarge`] for an oversized layout and [`Discovered::Deferred`]
+/// if discovery cannot resolve the layout yet.
 ///
-/// Additionally, for each `Type::Vector` reached, recurses into the element
-/// type, then publishes a vector descriptor and records the assigned
-/// `DescriptorId` in `descriptors`.
+/// For vectors, records the GC descriptor in `descriptors` when the element's
+/// slot size and pointer offsets are available.
 ///
 /// TODO(correctness): For fields, we need to check borrow instructions to make sure the
 ///       offsets are calculated for them.
@@ -1608,10 +1691,10 @@ fn discover_type_metadata(
     ty_args: InternedTypeList,
     visited: &mut UnorderedSet<InternedType>,
     descriptors: &mut LoweringDescriptors,
-) -> VMResult<Option<LayoutId>> {
+) -> VMResult<Discovered> {
     let ty = interner.subst_type(ty, ty_args)?;
     if !visited.insert(ty) {
-        return Ok(ctx.layout_id(ty));
+        return Ok(ctx.layout_id(ty).into());
     }
 
     match view_type(ty) {
@@ -1635,7 +1718,7 @@ fn discover_type_metadata(
             // Primitives have known layouts; function value layout depends
             // on actual data, and type parameters have no layout. Nothing to
             // discover.
-            Ok(ctx.layout_id(ty))
+            Ok(ctx.layout_id(ty).into())
         },
         Type::ImmutRef { inner } | Type::MutRef { inner } => {
             // Refs are fixed-size and have known layout, but the referent's
@@ -1643,10 +1726,10 @@ fn discover_type_metadata(
             // so any  type params in `inner` are concrete, not type arguments
             // to pass here.
             discover_type_metadata(ctx, interner, *inner, EMPTY_TYPE_LIST, visited, descriptors)?;
-            Ok(Some(REF_LAYOUT_ID))
+            Ok(Discovered::Sized(REF_LAYOUT_ID))
         },
         Type::Vector { elem } => {
-            let elem_id = discover_type_metadata(
+            let elem_record = discover_type_metadata(
                 ctx,
                 interner,
                 *elem,
@@ -1654,33 +1737,42 @@ fn discover_type_metadata(
                 visited,
                 descriptors,
             )?;
-            // Get or publish the GC descriptor for the element.
+            // A vector descriptor needs the element's slot size and pointer offsets.
+            // A `vector<S>` element has one pointer slot even if `S` is too large.
             let descriptor_id = if let Some(id) = ctx.vec_descriptor_for(*elem) {
                 Some(id)
-            } else if let Some((elem_size, _)) = ctx.size_and_align(*elem) {
-                let ptr_offsets = type_pointer_offsets(&*ctx, *elem)?
-                    .into_iter()
-                    .map(FrameOffset)
-                    .collect::<Vec<_>>();
-                Some(ctx.publish_vec_descriptor(*elem, elem_size, &ptr_offsets))
             } else {
-                None
+                match ctx.size_and_align(*elem) {
+                    Ok((elem_size, _)) => {
+                        let ptr_offsets = type_pointer_offsets(&*ctx, *elem)?
+                            .into_iter()
+                            .map(FrameOffset)
+                            .collect::<Vec<_>>();
+                        Some(ctx.publish_vec_descriptor(*elem, elem_size, &ptr_offsets))
+                    },
+                    Err(NoLayout::TooLarge | NoLayout::NotPublished) => None,
+                }
             };
             if let Some(id) = descriptor_id {
                 descriptors.vectors.insert(ty, id);
             }
-            // Publish the vector layout only when both the element layout and
-            // the descriptor are available, so `descriptor_id` is always valid on
-            // the layout.
-            match (elem_id, descriptor_id) {
-                (Some(elem_id), Some(descriptor_id)) => {
+            // A vector can have a GC descriptor without a complete value layout.
+            // The value layout also needs the element layout.
+            match (elem_record, descriptor_id) {
+                (Discovered::TooLarge, Some(_) | None) => {
+                    ctx.publish_too_large(ty);
+                    Ok(Discovered::TooLarge)
+                },
+                (Discovered::Sized(elem_id), Some(descriptor_id)) => {
                     let layout = ValueLayout::vector(ty, elem_id, descriptor_id);
                     let id = ctx
                         .publish_layout(layout)
                         .ok_or(LoweringError::LayoutWithoutType)?;
-                    Ok(Some(id))
+                    Ok(Discovered::Sized(id))
                 },
-                _ => Ok(None),
+                (Discovered::Sized(_), None) | (Discovered::Deferred, Some(_) | None) => {
+                    Ok(Discovered::Deferred)
+                },
             }
         },
         Type::Nominal {
@@ -1693,7 +1785,7 @@ fn discover_type_metadata(
             // layout: its field sizes can depend on the parameters. Defer
             // before publishing anything.
             if !is_closed_type(ty) {
-                return Ok(None);
+                return Ok(Discovered::Deferred);
             }
             discover_object_resource_types(
                 ctx,
@@ -1709,52 +1801,66 @@ fn discover_type_metadata(
                     // The context does not have field information for this
                     // nominal (e.g., the module has not been loaded). Treat
                     // like a generic type parameter: defer.
-                    Ok(None)
+                    Ok(Discovered::Deferred)
                 },
                 Some(NominalFields::Struct(fields)) => {
                     let fields = subst_field_decls(interner, &fields, *nominal_ty_args)?;
 
-                    // Recurse on every field unconditionally (a deferred or
-                    // unsized field must not stop discovery of later fields'
-                    // descriptors), collecting each field's layout id.
+                    // Later fields still need their descriptors even if an earlier
+                    // field's layout is unavailable.
                     let mut field_ids = Vec::with_capacity(fields.len());
-                    for f in &fields {
-                        field_ids.push(discover_type_metadata(
+                    let mut deferred = false;
+                    let mut has_too_large_field = false;
+                    for field in &fields {
+                        match discover_type_metadata(
                             ctx,
                             interner,
-                            f.ty,
+                            field.ty,
                             EMPTY_TYPE_LIST,
                             visited,
                             descriptors,
-                        )?);
+                        )? {
+                            Discovered::Sized(id) => field_ids.push(id),
+                            Discovered::TooLarge => has_too_large_field = true,
+                            Discovered::Deferred => deferred = true,
+                        }
                     }
 
-                    // Best-effort layout computation. If any field is still
-                    // not sized (or has no published layout), so is the
-                    // nominal type: defer. `None` means a field is not sized.
-                    let Some((field_layouts, total, max_align)) =
+                    // A known oversized field takes precedence over unresolved fields.
+                    // A vector field can prevent a struct layout even though
+                    // the field itself occupies only a pointer slot.
+                    let laid_out = if has_too_large_field {
+                        Err(NoLayout::TooLarge)
+                    } else if deferred {
+                        return Ok(Discovered::Deferred);
+                    } else {
                         layout_inline_fields(&*ctx, &fields)
-                    else {
-                        return Ok(None);
                     };
-                    // Defer the whole struct if any field's layout is not yet
-                    // published (e.g. a `vector<T>` whose element layout is
-                    // deferred), before recording any nominal layout.
-                    let Some(value_layout) = try_build_inline_value_layout(
-                        &*ctx,
-                        Some(ty),
-                        &field_layouts,
-                        &field_ids,
-                        total,
-                        max_align,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let id = ctx
-                        .publish_layout(value_layout)
-                        .ok_or(LoweringError::LayoutWithoutType)?;
-                    Ok(Some(id))
+                    match laid_out {
+                        Ok((field_layouts, total, max_align)) => {
+                            let value_layout = try_build_inline_value_layout(
+                                &*ctx,
+                                Some(ty),
+                                &field_layouts,
+                                &field_ids,
+                                total,
+                                max_align,
+                            )?;
+                            let id = ctx
+                                .publish_layout(value_layout)
+                                .ok_or(LoweringError::LayoutWithoutType)?;
+                            Ok(Discovered::Sized(id))
+                        },
+                        Err(NoLayout::TooLarge) => {
+                            ctx.publish_too_large(ty);
+                            Ok(Discovered::TooLarge)
+                        },
+                        // Each field has a sized record here. Its layout ID
+                        // must resolve to a table entry.
+                        Err(NoLayout::NotPublished) => {
+                            Err(LoweringError::LayoutNotPopulated.into())
+                        },
+                    }
                 },
                 Some(NominalFields::Enum(variants)) => {
                     // An enum is an 8-byte heap pointer at the type level.
@@ -1765,14 +1871,16 @@ fn discover_type_metadata(
                     let mut variant_layouts: Vec<Vec<VariantFieldLayout>> =
                         Vec::with_capacity(variants.len());
                     let mut variant_ptr_offsets: Vec<Vec<u32>> = Vec::with_capacity(variants.len());
-                    // One struct layout per variant body, for the enum value
-                    // layout. Collected (not yet published) while every
-                    // variant's fields have a published layout; abandoned on the
-                    // first miss. Published as one keyed set after the loop.
+                    // Collect variant body layouts while every field layout is
+                    // available. Publish the bodies together for the enum.
                     let mut variant_value_layouts: Vec<ValueLayout> =
                         Vec::with_capacity(variants.len());
                     let mut max_data_size = 0u32;
                     let mut all_value_layouts = true;
+                    // Visit all variants to discover their nested types. A known
+                    // oversized variant takes precedence over unresolved variants.
+                    let mut too_large = false;
+                    let mut unresolved = false;
 
                     for variant in &variants {
                         // Substitute each field type by the enum's own type
@@ -1782,24 +1890,44 @@ fn discover_type_metadata(
                         let fields =
                             subst_field_decls(interner, &variant.fields, *nominal_ty_args)?;
                         let mut field_ids = Vec::with_capacity(fields.len());
-                        for f in &fields {
-                            field_ids.push(discover_type_metadata(
+                        let mut has_field_without_layout = false;
+                        for field in &fields {
+                            match discover_type_metadata(
                                 ctx,
                                 interner,
-                                f.ty,
+                                field.ty,
                                 EMPTY_TYPE_LIST,
                                 visited,
                                 descriptors,
-                            )?);
+                            )? {
+                                Discovered::Sized(id) => field_ids.push(id),
+                                Discovered::TooLarge => too_large = true,
+                                Discovered::Deferred => has_field_without_layout = true,
+                            }
+                        }
+                        if too_large {
+                            continue;
                         }
 
                         // Per-variant layout: offsets are data-region-relative
                         // (0-based after the tag).
-                        let Some((variant_layout, variant_size, variant_align)) =
-                            layout_inline_fields(&*ctx, &fields)
-                        else {
-                            return Ok(None);
-                        };
+                        let (variant_layout, variant_size, variant_align) =
+                            match layout_inline_fields(&*ctx, &fields) {
+                                Ok(laid_out) => laid_out,
+                                Err(NoLayout::TooLarge) => {
+                                    too_large = true;
+                                    continue;
+                                },
+                                Err(NoLayout::NotPublished) => {
+                                    unresolved = true;
+                                    continue;
+                                },
+                            };
+                        max_data_size = max_data_size.max(variant_size);
+                        // A variant with an unavailable slot layout blocks descriptor publication.
+                        if unresolved {
+                            continue;
+                        }
                         // GC pointer offsets: each field's inner pointer offsets
                         // shifted by the field's offset within the data region.
                         let ptr_offsets = shifted_field_pointer_offsets(
@@ -1807,35 +1935,41 @@ fn discover_type_metadata(
                             variant_layout.iter().map(|field| (field.offset, field.ty)),
                         )?;
 
-                        // Build + publish this variant's value layout (a struct
-                        // over its fields). Once any variant defers, stop — the
-                        // enum value layout cannot be built.
                         if all_value_layouts {
-                            match try_build_inline_value_layout(
-                                &*ctx,
-                                None,
-                                &variant_layout,
-                                &field_ids,
-                                variant_size,
-                                variant_align,
-                            )? {
-                                Some(layout) => variant_value_layouts.push(layout),
-                                None => all_value_layouts = false,
+                            if has_field_without_layout {
+                                all_value_layouts = false;
+                            } else {
+                                variant_value_layouts.push(try_build_inline_value_layout(
+                                    &*ctx,
+                                    None,
+                                    &variant_layout,
+                                    &field_ids,
+                                    variant_size,
+                                    variant_align,
+                                )?);
                             }
                         }
 
-                        max_data_size = max_data_size.max(variant_size);
                         variant_layouts.push(variant_layout);
                         variant_ptr_offsets.push(ptr_offsets);
                     }
 
-                    // Publish the enum descriptor + field layout only when the
-                    // total size fits `u32`. Otherwise nothing is published for
-                    // the enum.
-                    if let Some(size) = 8u32
-                        .checked_add(max_data_size)
-                        .and_then(|data_end| checked_align_up_u32(data_end, 8))
-                    {
+                    // The heap object holds an 8-byte tag and the largest variant body,
+                    // with the total rounded up to 8 bytes.
+                    let mut object = LayoutCursor::starting_at(ENUM_DATA_OFFSET as u32);
+                    let object_size = if too_large {
+                        Err(TooLarge)
+                    } else {
+                        object
+                            .place(max_data_size, 1)
+                            .and_then(|_| object.align_to(8))
+                    };
+                    let Ok(size) = object_size else {
+                        ctx.publish_too_large(ty);
+                        return Ok(Discovered::TooLarge);
+                    };
+
+                    if !unresolved {
                         let descriptor_id =
                             ctx.publish_enum_descriptor(ty, size, variant_ptr_offsets);
                         descriptors.enum_layouts.insert(ty, EnumLayout {
@@ -1843,12 +1977,8 @@ fn discover_type_metadata(
                             variants: variant_layouts,
                         });
 
-                        // Publish the enum value layout when every variant
-                        // body resolved. `size` is the heap payload (tag + widest
-                        // variant region, 8-aligned) the allocator needs. The
-                        // variant bodies are published as one set keyed by the
-                        // enum type (idempotent), so re-discovering the enum
-                        // reuses them rather than orphaning a fresh set.
+                        // A complete enum value layout needs every variant body.
+                        // Keying the bodies by enum type lets rediscovery reuse their IDs.
                         if all_value_layouts {
                             debug_assert_eq!(variant_value_layouts.len(), variants.len());
                             let variant_ids =
@@ -1866,7 +1996,7 @@ fn discover_type_metadata(
                             let id = ctx
                                 .publish_layout(value_layout)
                                 .ok_or(LoweringError::LayoutWithoutType)?;
-                            return Ok(Some(id));
+                            return Ok(Discovered::Sized(id));
                         }
                     }
 
@@ -1874,7 +2004,7 @@ fn discover_type_metadata(
                     // defer its value layout (mirrors a deferred struct). Only
                     // reachable in the partial-load module pre-pass, never in
                     // per-function lowering.
-                    Ok(None)
+                    Ok(Discovered::Deferred)
                 },
             }
         },

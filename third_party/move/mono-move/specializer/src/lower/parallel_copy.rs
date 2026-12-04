@@ -21,10 +21,8 @@
 //! `< frame_data_size`), disjoint from the arg region. No cycles, so no
 //! scratch needed for arg setup.
 
-use super::{lower_utils::ranges_overlap, LoweringError};
-use mono_move_core::{
-    checked_align_up_u32, FrameOffset, MicroOp, VMInternalError, VMResult, MAX_ALIGN,
-};
+use super::{frame_too_large, lower_utils::ranges_overlap, LoweringError};
+use mono_move_core::{FrameOffset, LayoutCursor, MicroOp, VMInternalError, VMResult, MAX_ALIGN};
 use smallbitvec::SmallBitVec;
 use smallvec::SmallVec;
 
@@ -57,8 +55,8 @@ pub(crate) struct Copy {
 ///
 /// Destinations must not overlap each other. `scratch` must be at or above the
 /// end of every source and destination range, with space beyond it available
-/// for scratch use. Returns the bytes used from `scratch`, including alignment
-/// padding, which the caller must reserve.
+/// for scratch use. The caller must reserve the returned byte count, including
+/// padding. A scratch end offset above `u32::MAX` returns `FrameTooLarge`.
 ///
 /// TODO(security): we should consider adding metering to this function to
 /// protect against adversarial inputs.
@@ -146,9 +144,9 @@ pub(crate) fn emit_parallel_copy(
         .collect();
     let mut alive = SmallBitVec::from_elem(n, true);
     let mut remaining = n;
-    // Scratch allocations start at or after `scratch_top`; `scratch_end` tracks
-    // the largest end offset used. A source at or above `scratch` reads saved bytes.
-    let mut scratch_top = scratch.0;
+    // A source at or above `scratch` reads saved bytes. The cursor can reset once
+    // every saved copy is consumed. The peak end determines the space to reserve.
+    let mut scratch_cursor = LayoutCursor::starting_at(scratch.0);
     let mut scratch_end = scratch.0;
 
     // Terminates within 2n iterations: each iteration emits a pending copy or
@@ -170,12 +168,12 @@ pub(crate) fn emit_parallel_copy(
             if !(0..n).any(|idx| {
                 alive.get(idx).expect("alive sized to n") && copies[idx].src.0 >= scratch.0
             }) {
-                scratch_top = scratch.0;
+                scratch_cursor = LayoutCursor::starting_at(scratch.0);
             }
             let width = copies[chosen].width;
-            let (slot, slot_end) = checked_align_up_u32(scratch_top, MAX_ALIGN as u32)
-                .and_then(|slot| Some((slot, slot.checked_add(width)?)))
-                .ok_or_else(|| VMInternalError::new(LoweringError::ParallelCopyScratchOverflow))?;
+            let slot = scratch_cursor
+                .place(width, MAX_ALIGN as u32)
+                .map_err(frame_too_large)?;
             emit_one(out, Copy {
                 src: copies[chosen].src,
                 dst: FrameOffset(slot),
@@ -185,8 +183,7 @@ pub(crate) fn emit_parallel_copy(
             // other copies. It remains pending until its own destination is safe.
             copies[chosen].src = FrameOffset(slot);
             clear_blocker(chosen, n, &alive, &mut blockers);
-            scratch_top = slot_end;
-            scratch_end = scratch_end.max(slot_end);
+            scratch_end = scratch_end.max(scratch_cursor.end());
         }
     }
     Ok(scratch_end - scratch.0)
@@ -285,7 +282,7 @@ pub(crate) fn forward_emit_is_safe(copies: &[Copy]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mono_move_core::align_up_u32;
+    use mono_move_core::checked_align_up_u32;
     use proptest::prelude::*;
 
     impl Copy {
@@ -632,11 +629,16 @@ mod tests {
             let scratch = SCRATCH + misalignment;
             let (ops, scratch_size) = run_and_measure(&copies, scratch);
             prop_assert!(ops.len() <= 2 * copies.len());
-            let padding = align_up_u32(scratch, MAX_ALIGN as u32) - scratch;
+            let padding = checked_align_up_u32(scratch, MAX_ALIGN as u32)
+                .expect("test scratch base fits in u32")
+                - scratch;
             let max_scratch_size: u32 = padding
                 + copies
                     .iter()
-                    .map(|copy| align_up_u32(copy.width, MAX_ALIGN as u32))
+                    .map(|copy| {
+                        checked_align_up_u32(copy.width, MAX_ALIGN as u32)
+                            .expect("test copy width fits in u32")
+                    })
                     .sum::<u32>();
             prop_assert!(scratch_size <= max_scratch_size);
         }

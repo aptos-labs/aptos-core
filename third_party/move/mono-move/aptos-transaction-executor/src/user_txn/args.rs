@@ -83,11 +83,15 @@ fn check_callable_signature<'a>(
         leading_signer_params(param_tys).map_err(MoveExecutionFailure::InvalidArguments)?;
     let cached_allowed_arg_types = &mut UnorderedMap::new();
     for &ty in &param_tys[num_signer_params..] {
-        // Lowering the function published the layout of every parameter type
-        // and everything reachable from it.
+        // Argument validation walks child layouts. A type can fit in a parameter
+        // slot while a required child layout exceeds the size limit.
         let id = guard
             .layout_id(ty)
-            .ok_or_else(|| invariant_violation("a parameter type's layout is published"))
+            .map_err(|no_layout| {
+                no_layout.into_error(invariant_violation(
+                    "a parameter type's layout is published",
+                ))
+            })
             .map_err(MoveExecutionFailure::RuntimeError)?;
         if !is_allowed_arg_layout(guard, interp, id, cached_allowed_arg_types)
             .map_err(MoveExecutionFailure::RuntimeError)?

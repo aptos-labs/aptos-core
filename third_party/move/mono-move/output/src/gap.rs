@@ -86,7 +86,7 @@ pub fn gap(err: &VMInternalError) -> Option<Gap> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mono_move_core::storage::resource_provider::ResourceProviderError;
+    use mono_move_core::{storage::resource_provider::ResourceProviderError, LayoutLimitError};
     use mono_move_loader::LoaderInvariantViolation;
     use move_binary_format::errors::{Location, PartialVMError};
     use move_core_types::vm_status::StatusCode;
@@ -126,6 +126,11 @@ mod tests {
                 ResourceProviderError::InvariantViolation("bad".to_string()),
             )),
             VMInternalError::new(RuntimeError::StackOverflow),
+            VMInternalError::new(LayoutLimitError::FrameTooLarge),
+            VMInternalError::new(LayoutLimitError::TypeTooLarge),
+            VMInternalError::new(RuntimeError::ResourceProvider(
+                ResourceProviderError::TypeTooLarge,
+            )),
             VMInternalError::new(RuntimeError::ArgumentStorageRead(VMInternalError::new(
                 RuntimeError::Unsupported("enums"),
             ))),
