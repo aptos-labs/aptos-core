@@ -9,7 +9,7 @@ use aptos_config::{
     config::{BaseConfig, NodeType, PeerSet},
     network_id::NetworkContext,
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{ml_kem::PqPublicKey, x25519};
 use aptos_event_notifications::ReconfigNotificationListener;
 use aptos_logger::prelude::*;
 use aptos_network::{
@@ -75,9 +75,30 @@ impl<P: OnChainConfigProvider> DiscoveryChangeListener<P> {
         node_type: NodeType,
         base_config: BaseConfig,
     ) -> Self {
-        let source_stream = DiscoveryChangeStream::ValidatorSet(ValidatorSetStream::new(
+        Self::validator_set_with_pq(
+            network_context,
+            update_channel,
+            expected_pubkey,
+            Vec::new(),
+            reconfig_events,
+            node_type,
+            base_config,
+        )
+    }
+
+    pub fn validator_set_with_pq(
+        network_context: NetworkContext,
+        update_channel: aptos_channels::Sender<ConnectivityRequest>,
+        expected_pubkey: x25519::PublicKey,
+        expected_pq_pubkeys: Vec<PqPublicKey>,
+        reconfig_events: ReconfigNotificationListener<P>,
+        node_type: NodeType,
+        base_config: BaseConfig,
+    ) -> Self {
+        let source_stream = DiscoveryChangeStream::ValidatorSet(ValidatorSetStream::new_with_pq(
             network_context,
             expected_pubkey,
+            expected_pq_pubkeys,
             reconfig_events,
             node_type,
             base_config,

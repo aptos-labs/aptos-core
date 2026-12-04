@@ -2,14 +2,17 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    counters::{DISCOVERY_COUNTS, EVENT_PROCESSING_LOOP_BUSY_DURATION_S, NETWORK_KEY_MISMATCH},
+    counters::{
+        DISCOVERY_COUNTS, EVENT_PROCESSING_LOOP_BUSY_DURATION_S, NETWORK_KEY_MISMATCH,
+        NETWORK_PQ_KEY_MISMATCH,
+    },
     DiscoveryError,
 };
 use aptos_config::{
     config::{BaseConfig, NodeType, Peer, PeerRole, PeerSet, DEFAULT_PUBLIC_NETWORK_PORT},
     network_id::NetworkContext,
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{ml_kem::PqPublicKey, x25519};
 use aptos_event_notifications::ReconfigNotificationListener;
 use aptos_logger::prelude::*;
 use aptos_network::{counters::inc_by_with_context, logging::NetworkSchema};
@@ -17,11 +20,13 @@ use aptos_short_hex_str::AsShortHexStr;
 use aptos_types::{
     account_address::AccountAddress,
     network_address::{NetworkAddress, Protocol},
-    on_chain_config::{OnChainConfigPayload, OnChainConfigProvider, ValidatorSet},
+    on_chain_config::{
+        OnChainConfigPayload, OnChainConfigProvider, ValidatorPqNetworkSet, ValidatorSet,
+    },
 };
 use futures::Stream;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -29,15 +34,17 @@ use std::{
 pub struct ValidatorSetStream<P: OnChainConfigProvider> {
     pub(crate) network_context: NetworkContext,
     expected_pubkey: x25519::PublicKey,
+    expected_pq_pubkeys: Vec<PqPublicKey>,
     reconfig_events: ReconfigNotificationListener<P>,
     node_type: NodeType,
     base_config: BaseConfig,
 }
 
 impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
-    pub(crate) fn new(
+    pub(crate) fn new_with_pq(
         network_context: NetworkContext,
         expected_pubkey: x25519::PublicKey,
+        expected_pq_pubkeys: Vec<PqPublicKey>,
         reconfig_events: ReconfigNotificationListener<P>,
         node_type: NodeType,
         base_config: BaseConfig,
@@ -45,6 +52,7 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
         Self {
             network_context,
             expected_pubkey,
+            expected_pq_pubkeys,
             reconfig_events,
             node_type,
             base_config,
@@ -75,6 +83,35 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
             .set(mismatch);
     }
 
+    fn find_pq_key_mismatches(&self, onchain_pq_keys: Option<&HashSet<PqPublicKey>>) {
+        let mismatch = match onchain_pq_keys {
+            Some(pubkeys) if !pubkeys.is_empty() => {
+                if self
+                    .expected_pq_pubkeys
+                    .iter()
+                    .any(|local_pk| pubkeys.contains(local_pk))
+                {
+                    0
+                } else {
+                    error!(
+                        NetworkSchema::new(&self.network_context),
+                        "Onchain PQ pubkeys do not match any local PQ pubkey"
+                    );
+                    1
+                }
+            },
+            _ => 0,
+        };
+
+        NETWORK_PQ_KEY_MISMATCH
+            .with_label_values(&[
+                self.network_context.role().as_str(),
+                self.network_context.network_id().as_str(),
+                self.network_context.peer_id().short_str().as_str(),
+            ])
+            .set(mismatch);
+    }
+
     fn extract_updates(&mut self, payload: OnChainConfigPayload<P>) -> PeerSet {
         let _process_timer = EVENT_PROCESSING_LOOP_BUSY_DURATION_S.start_timer();
 
@@ -82,18 +119,20 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
             .get()
             .expect("failed to get ValidatorSet from payload");
 
-        let peer_set = extract_validator_set_updates(
+        // Optional: before PQ_NETWORK_CONFIG is enabled/initialized, gracefully treat as empty.
+        let pq_set: Option<ValidatorPqNetworkSet> = payload.get().ok();
+
+        let peer_set = extract_validator_set_updates_with_pq(
             self.network_context,
             node_set,
+            pq_set,
             self.node_type,
             &self.base_config,
         );
-        // Ensure that the public key matches what's onchain for this peer
-        self.find_key_mismatches(
-            peer_set
-                .get(&self.network_context.peer_id())
-                .map(|peer| &peer.keys),
-        );
+        // Ensure that the public keys match what's onchain for this peer
+        let self_peer = peer_set.get(&self.network_context.peer_id());
+        self.find_key_mismatches(self_peer.map(|peer| &peer.keys));
+        self.find_pq_key_mismatches(self_peer.map(|peer| &peer.pq_keys));
 
         inc_by_with_context(
             &DISCOVERY_COUNTS,
@@ -126,9 +165,21 @@ pub(crate) fn extract_validator_set_updates(
     node_type: NodeType,
     base_config: &BaseConfig,
 ) -> PeerSet {
+    extract_validator_set_updates_with_pq(network_context, node_set, None, node_type, base_config)
+}
+
+/// Extracts peer updates from `ValidatorSet` merged with optional `ValidatorPqNetworkSet`.
+pub(crate) fn extract_validator_set_updates_with_pq(
+    network_context: NetworkContext,
+    node_set: ValidatorSet,
+    pq_set: Option<ValidatorPqNetworkSet>,
+    node_type: NodeType,
+    base_config: &BaseConfig,
+) -> PeerSet {
     let is_validator = network_context.network_id().is_validator_network();
     let is_pfn_with_validator_connections =
         node_type.is_public_fullnode() && base_config.enable_validator_pfn_connections;
+    let pq_map: HashMap<AccountAddress, _> = pq_set.map(|s| s.into_map()).unwrap_or_default();
 
     // Decode addresses while ignoring bad addresses
     node_set
@@ -137,14 +188,18 @@ pub(crate) fn extract_validator_set_updates(
             let peer_id = *info.account_address();
             let config = info.into_config();
 
-            let (addrs, peer_role) = if is_validator {
+            let (addrs, peer_role, pq_keys) = if is_validator {
                 // Validators should connect to advertised validator addresses
                 let addrs = extract_addresses(
                     config.validator_network_addresses(),
                     network_context,
                     peer_id,
                 );
-                (addrs, PeerRole::Validator)
+                let pq_keys: HashSet<PqPublicKey> = pq_map
+                    .get(&peer_id)
+                    .map(|cfg| cfg.validator_pq_public_keys().into_iter().collect())
+                    .unwrap_or_default();
+                (addrs, PeerRole::Validator, pq_keys)
             } else if !is_pfn_with_validator_connections {
                 // VFNs and PFNs should connect to advertised fullnode addresses
                 let addrs = extract_addresses(
@@ -152,7 +207,11 @@ pub(crate) fn extract_validator_set_updates(
                     network_context,
                     peer_id,
                 );
-                (addrs, PeerRole::ValidatorFullNode)
+                let pq_keys: HashSet<PqPublicKey> = pq_map
+                    .get(&peer_id)
+                    .map(|cfg| cfg.fullnode_pq_public_keys().into_iter().collect())
+                    .unwrap_or_default();
+                (addrs, PeerRole::ValidatorFullNode, pq_keys)
             } else {
                 // Otherwise, PFNs with validator connections enabled should connect
                 // to validator addresses directly (on the default public port).
@@ -178,10 +237,22 @@ pub(crate) fn extract_validator_set_updates(
                     .into_iter()
                     .chain(fullnode_network_addresses)
                     .collect();
-                (addrs, PeerRole::Validator)
+                // Union of validator + fullnode PQ keys so either endpoint authenticates cleanly.
+                let pq_keys: HashSet<PqPublicKey> = pq_map
+                    .get(&peer_id)
+                    .map(|cfg| {
+                        cfg.validator_pq_public_keys()
+                            .into_iter()
+                            .chain(cfg.fullnode_pq_public_keys())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (addrs, PeerRole::Validator, pq_keys)
             };
 
-            (peer_id, Peer::from_addrs(peer_role, addrs))
+            let mut peer = Peer::from_addrs(peer_role, addrs);
+            peer.pq_keys = pq_keys;
+            (peer_id, peer)
         })
         .collect()
 }
@@ -535,10 +606,13 @@ mod tests {
         );
         let payload = OnChainConfigPayload::new(1, InMemoryOnChainConfig::new(configs));
         reconfig_tx
-            .push((), ReconfigNotification {
-                version: 1,
-                on_chain_configs: payload,
-            })
+            .push(
+                (),
+                ReconfigNotification {
+                    version: 1,
+                    on_chain_configs: payload,
+                },
+            )
             .unwrap();
     }
 
@@ -546,5 +620,144 @@ mod tests {
         let mut rng: StdRng = SeedableRng::from_seed(seed);
         let private_key = PrivateKey::generate(&mut rng);
         private_key.public_key()
+    }
+
+    #[test]
+    fn test_extract_validator_set_updates_with_pq_roles_and_union() {
+        use aptos_crypto::ml_kem::{PqNoiseSuite, PqPrivateKey};
+        use aptos_types::on_chain_config::{
+            OnChainPqNetworkPublicKey, ValidatorPqInfo, ValidatorPqNetworkConfig,
+        };
+
+        let (validator_peer_id, validator_set) = build_test_validator_set([9u8; 32], 1000, 2000);
+        let mut rng = StdRng::from_seed([10u8; 32]);
+        let val_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+            .public_key();
+        let fn_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng)
+            .public_key();
+
+        let pq_set = ValidatorPqNetworkSet {
+            active_validators: vec![ValidatorPqInfo {
+                addr: validator_peer_id,
+                config: ValidatorPqNetworkConfig {
+                    validator_pq_keys: vec![OnChainPqNetworkPublicKey {
+                        suite_id: val_pq.suite().as_u16(),
+                        public_key: val_pq.as_bytes().to_vec(),
+                    }],
+                    fullnode_pq_keys: vec![OnChainPqNetworkPublicKey {
+                        suite_id: fn_pq.suite().as_u16(),
+                        public_key: fn_pq.as_bytes().to_vec(),
+                    }],
+                },
+            }],
+            pending_inactive: vec![],
+            pending_active: vec![],
+        };
+
+        // 1. Absent PQ set (Phase 0/1) -> empty pq_keys.
+        let val_ctx =
+            NetworkContext::new(RoleType::Validator, NetworkId::Validator, validator_peer_id);
+        let peers_none = extract_validator_set_updates_with_pq(
+            val_ctx,
+            validator_set.clone(),
+            None,
+            NodeType::Validator,
+            &BaseConfig::default(),
+        );
+        assert!(peers_none[&validator_peer_id].pq_keys.is_empty());
+
+        // 2. Validator network gets validator_pq_keys only.
+        let peers_val = extract_validator_set_updates_with_pq(
+            val_ctx,
+            validator_set.clone(),
+            Some(pq_set.clone()),
+            NodeType::Validator,
+            &BaseConfig::default(),
+        );
+        assert_eq!(
+            peers_val[&validator_peer_id].pq_keys,
+            [val_pq.clone()].into_iter().collect()
+        );
+
+        // 3. Regular PFN gets fullnode_pq_keys only.
+        let pfn_ctx =
+            NetworkContext::new(RoleType::FullNode, NetworkId::Public, validator_peer_id);
+        let peers_pfn = extract_validator_set_updates_with_pq(
+            pfn_ctx,
+            validator_set.clone(),
+            Some(pq_set.clone()),
+            NodeType::PublicFullnode,
+            &BaseConfig {
+                enable_validator_pfn_connections: false,
+                ..BaseConfig::default()
+            },
+        );
+        assert_eq!(
+            peers_pfn[&validator_peer_id].pq_keys,
+            [fn_pq.clone()].into_iter().collect()
+        );
+
+        // 4. PFN with enable_validator_pfn_connections gets union of both.
+        let peers_pfn_union = extract_validator_set_updates_with_pq(
+            pfn_ctx,
+            validator_set,
+            Some(pq_set),
+            NodeType::PublicFullnode,
+            &BaseConfig {
+                enable_validator_pfn_connections: true,
+                ..BaseConfig::default()
+            },
+        );
+        assert_eq!(
+            peers_pfn_union[&validator_peer_id].pq_keys,
+            [val_pq, fn_pq].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn test_pq_key_mismatch_metric() {
+        use aptos_crypto::ml_kem::{PqNoiseSuite, PqPrivateKey};
+
+        let mut rng = StdRng::from_seed([11u8; 32]);
+        let local_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+            .public_key();
+        let other_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+            .public_key();
+        let peer_id = PeerId::random();
+        let network_context = NetworkContext::mock_with_peer_id(peer_id);
+        let (_tx, rx) = aptos_channel::new(QueueStyle::LIFO, 1, None);
+        let listener = ReconfigNotificationListener::<InMemoryOnChainConfig> {
+            notification_receiver: rx,
+        };
+        let stream = ValidatorSetStream::new_with_pq(
+            network_context,
+            test_pubkey([12u8; 32]),
+            vec![local_pq.clone()],
+            listener,
+            NodeType::Validator,
+            BaseConfig::default(),
+        );
+
+        let read_metric = || {
+            NETWORK_PQ_KEY_MISMATCH
+                .with_label_values(&[
+                    network_context.role().as_str(),
+                    network_context.network_id().as_str(),
+                    network_context.peer_id().short_str().as_str(),
+                ])
+                .get()
+        };
+
+        // Unpublished (empty) -> 0
+        stream.find_pq_key_mismatches(Some(&HashSet::new()));
+        assert_eq!(read_metric(), 0);
+
+        // Mismatched on-chain key -> 1
+        stream.find_pq_key_mismatches(Some(&[other_pq].into_iter().collect()));
+        assert_eq!(read_metric(), 1);
+
+        // Matched on-chain key -> 0
+        stream.find_pq_key_mismatches(Some(&[local_pq].into_iter().collect()));
+        assert_eq!(read_metric(), 0);
     }
 }
