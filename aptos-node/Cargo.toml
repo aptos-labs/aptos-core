@@ -37,6 +37,8 @@ failpoints = [
 pq-consensus = ["aptos-types/pq-consensus"]
 # EXPERIMENT ONLY. See the `pq-consensus-falcon` feature of `aptos-types`.
 pq-consensus-falcon = ["aptos-types/pq-consensus-falcon"]
+# EXPERIMENT ONLY. See the `pq-consensus-hybrid` feature of `aptos-types`.
+pq-consensus-hybrid = ["aptos-types/pq-consensus-hybrid"]
 # EXPERIMENT ONLY. See the `pq-consensus-slh-dsa` feature of `aptos-types`.
 pq-consensus-slh-dsa = ["aptos-types/pq-consensus-slh-dsa"]
 tokio-console = ["aptos-logger/tokio-console", "aptos-config/tokio-console"]

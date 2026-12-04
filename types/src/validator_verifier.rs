@@ -2,7 +2,9 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 #[cfg(feature = "pq-consensus-any")]
-use crate::consensus_signature::{pq_verification_key, ConsensusMultiSignature, PqVerificationKey};
+use crate::consensus_signature::{
+    pq_verification_key, ConsensusMultiSignature, PqSignature, PqVerificationKey,
+};
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::validator_signer::ValidatorSigner;
 use crate::{
@@ -12,14 +14,16 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use aptos_bitvec::BitVec;
+#[cfg(not(feature = "pq-consensus-any"))]
+use aptos_crypto::bls12381;
 #[cfg(feature = "pq-consensus-any")]
 use aptos_crypto::traits::signing_message;
-#[cfg(not(feature = "pq-consensus-any"))]
-use aptos_crypto::{bls12381, Signature, VerifyingKey};
 use aptos_crypto::{
     bls12381::{bls12381_keys, PublicKey},
     hash::CryptoHash,
 };
+#[cfg(any(not(feature = "pq-consensus-any"), feature = "pq-consensus-hybrid"))]
+use aptos_crypto::{Signature, VerifyingKey};
 use dashmap::DashSet;
 use derivative::Derivative;
 use itertools::Itertools;
@@ -301,9 +305,25 @@ impl ValidatorVerifier {
         }
         #[cfg(feature = "pq-consensus-any")]
         {
-            self.address_to_validator_index
+            let index = *self
+                .address_to_validator_index
                 .get(&author)
-                .and_then(|index| self.pq_verification_key(*index))
+                .ok_or(VerifyError::UnknownAuthor)?;
+            // The hybrid scheme needs both parts to verify.
+            #[cfg(feature = "pq-consensus-hybrid")]
+            let signature = {
+                let bls_signature = signature
+                    .bls()
+                    .map_err(|_| VerifyError::InvalidMultiSignature)?;
+                self.validator_infos
+                    .get(index)
+                    .ok_or(VerifyError::UnknownAuthor)?
+                    .public_key()
+                    .verify_struct_signature(message, &bls_signature)
+                    .map_err(|_| VerifyError::InvalidMultiSignature)?;
+                signature.falcon()
+            };
+            self.pq_verification_key(index)
                 .ok_or(VerifyError::UnknownAuthor)?
                 .verify(message, signature)
                 .map_err(|_| VerifyError::InvalidMultiSignature)
@@ -320,8 +340,8 @@ impl ValidatorVerifier {
         )
     }
 
-    /// Verifies each signature of `aggregated_signature` against the bytes that
-    /// `message_bytes` returns for its position among the signers.
+    /// Verifies each post-quantum signature of `aggregated_signature` against the bytes
+    /// that `message_bytes` returns for its position among the signers.
     #[cfg(feature = "pq-consensus-any")]
     fn pq_verify_each<'a>(
         &self,
@@ -331,7 +351,10 @@ impl ValidatorVerifier {
         let Some(multi_signature) = aggregated_signature.sig() else {
             return false;
         };
+        #[cfg(not(feature = "pq-consensus-hybrid"))]
         let signatures = multi_signature.signatures();
+        #[cfg(feature = "pq-consensus-hybrid")]
+        let signatures = multi_signature.falcon_signatures();
         let indices = aggregated_signature
             .get_signers_bitvec()
             .iter_ones()
@@ -339,7 +362,7 @@ impl ValidatorVerifier {
         if indices.len() != signatures.len() {
             return false;
         }
-        let verify_one = |position: usize, index: usize, signature: &ConsensusSignature| {
+        let verify_one = |position: usize, index: usize, signature: &PqSignature| {
             self.pq_verification_key(index).is_some_and(|key| {
                 key.verify_signing_message(message_bytes(position), signature)
                     .is_ok()
@@ -440,7 +463,17 @@ impl ValidatorVerifier {
         // ML-DSA has no aggregation. Keep each signature, in the order of the bitmask.
         let aggregated_sig = {
             sigs.sort_by_key(|(index, _)| *index);
-            ConsensusMultiSignature::new(sigs.into_iter().map(|(_, sig)| sig).collect())
+            let sigs = sigs.into_iter().map(|(_, sig)| sig).collect_vec();
+            #[cfg(not(feature = "pq-consensus-hybrid"))]
+            {
+                ConsensusMultiSignature::new(sigs)
+            }
+            // The hybrid scheme aggregates the BLS parts, optimistically like the BLS scheme.
+            #[cfg(feature = "pq-consensus-hybrid")]
+            {
+                ConsensusMultiSignature::aggregate(sigs)
+                    .map_err(|_| VerifyError::FailedToAggregateSignature)?
+            }
         };
 
         Ok(AggregateSignature::new(masks, Some(aggregated_sig)))
@@ -504,6 +537,21 @@ impl ValidatorVerifier {
             if multi_signature.sig().is_none() {
                 return Err(VerifyError::EmptySignature);
             }
+            // The hybrid scheme needs the BLS aggregate to verify too.
+            #[cfg(feature = "pq-consensus-hybrid")]
+            {
+                let bls_signature = multi_signature
+                    .sig()
+                    .as_ref()
+                    .ok_or(VerifyError::EmptySignature)?
+                    .bls()
+                    .map_err(|_| VerifyError::InvalidMultiSignature)?;
+                let aggregated_key = PublicKey::aggregate(pub_keys)
+                    .map_err(|_| VerifyError::FailedToAggregatePubKey)?;
+                bls_signature
+                    .verify(message, &aggregated_key)
+                    .map_err(|_| VerifyError::InvalidMultiSignature)?;
+            }
             let bytes = signing_message(message).map_err(|_| VerifyError::InvalidMultiSignature)?;
             if self.pq_verify_each(multi_signature, |_| bytes.as_slice()) {
                 Ok(())
@@ -554,6 +602,16 @@ impl ValidatorVerifier {
             if messages.len() != authors.len() {
                 return Err(VerifyError::InvalidAggregatedSignature);
             }
+            // The hybrid scheme needs the BLS aggregate to verify too.
+            #[cfg(feature = "pq-consensus-hybrid")]
+            aggregated_signature
+                .sig()
+                .as_ref()
+                .ok_or(VerifyError::EmptySignature)?
+                .bls()
+                .map_err(|_| VerifyError::InvalidAggregatedSignature)?
+                .verify_aggregate(messages, &pub_keys)
+                .map_err(|_| VerifyError::InvalidAggregatedSignature)?;
             let bytes = messages
                 .iter()
                 .map(|message| signing_message(*message))
@@ -1211,7 +1269,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "pq-consensus-any")]
+    #[cfg(all(feature = "pq-consensus-any", not(feature = "pq-consensus-hybrid")))]
     fn pq_signatures(aggregated_signature: &AggregateSignature) -> Vec<ConsensusSignature> {
         aggregated_signature
             .sig()
@@ -1223,7 +1281,7 @@ mod tests {
 
     /// A certificate holds one ML-DSA signature per signer, in bitmask order. Every
     /// signature must verify against the validator at its position.
-    #[cfg(feature = "pq-consensus-any")]
+    #[cfg(all(feature = "pq-consensus-any", not(feature = "pq-consensus-hybrid")))]
     #[test]
     fn test_pq_multi_signatures() {
         // Random addresses, so the address order differs from the validator index order.
@@ -1303,6 +1361,95 @@ mod tests {
             validator_verifier
                 .verify_aggregate_signatures(&message_refs[..2], &aggregated_signature),
             Err(VerifyError::InvalidAggregatedSignature)
+        );
+    }
+
+    /// A hybrid signature holds only if its BLS part and its Falcon part both hold.
+    #[cfg(feature = "pq-consensus-hybrid")]
+    #[test]
+    fn test_hybrid_signature_needs_both_parts() {
+        let (validator_signers, validator_verifier) = random_validator_verifier(4, None, false);
+        let message = TestAptosCrypto("Hello, World".to_string());
+        let author = validator_signers[0].author();
+        let signature = validator_signers[0].sign(&message).unwrap();
+        assert_eq!(
+            validator_verifier.verify(author, &message, &signature),
+            Ok(())
+        );
+
+        // The parts that another validator makes on the same message.
+        let other = validator_signers[1].sign(&message).unwrap();
+        let bad_bls = ConsensusSignature::new(&other.bls().unwrap(), signature.falcon().clone());
+        let bad_falcon = ConsensusSignature::new(&signature.bls().unwrap(), other.falcon().clone());
+        for bad_signature in [bad_bls, bad_falcon] {
+            assert_eq!(
+                validator_verifier.verify(author, &message, &bad_signature),
+                Err(VerifyError::InvalidMultiSignature)
+            );
+        }
+    }
+
+    /// A hybrid certificate holds one BLS aggregate and one Falcon signature per signer, in
+    /// bitmask order. The aggregate and every Falcon signature must verify.
+    #[cfg(feature = "pq-consensus-hybrid")]
+    #[test]
+    fn test_hybrid_multi_signatures() {
+        // Random addresses, so the address order differs from the validator index order.
+        let (validator_signers, validator_verifier) = random_validator_verifier(7, None, false);
+        let message = TestAptosCrypto("Hello, World".to_string());
+        let mut partial_signature = PartialSignatures::empty();
+        for validator in validator_signers.iter().take(5) {
+            partial_signature.add_signature(validator.author(), validator.sign(&message).unwrap());
+        }
+        let aggregated_signature = validator_verifier
+            .aggregate_signatures(partial_signature.signatures_iter())
+            .unwrap();
+        let bitmask = aggregated_signature.get_signers_bitvec().clone();
+        let multi_signature = aggregated_signature.sig().clone().unwrap();
+        let bls_aggregate = multi_signature.bls().unwrap();
+        let falcon_signatures = multi_signature.falcon_signatures().to_vec();
+        assert_eq!(falcon_signatures.len(), 5);
+        assert_eq!(
+            validator_verifier.verify_multi_signatures(&message, &aggregated_signature),
+            Ok(())
+        );
+        assert_eq!(
+            validator_verifier.verify_multi_signatures(
+                &TestAptosCrypto("Goodbye".to_string()),
+                &aggregated_signature
+            ),
+            Err(VerifyError::InvalidMultiSignature)
+        );
+
+        let outsider = validator_signers[6].sign(&message).unwrap();
+        let verify = |bls: &aptos_crypto::bls12381::Signature, falcon: Vec<PqSignature>| {
+            validator_verifier.verify_multi_signatures(
+                &message,
+                &AggregateSignature::new(
+                    bitmask.clone(),
+                    Some(ConsensusMultiSignature::new(bls, falcon)),
+                ),
+            )
+        };
+
+        // A valid BLS aggregate with bad Falcon signatures.
+        let mut swapped = falcon_signatures.clone();
+        swapped.swap(0, 1);
+        let mut truncated = falcon_signatures.clone();
+        truncated.pop();
+        let mut replaced = falcon_signatures.clone();
+        replaced[2] = outsider.falcon().clone();
+        for bad_falcon_signatures in [swapped, truncated, replaced] {
+            assert_eq!(
+                verify(&bls_aggregate, bad_falcon_signatures),
+                Err(VerifyError::InvalidMultiSignature)
+            );
+        }
+
+        // Valid Falcon signatures with a bad BLS aggregate.
+        assert_eq!(
+            verify(&outsider.bls().unwrap(), falcon_signatures),
+            Err(VerifyError::InvalidMultiSignature)
         );
     }
 }

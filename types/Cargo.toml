@@ -34,6 +34,9 @@ pq-consensus = ["dep:libcrux-ml-dsa", "pq-consensus-any"]
 pq-consensus-falcon = ["pq-consensus-any"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with SLH-DSA-SHA2-128s instead of ML-DSA-65.
 pq-consensus-slh-dsa = ["pq-consensus-any"]
+# EXPERIMENT ONLY. Validators sign consensus messages with BLS12-381 and FN-DSA-512, and both
+# signatures must verify. The FN-DSA keys are derived from public data, like in `pq-consensus`.
+pq-consensus-hybrid = ["pq-consensus-any"]
 # Set by every post-quantum consensus feature. Do not enable directly.
 pq-consensus-any = []
 

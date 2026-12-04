@@ -4,7 +4,7 @@
 #[cfg(feature = "pq-consensus-any")]
 use crate::consensus_signature::PqSigningKey;
 use crate::{account_address::AccountAddress, consensus_signature::ConsensusSignature};
-#[cfg(not(feature = "pq-consensus-any"))]
+#[cfg(any(not(feature = "pq-consensus-any"), feature = "pq-consensus-hybrid"))]
 use aptos_crypto::SigningKey;
 use aptos_crypto::{
     bls12381, hash::CryptoHash, test_utils::TEST_SEED, CryptoMaterialError, PrivateKey, Uniform,
@@ -44,9 +44,17 @@ impl ValidatorSigner {
         {
             self.private_key.sign(message)
         }
-        #[cfg(feature = "pq-consensus-any")]
+        #[cfg(all(feature = "pq-consensus-any", not(feature = "pq-consensus-hybrid")))]
         {
             self.pq_signing_key.sign(message)
+        }
+        // The hybrid scheme signs with both keys.
+        #[cfg(feature = "pq-consensus-hybrid")]
+        {
+            Ok(ConsensusSignature::new(
+                &self.private_key.sign(message)?,
+                self.pq_signing_key.sign(message)?,
+            ))
         }
     }
 

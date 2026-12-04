@@ -6,7 +6,8 @@
 //! The default scheme is BLS12-381. For performance experiments, the `pq-consensus`
 //! feature replaces it with ML-DSA-65, the `pq-consensus-falcon` feature replaces it
 //! with FN-DSA-512 (Falcon-512), and the `pq-consensus-slh-dsa` feature replaces it with
-//! SLH-DSA-SHA2-128s.
+//! SLH-DSA-SHA2-128s. The `pq-consensus-hybrid` feature keeps BLS and adds FN-DSA-512: a
+//! validator signs with both, and both signatures must verify.
 //!
 //! Each scheme provides four types:
 //! - [`ConsensusSignature`]: the signature of one validator.
@@ -15,21 +16,28 @@
 //!   carries them.
 //! - [`LazyConsensusMultiSignature`]: the wire form of [`ConsensusMultiSignature`].
 //!
-//! The post-quantum schemes also provide [`PqSigningKey`] and [`PqVerificationKey`]. Both
-//! are derived from the BLS public key of a validator, which is public, so these schemes
-//! give no security.
+//! The post-quantum schemes also provide [`PqSigningKey`], [`PqVerificationKey`], and
+//! [`PqSignature`], the post-quantum signature of one validator. The keys are derived from
+//! the BLS public key of a validator, which is public, so the post-quantum signatures give
+//! no security.
 
 #[cfg(any(
     all(feature = "pq-consensus", feature = "pq-consensus-falcon"),
     all(feature = "pq-consensus", feature = "pq-consensus-slh-dsa"),
+    all(feature = "pq-consensus", feature = "pq-consensus-hybrid"),
     all(feature = "pq-consensus-falcon", feature = "pq-consensus-slh-dsa"),
+    all(feature = "pq-consensus-falcon", feature = "pq-consensus-hybrid"),
+    all(feature = "pq-consensus-slh-dsa", feature = "pq-consensus-hybrid"),
 ))]
 compile_error!(
-    "Enable at most one of `pq-consensus`, `pq-consensus-falcon`, and `pq-consensus-slh-dsa`."
+    "Enable at most one of `pq-consensus`, `pq-consensus-falcon`, `pq-consensus-slh-dsa`, and \
+     `pq-consensus-hybrid`."
 );
 
-#[cfg(feature = "pq-consensus-falcon")]
+#[cfg(any(feature = "pq-consensus-falcon", feature = "pq-consensus-hybrid"))]
 pub mod falcon;
+#[cfg(feature = "pq-consensus-hybrid")]
+pub mod hybrid;
 #[cfg(feature = "pq-consensus")]
 pub mod ml_dsa;
 // Always built: the post-quantum checkpoint experiment uses it with BLS consensus.
@@ -87,11 +95,29 @@ mod scheme {
         SlhDsaSignature as LazyConsensusSignature, SlhDsaSigningKey as PqSigningKey,
         SlhDsaVerificationKey as PqVerificationKey,
     };
+    #[cfg(feature = "pq-consensus-hybrid")]
+    pub use super::{
+        falcon::{
+            FalconSignature as PqSignature, FalconSigningKey as PqSigningKey,
+            FalconVerificationKey as PqVerificationKey,
+        },
+        hybrid::{
+            HybridMultiSignature as ConsensusMultiSignature,
+            HybridMultiSignature as LazyConsensusMultiSignature,
+            HybridSignature as ConsensusSignature, HybridSignature as LazyConsensusSignature,
+        },
+    };
     use aptos_crypto::{bls12381, hash::CryptoHash, CryptoMaterialError, PrivateKey};
+    #[cfg(feature = "pq-consensus-hybrid")]
+    use aptos_crypto::{Signature, SigningKey};
     use dashmap::DashMap;
     use once_cell::sync::Lazy;
     use serde::Serialize;
     use std::sync::Arc;
+
+    /// The post-quantum signature of one validator. Without BLS, it is the whole signature.
+    #[cfg(not(feature = "pq-consensus-hybrid"))]
+    pub type PqSignature = ConsensusSignature;
 
     /// Verification keys by BLS public key. Deriving a key can take milliseconds (FN-DSA
     /// key generation), and code paths build new `ValidatorVerifier`s often, so keys are
@@ -109,13 +135,25 @@ mod scheme {
         VERIFICATION_KEYS.entry(id).or_insert(key).clone()
     }
 
-    /// Signs `message` with the key derived from the consensus key of a validator.
+    /// Signs `message` with the key derived from the consensus key of a validator. The
+    /// hybrid scheme also signs with the consensus key itself.
     /// This derives the key on each call. `ValidatorSigner` caches the key.
     pub fn sign<T: Serialize + CryptoHash>(
         private_key: &bls12381::PrivateKey,
         message: &T,
     ) -> Result<ConsensusSignature, CryptoMaterialError> {
-        PqSigningKey::derive(&private_key.public_key()).sign(message)
+        let pq_signature = PqSigningKey::derive(&private_key.public_key()).sign(message)?;
+        #[cfg(not(feature = "pq-consensus-hybrid"))]
+        {
+            Ok(pq_signature)
+        }
+        #[cfg(feature = "pq-consensus-hybrid")]
+        {
+            Ok(ConsensusSignature::new(
+                &private_key.sign(message)?,
+                pq_signature,
+            ))
+        }
     }
 
     /// Verifies the signature of one validator on `message`.
@@ -124,6 +162,12 @@ mod scheme {
         message: &T,
         signature: &ConsensusSignature,
     ) -> anyhow::Result<()> {
+        // The hybrid scheme needs both parts to verify.
+        #[cfg(feature = "pq-consensus-hybrid")]
+        let signature = {
+            signature.bls()?.verify(message, public_key)?;
+            signature.falcon()
+        };
         pq_verification_key(public_key)
             .verify(message, signature)
             .map_err(|_| anyhow::anyhow!("invalid post-quantum consensus signature"))
