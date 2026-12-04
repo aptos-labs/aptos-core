@@ -38,7 +38,7 @@ use aptos_config::{
     config::{AccessControlPolicy, Peer, PeerRole, PeerSet},
     network_id::NetworkContext,
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{ml_kem::PqPublicKey, x25519};
 use aptos_infallible::RwLock;
 use aptos_logger::prelude::*;
 use aptos_netcore::transport::ConnectionOrigin;
@@ -157,12 +157,16 @@ impl fmt::Debug for DiscoverySource {
 
 impl fmt::Display for DiscoverySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", match self {
-            DiscoverySource::OnChainValidatorSet => "OnChainValidatorSet",
-            DiscoverySource::File => "File",
-            DiscoverySource::Config => "Config",
-            DiscoverySource::Rest => "Rest",
-        })
+        write!(
+            f,
+            "{}",
+            match self {
+                DiscoverySource::OnChainValidatorSet => "OnChainValidatorSet",
+                DiscoverySource::File => "File",
+                DiscoverySource::Config => "Config",
+                DiscoverySource::Rest => "Rest",
+            }
+        )
     }
 }
 
@@ -240,6 +244,7 @@ struct DiscoveredPeer {
     role: PeerRole,
     addrs: Addresses,
     keys: PublicKeys,
+    pq_keys: PqPublicKeys,
     /// The last time the node was dialed
     last_dial_time: SystemTime,
     /// The number of times we have dialed this peer
@@ -254,6 +259,7 @@ impl DiscoveredPeer {
             role,
             addrs: Addresses::default(),
             keys: PublicKeys::default(),
+            pq_keys: PqPublicKeys::default(),
             last_dial_time: SystemTime::UNIX_EPOCH,
             dial_count: 0,
             ping_latency_secs: None,
@@ -331,7 +337,12 @@ impl DiscoveredPeer {
 
 impl From<&DiscoveredPeer> for Peer {
     fn from(peer: &DiscoveredPeer) -> Self {
-        Peer::new(peer.addrs.union(), peer.keys.union(), peer.role)
+        Peer::new_with_pq(
+            peer.addrs.union(),
+            peer.keys.union(),
+            peer.pq_keys.union(),
+            peer.role,
+        )
     }
 }
 
@@ -344,6 +355,10 @@ struct Addresses([Vec<NetworkAddress>; DiscoverySource::NUM_VARIANTS]);
 /// in priority order.
 #[derive(Clone, Default, PartialEq, Serialize)]
 struct PublicKeys([HashSet<x25519::PublicKey>; DiscoverySource::NUM_VARIANTS]);
+
+/// Sets of post-quantum `PqPublicKey`s for a single peer, bucketed by DiscoverySource.
+#[derive(Clone, Default, PartialEq, Serialize)]
+struct PqPublicKeys([HashSet<PqPublicKey>; DiscoverySource::NUM_VARIANTS]);
 
 #[derive(Debug)]
 enum DialResult {
@@ -961,12 +976,16 @@ where
                 if new_peer.keys.is_empty() {
                     keys_updated |= peer.keys.clear_src(src);
                 }
+                if new_peer.pq_keys.is_empty() {
+                    keys_updated |= peer.pq_keys.clear_src(src);
+                }
                 if new_peer.addresses.is_empty() {
                     peer.addrs.clear_src(src);
                 }
                 new_peer.addresses.is_empty() && new_peer.keys.is_empty()
             } else {
                 keys_updated |= peer.keys.clear_src(src);
+                keys_updated |= peer.pq_keys.clear_src(src);
                 peer.addrs.clear_src(src);
                 true
             };
@@ -1005,6 +1024,20 @@ where
                     self.network_context,
                     peer_id.short_str(),
                     peer.keys
+                );
+                keys_updated = true;
+                peer_updated = true;
+            }
+
+            // Update the peer's post-quantum pubkeys
+            if peer.pq_keys.update(src, discovered_peer.pq_keys) {
+                info!(
+                    NetworkSchema::new(&self.network_context)
+                        .remote_peer(&peer_id)
+                        .discovery_source(&src),
+                    "{} PQ pubkey sets updated for peer: {}",
+                    self.network_context,
+                    peer_id.short_str(),
                 );
                 keys_updated = true;
                 peer_updated = true;
@@ -1389,6 +1422,38 @@ impl fmt::Display for PublicKeys {
 }
 
 impl fmt::Debug for PublicKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl PqPublicKeys {
+    fn update(&mut self, src: DiscoverySource, pubkeys: HashSet<PqPublicKey>) -> bool {
+        let src_idx = src.as_usize();
+        if self.0[src_idx] != pubkeys {
+            self.0[src_idx] = pubkeys;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_src(&mut self, src: DiscoverySource) -> bool {
+        self.update(src, HashSet::new())
+    }
+
+    fn union(&self) -> HashSet<PqPublicKey> {
+        self.0.iter().flatten().cloned().collect()
+    }
+}
+
+impl fmt::Display for PqPublicKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl fmt::Debug for PqPublicKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
