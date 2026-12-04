@@ -24,18 +24,33 @@ use aptos_logger::info;
 use aptos_mempool::MempoolClientSender;
 use aptos_storage_interface::DbReader;
 use aptos_types::{chain_id::ChainId, indexer::indexer_db_reader::IndexerReader};
-use futures::channel::oneshot;
+use futures::{channel::oneshot, future::BoxFuture, FutureExt};
 use poem::{
     handler,
-    http::Method,
-    listener::{Listener, RustlsCertificate, RustlsConfig, TcpListener},
+    http::{uri::Scheme, Method},
+    listener::{Acceptor, Listener, TcpListener},
     middleware::{CatchPanic, Compression, Cors},
-    web::Html,
+    web::{Html, LocalAddr, RemoteAddr},
     EndpointExt, Route, Server,
 };
 use poem_openapi::{ContactObject, LicenseObject, OpenApiService};
-use std::{net::SocketAddr, sync::Arc};
-use tokio::runtime::{Handle, Runtime};
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    ServerConfig,
+};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    runtime::{Handle, Runtime},
+};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
 const VERSION: &str = include_str!("../doc/.version");
 
@@ -200,9 +215,10 @@ pub fn attach_poem_to_runtime(
                 "Failed to read TLS key from path: {}",
                 tls_key_path
             ))?;
-            let rustls_certificate = RustlsCertificate::new().cert(cert).key(key);
-            let rustls_config = RustlsConfig::new().fallback(rustls_certificate);
-            TcpListener::bind(address).rustls(rustls_config).boxed()
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let tls_acceptor = build_ring_tls_acceptor(cert.as_bytes(), key.as_bytes())
+                .context("Failed to configure TLS for API")?;
+            RingRustlsListener::new(TcpListener::bind(address), tls_acceptor).boxed()
         },
         _ => {
             info!("Not using TLS for API");
@@ -297,6 +313,186 @@ fn get_max_runtime_workers(api_config: &ApiConfig) -> usize {
     api_config
         .max_runtime_workers
         .unwrap_or_else(|| num_cpus::get() * api_config.runtime_worker_multiplier)
+}
+
+fn build_ring_tls_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<TlsAcceptor> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<_, _>>()
+        .context("Failed to parse TLS certificate PEM")?;
+    if certs.is_empty() {
+        return Err(anyhow!("No certificates found in TLS cert PEM"));
+    }
+    let key =
+        PrivateKeyDer::from_pem_slice(key_pem).context("Failed to parse TLS private key PEM")?;
+
+    let mut server_config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .context("Failed to configure TLS protocol versions")?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("Failed to build rustls ServerConfig")?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+struct RingRustlsListener<T> {
+    inner: T,
+    tls_acceptor: TlsAcceptor,
+}
+
+impl<T> RingRustlsListener<T> {
+    fn new(inner: T, tls_acceptor: TlsAcceptor) -> Self {
+        Self {
+            inner,
+            tls_acceptor,
+        }
+    }
+}
+
+impl<T: Listener> Listener for RingRustlsListener<T> {
+    type Acceptor = RingRustlsAcceptor<T::Acceptor>;
+
+    async fn into_acceptor(self) -> io::Result<Self::Acceptor> {
+        Ok(RingRustlsAcceptor {
+            inner: self.inner.into_acceptor().await?,
+            tls_acceptor: self.tls_acceptor,
+        })
+    }
+}
+
+struct RingRustlsAcceptor<T> {
+    inner: T,
+    tls_acceptor: TlsAcceptor,
+}
+
+impl<T: Acceptor> Acceptor for RingRustlsAcceptor<T> {
+    type Io = TlsHandshakeStream<TlsStream<T::Io>>;
+
+    fn local_addr(&self) -> Vec<LocalAddr> {
+        self.inner.local_addr()
+    }
+
+    async fn accept(&mut self) -> io::Result<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+        let (stream, local_addr, remote_addr, _) = self.inner.accept().await?;
+        let handshake = self.tls_acceptor.accept(stream);
+        Ok((
+            TlsHandshakeStream::new(handshake),
+            local_addr,
+            remote_addr,
+            Scheme::HTTPS,
+        ))
+    }
+}
+
+enum HandshakeState<S> {
+    Handshaking(BoxFuture<'static, io::Result<S>>),
+    Ready(S),
+    Error,
+}
+
+struct TlsHandshakeStream<S> {
+    state: HandshakeState<S>,
+}
+
+impl<S> TlsHandshakeStream<S> {
+    fn new<F>(handshake: F) -> Self
+    where
+        F: Future<Output = io::Result<S>> + Send + 'static,
+    {
+        Self {
+            state: HandshakeState::Handshaking(handshake.boxed()),
+        }
+    }
+
+    fn invalid_data_error() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "TLS handshake failed")
+    }
+}
+
+impl<S: AsyncRead + Unpin + Send + 'static> AsyncRead for TlsHandshakeStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                HandshakeState::Handshaking(fut) => match fut.poll_unpin(cx) {
+                    Poll::Ready(Ok(stream)) => this.state = HandshakeState::Ready(stream),
+                    Poll::Ready(Err(err)) => {
+                        this.state = HandshakeState::Error;
+                        return Poll::Ready(Err(err));
+                    },
+                    Poll::Pending => return Poll::Pending,
+                },
+                HandshakeState::Ready(stream) => return Pin::new(stream).poll_read(cx, buf),
+                HandshakeState::Error => return Poll::Ready(Err(Self::invalid_data_error())),
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin + Send + 'static> AsyncWrite for TlsHandshakeStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                HandshakeState::Handshaking(fut) => match fut.poll_unpin(cx) {
+                    Poll::Ready(Ok(stream)) => this.state = HandshakeState::Ready(stream),
+                    Poll::Ready(Err(err)) => {
+                        this.state = HandshakeState::Error;
+                        return Poll::Ready(Err(err));
+                    },
+                    Poll::Pending => return Poll::Pending,
+                },
+                HandshakeState::Ready(stream) => return Pin::new(stream).poll_write(cx, buf),
+                HandshakeState::Error => return Poll::Ready(Err(Self::invalid_data_error())),
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                HandshakeState::Handshaking(fut) => match fut.poll_unpin(cx) {
+                    Poll::Ready(Ok(stream)) => this.state = HandshakeState::Ready(stream),
+                    Poll::Ready(Err(err)) => {
+                        this.state = HandshakeState::Error;
+                        return Poll::Ready(Err(err));
+                    },
+                    Poll::Pending => return Poll::Pending,
+                },
+                HandshakeState::Ready(stream) => return Pin::new(stream).poll_flush(cx),
+                HandshakeState::Error => return Poll::Ready(Err(Self::invalid_data_error())),
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.state {
+                HandshakeState::Handshaking(fut) => match fut.poll_unpin(cx) {
+                    Poll::Ready(Ok(stream)) => this.state = HandshakeState::Ready(stream),
+                    Poll::Ready(Err(err)) => {
+                        this.state = HandshakeState::Error;
+                        return Poll::Ready(Err(err));
+                    },
+                    Poll::Pending => return Poll::Pending,
+                },
+                HandshakeState::Ready(stream) => return Pin::new(stream).poll_shutdown(cx),
+                HandshakeState::Error => return Poll::Ready(Err(Self::invalid_data_error())),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
