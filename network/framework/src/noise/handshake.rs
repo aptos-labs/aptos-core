@@ -290,6 +290,48 @@ impl NoiseUpgrader {
             .collect()
     }
 
+    /// Deterministically select the best remote PQ public key for `remote_peer_id` from
+    /// `trusted_peers`, preferring the highest-priority suite supported by both peers and
+    /// round-robining via `rotation_index` when the peer publishes 2 keys mid-rotation.
+    pub fn select_outbound_pq_key(
+        &self,
+        remote_peer_id: PeerId,
+        rotation_index: usize,
+    ) -> Option<PqPublicKey> {
+        if self.pq_policy == PqHandshakePolicy::ClassicalOnly || self.pq_configs.is_empty() {
+            return None;
+        }
+        let peers_and_metadata = match &self.auth_mode {
+            HandshakeAuthMode::Mutual {
+                peers_and_metadata, ..
+            } => peers_and_metadata,
+            HandshakeAuthMode::MaybeMutual(peers_and_metadata) => peers_and_metadata,
+        };
+        let trusted_peers = peers_and_metadata
+            .get_trusted_peers(&self.network_context.network_id())
+            .ok()?;
+        let peer = trusted_peers.get(&remote_peer_id)?;
+        if peer.pq_keys.is_empty() {
+            return None;
+        }
+
+        for &suite in &self.pq_preferred_suites {
+            if !self.pq_configs.iter().any(|cfg| cfg.suite() == suite) {
+                continue;
+            }
+            let mut matching: Vec<&PqPublicKey> = peer
+                .pq_keys
+                .iter()
+                .filter(|pk| pk.suite() == suite)
+                .collect();
+            if !matching.is_empty() {
+                matching.sort();
+                return Some(matching[rotation_index % matching.len()].clone());
+            }
+        }
+        None
+    }
+
     /// Find the first locally configured `PqNoiseConfig` matching `suite` (if enabled by preference list).
     fn find_local_pq_config_for_suite(&self, suite: PqNoiseSuite) -> Option<&noise_pq::PqNoiseConfig> {
         if !self.pq_preferred_suites.contains(&suite) {

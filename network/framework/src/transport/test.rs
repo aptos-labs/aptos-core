@@ -605,3 +605,120 @@ fn insert_trusted_peers(
         .set_trusted_peers(&network_id, trusted_peers)
         .unwrap();
 }
+
+#[test]
+fn test_memory_transport_hybrid_pq_and_metadata() {
+    use aptos_config::config::{Peer, PqHandshakePolicy, RoleType};
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use aptos_netcore::transport::memory::MemoryTransport;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let time_service = TimeService::mock();
+    let network_id = NetworkId::Validator;
+    let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+    let mut rng = StdRng::from_seed(TEST_SEED);
+
+    let listener_peer_id = PeerId::random();
+    let dialer_peer_id = PeerId::random();
+    let listener_x = PrivateKey::generate(&mut rng);
+    let dialer_x = PrivateKey::generate(&mut rng);
+    let listener_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+    let dialer_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+
+    let mut trusted = peers_and_metadata.get_trusted_peers(&network_id).unwrap();
+    trusted.insert(
+        listener_peer_id,
+        Peer::new_with_pq(
+            vec![],
+            [listener_x.public_key()].into_iter().collect(),
+            [listener_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        dialer_peer_id,
+        Peer::new_with_pq(
+            vec![],
+            [dialer_x.public_key()].into_iter().collect(),
+            [dialer_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    peers_and_metadata
+        .set_trusted_peers(&network_id, trusted)
+        .unwrap();
+
+    let suites = vec![
+        PqNoiseSuite::X25519MlKem768AesGcmSha256,
+        PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+    ];
+    let protocols = ProtocolIdSet::from_iter([crate::protocols::wire::handshake::v1::ProtocolId::ConsensusRpcBcs]);
+    let listener_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, listener_peer_id),
+        time_service.clone(),
+        listener_x,
+        vec![listener_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites.clone(),
+        HandshakeAuthMode::mutual(peers_and_metadata.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protocols.clone(),
+        false,
+    );
+    let dialer_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, dialer_peer_id),
+        time_service,
+        dialer_x,
+        vec![dialer_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites,
+        HandshakeAuthMode::mutual(peers_and_metadata),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protocols,
+        false,
+    );
+
+    let (mut inbounds, listener_addr) = listener_transport
+        .listen_on("/memory/0".parse().unwrap())
+        .unwrap();
+
+    let listener_task = async move {
+        let (inbound, _addr) = inbounds.next().await.unwrap().unwrap();
+        let mut conn = inbound.await.unwrap();
+        assert_eq!(conn.metadata.remote_peer_id, dialer_peer_id);
+        assert_eq!(
+            conn.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+        let msg = write_read_msg(&mut conn.socket, b"pq-ok").await;
+        assert_eq!(&msg, b"pq-hi".as_ref());
+        conn.socket.close().await.unwrap();
+    };
+
+    let dialer_task = async move {
+        let fut = dialer_transport
+            .dial(listener_peer_id, listener_addr)
+            .unwrap();
+        let mut conn = fut.await.unwrap();
+        assert_eq!(conn.metadata.remote_peer_id, listener_peer_id);
+        assert_eq!(
+            conn.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+        let msg = write_read_msg(&mut conn.socket, b"pq-hi").await;
+        assert_eq!(&msg, b"pq-ok".as_ref());
+        conn.socket.close().await.unwrap();
+    };
+
+    rt.block_on(future::join(listener_task, dialer_task));
+}
