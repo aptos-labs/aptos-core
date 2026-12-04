@@ -217,6 +217,12 @@ impl NetworkBuilder {
             config.inbound_rate_limit_config.clone(),
         );
 
+        network_builder.peer_manager_builder.with_pq_config(
+            config.pq_identity_keys(),
+            config.pq_handshake_policy,
+            config.pq_preferred_suites.clone(),
+        );
+
         network_builder.add_connection_monitoring(
             config.ping_interval_ms,
             config.ping_timeout_ms,
@@ -400,10 +406,16 @@ impl NetworkBuilder {
                         .expect("On-chain discovery is unable to subscribe to reconfigurations!");
                     let identity_key = config.identity_key();
                     let pubkey = identity_key.public_key();
-                    DiscoveryChangeListener::validator_set(
+                    let pq_pubkeys = config
+                        .pq_identity_keys()
+                        .into_iter()
+                        .map(|sk| sk.public_key())
+                        .collect();
+                    DiscoveryChangeListener::validator_set_with_pq(
                         self.network_context,
                         conn_mgr_reqs_tx.clone(),
                         pubkey,
+                        pq_pubkeys,
                         reconfig_events,
                         node_type,
                         base_config.clone(),
