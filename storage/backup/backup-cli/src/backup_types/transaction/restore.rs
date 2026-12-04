@@ -921,6 +921,10 @@ mod tests {
             GlobalBackupOpt, GlobalRestoreOptions, RestoreRunMode,
         },
     };
+    use aptos_config::config::{
+        RocksdbConfigs, StorageDirPaths, BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
+        DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD, NO_OP_STORAGE_PRUNER_CONFIG,
+    };
     use aptos_db::{get_restore_handler::GetRestoreHandler, AptosDB};
     use aptos_executor_test_helpers::integration_test_impl::{
         create_db_and_executor, test_execution_with_storage_impl_inner,
@@ -1057,9 +1061,23 @@ mod tests {
         assert!(block_ends.len() > 1);
         assert!(block_ends[0] + 1 > BATCH_SIZE);
 
-        // KV replay needs the state right before the first replayed version in the DB.
+        // KV replay needs the state right before the first replayed version in the DB. Reopen it
+        // the way restore does, which wipes the hot state written by genesis, since KV replay
+        // doesn't update it and reads would find the stale hot rows first.
         let target_path = TempPath::new();
-        let (target, ..) = create_db_and_executor(target_path.path(), &transactions[0].0, false);
+        create_db_and_executor(target_path.path(), &transactions[0].0, false);
+        let target = Arc::new(
+            AptosDB::open_kv_only(
+                StorageDirPaths::from_path(target_path.path()),
+                /*readonly=*/ false,
+                NO_OP_STORAGE_PRUNER_CONFIG,
+                RocksdbConfigs::default(),
+                BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
+                DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
+                None,
+            )
+            .unwrap(),
+        );
         let restore_handler = target.get_restore_handler();
         let backup_path = TempPath::new();
         let controller = TransactionRestoreBatchController::new(

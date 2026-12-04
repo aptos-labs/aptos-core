@@ -30,11 +30,19 @@ impl DbDir {
     }
 
     pub fn open_state_kv_db(&self) -> Result<StateKvDb> {
+        self.open_state_kv_db_impl(/*is_hot=*/ false)
+    }
+
+    pub fn open_hot_state_kv_db(&self) -> Result<StateKvDb> {
+        self.open_state_kv_db_impl(/*is_hot=*/ true)
+    }
+
+    fn open_state_kv_db_impl(&self, is_hot: bool) -> Result<StateKvDb> {
         StateKvDb::builder()
             .db_paths(&StorageDirPaths::from_path(&self.db_dir))
             .state_kv_db_config(RocksdbConfig::default())
             .readonly(true)
-            .is_hot(false)
+            .is_hot(is_hot)
             .delete_on_restart(false)
             .build()
     }
