@@ -18,6 +18,7 @@ pub mod encoding_type;
 pub mod hash;
 pub mod hkdf;
 pub mod input_secret;
+pub mod ml_kem;
 pub mod multi_ed25519;
 pub mod noise;
 pub mod player;
