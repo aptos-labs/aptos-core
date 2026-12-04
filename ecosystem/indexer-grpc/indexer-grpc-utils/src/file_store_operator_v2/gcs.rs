@@ -34,6 +34,7 @@ impl GcsFileStore {
         bucket_sub_dir: Option<PathBuf>,
         service_account_path: String,
     ) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let creds = CredentialsFile::new_from_file(service_account_path)
             .await
             .expect("Failed to read GCS service account file.");

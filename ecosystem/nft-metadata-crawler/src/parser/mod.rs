@@ -54,6 +54,7 @@ impl ParserContext {
         }
 
         // Establish GCS client
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let gcs_config = GCSClientConfig::default()
             .with_auth()
             .await

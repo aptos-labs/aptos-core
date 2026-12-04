@@ -29,6 +29,7 @@ pub struct FileStoreMetadata {
 }
 
 async fn create_gcs_client() -> Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let config = match std::env::var("SERVICE_ACCOUNT") {
         Ok(service_account_path) => {
             let creds = CredentialsFile::new_from_file(service_account_path)

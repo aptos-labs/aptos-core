@@ -2459,6 +2459,7 @@ dependencies = [
  "clap 4.6.7",
  "gcloud-storage",
  "once_cell",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "tikv-jemallocator",
@@ -2674,6 +2675,7 @@ dependencies = [
  "itertools 0.15.0",
  "once_cell",
  "rocksdb",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "tar",
@@ -2709,6 +2711,7 @@ dependencies = [
  "redis",
  "redis-test",
  "ripemd",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "tokio",
@@ -3745,6 +3748,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest 0.11.27",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "sha256",
@@ -17203,7 +17207,6 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
- "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
@@ -17826,7 +17829,6 @@ dependencies = [
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
- "quinn",
  "rustls 0.23.46",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -18249,7 +18251,6 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "aws-lc-rs",
  "log",
  "once_cell",
  "ring 0.17.14",
@@ -18399,7 +18400,6 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "aws-lc-rs",
  "ring 0.17.14",
  "rustls-pki-types",
  "untrusted 0.9.0",

@@ -35,6 +35,7 @@ pub struct GcsBackupRestoreOperator {
 
 impl GcsBackupRestoreOperator {
     pub async fn new(bucket_name: String) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let gcs_config = ClientConfig::default()
             .with_auth()
             .await

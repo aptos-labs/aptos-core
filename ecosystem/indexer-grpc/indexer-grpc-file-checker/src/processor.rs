@@ -132,6 +132,7 @@ impl Processor {
 
     /// Initialize the processor.
     pub async fn init(&self) -> Result<(Client, ProgressFile)> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let gcs_config = match std::env::var("SERVICE_ACCOUNT") {
             Ok(service_account_path) => {
                 let creds = CredentialsFile::new_from_file(service_account_path)

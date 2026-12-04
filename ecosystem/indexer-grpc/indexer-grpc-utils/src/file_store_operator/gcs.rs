@@ -75,6 +75,7 @@ impl GcsFileStoreOperator {
     async fn client(&self) -> anyhow::Result<&Client> {
         self.gcs_client
             .get_or_try_init(|| async {
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 let creds = CredentialsFile::new_from_file(self.service_account_path.clone())
                     .await
                     .context("Failed to read GCS service account file")?;
