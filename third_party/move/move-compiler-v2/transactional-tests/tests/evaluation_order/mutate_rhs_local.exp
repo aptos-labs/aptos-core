@@ -1,0 +1,6 @@
+processed 3 tasks
+task 0 lines 1-20:  publish [module 0xc0ffee::m {]
+task 1 lines 22-22:  run 0xc0ffee::m::local_rhs
+return values: 5
+task 2 lines 24-24:  run 0xc0ffee::m::arith_rhs
+return values: 5
