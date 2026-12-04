@@ -616,7 +616,7 @@ ff = { version = "0.13", features = ["derive"] }
 field_count = "0.1.1"
 figment = { version = "0.10.19", features = ["yaml", "env"] }
 firebase-token = { git = "https://github.com/aptos-labs/firebase-token", rev = "34ea512d3d1fad6c11df3e7d82ff72beccc05836" }
-firestore = "=0.60.1"
+firestore = "0.43.0"
 fixed = "1.31.0"
 flate2 = "1.0.24"
 flexi_logger = "0.32.0"
