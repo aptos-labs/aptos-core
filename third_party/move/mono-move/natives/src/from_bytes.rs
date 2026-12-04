@@ -17,8 +17,9 @@ const EFROM_BYTES: u64 = 0x01_0001;
 /// `0x1::from_bcs::from_bytes<T>(bytes: vector<u8>): T`, and the identical
 /// `0x1::util::from_bytes<T>`
 ///
-/// Deserializes `bytes` as a value of type `T`, aborting with `EFROM_BYTES` if
-/// `bytes` is not a valid encoding.
+/// Decodes a BCS value of type `T` and aborts with `EFROM_BYTES` on a BCS
+/// decoding error. An allocation failure propagates as a VM error even if
+/// the decoder has yet to reach malformed input.
 //
 // TODO(metering): charge gas.
 pub fn native_from_bytes<C: NativeContext>(ctx: &C) -> VMResult<NativeStatus> {

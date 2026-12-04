@@ -513,7 +513,7 @@ mod tests {
         value_conv::{bcs::AlignedBuf, rust::write_value},
     };
     use mono_move_core::{
-        intern_type_tag, reserved_layout_id, DescriptorId, FieldValueLayout, LayoutFlags,
+        intern_type_tag, reserved_layout_id, BcsSize, DescriptorId, FieldValueLayout, LayoutFlags,
         VariantValueLayout,
     };
     use mono_move_global_context::{ExecutionGuard, GlobalContext};
@@ -540,7 +540,14 @@ mod tests {
 
     /// A pointer-slot layout, as vectors and enums use.
     fn ptr_layout(ty: InternedType, kind: LayoutKind) -> ValueLayout {
-        ValueLayout::new(Some(ty), 8, 8, None, LayoutFlags::empty(), kind)
+        ValueLayout::new(
+            Some(ty),
+            8,
+            8,
+            BcsSize::AtLeast(1),
+            LayoutFlags::empty(),
+            kind,
+        )
     }
 
     fn struct_layout(
@@ -553,7 +560,7 @@ mod tests {
             ty,
             size,
             align,
-            None,
+            BcsSize::AtLeast(0),
             LayoutFlags::empty(),
             LayoutKind::Struct {
                 fields: fields.into_boxed_slice(),
