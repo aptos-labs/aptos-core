@@ -178,13 +178,10 @@ fn generate() -> Value {
     let msg = signing_message(&raw).unwrap();
     let ed_sig = ed_sk.sign(&raw).unwrap();
     let slh_sig = slh_sk.sign(&raw).unwrap();
-    let mk_auth = MultiKeyAuthenticator::new(
-        multi_key.clone(),
-        vec![
-            (0, AnySignature::ed25519(ed_sig.clone())),
-            (1, AnySignature::slh_dsa_sha2_128s(slh_sig.clone())),
-        ],
-    )
+    let mk_auth = MultiKeyAuthenticator::new(multi_key.clone(), vec![
+        (0, AnySignature::ed25519(ed_sig.clone())),
+        (1, AnySignature::slh_dsa_sha2_128s(slh_sig.clone())),
+    ])
     .unwrap();
     let auth = AccountAuthenticator::multi_key(mk_auth);
     let signed = SignedTransaction::new_signed_transaction(
