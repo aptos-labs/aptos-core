@@ -606,6 +606,7 @@ impl BlockStore {
         let duration = deadline.saturating_sub(self.time_service.get_current_timestamp());
         tokio::time::timeout(duration, self.payload_manager.get_transactions(block, None))
             .await??;
+        self.check_payload(block)?;
         Ok(())
     }
 

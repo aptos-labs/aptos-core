@@ -84,6 +84,7 @@ impl QuorumStorePayloadManager {
     fn check_opt_batch_availability(
         &self,
         batches: &[impl TBatchInfo],
+        block_timestamp: u64,
     ) -> Result<(), PayloadAvailabilityError> {
         let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
         for batch in batches {
@@ -97,13 +98,14 @@ impl QuorumStorePayloadManager {
                     });
                 },
                 Some(_) => {},
-                None => {
+                None if block_timestamp <= batch.expiration() => {
                     let index = self
                         .address_to_validator_index
                         .get(&claimed)
                         .expect("Payload author should have been verified");
                     missing_authors.set(*index as u16);
                 },
+                None => {},
             }
         }
         if missing_authors.all_zeros() {
@@ -295,10 +297,10 @@ impl TPayloadManager for QuorumStorePayloadManager {
                 unreachable!("QuorumStore doesn't support DirectMempool payload")
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => {
-                self.check_opt_batch_availability(p.opt_batches().deref())
+                self.check_opt_batch_availability(p.opt_batches().deref(), block.timestamp_usecs())
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => {
-                self.check_opt_batch_availability(p.opt_batches().deref())
+                self.check_opt_batch_availability(p.opt_batches().deref(), block.timestamp_usecs())
             },
             // Deprecated variants - consider available
             Payload::DeprecatedInQuorumStore(_)

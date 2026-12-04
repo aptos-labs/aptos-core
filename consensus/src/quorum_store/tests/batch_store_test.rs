@@ -1,10 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::quorum_store::{
-    batch_store::{BatchStore, BatchWriter, QuotaManager},
-    quorum_store_db::QuorumStoreDB,
-    types::{PersistedValue, StorageMode},
+use crate::{
+    quorum_store::{
+        batch_store::{BatchStore, BatchWriter, QuotaManager},
+        quorum_store_db::{QuorumStoreDB, QuorumStoreStorage},
+        types::{Batch, PersistedValue, StorageMode},
+    },
+    test_utils::create_vec_signed_transactions,
 };
 use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt};
 use aptos_crypto::HashValue;
@@ -288,7 +291,16 @@ async fn test_get_local_batch() {
 #[test]
 fn test_batch_store_bootstrap_gc_expiry() {
     let tmp_dir = TempPath::new();
-    let digest_1 = HashValue::random();
+    let batch = Batch::new(
+        BatchId::new_for_test(1),
+        create_vec_signed_transactions(1),
+        10,
+        50,
+        *TEST_REQUEST_ACCOUNT,
+        0,
+    );
+    let digest_1 = *batch.digest();
+    let incomplete_digest = HashValue::random();
     let memory_quota = 10;
     let tmp_dir_path = tmp_dir.path().to_path_buf();
     let tmp_dir_path_clone = tmp_dir_path.clone();
@@ -297,6 +309,8 @@ fn test_batch_store_bootstrap_gc_expiry() {
     runtime.block_on(async move {
         let db = Arc::new(QuorumStoreDB::new(&tmp_dir_path_clone));
         let (signers, _validator_verifier) = random_validator_verifier(4, None, false);
+        let incomplete = request_for_test(&incomplete_digest, 50, 20, None);
+        assert_ok!(db.save_batch(incomplete.try_into().unwrap()));
 
         let store = BatchStore::new(
             10, // epoch
@@ -310,9 +324,10 @@ fn test_batch_store_bootstrap_gc_expiry() {
             0,
         );
 
-        let request_1 = request_for_test(&digest_1, 50, 20, Some(vec![]));
         // Should be stored in memory and DB.
-        assert!(!store.persist(vec![request_1]).is_empty());
+        assert!(!store
+            .persist(vec![PersistedValue::from(batch).into()])
+            .is_empty());
     });
     drop(runtime);
 
@@ -334,5 +349,6 @@ fn test_batch_store_bootstrap_gc_expiry() {
         );
 
         store.get_batch_from_local(&digest_1).unwrap();
+        assert_err!(store.get_batch_from_local(&incomplete_digest));
     });
 }

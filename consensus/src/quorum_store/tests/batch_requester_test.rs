@@ -5,16 +5,21 @@ use crate::{
     network::QuorumStoreSender,
     quorum_store::{
         batch_requester::BatchRequester,
-        types::{Batch, BatchRequest, BatchResponse},
+        batch_store::{BatchReader, BatchReaderImpl, BatchStore},
+        quorum_store_db::QuorumStoreDB,
+        types::{Batch, BatchRequest, BatchResponse, PersistedValue},
     },
     test_utils::create_vec_signed_transactions,
 };
 use aptos_consensus_types::{
     common::Author,
-    proof_of_store::{BatchInfo, BatchInfoExt, ProofOfStore, SignedBatchInfo},
+    proof_of_store::{
+        BatchInfo, BatchInfoExt, BatchKind, ProofOfStore, SignedBatchInfo, TBatchInfo,
+    },
 };
 use aptos_crypto::HashValue;
 use aptos_infallible::Mutex;
+use aptos_temppath::TempPath;
 use aptos_types::{
     aggregate_signature::PartialSignatures,
     block_info::BlockInfo,
@@ -102,10 +107,9 @@ impl QuorumStoreSender for MockBatchRequester {
 
 #[tokio::test]
 async fn test_batch_request_exists() {
-    let txns = create_vec_signed_transactions(1);
     let batch = Batch::new(
         BatchId::new_for_test(1),
-        txns.clone(),
+        create_vec_signed_transactions(1),
         1,
         1,
         AccountAddress::random(),
@@ -134,7 +138,8 @@ async fn test_batch_request_exists() {
             subscriber_rx,
         )
         .await;
-    assert_ok_eq!(result, txns);
+    let expected: PersistedValue<BatchInfoExt> = PersistedValue::from(batch.clone()).into();
+    assert_ok_eq!(result, expected);
 
     let other_author = BatchInfo::new(
         validator_signer.author(),
@@ -156,6 +161,70 @@ async fn test_batch_request_exists() {
         .await
         .expect_err("batch author must match the proposal");
     assert!(error.to_string().contains("but the batch author is"));
+}
+
+#[tokio::test]
+async fn test_fetched_batch_preserves_metadata_for_relay() {
+    let batch = Batch::new_v2(
+        BatchId::new_for_test(1),
+        create_vec_signed_transactions(1),
+        10,
+        50,
+        AccountAddress::random(),
+        0,
+        BatchKind::Normal,
+    );
+    let digest = *batch.digest();
+    let proposal_expiration = 55;
+    let proposal = BatchInfo::new(
+        batch.author(),
+        batch.batch_id(),
+        batch.epoch(),
+        proposal_expiration,
+        digest,
+        batch.num_txns(),
+        batch.num_bytes(),
+        batch.gas_bucket_start(),
+    );
+    let signer = ValidatorSigner::random(None);
+    let db_path = TempPath::new();
+    let store = BatchStore::new(
+        10,
+        false,
+        10,
+        Arc::new(QuorumStoreDB::new(&db_path)),
+        0,
+        2001,
+        2001,
+        signer.clone(),
+        0,
+    );
+    let reader = BatchReaderImpl::new(
+        store.clone(),
+        BatchRequester::new(
+            10,
+            signer.author(),
+            1,
+            2,
+            100,
+            100,
+            MockBatchRequester::new(BatchResponse::BatchV2(batch)),
+            ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
+        ),
+    );
+
+    reader
+        .get_batch(proposal, vec![AccountAddress::random()])
+        .await
+        .unwrap();
+    let stored: Batch<BatchInfoExt> = store
+        .get_batch_from_local(&digest)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    stored.verify_with_digest(digest).unwrap();
+    assert!(stored.is_v2());
+    assert_eq!(stored.expiration(), proposal_expiration);
 }
 
 fn create_ledger_info_with_timestamp(
