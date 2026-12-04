@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::DbReader;
+use crate::CheckpointStateReader;
 use anyhow::Result;
 use aptos_config::config::HotStateConfig;
 use aptos_types::{
@@ -61,14 +61,15 @@ impl EffectiveHotStateConfig {
         }
     }
 
-    /// Reads the config in effect at `version`, and whether the on-chain config exists.
+    /// Reads the config in effect at `version`, and whether the on-chain config exists. `version`
+    /// must be a block end.
     pub fn read_at(
         local: HotStateConfig,
-        reader: &dyn DbReader,
+        reader: &dyn CheckpointStateReader,
         version: Option<Version>,
     ) -> Result<(Self, bool)> {
         let on_chain = match version {
-            Some(version) => reader.get_state_value_by_version(&ON_CHAIN_CONFIG_KEY, version)?,
+            Some(version) => reader.get_state_value_at_checkpoint(&ON_CHAIN_CONFIG_KEY, version)?,
             None => None,
         };
         let config = Self::new(local, on_chain.as_ref().map(|value| value.bytes().as_ref()));

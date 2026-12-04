@@ -44,15 +44,43 @@ class CacheContractTests(unittest.TestCase):
         self.assertEqual(caches[0]["with"]["env-vars"], "APTOS_BUILD_ENV")
         self.assertEqual(caches[1]["with"]["save-if"], "false")
 
-    def test_docker_builder_invokes_source_and_abi_guard_in_all_cache_mounts(self):
-        dockerfile = (ROOT / "docker/builder/builder.Dockerfile").read_text()
-        self.assertEqual(
-            dockerfile.count("source docker/builder/refresh-source-cache.sh &&"), 4
+    def test_dependency_setup_keeps_caller_selected_llvm(self):
+        action = yaml.safe_load(
+            (ROOT / ".github/actions/rust-setup/action.yaml").read_text()
         )
-        guard = (ROOT / "docker/builder/refresh-source-cache.sh").read_text()
-        self.assertIn("export CARGO_TARGET_DIR=", guard)
-        self.assertIn("abi-${abi}", guard)
-        self.assertNotIn("rm -", guard)
+        step = next(
+            s
+            for s in action["runs"]["steps"]
+            if s.get("name") == "Linux - install protoc and related tools"
+        )
+        self.assertEqual(
+            step["env"]["APTOS_COMPILERS_READY"], "${{ inputs.COMPILERS_READY }}"
+        )
+        prebuilt = yaml.safe_load(
+            (ROOT / ".github/actions/rust-prebuilt-setup/action.yaml").read_text()
+        )
+        fallback = next(
+            s
+            for s in prebuilt["runs"]["steps"]
+            if s.get("uses") == "./.github/actions/rust-setup"
+        )
+        self.assertEqual(fallback["with"]["COMPILERS_READY"], "true")
+        source = (ROOT / "scripts/dev_setup.sh").read_text()
+        start = '  install_build_essentials "$PACKAGE_MANAGER"'
+        block = start + source.split(start, 1)[1].split("  install_openssl_dev", 1)[0]
+        stubs = "install_build_essentials(){ :; }; install_pkg(){ :; }; install_clang_lld(){ echo llvm; }; "
+        for value, expected in [
+            ("unset APTOS_COMPILERS_READY", "llvm"),
+            ("APTOS_COMPILERS_READY=true", ""),
+        ]:
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-ec", f"{stubs}{value}; PACKAGE_MANAGER=apt\n{block}"],
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.strip(), expected)
 
 
 if __name__ == "__main__":

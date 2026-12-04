@@ -7,7 +7,7 @@ use super::{context::LoweringContext, LoweringError};
 use crate::stackless_exec_ir::FunctionIR;
 use mono_move_core::{
     types::{view_type, InternedType, Type},
-    FrameOffset, LayoutId, LayoutKind, LayoutProvider, VMInternalError, VMResult,
+    FrameOffset, LayoutProvider, VMInternalError, VMResult,
 };
 
 /// GC-relevant frame metadata derived for a single function.
@@ -61,43 +61,12 @@ pub fn derive_frame_layout(
     })
 }
 
-/// Returns `true` iff `type_pointer_offsets` would accept `ty` without
-/// erroring. Keep in sync with `type_pointer_offsets`: every case that
-/// errors there must return `false` here.
-pub fn gc_layout_supports(layouts: &dyn LayoutProvider, ty: InternedType) -> bool {
-    match view_type(ty) {
-        Type::Bool
-        | Type::U8
-        | Type::U16
-        | Type::U32
-        | Type::U64
-        | Type::U128
-        | Type::U256
-        | Type::I8
-        | Type::I16
-        | Type::I32
-        | Type::I64
-        | Type::I128
-        | Type::I256
-        | Type::Address
-        | Type::Signer
-        | Type::ImmutRef { .. }
-        | Type::MutRef { .. }
-        | Type::Vector { .. }
-        | Type::Function { .. } => true,
-        // A nominal is walkable once its value layout is published.
-        Type::Nominal { .. } => layouts.layout_by_ty(ty).is_some(),
-        Type::TypeParam { .. } => false,
-    }
-}
-
 /// Byte offsets of the pointer slots inside a value of type `ty`,
 /// relative to the value's start.
 ///
-/// Returns an error if the provided type is not yet supported or
-/// contains non-instantiated type parameters. Callers that want to
-/// decide *whether* to lower a function should use `gc_layout_supports`
-/// for a graceful `Skipped` outcome rather than reaching this `Err`.
+/// With a consistent layout table, succeeds for every sized type (see
+/// `LayoutProvider::size_and_align`). Errors on a nominal with no published
+/// layout, a bare type parameter, or an inconsistent layout table.
 pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> VMResult<Vec<u32>> {
     let offsets = match view_type(ty) {
         // Scalars: no pointer offsets.
@@ -132,7 +101,9 @@ pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> V
             let id = layouts
                 .layout_id(ty)
                 .ok_or(LoweringError::LayoutNotPopulated)?;
-            layout_pointer_offsets(layouts, id)?
+            layouts
+                .pointer_offsets(id)
+                .ok_or(LoweringError::LayoutIdUnresolved)?
         },
 
         Type::TypeParam { .. } => {
@@ -144,50 +115,11 @@ pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> V
     Ok(offsets)
 }
 
-/// Heap-pointer byte offsets within a value of the given published layout,
-/// relative to the value's start. Pointer positions are a property of the
-/// layout: a reference, vector, function, or (frozen) enum slot holds a pointer
-/// at relative offset 0; a struct recurses through its fields' child layouts;
-/// scalars hold none.
-///
-/// TODO(metering): rewrite without recursion or add a depth/visited bound.
-fn layout_pointer_offsets(layouts: &dyn LayoutProvider, id: LayoutId) -> VMResult<Vec<u32>> {
-    let layout = layouts
-        .layout(id)
-        .ok_or(LoweringError::LayoutIdUnresolved)?;
-    let offsets = match &layout.kind {
-        LayoutKind::Bool
-        | LayoutKind::UnsignedInt
-        | LayoutKind::SignedInt
-        | LayoutKind::Address
-        | LayoutKind::Signer => vec![],
-        LayoutKind::Ref
-        | LayoutKind::Vector { .. }
-        | LayoutKind::FrozenEnum { .. }
-        | LayoutKind::Function => vec![0],
-        LayoutKind::Struct { fields } => {
-            let mut out = vec![];
-            for field in fields.iter() {
-                for rel in layout_pointer_offsets(layouts, field.id)? {
-                    let abs = field.offset.checked_add(rel).ok_or(
-                        LoweringError::GcFieldOffsetOverflow {
-                            field_offset: field.offset,
-                            inner_offset: rel,
-                        },
-                    )?;
-                    out.push(abs);
-                }
-            }
-            out
-        },
-    };
-    Ok(offsets)
-}
-
 /// Heap-pointer byte offsets for a sequence of `(field_offset, field_type)`
 /// pairs: each field's own pointer offsets shifted by the field's offset within
 /// the enclosing region.
-/// Errors on a non-GC-walkable field type or a `u32` offset overflow.
+/// Errors when `type_pointer_offsets` does for a field type, or on a `u32`
+/// offset overflow.
 pub fn shifted_field_pointer_offsets(
     layouts: &dyn LayoutProvider,
     fields: impl IntoIterator<Item = (u32, InternedType)>,

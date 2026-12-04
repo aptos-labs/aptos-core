@@ -1,0 +1,6 @@
+processed 4 tasks
+task 1 lines 9-83:  publish [/// Code generic over a trait on the MoveVM, compiled by specializing it. A]
+task 2 lines 85-85:  run 0x42::templates::measured --args 3u64 4u64
+return values: 15
+task 3 lines 87-87:  run 0x42::templates::wrapped --args 5u64 6u64
+return values: 18

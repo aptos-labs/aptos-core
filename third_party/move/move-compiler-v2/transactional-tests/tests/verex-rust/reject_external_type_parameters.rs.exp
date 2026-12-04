@@ -1,0 +1,5 @@
+processed 2 tasks
+task 1 lines 9-23:  publish [//! A binding of a generic Move function written without its type parameter.]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE`: function `holds`, block 0, instruction 8: Function(3): function `vector::contains` takes 1 type arguments, but the call supplies 0

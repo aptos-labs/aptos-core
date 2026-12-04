@@ -55,6 +55,7 @@ runs:
       shell: bash
       env:
         APTOS_PRESERVE_TOOLCHAINS: ${{ inputs.PRESERVE_TOOLCHAINS }}
+        APTOS_COMPILERS_READY: ${{ inputs.COMPILERS_READY }}
       run: scripts/dev_setup.sh -b -r -y -P -J -t
 
     - if: ${{inputs.macos == 'true'}}

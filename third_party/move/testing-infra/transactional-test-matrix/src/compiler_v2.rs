@@ -2,9 +2,12 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 //! The Compiler V2 transactional-test corpus: Move sources compiled by
-//! Compiler V2 and run on the VM, plus Lean sources under `tests/verex/`.
+//! Compiler V2 and run on the VM, plus Lean sources under `tests/verex/` and
+//! Rust sources under `tests/verex-rust/`.
 
-use crate::{Applicability, Corpus, MatrixConfig, MonoMoveDivergence, Resolution, VmBackend};
+use crate::{
+    Applicability, Corpus, MatrixConfig, MonoMoveDivergence, Resolution, SourceExtension, VmBackend,
+};
 use move_command_line_common::testing::EXP_EXT;
 use move_compiler_v2::Experiment;
 use move_model::metadata::LanguageVersion;
@@ -51,6 +54,7 @@ fn test_run_config(resolution: &Resolution<'_, CompilerV2Payload>) -> TestRunCon
 /// by the specialized configs below (non-default settings, or no cross-compilation).
 const COMMON_EXCLUSIONS: &[&str] = &[
     "/verex/",
+    "/verex-rust/",
     "/operator_eval/",
     "/no-recursive-check/",
     "/no-access-check/",
@@ -64,6 +68,10 @@ const COMMON_EXCLUSIONS: &[&str] = &[
 /// Lean sources need the `lake` toolchain, which MonoMove CI does not install.
 /// They compile to ordinary Move bytecode, so we can change this in the future.
 const LEAN_ONLY: Applicability = Applicability::Deferred("requires the lake toolchain");
+
+/// Rust sources need the `verex-rust-move` driver, which MonoMove CI does not
+/// build. They compile to ordinary Move bytecode, as the Lean ones do.
+const RUST_ONLY: Applicability = Applicability::Deferred("requires the verex-rust-move driver");
 
 /// The config compiles the same bytecode as `baseline` on MonoMove, so its
 /// trials would only repeat `baseline`'s.
@@ -123,6 +131,19 @@ const CONFIGS: &[MatrixConfig<CompilerV2Payload>] = &[
             cross_compile: false,
         },
         mono_move: LEAN_ONLY,
+    },
+    // Rust-authored contracts compile through the same XIR reader as the
+    // Lean ones, under one default Compiler V2 configuration.
+    MatrixConfig {
+        name: "verex-rust",
+        experiments: &[],
+        language_version: LanguageVersion::latest(),
+        include: &["/verex-rust/"],
+        exclude: &[],
+        payload: CompilerV2Payload {
+            cross_compile: false,
+        },
+        mono_move: RUST_ONLY,
     },
     // Let Verex-permissive borrow programs reach the production bytecode
     // verifier even when compiler-v2's stricter reference checker reports the
@@ -306,68 +327,22 @@ const MONO_MOVE_DIVERGENCES: &[MonoMoveDivergence] = &[
         "tests/more-v1/parser/return_not_binary.move",
         "reference parameters, which no production path accepts",
     ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/calculator.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/capturing_generic_option.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/closure_equality.move",
-        "function values in resources, function value equality",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/closure_equality_operand_order.move",
-        "function value equality",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/closure_equality_widened.move",
-        "function value equality",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/funs_as_storage_key.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/fv_enum.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
+    MonoMoveDivergence::rendering(
         "tests/no-v1-comparison/closures/misc_1.move",
-        "function value serialization",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/persistent.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/registry.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/resolve_from_storage.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/storable_entry.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/closures/storage_examples.move",
-        "function values in resources",
-    ),
-    MonoMoveDivergence::unsupported(
-        "tests/no-v1-comparison/fv_as_keys.move",
-        "function values in resources",
+        "a native abort reports no code offset",
     ),
 ];
 
 pub static COMPILER_V2: Corpus<CompilerV2Payload> = Corpus {
     name: "compiler-v2",
     root: "third_party/move/move-compiler-v2/transactional-tests",
-    source_extensions: &["move", "lean"],
+    source_extensions: &[
+        SourceExtension::anywhere("move"),
+        SourceExtension::anywhere("lean"),
+        // The suite's own harness is a `.rs` file in the corpus root, so Rust
+        // sources count only inside their corpus directory.
+        SourceExtension::within("rs", "/verex-rust/"),
+    ],
     configs: CONFIGS,
     separate_baseline: SEPARATE_BASELINE,
     effective_payload,

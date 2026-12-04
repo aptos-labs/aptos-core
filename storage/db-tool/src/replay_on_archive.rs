@@ -446,7 +446,7 @@ impl Verifier {
         );
         let state_view = self
             .arc_db
-            .state_view_at_version(current_version.checked_sub(1))?;
+            .state_view_at_checkpoint(current_version.checked_sub(1))?;
         // Batches end at epoch boundaries, so the parent state's features apply to all of them.
         let onchain_config = match Features::fetch_config(&state_view)? {
             Some(features) => {
@@ -671,7 +671,7 @@ mod tests {
     use super::*;
     use aptos_crypto::HashValue;
     use aptos_executor_test_helpers::integration_test_impl::test_execution_with_storage_impl_inner;
-    use aptos_storage_interface::Result as DbResult;
+    use aptos_storage_interface::{CheckpointStateReader, Result as DbResult};
     use aptos_types::{
         block_metadata::BlockMetadata,
         transaction::{ChangeSet, ExecutionStatus, WriteSetPayload},
@@ -723,6 +723,8 @@ mod tests {
             &self.block_ends[start..end]
         }
     }
+
+    impl CheckpointStateReader for MockDb {}
 
     impl DbReader for MockDb {
         fn get_transaction_iterator(

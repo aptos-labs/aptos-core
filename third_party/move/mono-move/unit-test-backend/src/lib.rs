@@ -33,8 +33,8 @@ use mono_move_output::{
     v1_return_bcs,
 };
 use mono_move_runtime::{
-    serialize, InterpreterContext, ProductionContextFamily, ProductionNativeRegistry, RuntimeError,
-    RuntimeStatus, SessionEffects, WriteClass,
+    serialize, InterpreterContext, InterpreterOptions, ProductionContextFamily,
+    ProductionNativeRegistry, RuntimeError, RuntimeStatus, SessionEffects, WriteClass,
 };
 use move_binary_format::errors::VMError;
 use move_core_types::{
@@ -163,11 +163,18 @@ impl MonoMoveBackend {
         let resource_provider = LazyResourceProvider::new(guard, |address, tag| {
             Ok(self.genesis.get(&(address, tag)).cloned())
         });
-        let mut interpreter = InterpreterContext::new(
+        // Debug mode matches V1, whose debug natives the `testing` feature
+        // enables.
+        let options = InterpreterOptions {
+            enable_debugging: cfg!(feature = "testing"),
+            ..InterpreterOptions::default()
+        };
+        let mut interpreter = InterpreterContext::new_with_options(
             loader,
             GasMeter::new(self.gas_budget),
             &resource_provider,
             natives,
+            options,
         )
         .with_extensions(unit_test_extensions());
 
@@ -200,6 +207,11 @@ impl MonoMoveBackend {
                         reason: err.to_string(),
                     }
                 },
+                Classification::Diverged => {
+                    return TestExecution::Diverged {
+                        reason: err.to_string(),
+                    }
+                },
                 Classification::BackendError => return backend_error(err.to_string()),
                 Classification::Ran => {
                     let (error, v1_exact_error) =
@@ -219,9 +231,12 @@ impl MonoMoveBackend {
                             Some(Classification::Unsupported) => TestExecution::Unsupported {
                                 reason: format!("{err:#}"),
                             },
-                            Some(Classification::BackendError | Classification::Ran) | None => {
-                                backend_error(format!("failed to collect effects: {err:#}"))
-                            },
+                            Some(
+                                Classification::BackendError
+                                | Classification::Ran
+                                | Classification::Diverged,
+                            )
+                            | None => backend_error(format!("failed to collect effects: {err:#}")),
                         }
                     },
                 }
@@ -276,9 +291,11 @@ impl MonoMoveBackend {
             if let Err(err) = placed {
                 return match classify(&err) {
                     Classification::Unsupported => Outcome::Error(err),
-                    Classification::BackendError | Classification::Ran => Outcome::BackendError(
-                        format!("failed to place the argument {arg:?}: {err}"),
-                    ),
+                    Classification::BackendError
+                    | Classification::Ran
+                    | Classification::Diverged => Outcome::BackendError(format!(
+                        "failed to place the argument {arg:?}: {err}"
+                    )),
                 };
             }
         }
@@ -344,6 +361,8 @@ enum Outcome {
 enum Classification {
     /// An explicitly unsupported MonoMove feature.
     Unsupported,
+    /// A failure where MonoMove differs from V1 by an agreed design choice.
+    Diverged,
     /// A MonoMove bug, or a failure V1 would not raise.
     BackendError,
     /// A failure of the test itself.
@@ -359,6 +378,8 @@ fn classify(err: &VMInternalError) -> Classification {
             // Unit tests link against their whole package and load no scripts.
             LoaderError::ModuleNotFound { .. }
             | LoaderError::FunctionNotFound { .. }
+            | LoaderError::TypeArgumentCountMismatch { .. }
+            | LoaderError::TypeArgumentConstraintNotSatisfied { .. }
             | LoaderError::GlobalContext(_)
             | LoaderError::InvariantViolation(_)
             | LoaderError::NativeShadowsMoveFunction { .. }
@@ -373,6 +394,13 @@ fn classify(err: &VMInternalError) -> Classification {
     ) {
         return Classification::Unsupported;
     }
+    // V1 orders function values; MonoMove refuses to.
+    if matches!(
+        err.downcast_ref::<RuntimeError>(),
+        Some(RuntimeError::FunctionValuesNotOrdered)
+    ) {
+        return Classification::Diverged;
+    }
     if matches!(describe(err), V1Equivalent::NoV1Failure) {
         return Classification::BackendError;
     }
@@ -382,6 +410,7 @@ fn classify(err: &VMInternalError) -> Classification {
         | ExecutionErrorKind::InvalidOperation => Classification::Ran,
         ExecutionErrorKind::InvariantViolation
         | ExecutionErrorKind::LinkingError
+        | ExecutionErrorKind::Interrupted
         | ExecutionErrorKind::Placeholder => Classification::BackendError,
     }
 }
@@ -476,12 +505,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mono_move_core::GasExhaustedError;
+    use mono_move_core::MeteringError;
     use mono_move_runtime::ArithOp;
 
     fn classified(err: impl mono_move_core::IntoExecutionError) -> &'static str {
         match classify(&VMInternalError::new(err)) {
             Classification::Unsupported => "unsupported",
+            Classification::Diverged => "diverged",
             Classification::BackendError => "backend error",
             Classification::Ran => "ran",
         }
@@ -545,8 +575,16 @@ mod tests {
             "ran"
         );
         assert_eq!(classified(RuntimeError::StackOverflow), "ran");
-        assert_eq!(classified(GasExhaustedError), "ran");
+        assert_eq!(classified(MeteringError::OutOfGas), "ran");
         // V1 fails here too, with a status MonoMove cannot determine.
         assert_eq!(classified(RuntimeError::BCSEof), "ran");
+    }
+
+    #[test]
+    fn ordering_function_values_diverges() {
+        assert_eq!(
+            classified(RuntimeError::FunctionValuesNotOrdered),
+            "diverged"
+        );
     }
 }

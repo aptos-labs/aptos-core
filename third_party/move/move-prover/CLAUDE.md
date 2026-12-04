@@ -354,7 +354,7 @@ whatever you need.
 cargo test -p move-prover                    # Run all tests
 UB=1 cargo test -p move-prover              # Update baselines
 MVP_TEST_FLAGS="-T=20" cargo test           # Custom flags
-MVP_TEST_FEATURE=lean cargo test -p move-prover --test testsuite  # Verex verifier, `.lean_exp` baselines
+MVP_TEST_FEATURE=lean cargo test -p move-prover --test testsuite  # Verex verifier, `.lean_exp` baselines in `$VEREX_ROOT/overlay/aptos-core/`
 ```
 
 The `lean` feature runs only on request; CI requests it in the Lean workflow. See `tests/README.md`.

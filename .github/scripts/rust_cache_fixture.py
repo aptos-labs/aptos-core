@@ -36,12 +36,11 @@ def build(environment=None):
         and m["package_id"].startswith("registry+")
     ]
     assert external, "Representative dependency did not compile"
-    assert (
-        subprocess.check_output(
-            [str(ROOT / "target/debug/cache-contract")], text=True
-        ).strip()
-        == "42"
-    )
+    value = subprocess.check_output(
+        [str(ROOT / "target/debug/cache-contract")], text=True
+    ).strip()
+    if value != "42":
+        raise AssertionError(f"Expected fixture to print 42, got {value!r}")
     return external
 
 

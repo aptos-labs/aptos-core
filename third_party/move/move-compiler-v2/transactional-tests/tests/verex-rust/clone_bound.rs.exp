@@ -1,0 +1,6 @@
+processed 4 tasks
+task 1 lines 9-42:  publish [/// A copy through the ability's bound on the MoveVM. `T: Clone` is Move's]
+task 2 lines 44-44:  run 0x42::clone_bound::twice --args 21u64
+return values: 42
+task 3 lines 46-46:  run 0x42::clone_bound::tallied --args 7u64
+return values: 14

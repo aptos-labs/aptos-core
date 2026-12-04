@@ -5,14 +5,14 @@
 
 use mono_move_core::{
     native::{NativeExtensions, NoNatives},
-    Function, GasMeter, NoModuleProvider, NoResourceProvider,
+    Function, GasMeter, NoModuleProvider, NoResourceProvider, ResourceProvider,
 };
 use mono_move_global_context::GlobalContext;
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_runtime::{InterpreterContext, ProductionNativeRegistry};
 
 /// Runs `f` with a fresh [`InterpreterContext`] over an empty module provider
-/// and no natives, with `entry` verified. A fresh global context per call
+/// and no natives, with `entry` checked for well-formedness. A fresh global context per call
 /// keeps cached module and interned state from leaking between tests. `f`
 /// receives `entry` at the context's lifetime, as `build_call` requires.
 // Not every test binary that includes `common` uses the helper.
@@ -20,6 +20,24 @@ use mono_move_runtime::{InterpreterContext, ProductionNativeRegistry};
 pub fn with_test_interpreter<R>(
     entry: &Function,
     gas_budget: u64,
+    extensions: NativeExtensions,
+    f: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
+) -> R {
+    with_test_interpreter_using(
+        entry,
+        GasMeter::new(gas_budget),
+        &NoResourceProvider,
+        extensions,
+        f,
+    )
+}
+
+/// [`with_test_interpreter`] with a given gas meter and resource provider.
+#[allow(dead_code)]
+pub fn with_test_interpreter_using<R>(
+    entry: &Function,
+    gas_meter: GasMeter,
+    resource_provider: &dyn ResourceProvider,
     extensions: NativeExtensions,
     f: impl for<'guard> FnOnce(&mut InterpreterContext<'guard>, &'guard Function) -> R,
 ) -> R {
@@ -34,26 +52,31 @@ pub fn with_test_interpreter<R>(
         LoadingPolicy::Lazy(LoweringPolicy::Lazy),
         &NoNatives,
     );
-    mono_move_runtime::assert_verified(entry, &guard);
-    let mut interp = InterpreterContext::new(
-        loader,
-        GasMeter::new(gas_budget),
-        &NoResourceProvider,
-        &natives,
-    )
-    .with_extensions(extensions);
+    mono_move_runtime::assert_function_well_formed(
+        entry,
+        &guard,
+        &mono_move_core::types::EMPTY_LIST[..],
+    );
+    let mut interp = InterpreterContext::new(loader, gas_meter, resource_provider, &natives)
+        .with_extensions(extensions);
     f(&mut interp, entry)
 }
 
-/// Builds an interned module id for hand-built test functions.
+/// Builds an interned function reference for hand-built test functions.
 #[macro_export]
-macro_rules! program_module_id {
-    ($name:literal) => {{
+macro_rules! program_func_ref {
+    ($module:literal, $name:literal) => {{
         static MODULE_ID: ::mono_move_core::interner::ModuleId =
             ::mono_move_core::interner::ModuleId::new(
                 ::move_core_types::account_address::AccountAddress::ONE,
-                ::mono_move_alloc::GlobalArenaPtr::from_static($name),
+                ::mono_move_alloc::GlobalArenaPtr::from_static($module),
             );
-        ::mono_move_alloc::GlobalArenaPtr::from_static(&MODULE_ID)
+        static FUNC_REF: ::mono_move_core::interner::FunctionRef =
+            ::mono_move_core::interner::FunctionRef {
+                module_id: ::mono_move_alloc::GlobalArenaPtr::from_static(&MODULE_ID),
+                func_name: ::mono_move_alloc::GlobalArenaPtr::from_static($name),
+                ty_args: ::mono_move_core::types::EMPTY_TYPE_LIST,
+            };
+        ::mono_move_alloc::GlobalArenaPtr::from_static(&FUNC_REF)
     }};
 }

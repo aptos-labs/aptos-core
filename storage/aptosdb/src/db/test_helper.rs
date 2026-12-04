@@ -9,7 +9,7 @@ use aptos_crypto::{
     HashValue,
 };
 use aptos_scratchpad::SparseMerkleTree;
-use aptos_storage_interface::{DbReader, Result};
+use aptos_storage_interface::{CheckpointStateReader, DbReader, Result};
 use aptos_temppath::TempPath;
 use aptos_types::{
     account_address::AccountAddress,
@@ -782,6 +782,10 @@ pub fn verify_committed_transactions(
         assert_eq!(
             txn_info.transaction_hash(),
             txn_to_commit.transaction().committed_hash()
+        );
+        assert_eq!(
+            db.is_known_state_checkpoint(cur_ver),
+            txn_to_commit.has_state_checkpoint_hash()
         );
 
         // Fetch and verify account states.

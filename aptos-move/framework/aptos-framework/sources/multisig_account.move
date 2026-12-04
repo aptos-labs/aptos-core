@@ -453,6 +453,9 @@ module aptos_framework::multisig_account {
         while (i < next_sequence_number) {
             pending_transactions.push_back(*multisig_account.transactions.borrow(i));
             i += 1;
+        } spec {
+            invariant multisig_account.last_executed_sequence_number < i && i <= next_sequence_number;
+            invariant len(pending_transactions) == i - multisig_account.last_executed_sequence_number - 1;
         };
         pending_transactions
     }
@@ -1157,6 +1160,7 @@ module aptos_framework::multisig_account {
             invariant i <= num_attributes;
             invariant forall k in 0..i: simple_map::spec_contains_key(metadata, keys[k]);
             invariant forall m in 0..i, n in 0..i: m != n ==> keys[m] != keys[n];
+            invariant forall k: String: simple_map::spec_contains_key(metadata, k) ==> (exists j in 0..i: keys[j] == k);
         };
 
         if (emit_event) {
@@ -1279,6 +1283,19 @@ module aptos_framework::multisig_account {
         while(sequence_number <= final_sequence_number) {
             vote_transanction(owner, multisig_account, sequence_number, approved);
             sequence_number += 1;
+        } spec {
+            invariant exists<MultisigAccount>(multisig_account) == old(exists<MultisigAccount>(multisig_account));
+            invariant !old(exists<MultisigAccount>(multisig_account))
+                || !vector::spec_contains(old(MultisigAccount[multisig_account].owners), address_of(owner))
+                ==> sequence_number == starting_sequence_number;
+            invariant MultisigAccount[multisig_account].owners == old(MultisigAccount[multisig_account].owners);
+            invariant MultisigAccount[multisig_account].num_signatures_required
+                == old(MultisigAccount[multisig_account].num_signatures_required);
+            invariant MultisigAccount[multisig_account].last_executed_sequence_number
+                == old(MultisigAccount[multisig_account].last_executed_sequence_number);
+            invariant MultisigAccount[multisig_account].next_sequence_number
+                == old(MultisigAccount[multisig_account].next_sequence_number);
+            invariant MultisigAccount[multisig_account].metadata == old(MultisigAccount[multisig_account].metadata);
         }
     }
 
@@ -1327,6 +1344,18 @@ module aptos_framework::multisig_account {
         assert!(final_sequence_number < next_sequence_number(multisig_account), error::invalid_argument(EINVALID_SEQUENCE_NUMBER));
         while(last_resolved_sequence_number(multisig_account) < final_sequence_number) {
             execute_rejected_transaction(owner, multisig_account);
+        } spec {
+            invariant exists<MultisigAccount>(multisig_account);
+            invariant MultisigAccount[multisig_account].last_executed_sequence_number <= final_sequence_number;
+            invariant !vector::spec_contains(old(MultisigAccount[multisig_account].owners), address_of(owner))
+                ==> MultisigAccount[multisig_account].last_executed_sequence_number
+                    == old(MultisigAccount[multisig_account].last_executed_sequence_number);
+            invariant MultisigAccount[multisig_account].owners == old(MultisigAccount[multisig_account].owners);
+            invariant MultisigAccount[multisig_account].num_signatures_required
+                == old(MultisigAccount[multisig_account].num_signatures_required);
+            invariant MultisigAccount[multisig_account].next_sequence_number
+                == old(MultisigAccount[multisig_account].next_sequence_number);
+            invariant MultisigAccount[multisig_account].metadata == old(MultisigAccount[multisig_account].metadata);
         }
     }
 

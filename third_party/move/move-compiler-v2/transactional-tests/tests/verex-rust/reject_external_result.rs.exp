@@ -1,0 +1,5 @@
+processed 2 tasks
+task 1 lines 9-31:  publish [//! A binding stating a result type the Move function does not return.]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE`: function `empty`, block 0, instruction 4: Function(2): result 0 (l6) is `bool`, expected `u64`

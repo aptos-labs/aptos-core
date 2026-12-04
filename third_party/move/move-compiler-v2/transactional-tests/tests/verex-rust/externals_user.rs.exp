@@ -1,0 +1,9 @@
+processed 6 tasks
+task 1 lines 9-25:  publish --syntax=move [module user::coin {]
+task 2 lines 27-68:  publish [//! A Rust contract declaring a Move module of this build, published by the]
+task 3 lines 70-70:  run 0x42::externals_user::minted --args 7u64
+return values: 7
+task 4 lines 72-72:  run 0x42::externals_user::round_trip --args 9u64
+return values: 9
+task 5 lines 74-74:  run 0x42::externals_user::doubled_value --args 21u64
+return values: 42

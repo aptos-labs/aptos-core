@@ -192,8 +192,7 @@ def cache_identity():
             fail(f"Missing compiler tool: {tool}")
         identity.update(Path(executable).resolve().read_bytes())
     identity.update(Path("scripts/dev_setup.sh").read_bytes())
-    with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
-        stream.write("APTOS_BUILD_ENV=" + identity.hexdigest() + "\n")
+    return identity.hexdigest()
 
 
 def system_setup_allowed():
@@ -234,7 +233,9 @@ def main(mode):
     elif mode == "compilers":
         provision_compilers()
     elif mode == "cache-identity":
-        cache_identity()
+        identity = cache_identity()
+        with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
+            stream.write(f"APTOS_BUILD_ENV={identity}\n")
     elif mode == "verify":
         config, selection = toolchain()
         reconcile_rust(config)
@@ -243,6 +244,8 @@ def main(mode):
             fail(
                 "LLVM compiler/linker do not match the active Rust compiler after setup"
             )
+        if os.environ.get("APTOS_BUILD_ENV") != cache_identity():
+            fail("Compiler or setup identity changed after choosing the Cargo cache")
     else:
         fail("Unknown setup phase")
 

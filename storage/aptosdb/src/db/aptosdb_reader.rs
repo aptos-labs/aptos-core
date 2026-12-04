@@ -18,7 +18,8 @@ use aptos_storage_interface::{
         positions::PositionOverlay, state::State, state_summary::StateSummary,
         state_view::hot_state_view::HotStateView,
     },
-    AptosDbError, BlockHeight, DbReader, LedgerSummary, Result, StateKind, MAX_REQUEST_LIMIT,
+    AptosDbError, BlockHeight, CheckpointStateReader, DbReader, LedgerSummary, Result, StateKind,
+    MAX_REQUEST_LIMIT,
 };
 use aptos_types::{
     account_address::AccountAddress,
@@ -688,14 +689,15 @@ impl DbReader for AptosDB {
 
     fn get_state_value_by_version(
         &self,
-        state_store_key: &StateKey,
+        state_key: &StateKey,
         version: Version,
     ) -> Result<Option<StateValue>> {
         gauged_api("get_state_value_by_version", || {
             self.error_if_state_kv_pruned("StateValue", version)?;
 
-            self.state_store
-                .get_state_value_by_version(state_store_key, version)
+            Ok(self
+                .get_latest_state_write(state_key, version)?
+                .and_then(|(_, value)| value))
         })
     }
 
@@ -707,83 +709,25 @@ impl DbReader for AptosDB {
         gauged_api("get_state_value_with_version_by_version", || {
             self.error_if_state_kv_pruned("StateValue", version)?;
 
-            self.state_store
-                .get_state_value_with_version_by_version(state_key, version)
+            Ok(self
+                .get_latest_state_write(state_key, version)?
+                .and_then(|(version, value)| value.map(|value| (version, value))))
         })
     }
 
-    fn get_state_value_with_version_at_checkpoint(
-        &self,
-        state_key: &StateKey,
-        version: Version,
-    ) -> Result<Option<(Version, StateValue)>> {
-        gauged_api("get_state_value_with_version_at_checkpoint", || {
-            self.error_if_state_kv_pruned("StateValue", version)?;
-            // Skipped if the txn info is unavailable (e.g. pruned).
-            debug_assert!(
-                self.ledger_db
-                    .transaction_info_db()
-                    .get_transaction_info(version)
-                    .map_or(true, |txn_info| txn_info.has_state_checkpoint_hash()),
-                "Version {version} is not a block end.",
-            );
-
-            self.state_store
-                .get_state_value_with_version_by_version(state_key, version)
-        })
-    }
-
-    /// Returns the proof of the given state key and version.
-    fn get_state_proof_by_version_ext(
-        &self,
-        key_hash: &HashValue,
-        version: Version,
-        root_depth: usize,
-        use_hot_state: bool,
-    ) -> Result<SparseMerkleProofExt> {
-        gauged_api("get_state_proof_by_version_ext", || {
-            if use_hot_state {
-                self.error_if_hot_state_merkle_pruned("Hot state merkle", version)?;
-            } else {
-                self.error_if_state_merkle_pruned("State merkle", version)?;
-            }
-
-            self.state_store.get_state_proof_by_version_ext(
-                key_hash,
-                version,
-                root_depth,
-                use_hot_state,
-            )
-        })
-    }
-
-    fn get_state_value_with_proof_by_version_ext(
-        &self,
-        key_hash: HashValue,
-        version: Version,
-        root_depth: usize,
-    ) -> Result<(Option<StateValue>, SparseMerkleProofExt)> {
-        gauged_api("get_state_value_with_proof_by_version_ext", || {
-            self.error_if_state_merkle_pruned("State merkle", version)?;
-
-            self.state_store
-                .get_state_value_with_proof_by_version_ext(key_hash, version, root_depth)
-        })
-    }
-
-    fn get_hot_state_value_with_proof_by_version_ext(
-        &self,
-        key_hash: HashValue,
-        version: Version,
-        root_depth: usize,
-    ) -> Result<(Option<HotStateValue>, SparseMerkleProofExt)> {
-        gauged_api("get_hot_state_value_with_proof_by_version_ext", || {
-            self.error_if_hot_state_kv_pruned("HotStateValue", version)?;
-            self.error_if_hot_state_merkle_pruned("Hot state merkle", version)?;
-
-            self.state_store
-                .get_hot_state_value_with_proof_by_version_ext(key_hash, version, root_depth)
-        })
+    fn is_known_state_checkpoint(&self, version: Version) -> bool {
+        // The latest ledger info is cached and always at a block end.
+        let latest_version = self
+            .ledger_db
+            .metadata_db()
+            .get_latest_ledger_info_option()
+            .map(|li| li.ledger_info().version());
+        latest_version == Some(version)
+            || self
+                .ledger_db
+                .transaction_info_db()
+                .get_transaction_info(version)
+                .is_ok_and(|txn_info| txn_info.has_state_checkpoint_hash())
     }
 
     fn get_latest_epoch_state(&self) -> Result<EpochState> {
@@ -940,16 +884,6 @@ impl DbReader for AptosDB {
         })
     }
 
-    fn get_state_snapshot_before(
-        &self,
-        next_version: Version,
-    ) -> Result<Option<(Version, HashValue)>> {
-        self.error_if_state_merkle_pruned("State merkle", next_version)?;
-        gauged_api("get_state_snapshot_before", || {
-            self.state_store.get_state_snapshot_before(next_version)
-        })
-    }
-
     fn get_accumulator_root_hash(&self, version: Version) -> Result<HashValue> {
         gauged_api("get_accumulator_root_hash", || {
             self.error_if_ledger_pruned("Transaction accumulator", version)?;
@@ -996,6 +930,7 @@ impl DbReader for AptosDB {
             },
             StateKind::Position => self.position_store_reader()?.item_count(version),
             StateKind::Order => self.order_store_reader()?.item_count(version),
+            StateKind::Collateral => self.collateral_store_reader()?.item_count(version),
         })
     }
 
@@ -1021,6 +956,11 @@ impl DbReader for AptosDB {
                 self.order_store_reader()?
                     .value_chunk_with_proof(version, first_index, chunk_size)
             },
+            StateKind::Collateral => self.collateral_store_reader()?.value_chunk_with_proof(
+                version,
+                first_index,
+                chunk_size,
+            ),
         })
     }
 
@@ -1058,6 +998,14 @@ impl DbReader for AptosDB {
                 )?;
                 Ok(iter as Box<dyn Iterator<Item = Result<(StateKey, StateValue)>> + '_>)
             },
+            StateKind::Collateral => {
+                let iter = self.collateral_store_reader()?.value_chunk_iter(
+                    version,
+                    first_index,
+                    chunk_size,
+                )?;
+                Ok(iter as Box<dyn Iterator<Item = Result<(StateKey, StateValue)>> + '_>)
+            },
         })
     }
 
@@ -1083,6 +1031,11 @@ impl DbReader for AptosDB {
                 self.order_store_reader()?
                     .value_chunk_proof(version, first_index, state_key_values)
             },
+            StateKind::Collateral => self.collateral_store_reader()?.value_chunk_proof(
+                version,
+                first_index,
+                state_key_values,
+            ),
         })
     }
 
@@ -1179,6 +1132,89 @@ impl DbReader for AptosDB {
             self.error_if_ledger_pruned("Event", version)?;
             self.event_store
                 .get_event_by_version_and_index(version, index)
+        })
+    }
+}
+
+impl CheckpointStateReader for AptosDB {
+    fn get_state_value_at_checkpoint(
+        &self,
+        state_key: &StateKey,
+        version: Version,
+    ) -> Result<Option<StateValue>> {
+        gauged_api("get_state_value_at_checkpoint", || {
+            self.error_if_state_kv_pruned("StateValue", version)?;
+            self.debug_assert_block_end(version);
+
+            self.state_store
+                .get_state_value_at_checkpoint(state_key, version)
+        })
+    }
+
+    fn get_state_value_with_version_at_checkpoint(
+        &self,
+        state_key: &StateKey,
+        version: Version,
+    ) -> Result<Option<(Version, StateValue)>> {
+        gauged_api("get_state_value_with_version_at_checkpoint", || {
+            self.error_if_state_kv_pruned("StateValue", version)?;
+            self.debug_assert_block_end(version);
+
+            self.state_store
+                .get_state_value_with_version_at_checkpoint(state_key, version)
+        })
+    }
+
+    /// Returns the proof of the given state key and version.
+    fn get_state_proof_by_version_ext(
+        &self,
+        key_hash: &HashValue,
+        version: Version,
+        root_depth: usize,
+        use_hot_state: bool,
+    ) -> Result<SparseMerkleProofExt> {
+        gauged_api("get_state_proof_by_version_ext", || {
+            if use_hot_state {
+                self.error_if_hot_state_merkle_pruned("Hot state merkle", version)?;
+            } else {
+                self.error_if_state_merkle_pruned("State merkle", version)?;
+            }
+
+            self.state_store.get_state_proof_by_version_ext(
+                key_hash,
+                version,
+                root_depth,
+                use_hot_state,
+            )
+        })
+    }
+
+    fn get_state_value_with_proof_by_version_ext(
+        &self,
+        key_hash: HashValue,
+        version: Version,
+        root_depth: usize,
+    ) -> Result<(Option<StateValue>, SparseMerkleProofExt)> {
+        gauged_api("get_state_value_with_proof_by_version_ext", || {
+            self.error_if_state_merkle_pruned("State merkle", version)?;
+
+            self.state_store
+                .get_state_value_with_proof_by_version_ext(key_hash, version, root_depth)
+        })
+    }
+
+    fn get_hot_state_value_with_proof_by_version_ext(
+        &self,
+        key_hash: HashValue,
+        version: Version,
+        root_depth: usize,
+    ) -> Result<(Option<HotStateValue>, SparseMerkleProofExt)> {
+        gauged_api("get_hot_state_value_with_proof_by_version_ext", || {
+            self.error_if_hot_state_kv_pruned("HotStateValue", version)?;
+            self.error_if_hot_state_merkle_pruned("Hot state merkle", version)?;
+
+            self.state_store
+                .get_hot_state_value_with_proof_by_version_ext(key_hash, version, root_depth)
         })
     }
 }
@@ -1292,6 +1328,42 @@ impl AptosDB {
             transaction,
             events,
             proof,
+        })
+    }
+
+    fn debug_assert_block_end(&self, version: Version) {
+        // Skipped if the txn info is unavailable (e.g. pruned).
+        debug_assert!(
+            self.ledger_db
+                .transaction_info_db()
+                .get_transaction_info(version)
+                .map_or(true, |txn_info| txn_info.has_state_checkpoint_hash()),
+            "Version {version} is not a block end.",
+        );
+    }
+
+    /// See [`StateKvDb::get_latest_state_write`](crate::state_kv_db::StateKvDb::get_latest_state_write).
+    fn get_latest_state_write(
+        &self,
+        state_key: &StateKey,
+        version: Version,
+    ) -> Result<Option<(Version, Option<StateValue>)>> {
+        self.state_kv_db.get_latest_state_write(
+            &self.ledger_db,
+            state_key,
+            version,
+            |data_type, version| self.error_if_ledger_pruned(data_type, version),
+        )
+    }
+
+    /// Returns the latest state snapshot strictly before `next_version` if any.
+    pub fn get_state_snapshot_before(
+        &self,
+        next_version: Version,
+    ) -> Result<Option<(Version, HashValue)>> {
+        self.error_if_state_merkle_pruned("State merkle", next_version)?;
+        gauged_api("get_state_snapshot_before", || {
+            self.state_store.get_state_snapshot_before(next_version)
         })
     }
 }

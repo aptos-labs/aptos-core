@@ -18,7 +18,7 @@ pub mod v1_test_natives;
 
 pub use compile::{
     assemble_masm_source, compile, compile_move_path, compile_move_script, compile_move_source,
-    find_module, function_def_index, sole_bytecode_offset, SourceKind,
+    compile_move_stdlib, find_module, function_def_index, sole_bytecode_offset, SourceKind,
 };
 pub use engine::{
     build_natives, with_loaded_module, with_loaded_mono_function, with_mono_function, MonoRunner,
@@ -28,5 +28,5 @@ pub use mono_move_unit_test_backend::InMemoryModuleProvider;
 pub use runner::{finalize_events_v1, finalize_events_v2};
 pub use transactional_adapter::{run_transactional_test, supports_source};
 pub use transactional_session::{
-    ArgumentError, PublishError, RunError, RunOutcome, TransactionalSession,
+    ArgumentError, PublishError, RunError, RunOutcome, RunReport, TransactionalSession,
 };

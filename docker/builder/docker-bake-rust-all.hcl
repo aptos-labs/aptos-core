@@ -82,8 +82,8 @@ target "builder-base" {
   target     = "builder-base"
   context    = "."
   contexts = {
-    # Run `docker buildx imagetools inspect rust:1.99.1-trixie` to find the latest multi-platform hash
-    rust = "docker-image://rust:1.99.1-trixie@sha256:4c4c8ec55be09785e6d6ac45ea9853525a73c15db74009100ac08952e773dfb8"
+    # Run `docker buildx imagetools inspect rust:1.100.1-trixie` to find the latest multi-platform hash
+    rust = "docker-image://rust:1.100.1-trixie@sha256:a3bc561ec852be20425a44271bb91b77669b42e6a46e6798b3e1d4d7f4666674"
   }
   args = {
     PROFILE            = "${PROFILE}"

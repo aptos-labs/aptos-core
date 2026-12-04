@@ -25,11 +25,13 @@ pub mod bulletproofs;
 pub mod cmp;
 pub mod consensus_config;
 pub mod crypto_algebra;
+pub mod debug;
 pub mod ed25519;
 pub mod event;
 pub mod from_bytes;
 pub mod function_info;
 pub mod hash;
+pub mod hot_state_config;
 pub mod init;
 pub mod mem;
 pub mod multi_ed25519;
@@ -67,6 +69,7 @@ pub use consensus_config::make_all_consensus_config_natives;
 #[cfg(feature = "testing")]
 pub use crypto_algebra::make_all_crypto_algebra_test_natives;
 pub use crypto_algebra::{make_all_crypto_algebra_natives, AlgebraStore};
+pub use debug::make_all_debug_natives;
 pub use ed25519::make_all_ed25519_natives;
 #[cfg(feature = "testing")]
 pub use ed25519::make_all_ed25519_test_natives;
@@ -76,6 +79,7 @@ pub use event::{make_all_event_natives, EventEntry, EventKind, EventStore};
 pub use from_bytes::make_all_from_bytes_natives;
 pub use function_info::make_all_function_info_natives;
 pub use hash::make_all_hash_natives;
+pub use hot_state_config::make_all_hot_state_config_natives;
 pub use init::make_all_init_natives;
 pub use mem::make_all_mem_natives;
 pub use multi_ed25519::make_all_multi_ed25519_natives;
@@ -129,6 +133,7 @@ pub fn make_all_production_natives<F: NativeContextFamily>() -> Vec<NativeEntry<
     natives.extend(make_all_bcs_natives::<F>());
     natives.extend(make_all_cmp_natives::<F>());
     natives.extend(make_all_consensus_config_natives::<F>());
+    natives.extend(make_all_hot_state_config_natives::<F>());
     natives.extend(make_all_from_bytes_natives::<F>());
     natives.extend(make_all_table_natives::<F>());
     natives.extend(make_all_storage_slot_natives::<F>());
@@ -142,6 +147,7 @@ pub fn make_all_production_natives<F: NativeContextFamily>() -> Vec<NativeEntry<
     natives.extend(make_all_crypto_algebra_natives::<F>());
     natives.extend(make_all_vector_natives::<F>());
     natives.extend(make_all_reflect_natives::<F>());
+    natives.extend(make_all_debug_natives::<F>());
     natives
 }
 

@@ -13,7 +13,7 @@ use crate::{
         alloc_obj, alloc_or_gc, alloc_vec, deep_copy_batch_or_gc, deep_copy_or_gc,
         deserialize_or_gc, heap_alloc, is_heap_ptr, realloc_vec, Heap, TopFrame,
     },
-    interpreter::saved_return_pc,
+    interpreter::{frame_module, saved_return_pc, walk_callers},
     memory::{
         read_descriptor, read_obj_size, read_ptr, read_vec_len, write_closure_func_ref_and_mask,
         write_enum_tag, write_ptr, write_u64, MemoryRegion,
@@ -21,18 +21,20 @@ use crate::{
     types::{META_SAVED_FP_OFFSET, META_SAVED_FUNC_PTR_OFFSET, VEC_DATA_OFFSET, VEC_LENGTH_OFFSET},
 };
 use mono_move_core::{
+    borrow_cell,
     interner::{view_module_id, InternedFunctionRef, InternedIdentifier, InternedModuleId},
     native::{
         native_invariant_violation, Boxed, Dispatch, FunctionResolutionError, NativeABI,
         NativeContext, NativeContextFamily, NativeExtension, NativeExtensions, NativeFunction,
-        NativeIdx, NativeName, NativeResolver, Opaque, Ref, RootPool, TableHandle, VMValue, Vector,
+        NativeIdx, NativeName, NativeResolver, ObjectHandle, Opaque, Ref, RootPool, TableHandle,
+        VMValue, Vector,
     },
     storage::resource_provider::InMemoryStorageKey,
     types::{view_name, view_type_list, InternedType, InternedTypeList},
     ClosureFuncRef, DescriptorId, DescriptorProvider, ExecutionErrorKind, FormatOptions, Function,
-    GasMeter, Interner, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner,
-    ResourceProvider, VMResult, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE,
-    OBJECT_HEADER_SIZE, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
+    Interner, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner, ResourceProvider,
+    VMResult, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE, OBJECT_HEADER_SIZE,
+    POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
 use mono_move_global_context::ExecutionGuard;
 use move_core_types::{account_address::AccountAddress, identifier::IdentStr};
@@ -48,19 +50,20 @@ use std::{
 /// erased.
 ///
 /// [`ProductionNativeContext`] carries a single lifetime parameter, so it
-/// cannot name a `&mut ModuleReadSet<'guard>`: `&mut T` is invariant in `T`,
-/// and `'guard` strictly outlives any borrow taken at the dispatch site. A
-/// trait object hides `'guard` and restores the variance.
+/// cannot name a `&mut ModuleReadSet<'guard>` or a `&mut GasMeter<'guard>`:
+/// `&mut T` is invariant in `T`, and `'guard` strictly outlives any borrow
+/// taken at the dispatch site. A trait object hides `'guard` and restores the
+/// variance.
 pub trait LoaderAccess {
     /// The resource-group container `ty` belongs to, or [`None`] if it lives in
     /// its own storage slot.
     fn resource_group_of(&self, ty: InternedType) -> VMResult<Option<InternedType>>;
 
     /// Resolves `module_id::func_name` at the function type `expected_ty` into
-    /// the symbolic identity of the instantiation to call.
+    /// the symbolic identity of the instantiation to call, charging the
+    /// transaction's gas meter for the loads.
     fn resolve_function(
         &self,
-        gas_meter: &mut GasMeter,
         module_id: InternedModuleId,
         func_name: &IdentStr,
         expected_ty: InternedType,
@@ -75,17 +78,30 @@ pub trait LoaderAccess {
 ///
 /// # Interior mutability & safety invariants
 ///
-/// Trait methods take `&self`, so the mutable sub-components sit behind interior
-/// mutability and these invariants MUST be upheld by the implementation rather than
-/// the borrow checker:
-///  - Together, all public entry points must ensure that **at most one** mutable
-///    borrow of any field is live at any time. If one methods needs to call another,
-///    it must ensure all borrows are all disjoint -- if the callee needs
-///    to borrow the same field, it must be passed in from the caller. Another way to
-///    phrase this is that no reentrancies should be allowed.
+/// Trait methods take `&self`, so `heap` and `rws` sit in
+/// `UnsafeCell<&mut _>` fields and a method reborrows what it needs with
+/// `borrow_cell!(let x = unsafe { &mut **self.<field>.get() })`. The macro
+/// ties the reborrow to a local, so the compiler stops it from leaving the
+/// method. The borrow checker cannot see anything else about these reborrows,
+/// so the implementation MUST uphold these invariants itself:
+///  - **At most one** reborrow of a field is live at any time. A method
+///    reborrows a field at most once, and while it holds the reborrow it runs
+///    nothing that could reborrow the same field: if a callee needs the field,
+///    it is passed in from the caller. In other words, no re-entrancy, whether
+///    through another method of this type or through code that was handed
+///    `self`.
+///  - A reborrow never outlives the method that made it: nothing returns or
+///    stores one. Natives only ever get pool handles. (`borrow_cell!` makes
+///    the compiler enforce this.)
 ///  - Exclusivity against the rest of the interpreter is not a manual burden:
 ///    access to other VM components are passed in as `&mut T`, allowing us to have
 ///    exclusive access to those here.
+///
+/// This type is opted in to the `unsafe_cell_reborrow` lint, which checks a
+/// conservative version of the first invariant on every change, and that
+/// every reborrow goes through `borrow_cell!`. The exact
+/// rules, what they guarantee and what they leave to review are in
+/// `devtools/lints/docs/unsafe_cell_reborrow.md`.
 pub struct ProductionNativeContext<'a> {
     /// ABI of the native being invoked, describing the native's frame layout.
     abi: &'a NativeABI,
@@ -98,10 +114,6 @@ pub struct ProductionNativeContext<'a> {
     /// Start of the native's slot region within the caller's frame. Args are
     /// read and returns written here, within the ABI-verified bounds.
     frame_ptr: *mut u8,
-    /// Gas meter for the current transaction.
-    ///
-    /// TODO(completeness): Expose to native functions.
-    gas: UnsafeCell<&'a mut GasMeter>,
     /// The VM's heap -- used by the natives to allocate new heap objects.
     heap: UnsafeCell<&'a mut Heap>,
     /// The transaction's read write set -- provides global storage access.
@@ -120,6 +132,9 @@ pub struct ProductionNativeContext<'a> {
     /// Set after the first [`Self::set_return`]; blocks further `arg` /
     /// allocation calls.
     returns_started: Cell<bool>,
+    /// The VM stack, walked to render stack traces. Set iff the VM runs in
+    /// debug mode (see [`crate::InterpreterOptions::enable_debugging`]).
+    debug_stack: Option<&'a MemoryRegion>,
 }
 
 impl<'a> ProductionNativeContext<'a> {
@@ -129,13 +144,13 @@ impl<'a> ProductionNativeContext<'a> {
         frame_ptr: *mut u8,
         abi: &'a NativeABI,
         ty_args: &'a [InternedType],
-        gas_meter: &'a mut GasMeter,
         guard: &'a ExecutionGuard<'a>,
         resource_provider: &'a dyn ResourceProvider,
         loader: &'a dyn LoaderAccess,
         heap: &'a mut Heap,
         rws: &'a mut ResourceReadWriteSet,
         extensions: &'a NativeExtensions,
+        debug_stack: Option<&'a MemoryRegion>,
     ) -> Self {
         Self {
             abi,
@@ -144,31 +159,59 @@ impl<'a> ProductionNativeContext<'a> {
             resource_provider,
             loader,
             frame_ptr,
-            gas: UnsafeCell::new(gas_meter),
             heap: UnsafeCell::new(heap),
             rws: UnsafeCell::new(rws),
             extensions,
             pool: RootPool::new(),
             returns_started: Cell::new(false),
+            debug_stack,
+        }
+    }
+
+    /// The frame pointer of the Move function calling this native.
+    fn caller_fp(&self) -> *mut u8 {
+        // SAFETY: native dispatch wrote this native's frame metadata by the
+        // call protocol; its saved FP names the live frame of the caller.
+        unsafe {
+            read_ptr(
+                self.frame_ptr.sub(FRAME_METADATA_SIZE),
+                META_SAVED_FP_OFFSET,
+            )
         }
     }
 
     /// The caller of the Move function invoking this native, and its saved return PC.
     fn caller_frame(&self) -> Option<(&Function, usize)> {
-        // SAFETY: native dispatch and Move calls write these metadata fields. The native's
-        // saved FP names its live caller frame, whose saved function is either null (entry)
-        // or an arena-owned function that remains alive throughout execution.
+        let caller_fp = self.caller_fp();
+        // SAFETY: Move calls write these metadata fields. The caller frame's saved
+        // function is either null (entry) or an arena-owned function that remains
+        // alive throughout execution.
         unsafe {
-            let caller_fp = read_ptr(
-                self.frame_ptr.sub(FRAME_METADATA_SIZE),
-                META_SAVED_FP_OFFSET,
-            );
             let metadata = caller_fp.sub(FRAME_METADATA_SIZE);
             let caller =
                 (read_ptr(metadata, META_SAVED_FUNC_PTR_OFFSET) as *const Function).as_ref()?;
             let (return_pc, _) = saved_return_pc(caller_fp);
             Some((caller, return_pc))
         }
+    }
+
+    /// Allocates an uninitialized object of `size` bytes, collecting garbage
+    /// first if the heap is full. The result is not rooted: the caller must
+    /// initialize and root it before anything else can allocate.
+    fn alloc_object(&self, size: usize, descriptor: DescriptorId) -> VMResult<*mut u8> {
+        // SAFETY: heap and rws are distinct fields (see the aliasing rule).
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
+        alloc_or_gc(
+            heap,
+            self.guard,
+            rws,
+            &self.pool,
+            self.extensions,
+            self.frame_ptr,
+            TopFrame::Native(self.abi),
+            |h| heap_alloc(h, size, descriptor),
+        )
     }
 
     /// Borrows the read-write set entry at `storage_key`, rooting a reference
@@ -180,15 +223,15 @@ impl<'a> ProductionNativeContext<'a> {
         group: Option<InternedType>,
         mutable: bool,
     ) -> VMResult<Option<Ref<'_, Opaque>>> {
-        // SAFETY: heap and rws are distinct fields (see the aliasing rule).
-        let rws = unsafe { &mut **self.rws.get() };
+        // SAFETY: `rws` is reborrowed exclusively here; no other borrow is live.
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         let ptr = if mutable {
             match rws.try_borrow_global_mut(self.resource_provider, storage_key, group) {
                 Ok(EntryPtr::Writable(ptr)) => ptr,
                 Ok(EntryPtr::NonWritable(ptr)) => {
                     // Copy-on-write: an external or stale value must be copied
                     // into the local heap before it can be mutated.
-                    let heap = unsafe { &mut **self.heap.get() };
+                    borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
                     // SAFETY: `ptr` is a live object (provider- or older-epoch-owned).
                     let copied = unsafe {
                         deep_copy_or_gc(
@@ -220,6 +263,80 @@ impl<'a> ProductionNativeContext<'a> {
         let handle = unsafe { self.pool.root_reference(ptr.as_ptr(), 0) };
         Ok(Some(Ref::from_handle(handle)))
     }
+}
+
+/// Maps an encoding or decoding V1's BCS natives reject, which carries the
+/// `InvalidOperation` kind, to `None`. Heap exhaustion, missing layouts and
+/// invariant violations carry other kinds and still propagate.
+fn rejected_as_none<T>(result: VMResult<T>) -> VMResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ExecutionErrorKind::InvalidOperation => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Allocates a pointer-free vector of `count` elements of `elem_size` bytes,
+/// copies `data` into it and roots it in `pool`. `data` must hold exactly
+/// `count * elem_size` bytes and must not alias the VM heap. A zero `count`
+/// yields the null vector.
+///
+/// Takes the context's components rather than the context: it runs while the
+/// caller holds `heap` and `rws` (see the aliasing rule on
+/// [`ProductionNativeContext`]).
+// TODO(cleanup): bundle the allocation components into one struct.
+#[allow(clippy::too_many_arguments)]
+fn alloc_vector_no_pointers<'a>(
+    heap: &mut Heap,
+    guard: &ExecutionGuard<'_>,
+    rws: &mut ResourceReadWriteSet,
+    pool: &'a RootPool,
+    extensions: &NativeExtensions,
+    frame_ptr: *mut u8,
+    top_frame: TopFrame<'_>,
+    elem_size: u32,
+    count: u64,
+    data: &[u8],
+) -> VMResult<ObjectHandle<'a>> {
+    if (count as usize).checked_mul(elem_size as usize) != Some(data.len()) {
+        return Err(native_invariant_violation(
+            "vector data length must equal count * elem_size".into(),
+        ));
+    }
+    if count == 0 {
+        // TODO(correctness): audit empty <=> null vector invariant
+        // SAFETY: passing `null` is always safe.
+        return Ok(unsafe { pool.root_object(std::ptr::null_mut()) });
+    }
+    // A heap-aliasing `data` would be invalidated by the GC `alloc_vec` may
+    // trigger, before the copy below.
+    if is_heap_ptr(heap, data.as_ptr()) {
+        return Err(native_invariant_violation(
+            "vector data must not alias the VM heap".into(),
+        ));
+    }
+    // Pointer-free elements, so the vector uses the trivial descriptor.
+    let ptr = alloc_vec(
+        heap,
+        guard,
+        rws,
+        pool,
+        extensions,
+        frame_ptr,
+        top_frame,
+        TRIVIAL_DESCRIPTOR_ID,
+        elem_size,
+        count,
+    )?;
+    // SAFETY: `ptr` is a fresh vector with room for `count` elements; no GC
+    // runs between here and these writes, so the raw pointer is valid.
+    unsafe {
+        write_u64(ptr, VEC_LENGTH_OFFSET, count);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(VEC_DATA_OFFSET), data.len());
+    }
+    // Root it so it survives later allocations and is GC-relocated.
+    // SAFETY: `ptr` is the data pointer of the freshly allocated vector.
+    Ok(unsafe { pool.root_object(ptr) })
 }
 
 /// Allocates an uninitialized value buffer, rejecting zero sizes because
@@ -426,7 +543,7 @@ impl NativeContext for ProductionNativeContext<'_> {
     }
 
     fn caller_module(&self) -> Option<InternedModuleId> {
-        self.caller_frame().map(|(caller, _)| caller.module_id)
+        self.caller_frame().map(|(caller, _)| caller.module_id())
     }
 
     fn direct_caller_module(&self) -> Option<InternedModuleId> {
@@ -442,7 +559,7 @@ impl NativeContext for ProductionNativeContext<'_> {
                 | MicroOp::CallByPtr { .. }
                 | MicroOp::CallByPtrExempt { .. }
         ) {
-            Some(caller.module_id)
+            Some(caller.module_id())
         } else {
             None
         }
@@ -464,18 +581,29 @@ impl NativeContext for ProductionNativeContext<'_> {
             return Ok(Vector::from_handle(handle));
         }
 
+        // SAFETY: one reborrow of each cell, released with this call. Every
+        // allocation below goes through these two bindings, so the borrow
+        // checker sees all of them, and nothing calls back into this context
+        // (see the type-level aliasing rule).
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         // Allocate the elements first. Each is rooted, so the GC that a later
         // element's allocation may trigger relocates the earlier ones.
-        let inner = items
-            .iter()
-            .map(|bytes| self.new_byte_vector(bytes))
-            .collect::<VMResult<Vec<_>>>()?;
-
-        // SAFETY: `heap` and `rws` are distinct fields, so reborrowing both
-        // through `&self` at once is sound — at most one `&mut` per field is
-        // live (see the type-level aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        let mut inner = Vec::with_capacity(items.len());
+        for bytes in items {
+            inner.push(alloc_vector_no_pointers(
+                heap,
+                self.guard,
+                rws,
+                &self.pool,
+                self.extensions,
+                self.frame_ptr,
+                TopFrame::Native(self.abi),
+                1,
+                bytes.len() as u64,
+                bytes,
+            )?);
+        }
         let ptr = alloc_vec(
             heap,
             self.guard,
@@ -516,32 +644,12 @@ impl NativeContext for ProductionNativeContext<'_> {
                 "new_vector_no_pointers called after a return value was written".into(),
             ));
         }
-        if (count as usize).checked_mul(elem_size as usize) != Some(data.len()) {
-            return Err(native_invariant_violation(
-                "new_vector_no_pointers: data length must equal count * elem_size".into(),
-            ));
-        }
-        if count == 0 {
-            // TODO(correctness): audit empty <=> null vector invariant
-            // SAFETY: passing `null` is always safe.
-            let handle = unsafe { self.pool.root_object(std::ptr::null_mut()) };
-            return Ok(Vector::from_handle(handle));
-        }
-
-        // SAFETY: `heap` and `rws` are distinct fields, so reborrowing both
-        // through `&self` at once is sound — at most one `&mut` per field is
-        // live (see the type-level aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
-        // A heap-aliasing `data` would be invalidated by the GC `alloc_vec` may
-        // trigger, before the copy below.
-        if is_heap_ptr(heap, data.as_ptr()) {
-            return Err(native_invariant_violation(
-                "new_vector_no_pointers: data must not alias the VM heap".into(),
-            ));
-        }
-        // Pointer-free elements, so the vector uses the trivial descriptor.
-        let ptr = alloc_vec(
+        // SAFETY: one reborrow of each cell, released with this call; the
+        // helper takes the components and calls nothing on this context (see
+        // the type-level aliasing rule).
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
+        let handle = alloc_vector_no_pointers(
             heap,
             self.guard,
             rws,
@@ -549,19 +657,11 @@ impl NativeContext for ProductionNativeContext<'_> {
             self.extensions,
             self.frame_ptr,
             TopFrame::Native(self.abi),
-            TRIVIAL_DESCRIPTOR_ID,
             elem_size,
             count,
+            data,
         )?;
-        // SAFETY: `ptr` is a fresh vector with room for `count` elements; no GC
-        // runs between here and these writes, so the raw pointer is valid.
-        unsafe {
-            write_u64(ptr, VEC_LENGTH_OFFSET, count);
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(VEC_DATA_OFFSET), data.len());
-        }
-        // Root it so it survives later allocations and is GC-relocated.
-        // SAFETY: `ptr` is the data pointer of the freshly allocated vector.
-        Ok(Vector::from_handle(unsafe { self.pool.root_object(ptr) }))
+        Ok(Vector::from_handle(handle))
     }
 
     fn new_vector<'a>(
@@ -607,8 +707,8 @@ impl NativeContext for ProductionNativeContext<'_> {
         // SAFETY: `heap` and `rws` are distinct fields, so reborrowing both
         // through `&self` at once is sound — at most one `&mut` per field is
         // live (see the type-level aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         let ptr = alloc_vec(
             heap,
             self.guard,
@@ -695,8 +795,8 @@ impl NativeContext for ProductionNativeContext<'_> {
         }
 
         // SAFETY: `heap` and `rws` are distinct fields (see the aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         // A heap-aliasing `data` would be invalidated by the GC the deep copies
         // below may trigger.
         let src = data.as_ptr().cast::<u8>();
@@ -800,8 +900,8 @@ impl NativeContext for ProductionNativeContext<'_> {
         };
         if required > to_cap {
             // SAFETY: distinct fields, reborrowed exclusively (the aliasing rule).
-            let heap = unsafe { &mut **self.heap.get() };
-            let rws = unsafe { &mut **self.rws.get() };
+            borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+            borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
 
             // `to` may be null (an unallocated empty vector), so take the shared
             // `vector<T>` descriptor from `from`, which is non-null here: length > 0
@@ -862,15 +962,23 @@ impl NativeContext for ProductionNativeContext<'_> {
         Ok(true)
     }
 
-    unsafe fn bcs_serialize_value(&self, base: *const u8, ty: InternedType) -> VMResult<Vec<u8>> {
+    unsafe fn bcs_serialize_value(
+        &self,
+        base: *const u8,
+        ty: InternedType,
+    ) -> VMResult<Option<Vec<u8>>> {
         // SAFETY: forwarded from this method's contract; serialization performs
         // no VM-heap allocation, so `base` stays valid throughout.
-        unsafe { crate::value_conv::bcs::serialize(self.guard, base, ty) }
+        rejected_as_none(unsafe { crate::value_conv::bcs::serialize(self.guard, base, ty) })
     }
 
-    unsafe fn bcs_serialized_size(&self, base: *const u8, ty: InternedType) -> VMResult<usize> {
+    unsafe fn bcs_serialized_size(
+        &self,
+        base: *const u8,
+        ty: InternedType,
+    ) -> VMResult<Option<usize>> {
         // SAFETY: forwarded from this method's contract.
-        unsafe { crate::value_conv::bcs::serialized_size(self.guard, base, ty) }
+        rejected_as_none(unsafe { crate::value_conv::bcs::serialized_size(self.guard, base, ty) })
     }
 
     fn bcs_deserialize_value(
@@ -886,8 +994,8 @@ impl NativeContext for ProductionNativeContext<'_> {
         let dst = region.as_ptr();
         // SAFETY: heap and rws are distinct fields (see the type-level aliasing
         // rule), so reborrowing both through `&self` at once is sound.
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         // `bytes` is off-heap (the native copied it), so it survives the GC the
         // retry may run.
         // SAFETY: `dst` is `layout.size` writable, correctly aligned bytes.
@@ -905,13 +1013,8 @@ impl NativeContext for ProductionNativeContext<'_> {
                 TopFrame::Native(self.abi),
             )
         };
-        match result {
-            Ok(()) => Ok(Some(region)),
-            // Malformed input: the bytes are not a valid encoding of `ty`. Heap
-            // exhaustion and missing layouts carry other kinds and still propagate.
-            Err(e) if e.kind() == ExecutionErrorKind::InvalidOperation => Ok(None),
-            Err(e) => Err(e),
-        }
+        // Malformed input: the bytes are not a valid encoding of `ty`.
+        rejected_as_none(result.map(|()| region))
     }
 
     fn resource_exists(&self, address: AccountAddress, ty: InternedType) -> VMResult<bool> {
@@ -920,7 +1023,7 @@ impl NativeContext for ProductionNativeContext<'_> {
         let group = self.loader.resource_group_of(ty)?;
 
         // SAFETY: `rws` is reborrowed exclusively here; no other borrow is live.
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         let key = InMemoryStorageKey::resource(address, ty);
         Ok(rws.exists(self.resource_provider, &key, group)?)
     }
@@ -945,7 +1048,9 @@ impl NativeContext for ProductionNativeContext<'_> {
         // SAFETY: the ABI keeps arg `i` within the frame, holding a value of type
         // `ty` that stays live for the call.
         let base = unsafe { self.frame_ptr.add(slot.offset as usize) };
-        unsafe { self.bcs_serialize_value(base, ty) }
+        // SAFETY: forwarded from the ABI guarantee above; serialization
+        // performs no VM-heap allocation.
+        unsafe { crate::value_conv::bcs::serialize(self.guard, base, ty) }
     }
 
     fn required_descriptor(&self, i: usize) -> Option<DescriptorId> {
@@ -978,20 +1083,17 @@ impl NativeContext for ProductionNativeContext<'_> {
         // charges for it.
         let module_id = self.guard.module_id_of(&address, module_name);
 
-        // SAFETY: `gas` is reborrowed exclusively here; the callee borrows the
-        // loader and the module read-set, both disjoint from it.
-        let gas = unsafe { &mut **self.gas.get() };
         let func_ref = match self
             .loader
-            .resolve_function(gas, module_id, func_name, expected_ty)?
+            .resolve_function(module_id, func_name, expected_ty)?
         {
             Ok(func_ref) => func_ref,
             Err(err) => return Ok(Err(err)),
         };
 
         // SAFETY: heap and rws are distinct fields (see the aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         let obj = alloc_obj(
             heap,
             self.guard,
@@ -1002,12 +1104,13 @@ impl NativeContext for ProductionNativeContext<'_> {
             TopFrame::Native(self.abi),
             CLOSURE_DESCRIPTOR_ID,
         )?;
-        // A resolved function captures nothing, so the mask is empty and the
-        // captured-data pointer stays at the null `alloc_obj` zeroed it to.
+        // A resolved function is public, so the closure is persistent. It
+        // captures nothing, so the mask is empty and the captured-data pointer
+        // stays at the null `alloc_obj` zeroed it to.
         //
         // SAFETY: `obj` is a freshly allocated closure object.
         unsafe {
-            write_closure_func_ref_and_mask(obj, &ClosureFuncRef::Unresolved(func_ref), 0);
+            write_closure_func_ref_and_mask(obj, &ClosureFuncRef::Unresolved(func_ref), true, 0);
         }
         // SAFETY: `obj` is a live heap object.
         Ok(Ok(Boxed::from_handle(unsafe {
@@ -1054,20 +1157,11 @@ impl NativeContext for ProductionNativeContext<'_> {
         value: V,
     ) -> VMResult<Boxed<'a, Opaque>> {
         let payload = ENUM_DATA_OFFSET + V::FRAME_SLOT_SIZE;
-        // SAFETY: heap and rws are distinct fields (see the aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
-        let obj = alloc_or_gc(
-            heap,
-            self.guard,
-            rws,
-            &self.pool,
-            self.extensions,
-            self.frame_ptr,
-            TopFrame::Native(self.abi),
-            |h| heap_alloc(h, OBJECT_HEADER_SIZE + payload, descriptor),
-        )?;
-        // SAFETY: `obj` has `payload` bytes; no GC runs before these writes.
+        // The heap is borrowed only inside this call, so it is not held while
+        // the caller-supplied `write_to_frame` runs below.
+        let obj = self.alloc_object(OBJECT_HEADER_SIZE + payload, descriptor)?;
+        // SAFETY: `obj` has `payload` bytes. No GC runs before these writes:
+        // `write_to_frame` must not allocate (`VMValue`'s `# Safety` contract).
         unsafe {
             write_enum_tag(obj, tag);
             value.write_to_frame(obj, ENUM_DATA_OFFSET);
@@ -1083,7 +1177,7 @@ impl NativeContext for ProductionNativeContext<'_> {
         value_ty: InternedType,
     ) -> VMResult<bool> {
         // SAFETY: `rws` is reborrowed exclusively here.
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         let storage_key = InMemoryStorageKey::table_item(handle, key.into(), value_ty);
         // Table items never belong to a resource group.
         Ok(rws.exists(self.resource_provider, &storage_key, None)?)
@@ -1121,8 +1215,8 @@ impl NativeContext for ProductionNativeContext<'_> {
         })?;
         let size = slot.size as usize;
         // SAFETY: heap and rws are distinct fields (see the aliasing rule).
-        let heap = unsafe { &mut **self.heap.get() };
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
 
         // Allocate first, then copy the value out of the frame, so to be
         // GC-safe.
@@ -1158,7 +1252,7 @@ impl NativeContext for ProductionNativeContext<'_> {
         let obj = NonNull::new(value.ptr())
             .ok_or_else(|| native_invariant_violation("table_add: null boxed value".into()))?;
         // SAFETY: `rws` is reborrowed exclusively here.
-        let rws = unsafe { &mut **self.rws.get() };
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         // Table items never belong to a resource group.
         match rws.move_to(self.resource_provider, &storage_key, None, obj) {
             Ok(()) => Ok(true),
@@ -1174,15 +1268,15 @@ impl NativeContext for ProductionNativeContext<'_> {
         value_ty: InternedType,
     ) -> VMResult<Option<Boxed<'_, Opaque>>> {
         let storage_key = InMemoryStorageKey::table_item(handle, key.into(), value_ty);
-        // SAFETY: heap and rws are distinct fields (see the aliasing rule).
-        let rws = unsafe { &mut **self.rws.get() };
+        // SAFETY: `rws` is reborrowed exclusively here; no other borrow is live.
+        borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
         // Table items never belong to a resource group.
         let ptr = match rws.try_move_from(self.resource_provider, &storage_key, None) {
             Ok(EntryPtr::Writable(ptr)) => ptr,
             Ok(EntryPtr::NonWritable(ptr)) => {
                 // Copy-on-write: an external or older-epoch value must be copied
                 // into the local heap before it is taken out.
-                let heap = unsafe { &mut **self.heap.get() };
+                borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
                 // SAFETY: `ptr` is a live object (provider- or older-epoch-owned).
                 let copied = unsafe {
                     deep_copy_or_gc(
@@ -1211,6 +1305,37 @@ impl NativeContext for ProductionNativeContext<'_> {
 
     fn get_extension<T: NativeExtension>(&self) -> VMResult<RefMut<'_, T>> {
         self.extensions.get_mut::<T>()
+    }
+
+    fn debugging_enabled(&self) -> bool {
+        self.debug_stack.is_some()
+    }
+
+    fn debug_stack_trace(&self) -> VMResult<String> {
+        let Some(stack) = self.debug_stack else {
+            return Err(native_invariant_violation(
+                "stack trace requested outside debug mode".to_string(),
+            ));
+        };
+        // Walk from the frame calling this native, which V1 excludes too: it
+        // is not on V1's call stack while a native runs.
+        //
+        // SAFETY: the caller's frame is live and its metadata chain follows
+        // the call protocol. The loader owns every function on the chain, so
+        // they outlive this call.
+        let callers = unsafe { walk_callers(stack, self.caller_fp())? };
+        let mut out = "Call Stack:\n".to_string();
+        // Function names follow V1's rendering.
+        // TODO(completeness): render type arguments, locals, the source
+        // location, a code window and the operand stack as V1 does.
+        for (i, (func, offset)) in callers.iter().rev().enumerate() {
+            let name = match frame_module(func.module_id()) {
+                Some(module_id) => format!("0x{module_id}::{}", func.name()),
+                None => "script::main".to_string(),
+            };
+            out.push_str(&format!("    [{i}] {name} @ {offset}\n"));
+        }
+        Ok(out)
     }
 }
 

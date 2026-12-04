@@ -42,6 +42,8 @@ impl std::fmt::Debug for FileHash {
 pub const MOVE_EXTENSION: &str = "move";
 /// Extension for Lean sources which elaborate to Move XIR.
 pub const LEAN_EXTENSION: &str = "lean";
+/// Extension for Rust sources which compile to Move XIR.
+pub const RUST_EXTENSION: &str = "rs";
 /// Suffix of the proof file beside a Move source (`foo.proof.lean` beside
 /// `foo.move`): the Lean proofs of the source's specifications, read by
 /// the Verex verifier and never a Lean source of the package.

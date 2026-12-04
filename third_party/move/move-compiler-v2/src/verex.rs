@@ -1,11 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Lean source adapter for compiler-v2's generic XIR reader.
+//! Lean source adapter for compiler-v2's generic XIR reader, and the layer
+//! it shares with the Rust adapter in [`crate::verex_rust`].
 //!
 //! A `.lean` source emits one versioned deployable XIR module. This module
 //! owns source discovery and Lean process orchestration; schema validation,
-//! model loading, and stackless translation live in [`crate::xir`].
+//! model loading, and stackless translation live in [`crate::xir`]. The
+//! source-language-neutral parts — the collected XIR modules with their
+//! diagnostics, their translation into model diagnostics, and the cap on
+//! concurrent child processes — serve both adapters.
 
 pub(crate) use crate::xir::import_sources;
 use crate::{xir::XirSource, Options};
@@ -14,6 +18,7 @@ use codespan::Span;
 use codespan_reporting::diagnostic::Severity;
 use move_command_line_common::files::{extension_equals, find_filenames, FileHash, LEAN_EXTENSION};
 use move_model::model::{GlobalEnv, Loc};
+pub use move_model_exchange::roots::{verex_root, verex_root_is_set, VEREX_ROOT_UNSET_MESSAGE};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -24,15 +29,16 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
-const MAX_CONCURRENT_LEAN_ELABORATIONS: usize = 2;
+const MAX_CONCURRENT_ELABORATIONS: usize = 2;
 
-// Lean opens enough library artifacts during startup that launching one
-// process per parallel transactional test can exceed the host descriptor
-// limit.
-static ACTIVE_LEAN_ELABORATIONS: Mutex<usize> = Mutex::new(0);
-static LEAN_ELABORATION_AVAILABLE: Condvar = Condvar::new();
+// A Lean process opens enough library artifacts during startup that launching
+// one per parallel transactional test can exceed the host descriptor limit.
+// The cap is shared by every source adapter that runs a child process.
+static ACTIVE_ELABORATIONS: Mutex<usize> = Mutex::new(0);
+static ELABORATION_AVAILABLE: Condvar = Condvar::new();
 
-struct LeanElaborationPermit;
+/// A permit for one running source-adapter child process.
+pub(crate) struct ElaborationPermit;
 
 /// A position emitted by `lean --json`.
 ///
@@ -45,33 +51,47 @@ struct LeanPosition {
     column: usize,
 }
 
+/// A diagnostic of a source adapter, at byte offsets of its source text.
 #[derive(Debug, Eq, PartialEq)]
-struct LeanDiagnostic {
-    message: String,
-    severity: Severity,
-    start: usize,
-    end: usize,
+pub(crate) struct SourceDiagnostic {
+    pub(crate) message: String,
+    pub(crate) severity: Severity,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-struct SourceDiagnostics {
-    path: PathBuf,
-    text: String,
-    is_target: bool,
-    diagnostics: Vec<LeanDiagnostic>,
+/// The diagnostics one source file received, with the exact text they locate
+/// against.
+pub(crate) struct SourceDiagnostics {
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+    pub(crate) is_target: bool,
+    pub(crate) diagnostics: Vec<SourceDiagnostic>,
 }
 
-pub(crate) struct LeanElaboration {
+/// What the source adapters contribute to the compilation: the XIR modules
+/// they emitted, and the diagnostics of the sources they read.
+#[derive(Default)]
+pub(crate) struct SourceElaboration {
     pub(crate) modules: Vec<XirSource>,
-    source_diagnostics: Vec<SourceDiagnostics>,
+    pub(crate) source_diagnostics: Vec<SourceDiagnostics>,
 }
 
-impl LeanElaborationPermit {
-    fn acquire() -> Self {
-        let mut active = ACTIVE_LEAN_ELABORATIONS
+impl SourceElaboration {
+    /// Adds another adapter's result to this one.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.modules.extend(other.modules);
+        self.source_diagnostics.extend(other.source_diagnostics);
+    }
+}
+
+impl ElaborationPermit {
+    pub(crate) fn acquire() -> Self {
+        let mut active = ACTIVE_ELABORATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= MAX_CONCURRENT_LEAN_ELABORATIONS {
-            active = LEAN_ELABORATION_AVAILABLE
+        while *active >= MAX_CONCURRENT_ELABORATIONS {
+            active = ELABORATION_AVAILABLE
                 .wait(active)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -80,14 +100,14 @@ impl LeanElaborationPermit {
     }
 }
 
-impl Drop for LeanElaborationPermit {
+impl Drop for ElaborationPermit {
     fn drop(&mut self) {
-        let mut active = ACTIVE_LEAN_ELABORATIONS
+        let mut active = ACTIVE_ELABORATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *active -= 1;
         drop(active);
-        LEAN_ELABORATION_AVAILABLE.notify_one();
+        ELABORATION_AVAILABLE.notify_one();
     }
 }
 
@@ -178,7 +198,7 @@ fn sanitize_lean_diagnostic_message(source: &str, message: &str) -> String {
     sanitized
 }
 
-fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<LeanDiagnostic> {
+fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<SourceDiagnostic> {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {
@@ -211,7 +231,7 @@ fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<LeanDiagnostic> {
             }
             let start = position_to_byte_offset(source, start_position)?;
             let end = position_to_byte_offset(source, end_position)?;
-            Some(LeanDiagnostic {
+            Some(SourceDiagnostic {
                 message: sanitize_lean_diagnostic_message(source, value.get("data")?.as_str()?),
                 severity,
                 start,
@@ -236,16 +256,19 @@ pub(crate) fn extract_sources(options: &mut Options) -> Result<Vec<LeanSource>> 
         .collect())
 }
 
-fn add_source(
-    lean_sources: &mut BTreeMap<String, bool>,
+/// Records one extracted source under its canonical path, so that two inputs
+/// naming the same file elaborate once. A source which is both a target and a
+/// dependency stays a target.
+pub(crate) fn add_source(
+    sources: &mut BTreeMap<String, bool>,
     source: String,
     is_target: bool,
 ) -> Result<()> {
     let source = fs::canonicalize(&source)
-        .with_context(|| format!("unable to resolve Lean source `{source}`"))?
+        .with_context(|| format!("unable to resolve source `{source}`"))?
         .to_string_lossy()
         .into_owned();
-    lean_sources
+    sources
         .entry(source)
         .and_modify(|target| *target |= is_target)
         .or_insert(is_target);
@@ -277,7 +300,7 @@ fn extract_from(
     Ok(())
 }
 
-pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<LeanElaboration> {
+pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<SourceElaboration> {
     let mut modules = vec![];
     let mut source_diagnostics = vec![];
     for source in sources {
@@ -289,7 +312,7 @@ pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<LeanElaboratio
             source_diagnostics.push(diagnostics);
         }
     }
-    Ok(LeanElaboration {
+    Ok(SourceElaboration {
         modules,
         source_diagnostics,
     })
@@ -311,19 +334,18 @@ fn elaborate_source(
         .tempdir()
         .context("unable to create private XIR output directory")?;
     let xir_path = xir_dir.path().join("module.xir.json");
-    let verex_root = std::env::var_os("VEREX_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../lean/verex-move"));
-    let _elaboration_permit = LeanElaborationPermit::acquire();
+    let verex_move_package = move_model_exchange::roots::verex_root()?.join("verex-move");
+    let _elaboration_permit = ElaborationPermit::acquire();
     let output = Command::new("lake")
         .args(["env", "lean", "--json"])
         .arg(&source_path)
-        .current_dir(&verex_root)
+        .current_dir(&verex_move_package)
         .env("VEREX_XIR_OUTPUT", &xir_path)
         .output()
         .with_context(|| {
             format!(
-                "failed to launch Lean for `{}` (set VEREX_ROOT if the Lean project is elsewhere)",
+                "failed to launch `lake` in `{}` for `{}`",
+                verex_move_package.display(),
                 source_path.display()
             )
         })?;
@@ -358,7 +380,7 @@ fn elaborate_source(
     Ok((Some(module), diagnostics))
 }
 
-pub(crate) fn add_diagnostics(env: &mut GlobalEnv, elaboration: &LeanElaboration) {
+pub(crate) fn add_diagnostics(env: &mut GlobalEnv, elaboration: &SourceElaboration) {
     for source in &elaboration.source_diagnostics {
         let file_id = env.add_source(
             FileHash::new(&source.text),
@@ -388,14 +410,7 @@ mod tests {
 
     /// Verex sources compiler-v2 compiles in these tests.
     fn fixtures() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../lean/verex-move/Tests/CompilerV2")
-    }
-
-    fn lake_available() -> bool {
-        Command::new("lake")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/verex-sources")
     }
 
     #[test]
@@ -419,7 +434,7 @@ mod tests {
         let source = "fun run := do\n  let result ← *poisoned\n";
         let output = br#"{"data":"borrow safety error","endPos":{"column":24,"line":2},"keepFullRange":false,"pos":{"column":2,"line":2},"severity":"error"}"#;
         assert_eq!(parse_lean_diagnostics(source, output), vec![
-            LeanDiagnostic {
+            SourceDiagnostic {
                 message: "borrow safety error".to_owned(),
                 severity: Severity::Error,
                 start: 16,
@@ -493,7 +508,7 @@ mod tests {
         let mut options = Options {
             sources: vec![fixtures.join("Account.lean").to_string_lossy().into_owned()],
             sources_deps: vec![fixtures
-                .join("../CompilerV2/Account.lean")
+                .join("../verex-sources/Account.lean")
                 .to_string_lossy()
                 .into_owned()],
             ..Default::default()
@@ -504,11 +519,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs VEREX_ROOT (a verex checkout)"]
     fn lean_source_runs_complete_compiler_v2_pipeline() {
-        if !lake_available() {
-            eprintln!("skipping Verex integration test: `lake` is unavailable");
-            return;
-        }
         let fixtures = fixtures();
         let options = Options {
             sources: vec![fixtures.join("Account.lean").to_string_lossy().into_owned()],
@@ -528,11 +540,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs VEREX_ROOT (a verex checkout)"]
     fn imported_lean_modules_compile_as_move_dependencies() {
-        if !lake_available() {
-            eprintln!("skipping Verex integration test: `lake` is unavailable");
-            return;
-        }
         let fixtures = fixtures();
         // Intentionally put the client first: XIR loading must use declared
         // Move dependencies, not filesystem or command-line order.
@@ -583,11 +592,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs VEREX_ROOT (a verex checkout)"]
     fn lean_source_dependency_is_not_emitted_as_a_target() {
-        if !lake_available() {
-            eprintln!("skipping Verex integration test: `lake` is unavailable");
-            return;
-        }
         let fixtures = fixtures();
         let options = Options {
             sources: vec![fixtures.join("Client.lean").to_string_lossy().into_owned()],

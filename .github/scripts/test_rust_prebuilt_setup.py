@@ -154,6 +154,18 @@ class PrebuiltSetupTests(unittest.TestCase):
         self.assertNotEqual(first, identity())
         self.assertEqual(identity(), identity())
 
+    def test_verify_rejects_compiler_replacement_after_cache_selection(self):
+        result = self.run_phase("cache-identity")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        identity = (
+            (self.root / "github-env").read_text().splitlines()[-1].split("=", 1)[1]
+        )
+        with (self.root / "stub").open("a") as stream:
+            stream.write("\n# same-version compiler replacement\n")
+        result = self.run_phase("verify", APTOS_BUILD_ENV=identity)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("identity changed after choosing the Cargo cache", result.stderr)
+
     def test_cache_command_excludes_only_toolchain_enumeration(self):
         wrapper = ACTION / "cache-command.sh"
         self.assertEqual(
@@ -187,12 +199,26 @@ class PrebuiltSetupTests(unittest.TestCase):
         path.write_text(json.dumps(dict(state, **changes)))
 
     def run_phase(self, phase, **env):
-        name = "Select tool setup" if phase == "prepare" else "Verify active tools"
+        name = {
+            "prepare": "Select tool setup",
+            "cache-identity": "Select compiled cache identity",
+            "verify": "Verify active tools",
+        }[phase]
+        if phase == "verify" and "APTOS_BUILD_ENV" not in env:
+            cache_env = self.root / "cache-env"
+            identity = self.run_phase(
+                "cache-identity",
+                **dict(env, GITHUB_ENV=str(cache_env), GITHUB_PATH=os.devnull),
+            )
+            if identity.returncode == 0:
+                env["APTOS_BUILD_ENV"] = (
+                    cache_env.read_text().splitlines()[-1].split("=", 1)[1]
+                )
         script = next(step for step in self.steps if step.get("name") == name)[
             "run"
         ].replace('test "$HOME" = /home/runner', f'test "$HOME" = "{self.home}"')
         return subprocess.run(
-            ["bash", "-c", script],
+            ["bash", "-eo", "pipefail", "-c", script],
             cwd=self.root,
             env=dict(self.env, **env),
             text=True,
