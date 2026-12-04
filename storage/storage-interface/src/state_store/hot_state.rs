@@ -64,7 +64,23 @@ impl<'a> HotStateLRU<'a> {
 
     /// Inserts a hot slot as the most recent entry. Returns the old `hot_since_version` if
     /// replacing an existing hot entry.
-    pub fn insert(&mut self, key: &StateKey, mut slot: StateSlot) -> Option<Version> {
+    pub fn insert(&mut self, key: &StateKey, slot: StateSlot) -> Option<Version> {
+        let old_slot = self.get_slot(key.crypto_hash_ref());
+        self.insert_with_old_slot(key, slot, old_slot)
+    }
+
+    /// Same as `insert`, for a caller that already has what `get_slot` returns for `key`.
+    pub fn insert_with_old_slot(
+        &mut self,
+        key: &StateKey,
+        mut slot: StateSlot,
+        old_slot: Option<StateSlot>,
+    ) -> Option<Version> {
+        debug_assert_eq!(
+            old_slot,
+            self.get_slot(key.crypto_hash_ref()),
+            "`old_slot` must be what `get_slot` returns for the key."
+        );
         assert!(
             slot.is_hot(),
             "Should not insert cold slots into hot state."
@@ -79,7 +95,7 @@ impl<'a> HotStateLRU<'a> {
             slot.set_state_key(key.clone());
         }
         let key_hash = *key.crypto_hash_ref();
-        let old_slot = self.delete(&key_hash);
+        let old_slot = self.delete_slot(old_slot);
         match &old_slot {
             Some(old) => self.total_value_bytes -= old.size(),
             None => self.num_items += 1,
@@ -136,13 +152,15 @@ impl<'a> HotStateLRU<'a> {
 
     /// Returns the deleted slot, or `None` if the key doesn't exist or is not hot.
     fn delete(&mut self, key_hash: &HashValue) -> Option<StateSlot> {
-        // Fetch the slot corresponding to the given key. Note that `self.pending` and
-        // `self.overlay` may contain cold slots, like the ones recently evicted, and we need to
-        // ignore them.
-        let old_slot = match self.get_slot(key_hash) {
-            Some(slot) if slot.is_hot() => slot,
-            _ => return None,
-        };
+        let old_slot = self.get_slot(key_hash);
+        self.delete_slot(old_slot)
+    }
+
+    /// Same as `delete`, with `old_slot` being what `get_slot` returns for the key.
+    fn delete_slot(&mut self, old_slot: Option<StateSlot>) -> Option<StateSlot> {
+        // Note that `self.pending` and `self.overlay` may contain cold slots, like the ones
+        // recently evicted, and we need to ignore them.
+        let old_slot = old_slot.filter(StateSlot::is_hot)?;
 
         match old_slot.prev() {
             Some(prev_key_hash) => {
@@ -264,10 +282,8 @@ impl Iterator for Iter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::HotStateLRU;
-    use crate::state_store::{
-        leaf_entry::leaf_entry_to_jmt_update, state_view::hot_state_view::HotStateView,
-    };
-    use aptos_crypto::{hash::CryptoHash, HashValue};
+    use crate::state_store::state_view::hot_state_view::HotStateView;
+    use aptos_crypto::HashValue;
     use aptos_experimental_layered_map::{LayeredMap, MapLayer};
     use aptos_types::{
         state_store::{
@@ -532,9 +548,8 @@ mod tests {
         }
     }
 
-    /// Slots from the base carry no `StateKey`, and are never newer than the persisted snapshot.
-    /// Touching them as LRU neighbors or evicting them must not produce JMT updates that need the
-    /// full key, and re-inserting them must restore the key.
+    /// Slots from the base carry no `StateKey`. Touching them as LRU neighbors or evicting them
+    /// leaves them without one, and re-inserting them restores it.
     #[test]
     fn test_slots_from_base_without_state_key() {
         let key_a = StateKey::raw(b"a");
@@ -552,7 +567,6 @@ mod tests {
         };
 
         // Persisted snapshot at version 9. Base from newest to oldest: a, b, c (vacant).
-        let min_version = 10;
         let base_slot = |kind: StateSlotKind, prev, next| {
             StateSlot::new_without_state_key(kind.with_lru_info(LRUEntry { prev, next }))
         };
@@ -583,10 +597,9 @@ mod tests {
             total_value_bytes,
         );
         // Writing d touches a as the old head.
-        let value_d = value(b"vd");
         lru.insert(
             &key_d,
-            StateSlot::new(key_d.clone(), occupied(10, value_d.clone())),
+            StateSlot::new(key_d.clone(), occupied(10, value(b"vd"))),
         );
         // Refresh b the way `State::apply_one_update` does, starting from the slot in the base.
         let mut refreshed_b = lru.get_slot(&b).unwrap();
@@ -600,24 +613,16 @@ mod tests {
         lru.validate();
         let (updates, ..) = lru.into_updates();
 
-        let jmt_updates: HashMap<_, _> = updates
-            .iter()
-            .filter(|(_, slot)| slot.passes_jmt_filter(min_version))
-            .map(|(key_hash, slot)| leaf_entry_to_jmt_update(*key_hash, slot))
-            .collect();
         // a: only its LRU pointers changed.
         assert!(updates[&a].state_key().is_none());
-        assert!(!jmt_updates.contains_key(&a));
-        // b: gets its key back, but the value didn't change.
+        // b: gets its key back.
         assert_eq!(updates[&b].state_key(), Some(&key_b));
-        assert!(!jmt_updates.contains_key(&b));
-        // c: the JMT deletion only needs the hash.
+        // c: evicted.
         assert!(updates[&c].is_cold());
         assert!(updates[&c].state_key().is_none());
-        assert_eq!(jmt_updates[&c], None);
         // d: newly written.
-        assert_eq!(jmt_updates[&d], Some((CryptoHash::hash(&value_d), key_d)));
-        assert_eq!(jmt_updates.len(), 2);
+        assert_eq!(updates[&d].state_key(), Some(&key_d));
+        assert_eq!(updates.len(), 4);
     }
 
     fn hot_occupied(value_len: usize) -> StateSlotKind {

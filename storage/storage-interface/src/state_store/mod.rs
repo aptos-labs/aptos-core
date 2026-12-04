@@ -19,15 +19,20 @@ pub mod state_view;
 pub mod state_with_summary;
 pub mod versioned_state_value;
 
+use crate::metrics::TIMER;
+use ahash::AHashMap;
 use anyhow::{bail, Result};
 use aptos_crypto::HashValue;
+use aptos_metrics_core::TimerHelper;
 use aptos_types::{
     state_store::{
-        hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy, NUM_STATE_SHARDS,
+        hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy,
+        state_value::StateValue, NUM_STATE_SHARDS,
     },
     transaction::Version,
 };
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{hash_map::Entry, HashMap};
 
 #[derive(Clone, Debug)]
 pub struct HotInsertionOp {
@@ -116,6 +121,100 @@ impl HotStateUpdates {
             shards: std::array::from_fn(|_| Vec::new()),
         }
     }
+}
+
+/// A write to the cold state. There is one per value write, with no squashing: a key written
+/// several times in a block has several, and each later one supersedes the previous write.
+#[derive(Clone, Debug)]
+pub struct ColdWrite {
+    pub version: Version,
+    pub state_key: StateKey,
+    /// `None` for a deletion.
+    pub value: Option<StateValue>,
+    /// Version of the cold row this one supersedes. `None` if cold has no value for the key.
+    pub superseded_version: Option<Version>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColdStateUpdates {
+    /// Per shard, the writes of each block in the chunk, in order. Within a block, writes are in
+    /// `(version, key_hash)` order.
+    pub shards: [Vec<Vec<ColdWrite>>; NUM_STATE_SHARDS],
+}
+
+/// A cold write to put in the KV, borrowed from `ColdStateUpdates`.
+#[derive(Clone, Copy, Debug)]
+pub struct ColdKvWrite<'a> {
+    pub write: &'a ColdWrite,
+    /// Differs from the write's own when squashing took over the one of an earlier write.
+    pub superseded_version: Option<Version>,
+}
+
+impl<'a> From<&'a ColdWrite> for ColdKvWrite<'a> {
+    fn from(write: &'a ColdWrite) -> Self {
+        Self {
+            write,
+            superseded_version: write.superseded_version,
+        }
+    }
+}
+
+pub type ColdKvWrites<'a> = [Vec<ColdKvWrite<'a>>; NUM_STATE_SHARDS];
+
+impl ColdStateUpdates {
+    pub fn new_empty() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    /// The writes to put in the cold KV, per shard in `(block, version, key_hash)` order.
+    ///
+    /// With `squash_per_block`, only the last write to each key in each block is kept. It takes
+    /// over the `superseded_version` of the first write to the key in the block, since the writes
+    /// in between leave no rows.
+    ///
+    /// Blocks must end at the versions whose transaction infos have a state checkpoint hash, since
+    /// exact reads by version find blocks that way. `State::update` closes them at checkpoints.
+    pub fn kv_writes(&self, squash_per_block: bool) -> ColdKvWrites<'_> {
+        let _timer = TIMER.timer_with(&["cold_state_updates__kv_writes"]);
+
+        let shards: Vec<_> = self
+            .shards
+            .par_iter()
+            .map(|blocks| {
+                if squash_per_block {
+                    last_writes_per_block(blocks)
+                } else {
+                    blocks.iter().flatten().map(ColdKvWrite::from).collect()
+                }
+            })
+            .collect();
+        shards.try_into().expect("Known to be 16 shards.")
+    }
+}
+
+fn last_writes_per_block(blocks: &[Vec<ColdWrite>]) -> Vec<ColdKvWrite<'_>> {
+    let mut kv_writes = Vec::new();
+    for writes in blocks {
+        let block_start = kv_writes.len();
+        // Index in `kv_writes` of each key's write.
+        let mut kept_idx = AHashMap::new();
+        for write in writes.iter().rev() {
+            match kept_idx.entry(write.state_key.crypto_hash_ref()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(kv_writes.len());
+                    kv_writes.push(ColdKvWrite::from(write));
+                },
+                // An earlier write to the key, so far the first one seen.
+                Entry::Occupied(entry) => {
+                    kv_writes[*entry.get()].superseded_version = write.superseded_version;
+                },
+            }
+        }
+        kv_writes[block_start..].reverse();
+    }
+    kv_writes
 }
 
 #[cfg(test)]
@@ -227,6 +326,74 @@ mod tests {
         let ev = pending.evictions.get(&hash(1)).unwrap();
         assert_eq!(ev.eviction_version, 200);
         assert_eq!(ev.superseded_version, Some(5));
+    }
+
+    #[test]
+    fn last_writes_per_block() {
+        let key = |k: &str| StateKey::raw(k.as_bytes());
+        let write = |version, k: &str, value: Option<&str>, superseded| ColdWrite {
+            version,
+            state_key: key(k),
+            value: value.map(|v| StateValue::new_legacy(v.as_bytes().to_vec().into())),
+            superseded_version: superseded,
+        };
+        let summary = |writes: &[ColdKvWrite]| {
+            writes
+                .iter()
+                .map(|w| {
+                    (
+                        w.write.version,
+                        w.write.state_key.clone(),
+                        w.superseded_version,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut updates = ColdStateUpdates::new_empty();
+        updates.shards[0] = vec![
+            vec![
+                write(10, "A", Some("A0"), Some(5)),
+                write(10, "B", Some("B0"), None),
+                write(11, "A", None, Some(10)),
+                write(12, "A", Some("A2"), None),
+            ],
+            vec![],
+            vec![
+                write(13, "B", None, Some(10)),
+                write(14, "C", Some("C4"), None),
+            ],
+        ];
+        updates.shards[1] = vec![vec![write(12, "D", Some("D2"), None)], vec![], vec![]];
+
+        // Without squashing, every write is kept as is.
+        let unsquashed = updates.kv_writes(false);
+        assert_eq!(summary(&unsquashed[0]), vec![
+            (10, key("A"), Some(5)),
+            (10, key("B"), None),
+            (11, key("A"), Some(10)),
+            (12, key("A"), None),
+            (13, key("B"), Some(10)),
+            (14, key("C"), None),
+        ]);
+
+        let squashed = updates.kv_writes(true);
+        // A's last write in the first block takes over the version its first write superseded.
+        // B's write in the third block is not squashed with the one in the first block.
+        assert_eq!(summary(&squashed[0]), vec![
+            (10, key("B"), None),
+            (12, key("A"), Some(5)),
+            (13, key("B"), Some(10)),
+            (14, key("C"), None),
+        ]);
+        assert_eq!(
+            squashed[0][1].write.value,
+            Some(StateValue::new_legacy(b"A2".to_vec().into()))
+        );
+        assert_eq!(summary(&squashed[1]), vec![(12, key("D"), None)]);
+        for shard in &squashed[2..] {
+            assert!(shard.is_empty());
+        }
     }
 
     #[test]
