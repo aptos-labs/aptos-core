@@ -18,6 +18,17 @@ use std::{
     ops::Deref,
 };
 
+pub(super) fn ensure_batch_author(expected: &BatchInfo, actual: PeerId) -> anyhow::Result<()> {
+    ensure!(
+        expected.author() == actual,
+        "Batch {} claims author {}, but the batch author is {}",
+        expected.digest(),
+        expected.author(),
+        actual,
+    );
+    Ok(())
+}
+
 #[derive(Clone, Eq, Deserialize, Serialize, PartialEq, Debug)]
 pub struct PersistedValue<T> {
     info: T,

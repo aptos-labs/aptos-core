@@ -6,11 +6,10 @@ use crate::{
     network::QuorumStoreSender,
     quorum_store::{
         counters,
-        types::{BatchRequest, BatchResponse, PersistedValue},
+        types::{ensure_batch_author, BatchRequest, BatchResponse, PersistedValue},
     },
 };
-use aptos_consensus_types::proof_of_store::BatchInfoExt;
-use aptos_crypto::HashValue;
+use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt, TBatchInfo};
 use aptos_executor_types::*;
 use aptos_infallible::Mutex;
 use aptos_logger::prelude::*;
@@ -100,11 +99,12 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
 
     pub(crate) async fn request_batch(
         &self,
-        digest: HashValue,
-        expiration: u64,
+        batch_info: &BatchInfo,
         responders: Arc<Mutex<BTreeSet<PeerId>>>,
         mut subscriber_rx: oneshot::Receiver<PersistedValue<BatchInfoExt>>,
     ) -> ExecutorResult<Vec<SignedTransaction>> {
+        let digest = *batch_info.digest();
+        let expiration = batch_info.expiration();
         let validator_verifier = self.validator_verifier.clone();
         let mut request_state = BatchRequesterState::new(responders, self.retry_limit);
         let network_sender = self.network_sender.clone();
@@ -135,6 +135,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match response {
                             Ok(BatchResponse::Batch(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
+                                ensure_batch_author(batch_info, batch.author())?;
                                 let payload = batch.into_transactions();
                                 return Ok(payload);
                             }
@@ -152,6 +153,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                             }
                             Ok(BatchResponse::BatchV2(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
+                                ensure_batch_author(batch_info, batch.author())?;
                                 let payload = batch.into_transactions();
                                 return Ok(payload)
                             }
@@ -165,6 +167,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match result {
                             Ok(persisted_value) => {
                                 counters::RECEIVED_BATCH_FROM_SUBSCRIPTION_COUNT.inc();
+                                ensure_batch_author(batch_info, persisted_value.author())?;
                                 let (_, maybe_payload) = persisted_value.unpack();
                                 return Ok(maybe_payload.expect("persisted value must exist"));
                             }

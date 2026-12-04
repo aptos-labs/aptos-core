@@ -129,13 +129,33 @@ async fn test_batch_request_exists() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            *batch.digest(),
-            batch.expiration(),
+            batch.batch_info(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
         .await;
     assert_ok_eq!(result, txns);
+
+    let other_author = BatchInfo::new(
+        validator_signer.author(),
+        batch.batch_id(),
+        batch.epoch(),
+        batch.expiration(),
+        *batch.digest(),
+        batch.num_txns(),
+        batch.num_bytes(),
+        batch.gas_bucket_start(),
+    );
+    let (_subscriber_tx, subscriber_rx) = oneshot::channel();
+    let error = batch_requester
+        .request_batch(
+            &other_author,
+            Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
+            subscriber_rx,
+        )
+        .await
+        .expect_err("batch author must match the proposal");
+    assert!(error.to_string().contains("but the batch author is"));
 }
 
 fn create_ledger_info_with_timestamp(
@@ -219,8 +239,7 @@ async fn test_batch_request_not_exists_not_expired() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            *batch.digest(),
-            batch.expiration(),
+            batch.batch_info(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
@@ -264,8 +283,7 @@ async fn test_batch_request_not_exists_expired() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            *batch.digest(),
-            batch.expiration(),
+            batch.batch_info(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
