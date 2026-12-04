@@ -36,6 +36,7 @@ mod randomness_config;
 mod timed_features;
 mod timestamp;
 mod transaction_fee;
+mod validator_pq_network_set;
 mod validator_set;
 
 pub use self::{
@@ -67,6 +68,9 @@ pub use self::{
     timed_features::{TimedFeatureFlag, TimedFeatureOverride, TimedFeatures, TimedFeaturesBuilder},
     timestamp::CurrentTimeMicroseconds,
     transaction_fee::TransactionFeeBurnCap,
+    validator_pq_network_set::{
+        OnChainPqNetworkPublicKey, ValidatorPqInfo, ValidatorPqNetworkConfig, ValidatorPqNetworkSet,
+    },
     validator_set::{ConsensusScheme, ValidatorSet},
 };
 
