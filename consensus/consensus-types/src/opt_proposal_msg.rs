@@ -11,14 +11,24 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OptProposalMsg {
     block_data: OptBlockData,
-    sync_info: SyncInfo,
+    /// `None` in the slim form. The receiver then uses the grandparent QC of the block and
+    /// its own certificates.
+    sync_info: Option<SyncInfo>,
 }
 
 impl OptProposalMsg {
     pub fn new(block_data: OptBlockData, sync_info: SyncInfo) -> Self {
         Self {
             block_data,
-            sync_info,
+            sync_info: Some(sync_info),
+        }
+    }
+
+    /// An optimistic proposal without the proposer's `SyncInfo`.
+    pub fn new_slim(block_data: OptBlockData) -> Self {
+        Self {
+            block_data,
+            sync_info: None,
         }
     }
 
@@ -46,8 +56,8 @@ impl OptProposalMsg {
         *self.block_data.author()
     }
 
-    pub fn sync_info(&self) -> &SyncInfo {
-        &self.sync_info
+    pub fn sync_info(&self) -> Option<&SyncInfo> {
+        self.sync_info.as_ref()
     }
 
     /// Verifies that the ProposalMsg is well-formed.
@@ -60,18 +70,25 @@ impl OptProposalMsg {
             "Proposal for {} has round <= 1",
             self.block_data,
         );
-        ensure!(
-            self.block_data.epoch() == self.sync_info.epoch(),
-            "ProposalMsg has different epoch number from SyncInfo"
-        );
-        // Ensure the sync info has the grandparent QC
-        ensure!(
-            self.block_data.grandparent_qc().certified_block().id()
-                == self.sync_info.highest_quorum_cert().certified_block().id(),
-            "Proposal HQC in SyncInfo certifies {}, but block grandparent id is {}",
-            self.sync_info.highest_quorum_cert().certified_block().id(),
-            self.block_data.grandparent_qc().certified_block().id(),
-        );
+        if let Some(sync_info) = &self.sync_info {
+            ensure!(
+                self.block_data.epoch() == sync_info.epoch(),
+                "ProposalMsg has different epoch number from SyncInfo"
+            );
+            // Ensure the sync info has the grandparent QC
+            ensure!(
+                self.block_data.grandparent_qc().certified_block().id()
+                    == sync_info.highest_quorum_cert().certified_block().id(),
+                "Proposal HQC in SyncInfo certifies {}, but block grandparent id is {}",
+                sync_info.highest_quorum_cert().certified_block().id(),
+                self.block_data.grandparent_qc().certified_block().id(),
+            );
+            // Optimistic proposal shouldn't have a timeout certificate
+            ensure!(
+                sync_info.highest_2chain_timeout_cert().is_none(),
+                "Optimistic proposal shouldn't have a timeout certificate"
+            );
+        }
         let grandparent_round = self
             .block_data
             .round()
@@ -84,11 +101,6 @@ impl OptProposalMsg {
             "Proposal {} does not have a certified round {}",
             self.block_data,
             grandparent_round
-        );
-        // Optimistic proposal shouldn't have a timeout certificate
-        ensure!(
-            self.sync_info.highest_2chain_timeout_cert().is_none(),
-            "Optimistic proposal shouldn't have a timeout certificate"
         );
         Ok(())
     }
@@ -308,6 +320,31 @@ mod tests {
                 1024 * 1024
             )
             .is_err());
+    }
+
+    #[test]
+    fn test_verify_slim() {
+        let (signers, validators) = random_validator_verifier(1, None, false);
+        let signer = signers.first().unwrap();
+        let full_msg = create_opt_proposal_msg(3, 1, signer);
+        let slim_msg = OptProposalMsg::new_slim(full_msg.block_data().clone());
+        assert!(full_msg.sync_info().is_some());
+        assert!(slim_msg.sync_info().is_none());
+        assert!(
+            bcs::serialized_size(&slim_msg).unwrap() < bcs::serialized_size(&full_msg).unwrap()
+        );
+        let proof_cache = ProofCache::new(1024);
+        assert!(slim_msg
+            .verify(
+                signer.author(),
+                &validators,
+                &proof_cache,
+                false,
+                false,
+                100,
+                1024 * 1024
+            )
+            .is_ok());
     }
 
     #[test]

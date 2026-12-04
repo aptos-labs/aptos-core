@@ -66,6 +66,12 @@ impl ProofManager {
         }
     }
 
+    pub fn with_max_proofs_per_block(mut self, max_proofs_per_block: usize) -> Self {
+        self.batch_proof_queue
+            .set_max_proofs_per_pull(max_proofs_per_block);
+        self
+    }
+
     pub(crate) fn receive_proofs(&mut self, proofs: Vec<ProofOfStore<BatchInfoExt>>) {
         for proof in proofs.into_iter() {
             // Batch tracing (Prometheus histogram) — works on every node,

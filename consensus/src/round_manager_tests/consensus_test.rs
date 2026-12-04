@@ -57,14 +57,17 @@ pub(super) fn process_and_vote_opt_proposal(
     info!("Processing opt proposal on {}", node.identity_desc());
 
     assert_eq!(opt_proposal_msg.round(), expected_round);
-    assert_eq!(
-        opt_proposal_msg.sync_info().highest_ordered_round(),
-        expected_qc_ordered_round.saturating_sub(1)
-    );
-    assert_eq!(
-        opt_proposal_msg.sync_info().highest_commit_round(),
-        expected_qc_committed_round
-    );
+    // The slim form has no SyncInfo.
+    if let Some(sync_info) = opt_proposal_msg.sync_info() {
+        assert_eq!(
+            sync_info.highest_ordered_round(),
+            expected_qc_ordered_round.saturating_sub(1)
+        );
+        assert_eq!(
+            sync_info.highest_commit_round(),
+            expected_qc_committed_round
+        );
+    }
 
     timed_block_on(
         runtime,

@@ -52,6 +52,14 @@ impl Default for QuorumStoreBackPressureConfig {
 pub struct QuorumStoreConfig {
     pub channel_size: usize,
     pub proof_timeout_ms: usize,
+    /// EXPERIMENT ONLY. Time that a batch author holds a completed proof before the
+    /// broadcast, in milliseconds. If the batch commits first, the author drops the proof.
+    /// 0 broadcasts each proof at once.
+    pub proof_broadcast_delay_ms: u64,
+    /// EXPERIMENT ONLY. The maximum number of proofs that a proposer puts in a block. The
+    /// block byte limit counts transaction bytes, not the certificate of each proof, and a
+    /// post-quantum certificate is tens of KB. 0 means no limit.
+    pub max_proofs_per_block: usize,
     pub batch_generation_poll_interval_ms: usize,
     pub batch_generation_min_non_empty_interval_ms: usize,
     pub batch_generation_max_interval_ms: usize,
@@ -123,6 +131,8 @@ impl Default for QuorumStoreConfig {
         QuorumStoreConfig {
             channel_size: 1000,
             proof_timeout_ms: 10000,
+            proof_broadcast_delay_ms: 0,
+            max_proofs_per_block: 0,
             batch_generation_poll_interval_ms: 25,
             batch_generation_min_non_empty_interval_ms: 50,
             batch_generation_max_interval_ms: 250,

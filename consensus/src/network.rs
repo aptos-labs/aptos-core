@@ -338,9 +338,7 @@ impl NetworkSender {
         fail_point!("consensus::send::any", |_| {
             Err(anyhow::anyhow!("Injected error in send_rpc"))
         });
-        counters::CONSENSUS_SENT_MSGS
-            .with_label_values(&[msg.name()])
-            .inc();
+        Self::observe_sent_msg(&msg, 1);
         if receiver == self.author() {
             self.send_rpc_to_self(msg, timeout_duration).await
         } else {
@@ -398,9 +396,7 @@ impl NetworkSender {
             .collect();
         self.sort_peers_by_latency(&mut other_validators);
 
-        counters::CONSENSUS_SENT_MSGS
-            .with_label_values(&[msg.name()])
-            .inc_by(other_validators.len() as u64);
+        Self::observe_sent_msg(&msg, other_validators.len() as u64);
         // Broadcast message over direct-send to all other validators.
         if let Err(err) = self
             .consensus_network_client
@@ -410,11 +406,28 @@ impl NetworkSender {
         }
     }
 
+    /// Counts `msg` as sent to `num_recipients` remote peers.
+    fn observe_sent_msg(msg: &ConsensusMsg, num_recipients: u64) {
+        counters::CONSENSUS_SENT_MSGS
+            .with_label_values(&[msg.name()])
+            .inc_by(num_recipients);
+        if let Ok(num_bytes) = bcs::serialized_size(msg) {
+            counters::CONSENSUS_SENT_MSG_BYTES
+                .with_label_values(&[msg.name()])
+                .inc_by((num_bytes as u64).saturating_mul(num_recipients));
+        }
+    }
+
     /// Tries to send msg to given recipients.
     async fn send(&self, msg: ConsensusMsg, recipients: Vec<Author>) {
         fail_point!("consensus::send::any", |_| ());
         let network_sender = self.consensus_network_client.clone();
         let mut self_sender = self.self_sender.clone();
+        let num_remote_recipients = recipients
+            .iter()
+            .filter(|peer| **peer != self.author)
+            .count();
+        Self::observe_sent_msg(&msg, num_remote_recipients as u64);
         for peer in recipients {
             if self.author == peer {
                 let self_msg = Event::Message(self.author, msg.clone());
@@ -423,9 +436,6 @@ impl NetworkSender {
                 }
                 continue;
             }
-            counters::CONSENSUS_SENT_MSGS
-                .with_label_values(&[msg.name()])
-                .inc();
             if let Err(e) = network_sender.send_to(peer, msg.clone()) {
                 warn!(
                     remote_peer = peer,

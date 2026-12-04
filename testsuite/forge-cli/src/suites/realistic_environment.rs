@@ -749,6 +749,10 @@ pub(crate) fn realistic_env_max_load_remote_emitters_test(
 /// it is the inner traffic, and half is the traffic that measures latency.
 const CONST_LOAD_RUNNER_TPS: usize = 20;
 
+/// The default `receiver_max_batch_txns` of the quorum store. A node rejects a config with a
+/// block limit under it.
+const CONST_LOAD_MIN_BLOCK_TXNS: u64 = 100;
+
 /// The parameters of `realistic_env_const_load_test`, which come from the test name so that
 /// one build can run every variant.
 #[derive(Clone, Copy, Debug)]
@@ -759,15 +763,66 @@ struct ConstLoadTestParams {
     account_type: AccountType,
     num_pods: usize,
     slim_vote_msgs: bool,
+    slim_opt_proposal_msgs: bool,
+    /// 0 broadcasts each quorum store proof at once.
+    proof_broadcast_delay_ms: u64,
+    /// 0 puts no limit on the number of quorum store proofs in a block.
+    max_proofs_per_block: usize,
+    /// `None` keeps the default limit on the transactions in a proposed block.
+    max_block_txns: Option<u64>,
+    /// `None` keeps the default round timeout.
+    round_initial_timeout_ms: Option<u64>,
 }
 
 impl ConstLoadTestParams {
     /// Parses
-    /// `realistic_env_const_load_<validators>_validators_<tps>_tps_<key>_txns_<pods>_pods`,
-    /// with an optional `_slim` suffix. `<key>` is `ed25519`, `falcon`, or `slh_dsa`.
-    /// Only `slh_dsa` can have emitter pods.
+    /// `realistic_env_const_load_<validators>_validators_<tps>_tps_<key>_txns_<pods>_pods`.
+    /// `<key>` is `ed25519`, `falcon`, or `slh_dsa`. Only `slh_dsa` can have emitter pods.
+    ///
+    /// Optional suffixes, in this order, turn on the changes that lower the network traffic:
+    /// `_slim` (slim votes), `_slim_proposals` (slim optimistic proposals),
+    /// `_proof_delay_<ms>ms` (delayed broadcast of quorum store proofs),
+    /// `_max_<n>_proofs` (limit on the quorum store proofs in a block),
+    /// `_block_<n>_txns` (limit on the transactions in a proposed block), and
+    /// `_round_timeout_<ms>ms` (initial round timeout).
     fn parse(test_name: &str) -> Option<Self> {
         let rest = test_name.strip_prefix("realistic_env_const_load_")?;
+        let (rest, round_initial_timeout_ms) = match rest.rsplit_once("_round_timeout_") {
+            Some((rest, timeout)) => {
+                let timeout_ms: u64 = timeout.strip_suffix("ms")?.parse().ok()?;
+                if timeout_ms == 0 {
+                    return None;
+                }
+                (rest, Some(timeout_ms))
+            },
+            None => (rest, None),
+        };
+        let (rest, max_block_txns) = match rest.rsplit_once("_block_") {
+            Some((rest, max_txns)) => {
+                let max_txns: u64 = max_txns.strip_suffix("_txns")?.parse().ok()?;
+                // The config sanitizer rejects a block limit under the batch limit.
+                if max_txns < CONST_LOAD_MIN_BLOCK_TXNS {
+                    return None;
+                }
+                (rest, Some(max_txns))
+            },
+            None => (rest, None),
+        };
+        let (rest, max_proofs_per_block) = match rest.strip_suffix("_proofs") {
+            Some(rest) => {
+                let (rest, max_proofs) = rest.rsplit_once("_max_")?;
+                (rest, max_proofs.parse().ok().filter(|max| *max > 0)?)
+            },
+            None => (rest, 0),
+        };
+        let (rest, proof_broadcast_delay_ms) = match rest.rsplit_once("_proof_delay_") {
+            Some((rest, delay)) => (rest, delay.strip_suffix("ms")?.parse().ok()?),
+            None => (rest, 0),
+        };
+        let (rest, slim_opt_proposal_msgs) = match rest.strip_suffix("_slim_proposals") {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        };
         let (rest, slim_vote_msgs) = match rest.strip_suffix("_slim") {
             Some(rest) => (rest, true),
             None => (rest, false),
@@ -788,6 +843,11 @@ impl ConstLoadTestParams {
             account_type,
             num_pods,
             slim_vote_msgs,
+            slim_opt_proposal_msgs,
+            proof_broadcast_delay_ms,
+            max_proofs_per_block,
+            max_block_txns,
+            round_initial_timeout_ms,
         };
         let valid = params.num_validators > 0
             && if num_pods == 0 {
@@ -815,6 +875,11 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         account_type,
         num_pods,
         slim_vote_msgs,
+        slim_opt_proposal_msgs,
+        proof_broadcast_delay_ms,
+        max_proofs_per_block,
+        max_block_txns,
+        round_initial_timeout_ms,
     } = params;
     // A worker signs its whole batch before it submits, and one SLH-DSA signature takes
     // tens of milliseconds.
@@ -863,6 +928,16 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
         .with_validator_override_node_config_fn(Arc::new(move |config, _| {
             config.consensus.slim_vote_msgs = slim_vote_msgs;
+            config.consensus.slim_opt_proposal_msgs = slim_opt_proposal_msgs;
+            config.consensus.quorum_store.proof_broadcast_delay_ms = proof_broadcast_delay_ms;
+            config.consensus.quorum_store.max_proofs_per_block = max_proofs_per_block;
+            if let Some(max_block_txns) = max_block_txns {
+                config.consensus.max_sending_block_txns_after_filtering = max_block_txns;
+                config.consensus.max_sending_opt_block_txns_after_filtering = max_block_txns;
+            }
+            if let Some(round_initial_timeout_ms) = round_initial_timeout_ms {
+                config.consensus.round_initial_timeout_ms = round_initial_timeout_ms;
+            }
         }))
         .with_emit_job(const_traffic(runner_tps))
         .with_success_criteria(
@@ -1533,8 +1608,67 @@ mod tests {
         assert!(matches!(params.account_type, AccountType::SlhDsa));
         assert_eq!(params.num_pods, 2);
         assert!(params.slim_vote_msgs);
+        assert!(!params.slim_opt_proposal_msgs);
+        assert_eq!(params.proof_broadcast_delay_ms, 0);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim_slim_proposals_proof_delay_2000ms",
+        )
+        .unwrap();
+        assert_eq!(params.num_pods, 2);
+        assert!(params.slim_vote_msgs);
+        assert!(params.slim_opt_proposal_msgs);
+        assert_eq!(params.proof_broadcast_delay_ms, 2000);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_proof_delay_500ms",
+        )
+        .unwrap();
+        assert!(!params.slim_vote_msgs);
+        assert!(!params.slim_opt_proposal_msgs);
+        assert_eq!(params.proof_broadcast_delay_ms, 500);
+        assert_eq!(params.max_proofs_per_block, 0);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim_slim_proposals_proof_delay_2000ms_max_10_proofs",
+        )
+        .unwrap();
+        assert!(params.slim_vote_msgs);
+        assert!(params.slim_opt_proposal_msgs);
+        assert_eq!(params.proof_broadcast_delay_ms, 2000);
+        assert_eq!(params.max_proofs_per_block, 10);
+        assert_eq!(params.round_initial_timeout_ms, None);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim_max_10_proofs_round_timeout_1500ms",
+        )
+        .unwrap();
+        assert!(params.slim_vote_msgs);
+        assert_eq!(params.max_proofs_per_block, 10);
+        assert_eq!(params.max_block_txns, None);
+        assert_eq!(params.round_initial_timeout_ms, Some(1500));
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_block_100_txns_round_timeout_1500ms",
+        )
+        .unwrap();
+        assert!(!params.slim_vote_msgs);
+        assert_eq!(params.num_pods, 2);
+        assert_eq!(params.max_proofs_per_block, 0);
+        assert_eq!(params.max_block_txns, Some(100));
+        assert_eq!(params.round_initial_timeout_ms, Some(1500));
 
         for bad_name in [
+            // A block must fit the largest batch.
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_99_txns",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_round_timeout_1500ms_block_100_txns",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_round_timeout_0ms",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_round_timeout_1500",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_max_0_proofs",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_max_10_proofs_slim",
+            // The suffixes have a fixed order.
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_slim_proposals_slim",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_proof_delay_500",
             // Only SLH-DSA transactions can have emitter pods.
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_2_pods",
             // The pods get no load.

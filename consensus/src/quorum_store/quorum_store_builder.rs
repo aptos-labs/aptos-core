@@ -357,7 +357,8 @@ impl InnerBuilder {
             self.proof_cache,
             self.broadcast_proofs,
             self.config.batch_expiry_gap_when_init_usecs,
-        );
+        )
+        .with_proof_broadcast_delay(Duration::from_millis(self.config.proof_broadcast_delay_ms));
         spawn_named!(
             "proof_coordinator",
             proof_coordinator.start(
@@ -378,7 +379,8 @@ impl InnerBuilder {
             self.batch_store.clone().unwrap(),
             self.config.allow_batches_without_pos_in_proposal,
             self.config.batch_expiry_gap_when_init_usecs,
-        );
+        )
+        .with_max_proofs_per_block(self.config.max_proofs_per_block);
         spawn_named!(
             "proof_manager",
             proof_manager.start(

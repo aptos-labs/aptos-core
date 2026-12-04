@@ -322,3 +322,37 @@ async fn test_duplicate_batches_on_expiration() {
     proof_manager.handle_commit_notification(12, vec![]);
     get_proposal_and_assert(&mut proof_manager, 10, &[], &[]).await;
 }
+
+fn num_proofs(payload: &Payload) -> usize {
+    match payload {
+        Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => {
+            p.proof_with_data().batch_summary.len()
+        },
+        Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => {
+            p.proof_with_data().batch_summary.len()
+        },
+        _ => panic!("Unexpected variant"),
+    }
+}
+
+#[tokio::test]
+async fn test_max_proofs_per_block() {
+    let author = PeerId::random();
+    let proofs: Vec<_> = (0..5).map(|i| create_proof(author, 10, i)).collect();
+
+    let mut unlimited = create_proof_manager();
+    unlimited.receive_proofs(proofs.clone());
+    assert_eq!(num_proofs(&get_proposal(&mut unlimited, 100, &[]).await), 5);
+
+    let mut limited = create_proof_manager().with_max_proofs_per_block(2);
+    limited.receive_proofs(proofs.clone());
+    let first = get_proposal(&mut limited, 100, &[]).await;
+    assert_eq!(num_proofs(&first), 2);
+
+    // The proofs over the limit stay in the queue for the next blocks.
+    let filter: Vec<_> = proofs.iter().map(|proof| proof.info().clone()).collect();
+    assert_eq!(
+        num_proofs(&get_proposal(&mut limited, 100, &filter[..4]).await),
+        1
+    );
+}

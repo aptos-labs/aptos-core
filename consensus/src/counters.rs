@@ -783,6 +783,16 @@ pub static SLIM_VOTE_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+/// How this node synced for a received optimistic proposal that has no `SyncInfo`.
+pub static SLIM_OPT_PROPOSAL_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "aptos_consensus_slim_opt_proposal_msgs",
+        "Count of received optimistic proposals without SyncInfo by sync action",
+        &["sync"]
+    )
+    .unwrap()
+});
+
 fn pq_checkpoint_seconds_buckets() -> Vec<f64> {
     // 10 µs to about 5 s.
     exponential_buckets(
@@ -1228,6 +1238,16 @@ pub static CONSENSUS_SENT_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_consensus_sent_msgs_count",
         "Counters for received consensus messages broken down by type",
+        &["type"]
+    )
+    .unwrap()
+});
+
+/// BCS bytes of sent consensus messages by type. A broadcast counts once per recipient.
+pub static CONSENSUS_SENT_MSG_BYTES: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "aptos_consensus_sent_msg_bytes",
+        "BCS bytes of sent consensus messages broken down by type",
         &["type"]
     )
     .unwrap()

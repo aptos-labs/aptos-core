@@ -1047,6 +1047,17 @@ pub static BATCH_CREATION_PERSIST_LATENCY: Lazy<DurationHistogram> = Lazy::new(|
     )
 });
 
+/// Proofs that the batch author held back: held, dropped because the batch committed first,
+/// or broadcast after the delay.
+pub static DELAYED_PROOF_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "quorum_store_delayed_proof_count",
+        "Count of proofs that the batch author held back, by outcome",
+        &["outcome"]
+    )
+    .unwrap()
+});
+
 /// Histogram of the time durations from created batch to created PoS.
 pub static BATCH_TO_POS_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(

@@ -32,6 +32,118 @@ fn config_with_opt_proposal_enabled() -> ConsensusConfig {
 /// in the absence of failures
 #[test]
 fn test_opt_proposal_proposed_no_failures() {
+    opt_proposal_proposed_no_failures(config_with_opt_proposal_enabled());
+}
+
+/// The same without the proposer's `SyncInfo` in the optimistic proposals.
+#[test]
+fn test_slim_opt_proposal_proposed_no_failures() {
+    opt_proposal_proposed_no_failures(config_with_slim_opt_proposal_enabled());
+}
+
+fn config_with_slim_opt_proposal_enabled() -> ConsensusConfig {
+    ConsensusConfig {
+        slim_opt_proposal_msgs: true,
+        ..config_with_opt_proposal_enabled()
+    }
+}
+
+/// A node that missed the votes of a round learns the QC of that round from the grandparent
+/// QC of a slim optimistic proposal.
+#[test]
+fn test_slim_opt_proposal_syncs_to_grandparent_qc() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let mut nodes = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        2,
+        Some(vec![0]),
+        None,
+        None,
+        Some(config_with_slim_opt_proposal_enabled()),
+        None,
+        None,
+        false,
+    );
+    runtime.spawn(playground.start());
+
+    timed_block_on(&runtime, async {
+        // Round 1: both nodes vote for the normal proposal. Only node 0 processes the votes.
+        for node in nodes.iter_mut() {
+            let proposal_msg = node.next_proposal().await;
+            node.round_manager
+                .process_proposal_msg(proposal_msg)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let vote_msg = nodes[0].next_vote().await;
+            nodes[0]
+                .round_manager
+                .process_vote_msg(vote_msg)
+                .await
+                .unwrap();
+            nodes[1].next_vote().await;
+        }
+        assert_eq!(nodes[0].round_manager.round_state.current_round(), 2);
+        assert_eq!(nodes[1].round_manager.round_state.current_round(), 1);
+
+        // Round 2: node 0 votes for its optimistic proposal. Node 1 has no QC for round 1,
+        // so it stays in round 1 and buffers the proposal.
+        let opt_proposal_msg = nodes[0].next_opt_proposal().await;
+        assert_eq!(opt_proposal_msg.round(), 2);
+        assert!(opt_proposal_msg.sync_info().is_none());
+        nodes[0]
+            .round_manager
+            .process_opt_proposal_msg(opt_proposal_msg)
+            .await
+            .unwrap();
+        let opt_block_data = nodes[0].processed_opt_proposal_rx.next().await.unwrap();
+        nodes[0]
+            .round_manager
+            .process_opt_proposal(opt_block_data)
+            .await
+            .unwrap();
+
+        let node = &mut nodes[1];
+        let opt_proposal_msg = node.next_opt_proposal().await;
+        assert_eq!(opt_proposal_msg.round(), 2);
+        node.round_manager
+            .process_opt_proposal_msg(opt_proposal_msg)
+            .await
+            .unwrap();
+        assert_eq!(node.round_manager.round_state.current_round(), 1);
+
+        // The round 3 proposal has the QC for round 1 as its grandparent QC.
+        let opt_proposal_msg = node.next_opt_proposal().await;
+        assert_eq!(opt_proposal_msg.round(), 3);
+        assert!(opt_proposal_msg.sync_info().is_none());
+        node.round_manager
+            .process_opt_proposal_msg(opt_proposal_msg)
+            .await
+            .unwrap();
+        assert_eq!(node.round_manager.round_state.current_round(), 2);
+        assert_eq!(
+            node.block_store
+                .highest_quorum_cert()
+                .certified_block()
+                .round(),
+            1
+        );
+
+        // Node 1 can now vote for the buffered round 2 proposal.
+        let opt_block_data = node.processed_opt_proposal_rx.next().await.unwrap();
+        assert_eq!(opt_block_data.round(), 2);
+        node.round_manager
+            .process_opt_proposal(opt_block_data)
+            .await
+            .unwrap();
+    });
+}
+
+fn opt_proposal_proposed_no_failures(config: ConsensusConfig) {
+    let is_slim = config.slim_opt_proposal_msgs;
     let runtime = consensus_runtime();
     let mut playground = NetworkPlayground::new(runtime.handle().clone());
     let mut nodes = NodeSetup::create_nodes(
@@ -41,7 +153,7 @@ fn test_opt_proposal_proposed_no_failures() {
         None,
         None,
         None,
-        Some(config_with_opt_proposal_enabled()),
+        Some(config),
         None,
         None,
         false,
@@ -56,6 +168,7 @@ fn test_opt_proposal_proposed_no_failures() {
     for round in 2..10 {
         let opt_proposal_msg = timed_block_on(&runtime, async { node.next_opt_proposal().await });
         assert_eq!(opt_proposal_msg.round(), round);
+        assert_eq!(opt_proposal_msg.sync_info().is_none(), is_slim);
         assert_eq!(
             opt_proposal_msg
                 .block_data()
@@ -196,7 +309,7 @@ fn test_one_proposal_per_round_honest_proposer() {
             genesis.block_info(),
             genesis.quorum_cert().clone(),
             network.clone(),
-            sync_info.clone(),
+            Some(sync_info.clone()),
             proposal_generator.clone(),
             proposer_election.clone(),
         )
@@ -210,7 +323,7 @@ fn test_one_proposal_per_round_honest_proposer() {
             genesis.block_info(),
             genesis.quorum_cert().clone(),
             network.clone(),
-            sync_info.clone(),
+            Some(sync_info.clone()),
             proposal_generator.clone(),
             proposer_election.clone(),
         )

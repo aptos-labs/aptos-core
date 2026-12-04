@@ -181,6 +181,8 @@ pub struct BatchProofQueue {
     remaining_local_proofs: u64,
 
     batch_expiry_gap_when_init_usecs: u64,
+    /// The block byte limit does not count the certificate of a proof. This bounds those bytes.
+    max_proofs_per_pull: Option<usize>,
 
     // Incremental counters (Phase 1: Optimization 3)
     num_batches_without_proof_count: u64,
@@ -209,11 +211,17 @@ impl BatchProofQueue {
             remaining_local_txns: 0,
             remaining_local_proofs: 0,
             batch_expiry_gap_when_init_usecs,
+            max_proofs_per_pull: None,
             num_batches_without_proof_count: 0,
             num_proofs_without_summary_count: 0,
             num_proofs_with_summary_count: 0,
             remaining_proof_txns_without_summary: 0,
         }
+    }
+
+    /// `0` means no limit.
+    pub(crate) fn set_max_proofs_per_pull(&mut self, max_proofs_per_pull: usize) {
+        self.max_proofs_per_pull = (max_proofs_per_pull > 0).then_some(max_proofs_per_pull);
     }
 
     #[inline]
@@ -590,6 +598,7 @@ impl BatchProofQueue {
             return_non_full,
             block_timestamp,
             None,
+            self.max_proofs_per_pull,
             per_kind_txn_limits,
             "proof",
         );
@@ -720,6 +729,7 @@ impl BatchProofQueue {
             return_non_full,
             block_timestamp,
             minimum_batch_age_usecs,
+            None,
             per_kind_txn_limits,
             pull_kind,
         );
@@ -789,6 +799,7 @@ impl BatchProofQueue {
         return_non_full: bool,
         block_timestamp: Duration,
         min_batch_age_usecs: Option<u64>,
+        max_batches: Option<usize>,
         per_kind_txn_limits: &PerBatchKindTxnLimits,
         pull_kind: &str,
     ) -> (
@@ -891,6 +902,7 @@ impl BatchProofQueue {
                         let unique_txns = cur_unique_txns + new_unique;
                         if cur_all_txns + batch.size() > max_txns
                             || unique_txns > max_txns_after_filtering
+                            || max_batches.is_some_and(|max| result.len() >= max)
                         {
                             // Exceeded the limit for requested bytes or number of transactions.
                             full = true;

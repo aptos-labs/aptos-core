@@ -747,7 +747,7 @@ impl RoundManager {
         parent: BlockInfo,
         grandparent_qc: QuorumCert,
         network: Arc<NetworkSender>,
-        sync_info: SyncInfo,
+        sync_info: Option<SyncInfo>,
         proposal_generator: Arc<ProposalGenerator>,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
     ) -> anyhow::Result<()> {
@@ -889,7 +889,7 @@ impl RoundManager {
         round: Round,
         parent: BlockInfo,
         grandparent_qc: QuorumCert,
-        sync_info: SyncInfo,
+        sync_info: Option<SyncInfo>,
         proposal_generator: Arc<ProposalGenerator>,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
     ) -> anyhow::Result<OptProposalMsg> {
@@ -910,7 +910,10 @@ impl RoundManager {
             round,
             epoch_state.epoch
         ),);
-        Ok(OptProposalMsg::new(proposal, sync_info))
+        Ok(match sync_info {
+            Some(sync_info) => OptProposalMsg::new(proposal, sync_info),
+            None => OptProposalMsg::new_slim(proposal),
+        })
     }
 
     /// Process the proposal message:
@@ -1008,8 +1011,16 @@ impl RoundManager {
             block_parent_hash = proposal_msg.block_data().parent_id(),
         );
 
-        self.sync_up(proposal_msg.sync_info(), proposal_msg.proposer())
-            .await?;
+        match proposal_msg.sync_info() {
+            Some(sync_info) => self.sync_up(sync_info, proposal_msg.proposer()).await?,
+            None => {
+                self.sync_up_to_grandparent_qc(
+                    proposal_msg.block_data().grandparent_qc(),
+                    proposal_msg.proposer(),
+                )
+                .await?
+            },
+        }
 
         if self.round_state.current_round() == proposal_msg.round() {
             self.opt_proposal_loopback_tx
@@ -1071,6 +1082,43 @@ impl RoundManager {
             block_num_txns = proposal.payload().map(|p| p.len()).unwrap_or(0),
         );
         self.process_proposal(proposal).await
+    }
+
+    /// Syncs for an optimistic proposal that has no `SyncInfo`. One round behind, this node
+    /// needs only the grandparent QC, which the proposal carries. Further behind, this node
+    /// asks the proposer for its `SyncInfo`, which also carries the ordered and commit
+    /// certificates.
+    async fn sync_up_to_grandparent_qc(
+        &mut self,
+        grandparent_qc: &QuorumCert,
+        proposer: Author,
+    ) -> anyhow::Result<()> {
+        let local_sync_info = self.block_store.sync_info();
+        let grandparent_round = grandparent_qc.certified_block().round();
+        let local_certified_round = local_sync_info.highest_certified_round();
+        if grandparent_round <= local_certified_round {
+            counters::SLIM_OPT_PROPOSAL_MSGS
+                .with_label_values(&["no_sync"])
+                .inc();
+            return Ok(());
+        }
+        if grandparent_round >= local_certified_round + SYNC_INFO_REQUEST_ROUND_GAP {
+            counters::SLIM_OPT_PROPOSAL_MSGS
+                .with_label_values(&["sync_info_request"])
+                .inc();
+            self.maybe_request_sync_info(proposer).await;
+            return Ok(());
+        }
+        counters::SLIM_OPT_PROPOSAL_MSGS
+            .with_label_values(&["grandparent_qc"])
+            .inc();
+        let sync_info = SyncInfo::new_decoupled(
+            grandparent_qc.clone(),
+            local_sync_info.highest_ordered_cert(),
+            local_sync_info.highest_commit_cert().clone(),
+            None,
+        );
+        self.sync_up(&sync_info, proposer).await
     }
 
     /// Sync to the sync info sending from peer if it has newer certificates.
@@ -1696,7 +1744,8 @@ impl RoundManager {
 
             let epoch_state = self.epoch_state.clone();
             let network = self.network.clone();
-            let sync_info = self.block_store.sync_info();
+            let sync_info =
+                (!self.local_config.slim_opt_proposal_msgs).then(|| self.block_store.sync_info());
             let proposal_generator = self.proposal_generator.clone();
             let proposer_election = self.proposer_election.clone();
             tokio::spawn(async move {

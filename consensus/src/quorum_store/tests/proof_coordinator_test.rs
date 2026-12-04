@@ -14,12 +14,17 @@ use aptos_consensus_types::proof_of_store::{BatchInfo, SignedBatchInfo, SignedBa
 use aptos_crypto::HashValue;
 use aptos_executor_types::ExecutorResult;
 use aptos_types::{
-    quorum_store::BatchId, transaction::SignedTransaction,
+    quorum_store::BatchId, transaction::SignedTransaction, validator_signer::ValidatorSigner,
     validator_verifier::random_validator_verifier, PeerId,
 };
 use futures::future::Shared;
 use mini_moka::sync::Cache;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc::channel;
 
 pub struct MockBatchReader {
@@ -161,4 +166,92 @@ async fn test_proof_coordinator_with_unverified_signatures() {
         assert_eq!(proofs[0].digest(), digest);
         assert_eq!(verifier.pessimistic_verify_set().len(), 3);
     }
+}
+
+// With a broadcast delay, the author broadcasts only the proofs of batches that have not
+// committed when the delay ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_proof_coordinator_delays_and_drops_proofs() {
+    aptos_logger::Logger::init_for_testing();
+    let (signers, verifier) = random_validator_verifier(4, None, true);
+    let (tx, _rx) = channel(100);
+    let proof_cache = Cache::builder().build();
+    let delay = Duration::from_millis(1000);
+    let proof_coordinator = ProofCoordinator::new(
+        10_000,
+        signers[0].author(),
+        Arc::new(MockBatchReader {
+            peer: signers[0].author(),
+        }),
+        tx,
+        proof_cache.clone(),
+        true,
+        10,
+    )
+    .with_proof_broadcast_delay(delay);
+    let (proof_coordinator_tx, proof_coordinator_rx) = channel(100);
+    let (tx, mut rx) = channel(100);
+    let network_sender = MockQuorumStoreSender::new(tx);
+    let verifier = Arc::new(verifier);
+    tokio::spawn(proof_coordinator.start(proof_coordinator_rx, network_sender, verifier.clone()));
+
+    let batch_author = signers[0].author();
+    let new_batch = |id| {
+        Batch::new(
+            BatchId::new_for_test(id),
+            create_vec_signed_transactions(10),
+            1,
+            20,
+            batch_author,
+            0,
+        )
+    };
+    // The first batch commits after its proof is complete, the second batch commits before
+    // its proof is complete, and the third batch does not commit.
+    let committed_late = new_batch(1);
+    let committed_early = new_batch(2);
+    let pending = new_batch(3);
+    let commit = |batch: &Batch<BatchInfo>| {
+        ProofCoordinatorCommand::CommitNotification(vec![batch.batch_info().clone().into()])
+    };
+    let signatures = |batch: &Batch<BatchInfo>, signers: &[ValidatorSigner]| {
+        signers
+            .iter()
+            .map(|signer| {
+                let signed_batch_info = SignedBatchInfo::new(batch.batch_info().clone(), signer)
+                    .unwrap()
+                    .into();
+                ProofCoordinatorCommand::AppendSignature(
+                    signer.author(),
+                    SignedBatchInfoMsg::new(vec![signed_batch_info]),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let start = Instant::now();
+    let mut commands = signatures(&committed_late, &signers);
+    commands.push(commit(&committed_late));
+    commands.extend(signatures(&committed_early, &signers[..1]));
+    commands.push(commit(&committed_early));
+    commands.extend(signatures(&committed_early, &signers[1..]));
+    commands.extend(signatures(&pending, &signers));
+    for command in commands {
+        assert!(proof_coordinator_tx.send(command).await.is_ok());
+    }
+
+    let proof_msg = match rx.recv().await.expect("channel dropped") {
+        (ConsensusMsg::ProofOfStoreMsg(proof_msg), _) => *proof_msg,
+        msg => panic!("Expected a proof but received: {:?}", msg),
+    };
+    assert!(start.elapsed() >= delay);
+    assert!(proof_msg.verify(100, &verifier, &proof_cache).is_ok());
+    let proofs = proof_msg.take();
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(proofs[0].digest(), pending.digest());
+
+    // The proofs of the committed batches never go out.
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        .await
+        .is_err());
 }

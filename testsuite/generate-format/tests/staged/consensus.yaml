@@ -1062,7 +1062,8 @@ OptProposalMsg:
     - block_data:
         TYPENAME: OptBlockData
     - sync_info:
-        TYPENAME: SyncInfo
+        OPTION:
+          TYPENAME: SyncInfo
 OptQuorumStorePayload:
   ENUM:
     0:

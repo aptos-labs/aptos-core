@@ -26,7 +26,7 @@ use aptos_types::{
     PeerId,
 };
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -110,6 +110,8 @@ struct IncrementalProofState {
     aggregated_voting_power: u128,
     self_voted: bool,
     completed: bool,
+    // The batch committed. A proof that completes after that is not worth a delayed broadcast.
+    committed: bool,
     // Pct last time the diff was over 10%
     last_increment_pct: u8,
 }
@@ -121,6 +123,7 @@ impl IncrementalProofState {
             aggregated_voting_power: 0,
             self_voted: false,
             completed: false,
+            committed: false,
             last_increment_pct: 0,
         }
     }
@@ -239,6 +242,57 @@ impl IncrementalProofState {
     }
 }
 
+/// Completed proofs that the batch author holds back. Leaders can include a batch without
+/// its proof, so most batches commit before their proof is needed. A proof is broadcast
+/// only if its batch has not committed when the delay ends.
+struct DelayedProofs {
+    delay: Duration,
+    proofs: HashMap<BatchInfoExt, ProofOfStore<BatchInfoExt>>,
+    // In insertion order, so the deadlines are in ascending order.
+    deadlines: VecDeque<(Instant, BatchInfoExt)>,
+}
+
+impl DelayedProofs {
+    fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            proofs: HashMap::new(),
+            deadlines: VecDeque::new(),
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        !self.delay.is_zero()
+    }
+
+    fn insert(&mut self, proof: ProofOfStore<BatchInfoExt>, now: Instant) {
+        let info = proof.info().clone();
+        if self.proofs.insert(info.clone(), proof).is_none() {
+            self.deadlines.push_back((now + self.delay, info));
+        }
+    }
+
+    /// Drops the proof of a committed batch. Returns whether a proof was held.
+    fn remove_committed(&mut self, batch: &BatchInfoExt) -> bool {
+        self.proofs.remove(batch).is_some()
+    }
+
+    /// Takes the proofs whose delay ended and whose batch has not committed.
+    fn take_due(&mut self, now: Instant) -> Vec<ProofOfStore<BatchInfoExt>> {
+        let mut due = Vec::new();
+        while self
+            .deadlines
+            .front()
+            .is_some_and(|(deadline, _)| *deadline <= now)
+        {
+            if let Some((_, info)) = self.deadlines.pop_front() {
+                due.extend(self.proofs.remove(&info));
+            }
+        }
+        due
+    }
+}
+
 pub(crate) struct ProofCoordinator {
     peer_id: PeerId,
     proof_timeout_ms: usize,
@@ -251,6 +305,7 @@ pub(crate) struct ProofCoordinator {
     proof_cache: ProofCache,
     broadcast_proofs: bool,
     batch_expiry_gap_when_init_usecs: u64,
+    delayed_proofs: DelayedProofs,
 }
 
 //PoQS builder object - gather signed digest to form PoQS
@@ -275,6 +330,37 @@ impl ProofCoordinator {
             proof_cache,
             broadcast_proofs,
             batch_expiry_gap_when_init_usecs,
+            delayed_proofs: DelayedProofs::new(Duration::ZERO),
+        }
+    }
+
+    /// Holds each completed proof for `delay` before the broadcast, and drops it if its
+    /// batch commits first. A zero delay broadcasts each proof at once.
+    pub fn with_proof_broadcast_delay(mut self, delay: Duration) -> Self {
+        self.delayed_proofs = DelayedProofs::new(delay);
+        self
+    }
+
+    async fn broadcast_proofs(
+        network_sender: &mut impl QuorumStoreSender,
+        proofs: Vec<ProofOfStore<BatchInfoExt>>,
+    ) {
+        let (v2_proofs, v1_proofs): (Vec<_>, Vec<_>) =
+            proofs.into_iter().partition(|proof| proof.info().is_v2());
+        if !v2_proofs.is_empty() {
+            network_sender
+                .broadcast_proof_of_store_msg_v2(v2_proofs)
+                .await;
+        }
+        if !v1_proofs.is_empty() {
+            let v1_proofs = v1_proofs
+                .into_iter()
+                .map(|proof| {
+                    let (info, sig) = proof.unpack();
+                    ProofOfStore::new(info.info().clone(), sig)
+                })
+                .collect();
+            network_sender.broadcast_proof_of_store_msg(v1_proofs).await;
         }
     }
 
@@ -434,9 +520,13 @@ impl ProofCoordinator {
                         ProofCoordinatorCommand::CommitNotification(batches) => {
                             counters::QUORUM_STORE_MSG_COUNT.with_label_values(&["ProofCoordinator::commit_notification"]).inc();
                             for batch in batches {
+                                if self.delayed_proofs.remove_committed(&batch) {
+                                    counters::DELAYED_PROOF_COUNT.with_label_values(&["dropped_on_commit"]).inc();
+                                }
                                 let digest = batch.digest();
-                                if let Entry::Occupied(existing_proof) = self.batch_info_to_proof.entry(batch.clone()) {
+                                if let Entry::Occupied(mut existing_proof) = self.batch_info_to_proof.entry(batch.clone()) {
                                     if batch == existing_proof.get().batch_info() {
+                                        existing_proof.get_mut().committed = true;
                                         let incremental_proof = existing_proof.get();
                                         if incremental_proof.completed {
                                             counters::BATCH_SUCCESSFUL_CREATION.observe(1.0);
@@ -505,15 +595,19 @@ impl ProofCoordinator {
                                     }
                                 }
                                 if enable_broadcast_proofs {
-                                    if proofs_iter.peek().is_some_and(|p| p.info().is_v2()) {
-                                        let proofs: Vec<_> = proofs_iter.collect();
-                                        network_sender.broadcast_proof_of_store_msg_v2(proofs).await;
+                                    let proofs: Vec<_> = proofs_iter.collect();
+                                    if self.delayed_proofs.is_enabled() {
+                                        counters::DELAYED_PROOF_COUNT.with_label_values(&["held"]).inc_by(proofs.len() as u64);
+                                        let now = Instant::now();
+                                        for proof in proofs {
+                                            if self.batch_info_to_proof.get(proof.info()).is_some_and(|state| state.committed) {
+                                                counters::DELAYED_PROOF_COUNT.with_label_values(&["dropped_on_commit"]).inc();
+                                            } else {
+                                                self.delayed_proofs.insert(proof, now);
+                                            }
+                                        }
                                     } else {
-                                        let proofs: Vec<_> = proofs_iter.map(|proof| {
-                                            let (info, sig) = proof.unpack();
-                                            ProofOfStore::new(info.info().clone(), sig)
-                                        }).collect();
-                                        network_sender.broadcast_proof_of_store_msg(proofs).await;
+                                        Self::broadcast_proofs(&mut network_sender, proofs).await;
                                     }
                                 } else {
                                     let proofs: Vec<_> = proofs_iter.collect();
@@ -528,6 +622,11 @@ impl ProofCoordinator {
                 }),
                 _ = interval.tick() => {
                     monitor!("proof_coordinator_handle_tick", self.expire().await);
+                    let due_proofs = self.delayed_proofs.take_due(Instant::now());
+                    if !due_proofs.is_empty() {
+                        counters::DELAYED_PROOF_COUNT.with_label_values(&["broadcast"]).inc_by(due_proofs.len() as u64);
+                        Self::broadcast_proofs(&mut network_sender, due_proofs).await;
+                    }
                 }
             }
         }
@@ -539,6 +638,51 @@ mod tests {
     use super::*;
     use crate::{quorum_store::types::Batch, test_utils::create_vec_signed_transactions};
     use aptos_types::{quorum_store::BatchId, validator_verifier::random_validator_verifier};
+
+    fn proof_for_test(batch_id: u64) -> ProofOfStore<BatchInfoExt> {
+        let batch = Batch::new(
+            BatchId::new_for_test(batch_id),
+            create_vec_signed_transactions(1),
+            1,
+            20,
+            PeerId::random(),
+            0,
+        );
+        ProofOfStore::new(
+            batch.batch_info().clone().into(),
+            AggregateSignature::empty(),
+        )
+    }
+
+    #[test]
+    fn delayed_proofs_drop_committed_batches() {
+        let delay = Duration::from_millis(500);
+        let mut delayed_proofs = DelayedProofs::new(delay);
+        assert!(delayed_proofs.is_enabled());
+        assert!(!DelayedProofs::new(Duration::ZERO).is_enabled());
+
+        let start = Instant::now();
+        let committed = proof_for_test(1);
+        let pending = proof_for_test(2);
+        let later = proof_for_test(3);
+        delayed_proofs.insert(committed.clone(), start);
+        delayed_proofs.insert(pending.clone(), start);
+        // A second insert of the same proof does not add a second deadline.
+        delayed_proofs.insert(pending.clone(), start);
+        delayed_proofs.insert(later.clone(), start + Duration::from_millis(100));
+
+        assert!(delayed_proofs.take_due(start + delay / 2).is_empty());
+        assert!(delayed_proofs.remove_committed(committed.info()));
+        assert!(!delayed_proofs.remove_committed(committed.info()));
+
+        assert_eq!(delayed_proofs.take_due(start + delay), vec![pending]);
+        assert_eq!(
+            delayed_proofs.take_due(start + delay + Duration::from_millis(100)),
+            vec![later]
+        );
+        assert!(delayed_proofs.proofs.is_empty());
+        assert!(delayed_proofs.deadlines.is_empty());
+    }
 
     /// Regression test for a DoS where a single validator could crash any batch author by
     /// replaying its Quorum Store vote. Each replay used to bump `aggregated_voting_power`
