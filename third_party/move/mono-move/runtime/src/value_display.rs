@@ -11,7 +11,7 @@
 // comparison and BCS walks can share.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     memory::{
         read_account_address, read_bool, read_enum_tag, read_int, read_ptr, read_u8, read_vec_len,
     },
@@ -47,9 +47,7 @@ pub unsafe fn display<L: LayoutProvider + ?Sized>(
     options: &FormatOptions,
     out: &mut String,
 ) -> VMResult<()> {
-    let id = layouts.layout_id(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let id = layouts.layout_id(ty).map_err(no_value_layout)?;
     // SAFETY: caller must enforce the safety precondition.
     unsafe { display_impl(layouts, base, id, options, 0, out) }
 }

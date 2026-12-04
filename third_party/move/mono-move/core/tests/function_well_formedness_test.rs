@@ -15,7 +15,7 @@ use mono_move_core::{
     CallClosureOp, ClosureFuncRef, Code, CodeOffset as CO, ConstantPoolIndex, DescriptorId,
     DescriptorProvider, FieldValueLayout, FrameLayoutInfo, FrameOffset as FO, Function,
     FunctionDefinitionIndex, FunctionPtr, IntBinaryOp, IntNegateOp, IntOperand, IntShiftOp, IntTy,
-    JumpValueCmpOp, JumpValueRefCmpOp, LayoutFlags, LayoutId, LayoutProvider, MicroOp,
+    JumpValueCmpOp, JumpValueRefCmpOp, LayoutFlags, LayoutId, LayoutProvider, MicroOp, NoLayout,
     ObjectDescriptor, ObjectDescriptorTable, PackClosureOp, SafePointEntry, ShiftOperand,
     SizedSlot, SortedSafePointEntries, ValueCmpOp, ValueLayout, ValueLayoutTable, ValueRefCmpOp,
     VecUnpackOp, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
@@ -89,7 +89,7 @@ impl LayoutProvider for TestProvider {
         self.layouts.layout(id)
     }
 
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
         self.layouts.layout_id(ty)
     }
 }
@@ -2152,7 +2152,7 @@ fn all_comparisons_and_constants_require_published_layouts() {
     static VEC: Type = Type::Vector { elem: U64_TY };
     let ty = GlobalArenaPtr::from_static(&VEC);
     let mut provider = trivial_descriptors();
-    assert_eq!(provider.size_and_align(ty), Some((8, 8)));
+    assert_eq!(provider.size_and_align(ty), Ok((8, 8)));
     let mut ops = comparison_ops(ty);
     ops.push(MicroOp::StoreImmVec {
         dst: FO(0),

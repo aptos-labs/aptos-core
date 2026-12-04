@@ -28,9 +28,8 @@ use crate::{
 use mono_move_core::{
     align_max, checked_align_max,
     native::{NativeABI, NativeExtensions},
-    types::InternedType,
     DescriptorId, DescriptorProvider, FrameOffset, Function, ObjectDescriptorInner, ReadPin,
-    RootPool, VMInternalError, VMResult, CAPTURED_DATA_VALUES_OFFSET,
+    RootPool, VMInternalError, VMResult, ValueLayout, CAPTURED_DATA_VALUES_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE, ENUM_DATA_OFFSET, ENUM_TAG_OFFSET,
     FRAME_METADATA_SIZE, MAX_ALIGN, OBJECT_HEADER_SIZE,
 };
@@ -482,19 +481,19 @@ pub(crate) unsafe fn deep_copy_batch_or_gc(
     Ok(out)
 }
 
-/// Deserializes `bytes` into `dst` as a value of type `ty`. If the first attempt
-/// runs out of heap, collects garbage once (with the given roots) and retries.
-/// The deserialize counterpart to [`alloc_or_gc`] / [`deep_copy_or_gc`].
+/// Decodes BCS `bytes` into `dst` using `layout`. If decoding runs out of heap
+/// space, collects garbage with the supplied roots and retries once.
 ///
 /// # Safety
 ///
-/// `dst` must be writable for `ty`'s layout size, and `bytes` must not alias the
-/// heap, since a GC may relocate heap objects.
+/// `layout` must come from `guard` and describe a non-reference value. Throughout
+/// the call, including collection, `dst` must remain aligned to `layout.align`
+/// and writable for `layout.size` bytes. `bytes` must live outside the moving heap.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn deserialize_or_gc(
     heap: &mut Heap,
     guard: &ExecutionGuard<'_>,
-    ty: InternedType,
+    layout: &ValueLayout,
     bytes: &[u8],
     dst: *mut u8,
     rws: &mut ResourceReadWriteSet,
@@ -504,7 +503,7 @@ pub(crate) unsafe fn deserialize_or_gc(
     top_frame: TopFrame<'_>,
 ) -> VMResult<()> {
     // SAFETY: forwarded from this function's contract.
-    match unsafe { crate::value_conv::bcs::deserialize(guard, heap, ty, bytes, dst) } {
+    match unsafe { crate::value_conv::bcs::deserialize(guard, heap, layout, bytes, dst) } {
         Ok(()) => Ok(()),
         Err(AllocationError::RuntimeError(err)) => Err(VMInternalError::new(err)),
         Err(AllocationError::OutOfHeapMemory { .. }) => {
@@ -518,7 +517,7 @@ pub(crate) unsafe fn deserialize_or_gc(
                 top_frame,
             )?;
             // SAFETY: as above.
-            unsafe { crate::value_conv::bcs::deserialize(guard, heap, ty, bytes, dst) }
+            unsafe { crate::value_conv::bcs::deserialize(guard, heap, layout, bytes, dst) }
                 .map_err(|e| VMInternalError::new(e.into_runtime_error()))
         },
     }

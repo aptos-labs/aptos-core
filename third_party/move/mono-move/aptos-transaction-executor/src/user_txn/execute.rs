@@ -144,11 +144,12 @@ impl<'guard> AptosTransactionExecutor<'guard> {
                 })
                 .map_err(|e| match e {
                     ResourceProviderError::Interrupted => DiscardReason::Interrupted,
-                    ResourceProviderError::InvariantViolation(_) => {
-                        DiscardReason::InvariantViolation(format!(
-                            "the approved script hashes are unreadable: {e}"
-                        ))
-                    },
+                    // The hash entries are stored in a vector, so the config's
+                    // value layout has a fixed size regardless of entry count.
+                    ResourceProviderError::InvariantViolation(_)
+                    | ResourceProviderError::TypeTooLarge => DiscardReason::InvariantViolation(
+                        format!("the approved script hashes are unreadable: {e}"),
+                    ),
                 })?
         };
         PreExecutionChecker::new(

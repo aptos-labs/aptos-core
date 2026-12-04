@@ -23,7 +23,7 @@ use crate::{
         BOOL_TY, I128_TY, I16_TY, I256_TY, I32_TY, I64_TY, I8_TY, SIGNER_TY, U128_TY, U16_TY,
         U256_TY, U32_TY, U64_TY, U8_TY,
     },
-    DescriptorId, MAX_ALIGN,
+    DescriptorId, LayoutLimitError, TooLarge, VMInternalError, MAX_ALIGN,
 };
 use bitflags::bitflags;
 use shared_dsa::UnorderedMap;
@@ -561,14 +561,41 @@ pub fn reserved_layouts() -> Vec<ValueLayout> {
     ]
 }
 
+/// Reason a value or sequence has no layout.
+#[derive(Debug, PartialEq)]
+pub enum NoLayout {
+    /// The layout of the type, a contained type, or the sequence exceeds the `u32` limit.
+    TooLarge,
+    /// No published layout is available for the type.
+    NotPublished,
+}
+
+impl NoLayout {
+    /// Converts an oversized layout to [`LayoutLimitError::TypeTooLarge`]
+    /// and an unavailable layout to the caller's error.
+    pub fn into_error(self, not_published: impl Into<VMInternalError>) -> VMInternalError {
+        match self {
+            NoLayout::TooLarge => LayoutLimitError::TypeTooLarge.into(),
+            NoLayout::NotPublished => not_published.into(),
+        }
+    }
+}
+
+impl From<TooLarge> for NoLayout {
+    fn from(_: TooLarge) -> Self {
+        NoLayout::TooLarge
+    }
+}
+
 /// Per-ID and per-type lookup of [`ValueLayout`]s.
 pub trait LayoutProvider {
     /// Returns the layout for `id`, or [`None`] if `id` is unknown.
     fn layout(&self, id: LayoutId) -> Option<&ValueLayout>;
 
-    /// Returns the layout id for `ty`, or [`None`] if no layout has been
+    /// Returns the layout id for `ty`, [`NoLayout::TooLarge`] if the type is
+    /// recorded as too large, or [`NoLayout::NotPublished`] if no layout has been
     /// published for it yet (e.g. its module is not loaded).
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId>;
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout>;
 
     /// Returns the interner these layouts were built against, or [`None`] for a
     /// provider that has none. Deserializing a function value interns the
@@ -577,19 +604,23 @@ pub trait LayoutProvider {
         None
     }
 
-    fn layout_by_ty(&self, ty: InternedType) -> Option<&ValueLayout> {
+    /// Looks up the layout by type. A missing table entry for a published ID
+    /// also returns [`NoLayout::NotPublished`].
+    fn layout_by_ty(&self, ty: InternedType) -> Result<&ValueLayout, NoLayout> {
         let id = self.layout_id(ty)?;
-        self.layout(id)
+        self.layout(id).ok_or(NoLayout::NotPublished)
     }
 
-    /// In-memory size and alignment of a value of type `ty`. Intrinsic shapes
-    /// (primitives, references, vectors, functions) resolve without the table;
-    /// nominal types resolve through their published [`ValueLayout`]. Returns
-    /// [`None`] for unresolved type parameters and for nominals whose layout
-    /// has not been published yet. A type is *sized* when this returns `Some`.
-    fn size_and_align(&self, ty: InternedType) -> Option<(Size, Alignment)> {
-        intrinsic_slot_size_and_align(view_type(ty))
-            .or_else(|| self.layout_by_ty(ty).map(|l| (l.size, l.align)))
+    /// Returns the in-memory slot size and alignment. Primitives, references,
+    /// vectors, and function values have fixed slot layouts. A `vector<T>` slot
+    /// holds one pointer regardless of `T`'s layout. Structs and enums require a
+    /// published layout. Type parameters return [`NoLayout::NotPublished`].
+    fn size_and_align(&self, ty: InternedType) -> Result<(Size, Alignment), NoLayout> {
+        if let Some(size_and_align) = intrinsic_slot_size_and_align(view_type(ty)) {
+            return Ok(size_and_align);
+        }
+        self.layout_by_ty(ty)
+            .map(|layout| (layout.size, layout.align))
     }
 
     /// Heap-pointer byte offsets within a value of layout `id`, relative to the
@@ -671,11 +702,11 @@ impl LayoutProvider for ValueLayoutTable {
         self.table.get(id.as_usize())
     }
 
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
         if let Some(id) = reserved_layout_id(view_type(ty)) {
-            return Some(id);
+            return Ok(id);
         }
-        self.by_ty.get(&ty).copied()
+        self.by_ty.get(&ty).copied().ok_or(NoLayout::NotPublished)
     }
 }
 
