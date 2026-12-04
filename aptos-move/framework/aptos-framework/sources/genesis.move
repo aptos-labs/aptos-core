@@ -20,6 +20,7 @@ module aptos_framework::genesis {
     use aptos_framework::gas_schedule;
     use aptos_framework::transaction_limits;
     use aptos_framework::nonce_validation;
+    use aptos_framework::pq_network_config;
     use aptos_framework::reconfiguration;
     use aptos_framework::stake;
     use aptos_framework::staking_contract;
@@ -111,6 +112,7 @@ module aptos_framework::genesis {
         version::initialize(&aptos_framework_account, initial_version);
         stake::initialize(&aptos_framework_account);
         stake::initialize_pending_transaction_fee(&aptos_framework_account);
+        pq_network_config::initialize_if_needed(&aptos_framework_account);
         timestamp::set_time_has_started(&aptos_framework_account);
         staking_config::initialize(
             &aptos_framework_account,

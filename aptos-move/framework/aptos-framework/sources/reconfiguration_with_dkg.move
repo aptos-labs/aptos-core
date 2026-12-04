@@ -16,6 +16,7 @@ module aptos_framework::reconfiguration_with_dkg {
     use aptos_framework::jwk_consensus_config;
     use aptos_framework::jwks;
     use aptos_framework::keyless_account;
+    use aptos_framework::pq_network_config;
     use aptos_framework::randomness_api_v0_config;
     use aptos_framework::randomness_config;
     use aptos_framework::randomness_config_seqnum;
@@ -114,6 +115,7 @@ module aptos_framework::reconfiguration_with_dkg {
         chunky_dkg_config::on_new_epoch(framework);
         epoch_timeout_config::on_new_epoch(framework);
         decryption::on_new_epoch(framework, reconfiguration::current_epoch() + 1);
+        pq_network_config::initialize_if_needed(framework);
         reconfiguration::reconfigure();
     }
 
