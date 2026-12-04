@@ -6,11 +6,11 @@
 
 **Architecture:** Keep classical `Noise_IK_25519_AESGCM_SHA256`, `stake::ValidatorConfig`, and `NetworkAddress` BCS serialization completely intact so un-upgraded nodes never break. Add a parallel `pqIK` state machine in `crates/aptos-crypto` (sharing `NoiseSession`/`NoiseStream`), demultiplex inbound connections on the existing TCP port via an unambiguous 64-byte header, publish validators' PQ public keys in a separate feature-gated Move resource (`pq_network_config::ValidatorPqNetworkSet`), and enforce strict no-downgrade selection policies (`ClassicalOnly`, `PreferHybrid`, `RequireHybrid`).
 
-**Tech Stack:** Rust (`ml-kem`, `x25519-dalek`, `ring`, `sha2`, `sha3`, `hkdf`, `zeroize`, `bcs`, `serde`), Move (`aptos-framework`, `move-stdlib`), `cargo test`, `cargo xclippy`, `scripts/cargo_build_aptos_cached_packages.sh`.
+**Tech Stack:** Rust (`libcrux-ml-kem`, `x25519-dalek`, `ring`, `sha2`, `sha3`, `hkdf`, `zeroize`, `bcs`, `serde`), Move (`aptos-framework`, `move-stdlib`), `cargo test`, `cargo xclippy`, `scripts/cargo_build_aptos_cached_packages.sh`.
 
 ## Global Constraints
 
-- Design spec: `docs/superpowers/specs/2026-12-03-pq-networking-design.md`.
+- Design spec: `docs/superpowers/specs/2026-12-03-pq-networking-design.md` (benchmark evidence: `docs/superpowers/specs/2026-12-03-pq-noise-benchmark-report.md`).
 - `crates/aptos-crypto` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; every new public item must have doc comments and zero `unsafe` code.
 - Never modify `stake::ValidatorConfig`, `stake::ValidatorSet`, or `types::network_address::Protocol` enum variants; legacy BCS serialization must remain 100% invariant.
 - Initial default cipher suite is `PqNoiseSuite::X25519MlKem768AesGcmSha256 = 0x0001` (FIPS 203 ML-KEM-768, 1184B public key, 1088B ciphertext); `PqNoiseSuite::X25519MlKem1024AesGcmSha256 = 0x0002` (1568B public key, 1568B ciphertext) must also be supported behind the same enum.
@@ -28,7 +28,7 @@
 
 | File | Action | Responsibility |
 |------|--------|----------------|
-| `Cargo.toml`, `crates/aptos-crypto/Cargo.toml` | Modify | Pin FIPS 203 `ml-kem` (and `zeroize` if not already in `aptos-crypto`) |
+| `Cargo.toml`, `crates/aptos-crypto/Cargo.toml` | Modify | Pin formally verified FIPS 203 `libcrux-ml-kem` (`simd128`/`simd256` target-gated) and `zeroize` |
 | `crates/aptos-crypto/src/ml_kem.rs` | Create | Algorithm-agile `PqNoiseSuite`, `PqPrivateKey` (64B seed, zeroizing), `PqPublicKey`, `PqCiphertext`, `PqSharedSecret`, encaps/decaps, key ID derivation |
 | `crates/aptos-crypto/src/noise_pq.rs` | Create | Hybrid `pqIK` state machine (`PqNoiseConfig`, `PqInitiatorHandshakeState`, `PqResponderHandshakeState`), transcript/hybrid key schedule, `NoiseSession` construction |
 | `crates/aptos-crypto/src/noise.rs` | Modify | Add `RemoteStaticKey` (`Classical` / `Hybrid`) and `NoiseSession::new_hybrid(...)` while keeping `get_remote_static() -> x25519::PublicKey` backwards-compatible |
@@ -68,7 +68,7 @@
 - Test: `crates/aptos-crypto/src/ml_kem.rs` (`#[cfg(test)] mod tests`)
 
 **Interfaces:**
-- Consumes: `x25519::PublicKey`, `sha3::Sha3_256`, `zeroize::ZeroizeOnDrop`, `ml_kem` crate.
+- Consumes: `x25519::PublicKey`, `sha3::Sha3_256`, `zeroize::ZeroizeOnDrop`, `libcrux_ml_kem::{mlkem768, mlkem1024}`.
 - Produces:
   - `pub enum PqNoiseSuite { X25519MlKem768AesGcmSha256 = 1, X25519MlKem1024AesGcmSha256 = 2 }`
   - `impl PqNoiseSuite`: `pub fn from_u16(id: u16) -> Option<Self>`, `pub fn as_u16(self) -> u16`, `pub fn protocol_name(self) -> &'static [u8]`, `pub fn public_key_len(self) -> usize`, `pub fn ciphertext_len(self) -> usize`, `pub fn expected_client_payload_len(self) -> usize`, `pub fn expected_server_response_len(self) -> usize`
@@ -78,20 +78,27 @@
   - `impl PqPublicKey`: `pub fn from_bytes(suite: PqNoiseSuite, bytes: &[u8]) -> Result<Self, CryptoMaterialError>`, `pub fn suite(&self) -> PqNoiseSuite`, `pub fn as_bytes(&self) -> &[u8]`, `pub fn encapsulate<R: RngCore + CryptoRng>(&self, rng: &mut R) -> Result<(PqCiphertext, PqSharedSecret), CryptoMaterialError>`
   - `pub fn compute_hybrid_key_id(suite: PqNoiseSuite, x25519_pk: &x25519::PublicKey, pq_pk: &PqPublicKey) -> [u8; 32]`
 
-- [ ] **Step 1: Add `ml-kem` (and `zeroize` if missing) to workspace `Cargo.toml` and `crates/aptos-crypto/Cargo.toml`**
+- [ ] **Step 1: Add `libcrux-ml-kem` (target-gated SIMD) and `zeroize` to workspace `Cargo.toml` and `crates/aptos-crypto/Cargo.toml`**
 
 In root `Cargo.toml` under `[workspace.dependencies]` (keep alphabetically sorted per `cargo sort`):
 ```toml
-ml-kem = { version = "=0.2.1", features = ["zeroize"] }
+libcrux-ml-kem = { version = "=0.0.12" }
 ```
-In `crates/aptos-crypto/Cargo.toml` under `[dependencies]` (keep alphabetically sorted):
+In `crates/aptos-crypto/Cargo.toml` under `[dependencies]` (keep alphabetically sorted) and target-specific SIMD sections:
 ```toml
-ml-kem = { workspace = true }
+[dependencies]
+libcrux-ml-kem = { workspace = true }
 zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libcrux-ml-kem = { workspace = true, features = ["simd128"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+libcrux-ml-kem = { workspace = true, features = ["simd256"] }
 ```
-Verify crate resolution and MSRV compatibility:
+Verify crate resolution and workspace compatibility:
 Run: `cargo check -p aptos-crypto`
-Expected: Compiles cleanly (if `ml-kem` 0.2.x version differs in registry/MSRV, pin the audited FIPS-203 release compatible with workspace `rust-version`).
+Expected: Compiles cleanly with zero `pkcs8` or `slh-dsa` conflicts.
 
 - [ ] **Step 2: Write the failing unit tests in `crates/aptos-crypto/src/ml_kem.rs` and export module in `crates/aptos-crypto/src/lib.rs`**
 
@@ -152,9 +159,16 @@ mod tests {
     }
 
     #[test]
-    fn test_suite_mismatch_and_length_validation() {
+    fn test_suite_mismatch_length_and_modulus_validation() {
         let err = PqPublicKey::from_bytes(PqNoiseSuite::X25519MlKem768AesGcmSha256, &[0u8; 32]);
         assert!(err.is_err());
+
+        // FIPS 203 Section 7.2 modulus check: all-0xFF coefficients (>= q=3329) must be rejected.
+        let invalid_mod = PqPublicKey::from_bytes(
+            PqNoiseSuite::X25519MlKem768AesGcmSha256,
+            &[0xFFu8; 1184],
+        );
+        assert!(invalid_mod.is_err());
 
         let mut rng = StdRng::from_seed(TEST_SEED);
         let sk768 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
@@ -184,10 +198,10 @@ Expected: FAIL (unimplemented stubs / compilation failure).
 
 - [ ] **Step 4: Implement `crates/aptos-crypto/src/ml_kem.rs`**
 
-Implement full FIPS 203 wrapper using `ml_kem::{MlKem768, MlKem1024, KemCore, EncodedSizeUser, kem::{Encapsulate, Decapsulate}}` with:
-- Exact doc comments on every public symbol (`#![deny(missing_docs)]`).
-- `PqPrivateKey` storing `{ suite: PqNoiseSuite, seed: [u8; 64] }` with `#[derive(ZeroizeOnDrop)]`, `SilentDebug`, `SilentDisplay`, human-readable hex encoding (`pq-priv-<suite_hex>-<seed_hex>`) and BCS encoding.
-- `PqPublicKey` storing `{ suite: PqNoiseSuite, bytes: Vec<u8> }` validating exact `suite.public_key_len()` on `from_bytes` and `Deserialize` (prevents malformed deserialized keys), human-readable encoding (`pq-pub-<suite_hex>-<bytes_hex>`).
+Implement full FIPS 203 wrapper using `libcrux_ml_kem::{mlkem768, mlkem1024}` (`generate_key_pair`, `validate_public_key`, `encapsulate`, `decapsulate`) with:
+- Exact doc comments on every public symbol (`#![deny(missing_docs)]`) and zero `unsafe` code inside `aptos-crypto`.
+- `PqPrivateKey` storing `{ suite: PqNoiseSuite, seed: [u8; 64] }` with `#[derive(ZeroizeOnDrop)]`, `SilentDebug`, `SilentDisplay`, human-readable hex encoding (`pq-priv-<suite_hex>-<seed_hex>`) and BCS encoding. Note: expand the decapsulation key via `generate_key_pair(seed)` (or cache it inside `PqNoiseConfig` at startup so `decapsulate` does not re-run `generate_key_pair` per handshake!).
+- `PqPublicKey` storing `{ suite: PqNoiseSuite, bytes: Vec<u8> }` validating exact `suite.public_key_len()` AND calling `validate_public_key` (FIPS 203 Section 7.2 modulus check) on `from_bytes` and `Deserialize`, human-readable encoding (`pq-pub-<suite_hex>-<bytes_hex>`).
 - `PqSharedSecret([u8; 32])` with `ZeroizeOnDrop`.
 - `compute_hybrid_key_id`:
 ```rust
