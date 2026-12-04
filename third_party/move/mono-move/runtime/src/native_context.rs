@@ -265,9 +265,9 @@ impl<'a> ProductionNativeContext<'a> {
     }
 }
 
-/// Maps an encoding or decoding V1's BCS natives reject, which carries the
-/// `InvalidOperation` kind, to `None`. Heap exhaustion, missing layouts and
-/// invariant violations carry other kinds and still propagate.
+/// Maps `InvalidOperation` to `None` for V1 parity in the BCS natives.
+/// Allocation failures and invariant violations, including missing layouts,
+/// propagate as VM errors.
 fn rejected_as_none<T>(result: VMResult<T>) -> VMResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -1013,7 +1013,6 @@ impl NativeContext for ProductionNativeContext<'_> {
                 TopFrame::Native(self.abi),
             )
         };
-        // Malformed input: the bytes are not a valid encoding of `ty`.
         rejected_as_none(result.map(|()| region))
     }
 

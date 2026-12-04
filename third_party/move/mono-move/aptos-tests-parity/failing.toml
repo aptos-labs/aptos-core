@@ -845,11 +845,7 @@ note = "MonoMove does not support in-transaction code publishing (no `code::requ
 
 [[test]]
 name = "e2e-move-tests::e2e_move_tests$tests::init_module_closure_store::poc_type_confusion_module_upgrade_parallel"
-<<<<<<< HEAD
 note = "MonoMove does not re-resolve a stored closure after its target's module is upgraded. Must land before package publishing."
-=======
-note = "MonoMove does not support in-transaction code publishing (no `code::request_publish` native), so `0x1::code::publish_package` fails."
->>>>>>> 1d61ceaec3 ([mono-move] Note the cause of every failing parity test)
 
 [[test]]
 name = "e2e-move-tests::e2e_move_tests$tests::init_module_closure_store::stale_closure_memo_kept_when_timed_feature_disabled"

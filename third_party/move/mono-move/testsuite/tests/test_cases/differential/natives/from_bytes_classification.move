@@ -1,9 +1,10 @@
-// `from_bcs::from_bytes` on complete and cut encodings of a vector<u64>, a nested vector, a
-// struct (u8, vector<u64>, u128), an enum (also with an invalid tag) and a String through
-// `to_string`. Malformed input aborts with code 65537, a String that is not UTF-8 with code 1.
-// Each case also runs with a collection forced inside the decode, as the `stop` and `_fill`
-// steps show; an invalid tag is rejected without collecting. With `more` = 6800 two more
-// collections run before the value is read back.
+// Both VMs abort with code 65537 on malformed BCS. A complete `String` encoding with invalid
+// UTF-8 decodes successfully, then `to_string` aborts with code 1.
+//
+// The `stop` and `*_fill` controls separate setup collections from decoding collections.
+// Truncated `vector<u64>` and `String` inputs fail the length check, and an invalid enum tag
+// fails the tag check, without GC during decoding. With `more = 6800`, the tests read the
+// decoded nested vector and enum after two additional collections.
 
 // RUN: publish
 module 0x1::from_bcs {
@@ -182,13 +183,13 @@ module 0x1::main {
 // RUN: execute 0x1::main::string --args 0, 0, 2, false
 // CHECK: aborted: code 1 in 0x1::from_bcs
 
-// RUN: execute 0x1::main::u64s --args 0, 80, true, true --heap-size 1024
+// RUN: execute 0x1::main::u64s --args 0, 80, false, true --heap-size 1024
 // CHECK: aborted: code 99 in 0x1::main
 // CHECK-GC-COUNT: 0
 
 // RUN: execute 0x1::main::u64s --args 0, 80, true, false --heap-size 1024
 // CHECK: aborted: code 65537 in 0x1::from_bcs
-// CHECK-GC-COUNT: 1
+// CHECK-GC-COUNT: 0
 
 // RUN: execute 0x1::main::u64s --args 0, 80, false, false --heap-size 1024
 // CHECK: results: [1, 2, 3], 0
@@ -234,13 +235,13 @@ module 0x1::main {
 // CHECK: aborted: code 65537 in 0x1::from_bcs
 // CHECK-GC-COUNT: 0
 
-// RUN: execute 0x1::main::string --args 0, 84, 1, true --heap-size 1032
+// RUN: execute 0x1::main::string --args 0, 84, 0, true --heap-size 1032
 // CHECK: aborted: code 99 in 0x1::main
 // CHECK-GC-COUNT: 0
 
 // RUN: execute 0x1::main::string --args 0, 84, 1, false --heap-size 1032
 // CHECK: aborted: code 65537 in 0x1::from_bcs
-// CHECK-GC-COUNT: 1
+// CHECK-GC-COUNT: 0
 
 // RUN: execute 0x1::main::string --args 0, 84, 2, false --heap-size 1032
 // CHECK: aborted: code 1 in 0x1::from_bcs
