@@ -5,8 +5,9 @@
 //! context.
 
 use mono_move_core::{
-    types::{view_type, Type},
-    Interner,
+    types::{view_type, Type, U64_TY, U8_TY},
+    value_layout::{U64_LAYOUT_ID, U8_LAYOUT_ID},
+    Interner, LayoutProvider, NoLayout, ValueLayout, TRIVIAL_DESCRIPTOR_ID,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use move_core_types::{account_address::AccountAddress, ident_str};
@@ -195,4 +196,27 @@ fn test_preinstalled_value_missing() {
     let ctx = GlobalContext::with_num_execution_workers(1);
     let guard = ctx.try_execution_context(0).unwrap();
     assert!(guard.preinstalled::<Missing>().is_none());
+}
+
+/// Publishes a layout and a too-large record for the same type, in both orders.
+/// Checks that each publish call and `layout_id` return the first record.
+#[test]
+fn test_first_layout_record_is_kept() {
+    let ctx = GlobalContext::with_num_execution_workers(1);
+    let guard = ctx.try_execution_context(0).unwrap();
+
+    let sized_first = guard.vector_of(U8_TY);
+    let layout = ValueLayout::vector(sized_first, U8_LAYOUT_ID, TRIVIAL_DESCRIPTOR_ID);
+    let sized_id = guard.publish_layout(layout).unwrap();
+    assert_eq!(guard.publish_too_large(sized_first), Ok(sized_id));
+    assert_eq!(guard.layout_id(sized_first), Ok(sized_id));
+
+    let too_large_first = guard.vector_of(U64_TY);
+    let layout = ValueLayout::vector(too_large_first, U64_LAYOUT_ID, TRIVIAL_DESCRIPTOR_ID);
+    assert_eq!(
+        guard.publish_too_large(too_large_first),
+        Err(NoLayout::TooLarge)
+    );
+    assert_eq!(guard.publish_layout(layout), Err(NoLayout::TooLarge));
+    assert_eq!(guard.layout_id(too_large_first), Err(NoLayout::TooLarge));
 }

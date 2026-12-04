@@ -64,9 +64,10 @@ pub fn derive_frame_layout(
 /// Byte offsets of the pointer slots inside a value of type `ty`,
 /// relative to the value's start.
 ///
-/// With a consistent layout table, succeeds for every sized type (see
-/// `LayoutProvider::size_and_align`). Errors on a nominal with no published
-/// layout, a bare type parameter, or an inconsistent layout table.
+/// A consistent layout table supplies pointer offsets for every sized type.
+/// An oversized struct or enum returns the type limit error. An unpublished
+/// nominal layout, a bare type parameter, or an inconsistent table is an
+/// invariant violation.
 pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> VMResult<Vec<u32>> {
     let offsets = match view_type(ty) {
         // Scalars: no pointer offsets.
@@ -100,7 +101,7 @@ pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> V
         Type::Nominal { .. } => {
             let id = layouts
                 .layout_id(ty)
-                .ok_or(LoweringError::LayoutNotPopulated)?;
+                .map_err(|no_layout| no_layout.into_error(LoweringError::LayoutNotPopulated))?;
             layouts
                 .pointer_offsets(id)
                 .ok_or(LoweringError::LayoutIdUnresolved)?

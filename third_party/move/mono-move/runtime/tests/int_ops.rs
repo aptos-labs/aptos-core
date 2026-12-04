@@ -37,10 +37,10 @@
 mod common;
 
 use mono_move_core::{
-    align::align_up_u32, native::NativeExtensions, types::EMPTY_TYPE_LIST, Code, FrameLayoutInfo,
-    FrameOffset as FO, Function, FunctionDefinitionIndex, IntBinaryOp, IntCastOp, IntNegateOp,
-    IntOperand, IntShiftOp, IntTy, MicroOp, ShiftOperand, SizedSlot, SortedSafePointEntries,
-    FRAME_METADATA_SIZE,
+    align::checked_align_up_u32, native::NativeExtensions, types::EMPTY_TYPE_LIST, Code,
+    FrameLayoutInfo, FrameOffset as FO, Function, FunctionDefinitionIndex, IntBinaryOp, IntCastOp,
+    IntNegateOp, IntOperand, IntShiftOp, IntTy, MicroOp, ShiftOperand, SizedSlot,
+    SortedSafePointEntries, FRAME_METADATA_SIZE,
 };
 use move_core_types::int256::{I256, U256};
 use num::BigInt;
@@ -213,7 +213,8 @@ fn make_func(op: MicroOp, lhs_width: usize, rhs_width: usize) -> Function {
     for (offset, width) in [(SLOT_LHS, lhs_width), (SLOT_RHS, rhs_width)] {
         if width > 0 {
             let align = width.min(8) as u32;
-            cursor = align_up_u32(cursor, align);
+            cursor =
+                checked_align_up_u32(cursor, align).expect("test parameter offset fits in u32");
             param_slots.push(SizedSlot {
                 offset: FO(cursor),
                 size: width as u32,

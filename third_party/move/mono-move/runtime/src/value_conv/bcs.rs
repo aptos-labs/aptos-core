@@ -21,7 +21,7 @@
 //!   Add differential tests for these walks against the existing Move VM.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     heap::{
         alloc_enum_no_gc, alloc_vec_no_gc, heap_alloc, AllocationError, AllocationResult, Heap,
     },
@@ -64,9 +64,7 @@ pub fn fixed_serialized_size<T: LayoutProvider + ?Sized>(
     layouts: &T,
     ty: InternedType,
 ) -> VMResult<Option<usize>> {
-    let layout = layouts.layout_by_ty(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let layout = layouts.layout_by_ty(ty).map_err(no_value_layout)?;
     Ok(layout.fixed_serialized_size().map(|n| n as usize))
 }
 
@@ -98,9 +96,7 @@ pub unsafe fn serialize<T: LayoutProvider + ?Sized>(
     base: *const u8,
     ty: InternedType,
 ) -> VMResult<Vec<u8>> {
-    let layout = layouts.layout_by_ty(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let layout = layouts.layout_by_ty(ty).map_err(no_value_layout)?;
 
     let mut out = vec![];
     if let Some(serialized_size) = layout.fixed_serialized_size() {
@@ -557,8 +553,7 @@ fn serialize_captured_layout<T: LayoutProvider + ?Sized>(
     Ok(())
 }
 
-/// Deserializes BCS bytes of a value of the given type into the flat in-memory
-/// representation at `dst`.
+/// Decodes BCS `bytes` into `dst` using the in-memory representation in `layout`.
 ///
 /// # Allocating semantics
 ///
@@ -569,22 +564,22 @@ fn serialize_captured_layout<T: LayoutProvider + ?Sized>(
 ///
 /// # Precondition
 ///
-/// The given type must not be a reference: references are never serialized or
-/// deserialized.
+/// `layout` must describe a non-reference value because BCS cannot encode references.
 ///
 /// # Safety
 ///
-/// `dst` must be writable for the in-memory size of the given type, meet the
-/// type's alignment, and outlive the call.
+/// - `layout` must come from `layouts`, which resolves its child layout IDs.
+/// - `dst` must remain aligned to `layout.align` and writable for `layout.size`
+///   bytes throughout the call.
 pub unsafe fn deserialize<T: LayoutProvider + ?Sized>(
     layouts: &T,
     heap: &mut Heap,
-    ty: InternedType,
+    layout: &ValueLayout,
     bytes: &[u8],
     dst: *mut u8,
 ) -> AllocationResult<()> {
     // SAFETY: forwarded to the caller.
-    unsafe { deserialize_with(layouts, heap, ty, bytes, dst, None) }
+    unsafe { deserialize_with(layouts, heap, layout, bytes, dst, None) }
 }
 
 /// Hooks needed for validating untrusted values, providing info from the execution
@@ -610,13 +605,13 @@ pub(crate) trait DeserializeHooks {
 pub(crate) unsafe fn deserialize_untrusted<T: LayoutProvider + ?Sized>(
     layouts: &T,
     heap: &mut Heap,
-    ty: InternedType,
+    layout: &ValueLayout,
     bytes: &[u8],
     dst: *mut u8,
     hooks: &mut dyn DeserializeHooks,
 ) -> AllocationResult<()> {
     // SAFETY: forwarded to the caller.
-    unsafe { deserialize_with(layouts, heap, ty, bytes, dst, Some(hooks)) }
+    unsafe { deserialize_with(layouts, heap, layout, bytes, dst, Some(hooks)) }
 }
 
 /// Refuses a framework value a transaction may not construct. Anything else
@@ -701,14 +696,11 @@ fn check_object(
 unsafe fn deserialize_with<T: LayoutProvider + ?Sized>(
     layouts: &T,
     heap: &mut Heap,
-    ty: InternedType,
+    layout: &ValueLayout,
     bytes: &[u8],
     dst: *mut u8,
     hooks: Option<&mut (dyn DeserializeHooks + '_)>,
 ) -> AllocationResult<()> {
-    let layout = layouts.layout_by_ty(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
     debug_assert!(
         dst.addr().is_multiple_of(layout.align as usize),
         "deserialize destination must meet the type's alignment"
@@ -732,17 +724,18 @@ unsafe fn deserialize_with<T: LayoutProvider + ?Sized>(
 ///
 /// # Safety
 ///
-/// Same as [`deserialize`]: `dst` must be writable for `ty`'s in-memory size and outlive the call,
-/// and `ty` must not be a reference.
+/// `layout` must describe a non-reference value and come from `layouts`.
+/// `dst` must remain aligned to `layout.align` and writable for `layout.size` bytes
+/// throughout the call.
 pub unsafe fn deserialize_into<T: LayoutProvider + ?Sized>(
     layouts: &T,
     heap: &mut Heap,
-    ty: InternedType,
+    layout: &ValueLayout,
     bytes: &[u8],
     dst: *mut u8,
 ) -> VMResult<()> {
     // SAFETY: forwarded to the caller.
-    unsafe { deserialize(layouts, heap, ty, bytes, dst) }
+    unsafe { deserialize(layouts, heap, layout, bytes, dst) }
         .map_err(|e| VMInternalError::new(e.into_runtime_error()))
 }
 
@@ -1452,14 +1445,14 @@ mod tests {
     };
     use mono_move_alloc::GlobalArenaPtr;
     use mono_move_core::{
-        align_up_u32, intern_type_tag,
+        checked_align_up_u32, intern_type_tag,
         interner::{InternedIdentifier, ModuleId as CoreModuleId},
         types::{InternedTypeList, EMPTY_TYPE_LIST, U128_TY, U16_TY, U64_TY},
         value_layout::{
             ADDRESS_LAYOUT_ID, BOOL_LAYOUT_ID, FUNCTION_LAYOUT_ID, SIGNER_LAYOUT_ID, U16_LAYOUT_ID,
             U64_LAYOUT_ID, U8_LAYOUT_ID,
         },
-        DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ObjectDescriptorTable,
+        DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, NoLayout, ObjectDescriptorTable,
         ValueLayoutTable, VariantValueLayout, CAPTURED_DATA_BLOB_SIZE_OFFSET,
         CAPTURED_DATA_VALUES_SIZE_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID,
         CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
@@ -1695,7 +1688,7 @@ mod tests {
             deserialize(
                 &table,
                 &mut heap,
-                U64_TY,
+                table.layout_by_ty(U64_TY).unwrap(),
                 &bytes,
                 &mut slot as *mut u64 as *mut u8,
             )
@@ -2399,7 +2392,8 @@ mod tests {
         let mut buf = AlignedBuf::zeroed(16);
         // SAFETY: the precondition check panics before any access through `dst`.
         let unaligned = unsafe { buf.as_mut_ptr().add(1) };
-        let _ = unsafe { deserialize(&table, &mut heap, U64_TY, &[], unaligned) };
+        let layout = table.layout_by_ty(U64_TY).unwrap();
+        let _ = unsafe { deserialize(&table, &mut heap, layout, &[], unaligned) };
     }
 
     #[test]
@@ -2545,7 +2539,8 @@ mod tests {
             let layout = build_struct_layout(table, None, size, fields);
             variant_ids.push(table.push_anonymous(layout));
         }
-        let max_size_across_variants = align_up_u32(8 + max_data, 8);
+        let max_size_across_variants =
+            checked_align_up_u32(8 + max_data, 8).expect("test enum size fits in u32");
         let variants = variant_ids
             .into_iter()
             .map(|id| VariantValueLayout {
@@ -2912,7 +2907,7 @@ mod tests {
             self.table.layout(id)
         }
 
-        fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+        fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
             self.table.layout_id(ty)
         }
 
@@ -3367,7 +3362,8 @@ mod prop_tests {
                     // Deserialize reproduces the value's in-memory bytes.
                     let mut dst = AlignedBuf::zeroed(size);
                     unsafe {
-                        deserialize(&table, &mut heap, $ty, &bytes, dst.as_mut_ptr()).unwrap()
+                        let layout = table.layout_by_ty($ty).unwrap();
+                        deserialize(&table, &mut heap, layout, &bytes, dst.as_mut_ptr()).unwrap()
                     };
                     let x_bytes = unsafe { std::slice::from_raw_parts(px, size) };
                     prop_assert_eq!(dst.as_slice(), x_bytes);

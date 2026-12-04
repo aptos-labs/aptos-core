@@ -5,14 +5,14 @@
 //! through the Move value model.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     heap::{alloc_enum_no_gc, alloc_vec_no_gc, AllocationError, Heap},
     memory::write_ptr,
     types::VEC_DATA_OFFSET,
 };
 use mono_move_core::{
-    types::InternedType, FieldValueLayout, LayoutKind, LayoutProvider, ValueLayout,
-    ENUM_DATA_OFFSET,
+    types::InternedType, FieldValueLayout, LayoutKind, LayoutProvider, VMInternalError, VMResult,
+    ValueLayout, ENUM_DATA_OFFSET,
 };
 use move_core_types::{
     account_address::AccountAddress,
@@ -36,20 +36,20 @@ pub(crate) unsafe fn write_value<L: LayoutProvider + ?Sized, T: MoveValueView + 
     ty: InternedType,
     value: &T,
     dst: *mut u8,
-) -> Result<(), RuntimeError> {
-    let layout = layouts.layout_by_ty(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+) -> VMResult<()> {
+    let layout = layouts.layout_by_ty(ty).map_err(no_value_layout)?;
     debug_assert!(
         dst.addr().is_multiple_of(layout.align as usize),
         "write destination must meet the type's alignment"
     );
-    value.visit(ValueWriter {
-        layouts,
-        heap,
-        layout,
-        dst,
-    })
+    value
+        .visit(ValueWriter {
+            layouts,
+            heap,
+            layout,
+            dst,
+        })
+        .map_err(VMInternalError::new)
 }
 
 /// Writes a single value of `layout` at `dst`.
@@ -556,10 +556,12 @@ mod tests {
         elem_id: LayoutId,
     ) -> InternedType {
         let ty = intern_type_tag(&TypeTag::Vector(Box::new(elem_tag.clone())), guard).unwrap();
-        guard.publish_layout(ptr_layout(ty, LayoutKind::Vector {
-            elem_id,
-            descriptor_id: DescriptorId(0),
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::Vector {
+                elem_id,
+                descriptor_id: DescriptorId(0),
+            }))
+            .unwrap();
         ty
     }
 
@@ -575,11 +577,13 @@ mod tests {
             struct_layout(None, 0, 1, vec![]),
             struct_layout(None, elem_size, elem_size.max(1), vec![field(0, elem_id)]),
         ]);
-        guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
-            descriptor_id: DescriptorId(0),
-            variants: variants(&variant_ids),
-            max_size_across_variants: 8 + elem_size,
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
+                descriptor_id: DescriptorId(0),
+                variants: variants(&variant_ids),
+                max_size_across_variants: 8 + elem_size,
+            }))
+            .unwrap();
         ty
     }
 
@@ -608,7 +612,7 @@ mod tests {
             crate::value_conv::bcs::deserialize_into(
                 guard,
                 &mut decoded_heap,
-                ty,
+                guard.layout_by_ty(ty).expect("the test type has a layout"),
                 &bytes,
                 decoded_slot.as_mut_ptr(),
             )
@@ -699,7 +703,7 @@ mod tests {
         let vec_u8_id = guard.layout_id(vec_u8).unwrap();
         let string_ty = intern_type_tag(&tag("string", "String", vec![]), &guard).unwrap();
         let layout = struct_layout(Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
-        guard.publish_layout(layout);
+        guard.publish_layout(layout).unwrap();
         check(&guard, string_ty, &"hello Move".to_string());
         check(&guard, string_ty, &String::new());
     }
@@ -729,16 +733,18 @@ mod tests {
         let vec_u8_id = guard.layout_id(vec_u8).unwrap();
         let string_ty = intern_type_tag(&tag("string", "String", vec![]), &guard).unwrap();
         let layout = struct_layout(Some(string_ty), 8, 8, vec![field(0, vec_u8_id)]);
-        guard.publish_layout(layout);
+        guard.publish_layout(layout).unwrap();
         let string_id = guard.layout_id(string_ty).unwrap();
 
         let ty = intern_type_tag(&tag("m", "Metadata", vec![]), &guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 56, 8, vec![
-            field(0, reserved(&Type::Address)),
-            field(32, reserved(&Type::U64)),
-            field(40, vec_u8_id),
-            field(48, string_id),
-        ]));
+        guard
+            .publish_layout(struct_layout(Some(ty), 56, 8, vec![
+                field(0, reserved(&Type::Address)),
+                field(32, reserved(&Type::U64)),
+                field(40, vec_u8_id),
+                field(48, string_id),
+            ]))
+            .unwrap();
         check(&guard, ty, &Metadata {
             proposer: AccountAddress::ONE,
             round: 9,
@@ -758,7 +764,7 @@ mod tests {
         let guard = ctx.try_execution_context(0).unwrap();
         let ty = intern_type_tag(&tag("m", "Wrapper", vec![]), &guard).unwrap();
         let layout = struct_layout(Some(ty), 8, 8, vec![field(0, reserved(&Type::U64))]);
-        guard.publish_layout(layout);
+        guard.publish_layout(layout).unwrap();
         check(&guard, ty, &Wrapper { inner: 7u64 });
     }
 
@@ -782,11 +788,13 @@ mod tests {
             ]),
             struct_layout(None, 0, 1, vec![]),
         ]);
-        guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
-            descriptor_id: DescriptorId(0),
-            variants: variants(&variant_ids),
-            max_size_across_variants: 24,
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
+                descriptor_id: DescriptorId(0),
+                variants: variants(&variant_ids),
+                max_size_across_variants: 24,
+            }))
+            .unwrap();
         check(&guard, ty, &Protector::Nonce(7));
         check(&guard, ty, &Protector::Pair { lo: 1, hi: 2 });
         check(&guard, ty, &Protector::Nothing);
@@ -853,11 +861,13 @@ mod tests {
                 field(8, reserved(&Type::U64)),
             ]),
         ]);
-        guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
-            descriptor_id: DescriptorId(0),
-            variants: variants(&variant_ids),
-            max_size_across_variants: 24,
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
+                descriptor_id: DescriptorId(0),
+                variants: variants(&variant_ids),
+                max_size_across_variants: 24,
+            }))
+            .unwrap();
         let mut heap = Heap::new(1 << 20);
         let mut slot = AlignedBuf::zeroed(48);
         // SAFETY: the slot is aligned and wider than an enum's in-memory

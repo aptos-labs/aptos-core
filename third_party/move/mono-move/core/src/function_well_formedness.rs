@@ -519,7 +519,7 @@ where
         // [param-slots-follow-convention, ret-slots-follow-convention]
         let mut cursor = Some(0);
         for (i, &ty) in tys.iter().enumerate() {
-            let Some((size, align)) = self.provider.size_and_align(ty) else {
+            let Ok((size, align)) = self.provider.size_and_align(ty) else {
                 fail!(
                     self,
                     None,
@@ -1190,7 +1190,7 @@ where
                 .map(|(_, &ty)| ty);
             for (k, (field, ty)) in fields.iter().zip(captured_params).enumerate() {
                 let param_layout = self.provider.layout_id(ty);
-                if param_layout != Some(field.id) {
+                if param_layout != Ok(field.id) {
                     fail!(
                         self,
                         pc,
@@ -1366,7 +1366,7 @@ where
 
     // [operand-compared-type-has-layout, operand-compared-type-not-reference]
     fn check_value_type(&mut self, pc: usize, ty: InternedType) {
-        if self.provider.layout_by_ty(ty).is_none() {
+        if self.provider.layout_by_ty(ty).is_err() {
             self.err(pc, "value comparison type has no published layout");
         }
         if matches!(view_type(ty), Type::ImmutRef { .. } | Type::MutRef { .. }) {

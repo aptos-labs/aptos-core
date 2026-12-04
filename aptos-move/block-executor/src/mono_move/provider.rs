@@ -61,10 +61,12 @@ impl<'a, 'ctx, S: TStateView<Key = StateKey>> BlockSTMSequentialProvider<'a, 'ct
     ) -> Result<(NonNull<u8>, Arc<SharedArena>), ResourceProviderError> {
         let value_ty = key.value_ty();
 
-        let layout = self
-            .guard
-            .layout_by_ty(value_ty)
-            .ok_or_else(|| invariant_violation("No layout found when deserializing base value"))?;
+        let layout = self.guard.layout_by_ty(value_ty).map_err(|no_layout| {
+            ResourceProviderError::no_layout(
+                no_layout,
+                "No layout found when deserializing base value",
+            )
+        })?;
         let descriptor = self.guard.struct_descriptor(value_ty).ok_or_else(|| {
             invariant_violation("No GC descriptor found when deserializing base value")
         })?;
@@ -80,9 +82,9 @@ impl<'a, 'ctx, S: TStateView<Key = StateKey>> BlockSTMSequentialProvider<'a, 'ct
                 .alloc_object(OBJECT_HEADER_SIZE + layout.size as usize, descriptor)
                 .ok_or_else(|| invariant_violation("Base value arena is full"))?;
 
-            // SAFETY: `obj` is a freshly reserved object sized for the value's
-            // layout; `deserialize_into` writes the flat value there.
-            unsafe { deserialize_into(self.guard, heap, value_ty, blob, obj.as_ptr()) }.map_err(
+            // SAFETY: The guard supplied `layout` for `value_ty`. The fresh object
+            // has an aligned, writable payload of `layout.size` bytes.
+            unsafe { deserialize_into(self.guard, heap, layout, blob, obj.as_ptr()) }.map_err(
                 |e| invariant_violation(format!("Storage value failed to deserialize: {e}")),
             )?;
             Ok(obj)

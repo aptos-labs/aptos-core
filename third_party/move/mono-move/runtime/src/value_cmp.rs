@@ -6,7 +6,7 @@
 // TODO(correctness): the comparison fast paths assume a little-endian host.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     memory::{read_enum_tag, read_ptr, read_vec_len},
     types::VEC_DATA_OFFSET,
     value_conv::bcs::{
@@ -43,9 +43,7 @@ pub unsafe fn equals<T: LayoutProvider + ?Sized>(
     b: *const u8,
     ty: InternedType,
 ) -> VMResult<bool> {
-    let id = layouts.layout_id(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let id = layouts.layout_id(ty).map_err(no_value_layout)?;
     // SAFETY: caller must enforce the safety precondition.
     unsafe { equals_impl(layouts, a, b, id) }
 }
@@ -230,9 +228,7 @@ pub unsafe fn compare<T: LayoutProvider + ?Sized>(
     b: *const u8,
     ty: InternedType,
 ) -> VMResult<Ordering> {
-    let id = layouts.layout_id(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let id = layouts.layout_id(ty).map_err(no_value_layout)?;
     // SAFETY: caller must enforce the safety precondition.
     unsafe { compare_impl(layouts, a, b, id) }
 }

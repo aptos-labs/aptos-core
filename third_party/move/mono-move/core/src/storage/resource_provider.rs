@@ -4,7 +4,8 @@
 //! Resource storage access for the runtime.
 
 use crate::{
-    native::TableHandle, struct_tag_of, types::InternedType, ExecutionErrorKind, IntoExecutionError,
+    native::TableHandle, struct_tag_of, types::InternedType, ExecutionErrorKind,
+    IntoExecutionError, NoLayout,
 };
 use anyhow::anyhow;
 use aptos_types::state_store::{state_key::StateKey, table::TableHandle as AptosTableHandle};
@@ -125,6 +126,22 @@ pub enum ResourceProviderError {
     /// the value's type.
     #[error("execution interrupted")]
     Interrupted,
+    /// The layout required to read the stored value exceeds the size limit.
+    #[error("type is too large")]
+    TypeTooLarge,
+}
+
+impl ResourceProviderError {
+    /// Maps an oversized layout to [`Self::TypeTooLarge`]. An unavailable
+    /// layout is a provider invariant violation with the supplied message.
+    pub fn no_layout(no_layout: NoLayout, not_published: impl Into<String>) -> Self {
+        match no_layout {
+            NoLayout::TooLarge => ResourceProviderError::TypeTooLarge,
+            NoLayout::NotPublished => {
+                ResourceProviderError::InvariantViolation(not_published.into())
+            },
+        }
+    }
 }
 
 impl IntoExecutionError for ResourceProviderError {
@@ -132,6 +149,7 @@ impl IntoExecutionError for ResourceProviderError {
         match self {
             ResourceProviderError::InvariantViolation(_) => ExecutionErrorKind::InvariantViolation,
             ResourceProviderError::Interrupted => ExecutionErrorKind::Interrupted,
+            ResourceProviderError::TypeTooLarge => ExecutionErrorKind::RuntimeLimitExceeded,
         }
     }
 }

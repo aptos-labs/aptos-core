@@ -128,8 +128,8 @@ fn materialize_one(
     ty: InternedType,
     blob: &[u8],
 ) -> Result<NonNull<u8>, ResourceProviderError> {
-    let layout = guard.layout_by_ty(ty).ok_or_else(|| {
-        ResourceProviderError::InvariantViolation("no layout for a stored value's type".to_string())
+    let layout = guard.layout_by_ty(ty).map_err(|no_layout| {
+        ResourceProviderError::no_layout(no_layout, "no layout for a stored value's type")
     })?;
     // Lowering the accessing function publishes the resource type's GC descriptor.
     let descriptor = guard.struct_descriptor(ty).ok_or_else(|| {
@@ -144,9 +144,9 @@ fn materialize_one(
                 "the materialization heap is exhausted".to_string(),
             )
         })?;
-    // SAFETY: `obj` is a fresh allocation of the type's size, and `blob` is
-    // the BCS encoding of a value of type `ty`.
-    unsafe { deserialize_into(guard, heap, ty, blob, obj.as_ptr()) }.map_err(|err| {
+    // SAFETY: The guard supplied `layout` for `ty`, the type encoded in
+    // `blob`. The fresh object has an aligned, writable payload of `layout.size` bytes.
+    unsafe { deserialize_into(guard, heap, layout, blob, obj.as_ptr()) }.map_err(|err| {
         ResourceProviderError::InvariantViolation(format!("a stored value does not decode: {err}"))
     })?;
     Ok(obj)

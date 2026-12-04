@@ -11,7 +11,7 @@
 // comparison and BCS walks can share.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     memory::{
         read_account_address, read_bool, read_enum_tag, read_int, read_ptr, read_u8, read_vec_len,
     },
@@ -47,9 +47,7 @@ pub unsafe fn display<L: LayoutProvider + ?Sized>(
     options: &FormatOptions,
     out: &mut String,
 ) -> VMResult<()> {
-    let id = layouts.layout_id(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+    let id = layouts.layout_id(ty).map_err(no_value_layout)?;
     // SAFETY: caller must enforce the safety precondition.
     unsafe { display_impl(layouts, base, id, options, 0, out) }
 }
@@ -587,10 +585,12 @@ mod tests {
         elem_id: LayoutId,
     ) -> InternedType {
         let ty = intern_type_tag(&TypeTag::Vector(Box::new(elem_tag.clone())), guard).unwrap();
-        guard.publish_layout(ptr_layout(ty, LayoutKind::Vector {
-            elem_id,
-            descriptor_id: DescriptorId(0),
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::Vector {
+                elem_id,
+                descriptor_id: DescriptorId(0),
+            }))
+            .unwrap();
         ty
     }
 
@@ -608,19 +608,23 @@ mod tests {
                 0, elem_id, "e",
             )]),
         ]);
-        guard.publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
-            descriptor_id: DescriptorId(0),
-            variants: variants(&["None", "Some"], &variant_ids),
-            max_size_across_variants: 8 + elem_size,
-        }));
+        guard
+            .publish_layout(ptr_layout(ty, LayoutKind::FrozenEnum {
+                descriptor_id: DescriptorId(0),
+                variants: variants(&["None", "Some"], &variant_ids),
+                max_size_across_variants: 8 + elem_size,
+            }))
+            .unwrap();
         ty
     }
 
     fn publish_string(guard: &ExecutionGuard<'_>, vec_u8_id: LayoutId) -> InternedType {
         let ty = intern_type_tag(&tag("string", "String", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 8, 8, vec![field(
-            0, vec_u8_id, "bytes",
-        )]));
+        guard
+            .publish_layout(struct_layout(Some(ty), 8, 8, vec![field(
+                0, vec_u8_id, "bytes",
+            )]))
+            .unwrap();
         ty
     }
 
@@ -632,10 +636,12 @@ mod tests {
 
     fn publish_point(guard: &ExecutionGuard<'_>) -> InternedType {
         let ty = intern_type_tag(&tag("m", "Point", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(ty), 16, 8, vec![
-            field(0, reserved(&Type::U64), "x"),
-            field(8, reserved(&Type::Bool), "y"),
-        ]));
+        guard
+            .publish_layout(struct_layout(Some(ty), 16, 8, vec![
+                field(0, reserved(&Type::U64), "x"),
+                field(8, reserved(&Type::Bool), "y"),
+            ]))
+            .unwrap();
         ty
     }
 
@@ -680,11 +686,13 @@ mod tests {
         let option_u64 = publish_option(guard, &TypeTag::U64, reserved(&Type::U64), 8);
 
         let nested = intern_type_tag(&tag("m", "Nested", vec![]), guard).unwrap();
-        guard.publish_layout(struct_layout(Some(nested), 32, 8, vec![
-            field(0, guard.layout_id(point).unwrap(), "p"),
-            field(16, guard.layout_id(vec_u64).unwrap(), "v"),
-            field(24, guard.layout_id(string).unwrap(), "s"),
-        ]));
+        guard
+            .publish_layout(struct_layout(Some(nested), 32, 8, vec![
+                field(0, guard.layout_id(point).unwrap(), "p"),
+                field(16, guard.layout_id(vec_u64).unwrap(), "v"),
+                field(24, guard.layout_id(string).unwrap(), "s"),
+            ]))
+            .unwrap();
 
         let shape = intern_type_tag(&tag("m", "Shape", vec![]), guard).unwrap();
         let variant_ids = guard.publish_variant_layouts(shape, vec![
@@ -696,11 +704,13 @@ mod tests {
                 field(24, guard.layout_id(option_u64).unwrap(), "o"),
             ]),
         ]);
-        guard.publish_layout(ptr_layout(shape, LayoutKind::FrozenEnum {
-            descriptor_id: DescriptorId(0),
-            variants: variants(&["Circle", "Dot", "Wrap"], &variant_ids),
-            max_size_across_variants: 40,
-        }));
+        guard
+            .publish_layout(ptr_layout(shape, LayoutKind::FrozenEnum {
+                descriptor_id: DescriptorId(0),
+                variants: variants(&["Circle", "Dot", "Wrap"], &variant_ids),
+                max_size_across_variants: 40,
+            }))
+            .unwrap();
 
         Fixtures {
             u8_ty: intern_type_tag(&TypeTag::U8, guard).unwrap(),
