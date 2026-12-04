@@ -393,6 +393,7 @@ dependencies = [
  "rand 0.7.3",
  "regex",
  "reqwest 0.11.27",
+ "rustls 0.23.46",
  "self_update",
  "semver",
  "serde",
@@ -2620,6 +2621,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk 0.33.1",
  "prometheus",
+ "rustls 0.23.46",
  "serde",
  "tempfile",
  "tokio",
@@ -4223,6 +4225,7 @@ dependencies = [
  "hex",
  "move-core-types",
  "reqwest 0.11.27",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5477,6 +5480,7 @@ dependencies = [
  "maplit",
  "processor",
  "rand 0.7.3",
+ "rustls 0.23.46",
  "tempfile",
  "tokio",
  "tokio-util 0.7.20",
@@ -15304,32 +15308,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "opentelemetry-http"
-version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "302249bd8ee804789faaa7b5b2cbf79bc61cb864714079c644e3828af5b7e811"
-dependencies = [
- "async-trait",
- "bytes",
- "http 1.1.0",
- "opentelemetry 0.33.1",
- "reqwest 0.13.5",
-]
-
-[[package]]
 name = "opentelemetry-otlp"
 version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a"
 dependencies = [
  "http 1.1.0",
- "httpdate",
  "opentelemetry 0.33.1",
- "opentelemetry-http",
  "opentelemetry-proto",
  "opentelemetry_sdk 0.33.1",
  "prost 0.14.3",
- "reqwest 0.13.5",
  "thiserror 2.0.21",
  "tokio",
  "tonic 0.14.9",
