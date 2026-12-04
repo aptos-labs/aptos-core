@@ -77,6 +77,7 @@ spec aptos_framework::code {
 
     spec initialize(aptos_framework: &signer, package_owner: &signer, metadata: PackageMetadata) {
         pragma opaque;
+        pragma aborts_if_is_partial = false;
         let aptos_addr = signer::address_of(aptos_framework);
         let owner_addr = signer::address_of(package_owner);
         modifies global<PackageRegistry>(owner_addr);

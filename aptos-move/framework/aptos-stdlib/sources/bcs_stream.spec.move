@@ -39,7 +39,8 @@ spec aptos_std::bcs_stream {
         ensures result == (old(stream.data)[old(stream.cur)] == (1 as u8));
     }
 
-    // Bitwise-using deserializers below: bv8 vs non-bv8 vector encoding conflict; partial specs.
+    // Bitwise-using deserializers below: bv8 vs non-bv8 vector encoding conflict, so results are unspecified.
+    // Partial: `vector::slice` has no spec, so the `from_bcs::to_address` abort cannot be stated.
     spec deserialize_address(stream: &mut BCSStream): address {
         pragma opaque;
         pragma aborts_if_is_partial;
@@ -51,7 +52,6 @@ spec aptos_std::bcs_stream {
 
     spec deserialize_u16(stream: &mut BCSStream): u16 {
         pragma opaque;
-        pragma aborts_if_is_partial;
         aborts_if stream.cur + (2 as u64) > MAX_U64;
         aborts_if stream.cur + (2 as u64) > len(stream.data);
         ensures stream.data == old(stream.data);
@@ -60,7 +60,6 @@ spec aptos_std::bcs_stream {
 
     spec deserialize_u32(stream: &mut BCSStream): u32 {
         pragma opaque;
-        pragma aborts_if_is_partial;
         aborts_if stream.cur + (4 as u64) > MAX_U64;
         aborts_if stream.cur + (4 as u64) > len(stream.data);
         ensures stream.data == old(stream.data);
@@ -69,7 +68,6 @@ spec aptos_std::bcs_stream {
 
     spec deserialize_u64(stream: &mut BCSStream): u64 {
         pragma opaque;
-        pragma aborts_if_is_partial;
         aborts_if stream.cur + (8 as u64) > MAX_U64;
         aborts_if stream.cur + (8 as u64) > len(stream.data);
         ensures stream.data == old(stream.data);
@@ -78,7 +76,6 @@ spec aptos_std::bcs_stream {
 
     spec deserialize_u128(stream: &mut BCSStream): u128 {
         pragma opaque;
-        pragma aborts_if_is_partial;
         aborts_if stream.cur + (16 as u64) > MAX_U64;
         aborts_if stream.cur + (16 as u64) > len(stream.data);
         ensures stream.data == old(stream.data);
@@ -87,7 +84,6 @@ spec aptos_std::bcs_stream {
 
     spec deserialize_u256(stream: &mut BCSStream): u256 {
         pragma opaque;
-        pragma aborts_if_is_partial;
         aborts_if stream.cur + (32 as u64) > MAX_U64;
         aborts_if stream.cur + (32 as u64) > len(stream.data);
         ensures stream.data == old(stream.data);
