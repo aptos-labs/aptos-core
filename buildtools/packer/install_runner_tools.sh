@@ -11,7 +11,7 @@ chmod 0440 /etc/sudoers.d/91-runner-nopasswd
 visudo -cf /etc/sudoers.d/91-runner-nopasswd
 
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gpg jq zip unzip \
+apt-get install -y --no-install-recommends ca-certificates curl gpg jq zip unzip zstd \
   python3-pip python3-venv python-is-python3
 
 # Jobs call docker as runner; the minimal image restricts the socket to the docker group.
