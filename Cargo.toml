@@ -1012,15 +1012,15 @@ opt-level = 3
 # version 0.6 at commit 444eb13579c733089453806743b19f1ea2dce1c0 did not expose 'run_bench_with_bencher' as a public function, which we need
 dudect-bencher = { git = "https://github.com/aptos-labs/dudect-bencher", rev = "9515677c83c58884c1a8c764251753269d46fc0e" }
 merlin = { git = "https://github.com/aptos-labs/merlin" }
-futures = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-channel = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-executor = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-core = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-util = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-sink = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-io = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-task = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
-futures-macro = { git = "https://github.com/aptos-labs/futures-rs", branch = "backport" }
+futures = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-channel = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-executor = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-core = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-util = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-sink = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-io = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-task = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
+futures-macro = { git = "https://github.com/aptos-labs/futures-rs", branch = "0.3.32-backport" }
 ark-ec = { git = "https://github.com/aptos-labs/algebra", branch = "fix-fft-parallelism-cutoff" }
 ark-ff = { git = "https://github.com/aptos-labs/algebra", branch = "fix-fft-parallelism-cutoff" }
 ark-ff-macros = { git = "https://github.com/aptos-labs/algebra", branch = "fix-fft-parallelism-cutoff" }
