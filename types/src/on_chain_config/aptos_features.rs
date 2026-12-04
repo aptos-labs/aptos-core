@@ -245,6 +245,9 @@ pub enum FeatureFlag {
     /// `INVALID_STRUCT_API_CODE`. Gated because it changes the recorded status of
     /// transactions that fail either way.
     CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
+    /// Whether validators may publish post-quantum networking keys in `pq_network_config`.
+    /// Off by default until Phase 2 governance activation.
+    PQ_NETWORK_CONFIG = 133,
 }
 
 /// Environment variable that adds [`FeatureFlag::ENABLE_MONO_MOVE`] to the default
