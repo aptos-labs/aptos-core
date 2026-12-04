@@ -94,6 +94,34 @@ impl RestoreHandler {
             .reset_position_after_fast_sync(version, expected_root_hash)
     }
 
+    /// Whether this DB keeps native-order state, i.e. whether a restore must
+    /// bring orders along with the state snapshot.
+    pub fn has_order_store(&self) -> bool {
+        self.aptosdb.order.is_some()
+    }
+
+    pub fn get_order_restore_receiver(
+        &self,
+        version: Version,
+        expected_root_hash: HashValue,
+    ) -> Result<StateSnapshotRestore<StateKey, StateValue>> {
+        let order = self.aptosdb.order.as_ref().ok_or_else(|| {
+            AptosDbError::Other("native-order storage is not enabled on this DB".into())
+        })?;
+        new_native_snapshot_restore(
+            &order.store.kv_db,
+            &order.store.merkle_db,
+            version,
+            expected_root_hash,
+        )
+    }
+
+    /// Re-seat the order store on the snapshot just restored at `version`.
+    pub fn reset_order_store(&self, version: Version, expected_root_hash: HashValue) -> Result<()> {
+        self.aptosdb
+            .reset_order_after_fast_sync(version, expected_root_hash)
+    }
+
     pub fn save_ledger_infos(&self, ledger_infos: &[LedgerInfoWithSignatures]) -> Result<()> {
         restore_utils::save_ledger_infos(self.aptosdb.ledger_db.metadata_db(), ledger_infos, None)
     }
