@@ -18,6 +18,17 @@ use std::{
     ops::Deref,
 };
 
+pub(super) fn ensure_batch_author(expected: &BatchInfo, actual: PeerId) -> anyhow::Result<()> {
+    ensure!(
+        expected.author() == actual,
+        "Batch {} claims author {}, but the batch author is {}",
+        expected.digest(),
+        expected.author(),
+        actual,
+    );
+    Ok(())
+}
+
 #[derive(Clone, Eq, Deserialize, Serialize, PartialEq, Debug)]
 pub struct PersistedValue<T> {
     info: T,
@@ -81,6 +92,29 @@ impl<T: TBatchInfo> PersistedValue<T> {
 
     pub fn unpack(self) -> (T, Option<Vec<SignedTransaction>>) {
         (self.info, self.maybe_payload)
+    }
+}
+
+impl PersistedValue<BatchInfoExt> {
+    pub(super) fn with_proposal_retention(mut self, proposal_info: &BatchInfo) -> Self {
+        // Epoch and expiration are local retention inputs. The response supplies the
+        // metadata that is checked against the transactions when the batch is served.
+        let info = BatchInfo::new(
+            self.author(),
+            self.batch_id(),
+            proposal_info.epoch(),
+            proposal_info.expiration(),
+            *self.digest(),
+            self.num_txns(),
+            self.num_bytes(),
+            self.gas_bucket_start(),
+        );
+        match &mut self.info {
+            BatchInfoExt::V1 { info: stored } | BatchInfoExt::V2 { info: stored, .. } => {
+                *stored = info;
+            },
+        }
+        self
     }
 }
 

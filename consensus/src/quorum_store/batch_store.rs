@@ -7,7 +7,7 @@ use crate::{
         batch_requester::BatchRequester,
         counters,
         quorum_store_db::QuorumStoreStorage,
-        types::{PersistedValue, StorageMode},
+        types::{ensure_batch_author, Batch, PersistedValue, StorageMode},
         utils::TimeExpirations,
     },
 };
@@ -213,10 +213,21 @@ impl BatchStore {
         for (digest, value) in db_content {
             if value.epoch() < current_epoch || value.expiration() < gc_timestamp {
                 expired_keys.push(digest);
-            } else {
-                batch_store
-                    .insert_to_cache(&value)
-                    .expect("Storage limit exceeded upon BatchReader construction");
+                continue;
+            }
+            match Batch::<BatchInfoExt>::try_from(value).and_then(|batch| {
+                batch.verify_with_digest(digest)?;
+                Ok(batch)
+            }) {
+                Ok(batch) => {
+                    batch_store
+                        .insert_to_cache(&batch.into())
+                        .expect("Storage limit exceeded upon BatchReader construction");
+                },
+                Err(error) => warn!(
+                    "QS: Ignoring invalid {} batch {} from storage: {}",
+                    label, digest, error
+                ),
             }
         }
 
@@ -595,7 +606,7 @@ struct BatchFetchUnit {
 pub struct BatchReaderImpl<T> {
     batch_store: Arc<BatchStore>,
     batch_requester: Arc<BatchRequester<T>>,
-    inflight_fetch_requests: Arc<Mutex<HashMap<HashValue, BatchFetchUnit>>>,
+    inflight_fetch_requests: Arc<Mutex<HashMap<(HashValue, PeerId), BatchFetchUnit>>>,
 }
 
 impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
@@ -613,10 +624,12 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
         responders: Vec<PeerId>,
     ) -> Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>> {
         let mut responders = responders.into_iter().collect();
+        let batch_digest = *batch_info.digest();
+        let fetch_key = (batch_digest, batch_info.author());
 
         self.inflight_fetch_requests
             .lock()
-            .entry(*batch_info.digest())
+            .entry(fetch_key)
             .and_modify(|fetch_unit| {
                 fetch_unit.responders.lock().append(&mut responders);
             })
@@ -629,29 +642,25 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                 let requester = self.batch_requester.clone();
 
                 let fut = async move {
-                    let batch_digest = *batch_info.digest();
                     defer!({
-                        inflight_requests_clone.lock().remove(&batch_digest);
+                        inflight_requests_clone.lock().remove(&fetch_key);
                     });
-                    // TODO(ibalajiarun): Support V2 batch
                     if let Ok(mut value) = batch_store.get_batch_from_local(&batch_digest) {
+                        ensure_batch_author(&batch_info, value.author())?;
                         Ok(value.take_payload().expect("Must have payload"))
                     } else {
                         // Quorum store metrics
                         counters::MISSED_BATCHES_COUNT.inc();
-                        let subscriber_rx = batch_store.subscribe(*batch_info.digest());
-                        let payload = requester
-                            .request_batch(
-                                batch_digest,
-                                batch_info.expiration(),
-                                responders,
-                                subscriber_rx,
-                            )
-                            .await?;
-                        batch_store.persist(vec![PersistedValue::new(
-                            batch_info.into(),
-                            Some(payload.clone()),
-                        )]);
+                        let subscriber_rx = batch_store.subscribe(batch_digest);
+                        let value = requester
+                            .request_batch(&batch_info, responders, subscriber_rx)
+                            .await?
+                            .with_proposal_retention(&batch_info);
+                        let payload = value
+                            .payload()
+                            .clone()
+                            .expect("Fetched batch must have payload");
+                        batch_store.persist(vec![value]);
                         Ok(payload)
                     }
                 }

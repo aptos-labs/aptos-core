@@ -6,7 +6,7 @@ use crate::{
         network::observer_message::{BlockTransactionPayload, ConsensusObserverMessage},
         publisher::consensus_publisher::ConsensusPublisher,
     },
-    payload_manager::TPayloadManager,
+    payload_manager::{PayloadAvailabilityError, TPayloadManager},
     quorum_store::{batch_store::BatchReader, quorum_store_coordinator::CoordinatorCommand},
 };
 use aptos_bitvec::BitVec;
@@ -78,6 +78,40 @@ impl QuorumStorePayloadManager {
             maybe_consensus_publisher,
             ordered_authors,
             address_to_validator_index,
+        }
+    }
+
+    fn check_opt_batch_availability(
+        &self,
+        batches: &[impl TBatchInfo],
+        block_timestamp: u64,
+    ) -> Result<(), PayloadAvailabilityError> {
+        let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
+        for batch in batches {
+            let claimed = batch.author();
+            match self.batch_reader.exists(batch.digest()) {
+                Some(stored) if stored != claimed => {
+                    return Err(PayloadAvailabilityError::AuthorMismatch {
+                        digest: *batch.digest(),
+                        claimed,
+                        stored,
+                    });
+                },
+                Some(_) => {},
+                None if block_timestamp <= batch.expiration() => {
+                    let index = self
+                        .address_to_validator_index
+                        .get(&claimed)
+                        .expect("Payload author should have been verified");
+                    missing_authors.set(*index as u16);
+                },
+                None => {},
+            }
+        }
+        if missing_authors.all_zeros() {
+            Ok(())
+        } else {
+            Err(PayloadAvailabilityError::Missing(missing_authors))
         }
     }
 
@@ -253,7 +287,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
         Ok(()) // No transactions were denied
     }
 
-    fn check_payload_availability(&self, block: &Block) -> Result<(), BitVec> {
+    fn check_payload_availability(&self, block: &Block) -> Result<(), PayloadAvailabilityError> {
         let Some(payload) = block.payload() else {
             return Ok(());
         };
@@ -263,38 +297,10 @@ impl TPayloadManager for QuorumStorePayloadManager {
                 unreachable!("QuorumStore doesn't support DirectMempool payload")
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => {
-                let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
-                for batch in p.opt_batches().deref() {
-                    if self.batch_reader.exists(batch.digest()).is_none() {
-                        let index = *self
-                            .address_to_validator_index
-                            .get(&batch.author())
-                            .expect("Payload author should have been verified");
-                        missing_authors.set(index as u16);
-                    }
-                }
-                if missing_authors.all_zeros() {
-                    Ok(())
-                } else {
-                    Err(missing_authors)
-                }
+                self.check_opt_batch_availability(p.opt_batches().deref(), block.timestamp_usecs())
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => {
-                let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
-                for batch in p.opt_batches().deref() {
-                    if self.batch_reader.exists(batch.digest()).is_none() {
-                        let index = *self
-                            .address_to_validator_index
-                            .get(&batch.author())
-                            .expect("Payload author should have been verified");
-                        missing_authors.set(index as u16);
-                    }
-                }
-                if missing_authors.all_zeros() {
-                    Ok(())
-                } else {
-                    Err(missing_authors)
-                }
+                self.check_opt_batch_availability(p.opt_batches().deref(), block.timestamp_usecs())
             },
             // Deprecated variants - consider available
             Payload::DeprecatedInQuorumStore(_)
