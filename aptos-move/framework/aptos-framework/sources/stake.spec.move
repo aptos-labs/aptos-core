@@ -905,6 +905,43 @@ spec aptos_framework::stake {
             == len(post_active_validators) + len(post_pending_inactive_validators);
     }
 
+    spec get_stake(pool_address: address): (u64, u64, u64, u64) {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        let stake_pool = global<StakePool>(pool_address);
+        ensures result_1 == stake_pool.active.value;
+        ensures result_2 == stake_pool.inactive.value;
+        ensures result_3 == stake_pool.pending_active.value;
+        ensures result_4 == stake_pool.pending_inactive.value;
+    }
+
+    spec get_lockup_secs(pool_address: address): u64 {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).locked_until_secs;
+    }
+
+    spec get_remaining_lockup_secs(pool_address: address): u64 {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        let lockup_time = global<StakePool>(pool_address).locked_until_secs;
+        aborts_if !exists<timestamp::CurrentTimeMicroseconds>(@aptos_framework);
+        ensures result == if (lockup_time <= timestamp::spec_now_seconds()) { 0 }
+            else { lockup_time - timestamp::spec_now_seconds() };
+    }
+
+    spec get_operator(pool_address: address): address {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).operator_address;
+    }
+
+    spec get_delegated_voter(pool_address: address): address {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).delegated_voter;
+    }
+
     spec is_current_epoch_validator {
         pragma opaque;
         aborts_if !spec_has_stake_pool(pool_address);
