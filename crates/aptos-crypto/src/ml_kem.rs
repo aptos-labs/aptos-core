@@ -153,15 +153,43 @@ impl PqCiphertext {
     }
 }
 
-/// Expanded ML-KEM decapsulation key cached in memory for fast handshakes.
-#[derive(SilentDebug, SilentDisplay, ZeroizeOnDrop)]
-pub struct PqDecapsulationKey {
-    #[zeroize(skip)]
-    suite: PqNoiseSuite,
-    #[zeroize(skip)]
-    public_key: PqPublicKey,
-    expanded_sk: Vec<u8>,
+enum ExpandedDecapsKey {
+    MlKem768(Box<mlkem768::MlKem768PrivateKey>),
+    MlKem1024(Box<mlkem1024::MlKem1024PrivateKey>),
 }
+
+impl Drop for ExpandedDecapsKey {
+    fn drop(&mut self) {
+        match self {
+            ExpandedDecapsKey::MlKem768(sk) => {
+                // Overwrite the heap-allocated key with a zeroed key via volatile write.
+                let mut zero = mlkem768::MlKem768PrivateKey::from([0u8; 2400]);
+                std::mem::swap(sk.as_mut(), &mut zero);
+                std::hint::black_box(&zero);
+            },
+            ExpandedDecapsKey::MlKem1024(sk) => {
+                let mut zero = mlkem1024::MlKem1024PrivateKey::from([0u8; 3168]);
+                std::mem::swap(sk.as_mut(), &mut zero);
+                std::hint::black_box(&zero);
+            },
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ExpandedDecapsKey {}
+
+/// Expanded ML-KEM decapsulation key cached in memory for fast handshakes.
+///
+/// Stores the `libcrux-ml-kem` decapsulation key directly on the heap to avoid per-handshake
+/// stack copies and clears the backing bytes on drop.
+#[derive(SilentDebug, SilentDisplay)]
+pub struct PqDecapsulationKey {
+    suite: PqNoiseSuite,
+    public_key: PqPublicKey,
+    expanded_sk: ExpandedDecapsKey,
+}
+
+impl ZeroizeOnDrop for PqDecapsulationKey {}
 
 impl PqDecapsulationKey {
     /// Return the suite associated with this decapsulation key.
@@ -179,39 +207,25 @@ impl PqDecapsulationKey {
         if ct.suite != self.suite {
             return Err(CryptoMaterialError::DeserializationError);
         }
-        match self.suite {
-            PqNoiseSuite::X25519MlKem768AesGcmSha256 => {
-                let mut sk_arr: [u8; 2400] = self
-                    .expanded_sk
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoMaterialError::WrongLengthError)?;
+        match &self.expanded_sk {
+            ExpandedDecapsKey::MlKem768(sk) => {
                 let ct_arr: [u8; ML_KEM_768_CIPHERTEXT_LEN] = ct
                     .bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| CryptoMaterialError::WrongLengthError)?;
-                let sk = mlkem768::MlKem768PrivateKey::from(sk_arr);
-                sk_arr.zeroize();
                 let ct = mlkem768::MlKem768Ciphertext::from(ct_arr);
-                let ss = mlkem768::decapsulate(&sk, &ct);
+                let ss = mlkem768::decapsulate(sk, &ct);
                 Ok(PqSharedSecret(ss))
             },
-            PqNoiseSuite::X25519MlKem1024AesGcmSha256 => {
-                let mut sk_arr: [u8; 3168] = self
-                    .expanded_sk
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CryptoMaterialError::WrongLengthError)?;
+            ExpandedDecapsKey::MlKem1024(sk) => {
                 let ct_arr: [u8; ML_KEM_1024_CIPHERTEXT_LEN] = ct
                     .bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| CryptoMaterialError::WrongLengthError)?;
-                let sk = mlkem1024::MlKem1024PrivateKey::from(sk_arr);
-                sk_arr.zeroize();
                 let ct = mlkem1024::MlKem1024Ciphertext::from(ct_arr);
-                let ss = mlkem1024::decapsulate(&sk, &ct);
+                let ss = mlkem1024::decapsulate(sk, &ct);
                 Ok(PqSharedSecret(ss))
             },
         }
@@ -246,24 +260,7 @@ impl PqPrivateKey {
 
     /// Derive the corresponding ML-KEM public encapsulation key.
     pub fn public_key(&self) -> PqPublicKey {
-        match self.suite {
-            PqNoiseSuite::X25519MlKem768AesGcmSha256 => {
-                let kp = mlkem768::generate_key_pair(self.seed);
-                let (_sk, pk) = kp.into_parts();
-                PqPublicKey {
-                    suite: self.suite,
-                    bytes: pk.as_slice().to_vec(),
-                }
-            },
-            PqNoiseSuite::X25519MlKem1024AesGcmSha256 => {
-                let kp = mlkem1024::generate_key_pair(self.seed);
-                let (_sk, pk) = kp.into_parts();
-                PqPublicKey {
-                    suite: self.suite,
-                    bytes: pk.as_slice().to_vec(),
-                }
-            },
-        }
+        self.decapsulation_key().public_key().clone()
     }
 
     /// Expand this seed into a cached [`PqDecapsulationKey`] for repeated handshakes.
@@ -278,7 +275,7 @@ impl PqPrivateKey {
                         suite: self.suite,
                         bytes: pk.as_slice().to_vec(),
                     },
-                    expanded_sk: sk.as_slice().to_vec(),
+                    expanded_sk: ExpandedDecapsKey::MlKem768(Box::new(sk)),
                 }
             },
             PqNoiseSuite::X25519MlKem1024AesGcmSha256 => {
@@ -290,10 +287,35 @@ impl PqPrivateKey {
                         suite: self.suite,
                         bytes: pk.as_slice().to_vec(),
                     },
-                    expanded_sk: sk.as_slice().to_vec(),
+                    expanded_sk: ExpandedDecapsKey::MlKem1024(Box::new(sk)),
                 }
             },
         }
+    }
+
+    /// Parse a human-readable PQ private key string in either canonical AIP-80 (`pq-priv-0x...`)
+    /// or hyphenated suite format (`pq-priv-<suite_hex>-<seed_hex>`).
+    pub fn parse_str(s: &str) -> Result<Self, CryptoMaterialError> {
+        if let Some((suite_hex, seed_hex)) = s
+            .strip_prefix(Self::AIP_80_PREFIX)
+            .and_then(|rest| rest.split_once('-'))
+        {
+            let suite_id = u16::from_str_radix(suite_hex, 16)
+                .map_err(|_| CryptoMaterialError::DeserializationError)?;
+            let suite = PqNoiseSuite::from_u16(suite_id)
+                .ok_or(CryptoMaterialError::DeserializationError)?;
+            let mut seed_bytes =
+                hex::decode(seed_hex).map_err(|_| CryptoMaterialError::DeserializationError)?;
+            if seed_bytes.len() != ML_KEM_SEED_LEN {
+                seed_bytes.zeroize();
+                return Err(CryptoMaterialError::WrongLengthError);
+            }
+            let mut seed = [0u8; ML_KEM_SEED_LEN];
+            seed.copy_from_slice(&seed_bytes);
+            seed_bytes.zeroize();
+            return Ok(Self { suite, seed });
+        }
+        Self::from_encoded_string(s)
     }
 
     /// Decapsulate an ML-KEM ciphertext into a 32-byte shared secret.
@@ -339,13 +361,10 @@ impl Serialize for PqPrivateKey {
         S: serde::Serializer,
     {
         if serializer.is_human_readable() {
-            let encoded = format!(
-                "{}{:04x}-{}",
-                Self::AIP_80_PREFIX,
-                self.suite.as_u16(),
-                hex::encode(self.seed)
-            );
-            serializer.serialize_str(&encoded)
+            let mut encoded = self.to_aip_80_string().map_err(serde::ser::Error::custom)?;
+            let res = serializer.serialize_str(&encoded);
+            encoded.zeroize();
+            res
         } else {
             let mut raw = self.to_bytes();
             let res = serializer.serialize_bytes(&raw);
@@ -361,27 +380,10 @@ impl<'de> Deserialize<'de> for PqPrivateKey {
         D: serde::Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            let s = String::deserialize(deserializer)?;
-            if let Some((suite_hex, seed_hex)) = s
-                .strip_prefix(Self::AIP_80_PREFIX)
-                .and_then(|rest| rest.split_once('-'))
-            {
-                let suite_id = u16::from_str_radix(suite_hex, 16)
-                    .map_err(|e| D::Error::custom(format!("invalid suite id: {}", e)))?;
-                let suite = PqNoiseSuite::from_u16(suite_id)
-                    .ok_or_else(|| D::Error::custom("unsupported PQ suite id"))?;
-                let mut seed_bytes = hex::decode(seed_hex)
-                    .map_err(|e| D::Error::custom(format!("invalid seed hex: {}", e)))?;
-                if seed_bytes.len() != ML_KEM_SEED_LEN {
-                    seed_bytes.zeroize();
-                    return Err(D::Error::custom("invalid ML-KEM seed length"));
-                }
-                let mut seed = [0u8; ML_KEM_SEED_LEN];
-                seed.copy_from_slice(&seed_bytes);
-                seed_bytes.zeroize();
-                return Ok(Self { suite, seed });
-            }
-            Self::from_encoded_string(&s).map_err(D::Error::custom)
+            let mut s = String::deserialize(deserializer)?;
+            let res = Self::parse_str(&s).map_err(D::Error::custom);
+            s.zeroize();
+            res
         } else {
             let mut raw: serde_bytes::ByteBuf = serde_bytes::ByteBuf::deserialize(deserializer)?;
             let res = Self::try_from(raw.as_slice()).map_err(D::Error::custom);
@@ -507,6 +509,23 @@ impl PqPublicKey {
         randomness.zeroize();
         result
     }
+    /// Parse a human-readable PQ public key string in either canonical AIP-80 (`pq-pub-0x...`)
+    /// or hyphenated suite format (`pq-pub-<suite_hex>-<bytes_hex>`).
+    pub fn parse_str(s: &str) -> Result<Self, CryptoMaterialError> {
+        if let Some((suite_hex, key_hex)) = s
+            .strip_prefix(Self::AIP_80_PREFIX)
+            .and_then(|rest| rest.split_once('-'))
+        {
+            let suite_id = u16::from_str_radix(suite_hex, 16)
+                .map_err(|_| CryptoMaterialError::DeserializationError)?;
+            let suite = PqNoiseSuite::from_u16(suite_id)
+                .ok_or(CryptoMaterialError::DeserializationError)?;
+            let key_bytes =
+                hex::decode(key_hex).map_err(|_| CryptoMaterialError::DeserializationError)?;
+            return Self::from_bytes(suite, &key_bytes);
+        }
+        Self::from_encoded_string(s)
+    }
 }
 
 impl From<&PqPrivateKey> for PqPublicKey {
@@ -535,12 +554,7 @@ impl Serialize for PqPublicKey {
         S: serde::Serializer,
     {
         if serializer.is_human_readable() {
-            let encoded = format!(
-                "{}{:04x}-{}",
-                Self::AIP_80_PREFIX,
-                self.suite.as_u16(),
-                hex::encode(&self.bytes)
-            );
+            let encoded = self.to_aip_80_string().map_err(serde::ser::Error::custom)?;
             serializer.serialize_str(&encoded)
         } else {
             serializer.serialize_bytes(&self.to_bytes())
@@ -555,19 +569,7 @@ impl<'de> Deserialize<'de> for PqPublicKey {
     {
         if deserializer.is_human_readable() {
             let s = String::deserialize(deserializer)?;
-            if let Some((suite_hex, key_hex)) = s
-                .strip_prefix(Self::AIP_80_PREFIX)
-                .and_then(|rest| rest.split_once('-'))
-            {
-                let suite_id = u16::from_str_radix(suite_hex, 16)
-                    .map_err(|e| D::Error::custom(format!("invalid suite id: {}", e)))?;
-                let suite = PqNoiseSuite::from_u16(suite_id)
-                    .ok_or_else(|| D::Error::custom("unsupported PQ suite id"))?;
-                let key_bytes = hex::decode(key_hex)
-                    .map_err(|e| D::Error::custom(format!("invalid public key hex: {}", e)))?;
-                return Self::from_bytes(suite, &key_bytes).map_err(D::Error::custom);
-            }
-            Self::from_encoded_string(&s).map_err(D::Error::custom)
+            Self::parse_str(&s).map_err(D::Error::custom)
         } else {
             let raw: serde_bytes::ByteBuf = serde_bytes::ByteBuf::deserialize(deserializer)?;
             Self::try_from(raw.as_slice()).map_err(D::Error::custom)
@@ -775,25 +777,34 @@ mod tests {
         let sk = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
         let pk = sk.public_key();
 
-        // Human-readable JSON encoding uses `pq-priv-<suite_hex>-<seed_hex>` and `pq-pub-<suite_hex>-<bytes_hex>`.
+        // Human-readable JSON encoding uses canonical AIP-80 (`pq-priv-0x...` / `pq-pub-0x...`).
         let sk_json = serde_json::to_string(&sk).unwrap();
-        assert!(sk_json.starts_with("\"pq-priv-0001-"));
+        assert!(sk_json.starts_with("\"pq-priv-0x0001"));
         let sk_decoded: PqPrivateKey = serde_json::from_str(&sk_json).unwrap();
         assert_eq!(sk, sk_decoded);
 
         let pk_json = serde_json::to_string(&pk).unwrap();
-        assert!(pk_json.starts_with("\"pq-pub-0001-"));
+        assert!(pk_json.starts_with("\"pq-pub-0x0001"));
         let pk_decoded: PqPublicKey = serde_json::from_str(&pk_json).unwrap();
         assert_eq!(pk, pk_decoded);
+
+        // Hyphenated `pq-pub-<suite_hex>-<hex>` legacy form is also accepted by `parse_str` & Deserialize.
+        let hyphen_pk = format!("pq-pub-0001-{}", hex::encode(pk.as_bytes()));
+        assert_eq!(PqPublicKey::parse_str(&hyphen_pk).unwrap(), pk);
+        let pk_from_hyphen: PqPublicKey =
+            serde_json::from_str(&format!("\"{}\"", hyphen_pk)).unwrap();
+        assert_eq!(pk_from_hyphen, pk);
 
         // AIP-80 / ValidCryptoMaterialStringExt round-trips.
         let sk_aip80 = sk.to_aip_80_string().unwrap();
         assert!(sk_aip80.starts_with("pq-priv-0x"));
         assert_eq!(PqPrivateKey::from_encoded_string(&sk_aip80).unwrap(), sk);
+        assert_eq!(PqPrivateKey::parse_str(&sk_aip80).unwrap(), sk);
 
         let pk_aip80 = pk.to_aip_80_string().unwrap();
         assert!(pk_aip80.starts_with("pq-pub-0x"));
         assert_eq!(PqPublicKey::from_encoded_string(&pk_aip80).unwrap(), pk);
+        assert_eq!(PqPublicKey::parse_str(&pk_aip80).unwrap(), pk);
 
         // BCS round-trip for public key and rejection of invalid modulus during BCS deserialization.
         let pk_bcs = bcs::to_bytes(&pk).unwrap();
