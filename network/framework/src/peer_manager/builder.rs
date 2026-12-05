@@ -18,10 +18,13 @@ use crate::{
 };
 use aptos_channels::{self, aptos_channel, message_queues::QueueStyle};
 use aptos_config::{
-    config::{AccessControlPolicy, RateLimitConfig, HANDSHAKE_VERSION},
+    config::{AccessControlPolicy, PqHandshakePolicy, RateLimitConfig, HANDSHAKE_VERSION},
     network_id::NetworkContext,
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPrivateKey},
+    x25519,
+};
 use aptos_logger::prelude::*;
 #[cfg(any(test, feature = "testing", feature = "fuzzing"))]
 use aptos_netcore::transport::memory::MemoryTransport;
@@ -52,6 +55,9 @@ struct TransportContext {
     chain_id: ChainId,
     supported_protocols: ProtocolIdSet,
     authentication_mode: AuthenticationMode,
+    pq_identity_keys: Vec<PqPrivateKey>,
+    pq_handshake_policy: PqHandshakePolicy,
+    pq_preferred_suites: Vec<PqNoiseSuite>,
     peers_and_metadata: Arc<PeersAndMetadata>,
     enable_proxy_protocol: bool,
 }
@@ -205,6 +211,12 @@ impl PeerManagerBuilder {
                 chain_id,
                 supported_protocols: ProtocolIdSet::empty(),
                 authentication_mode,
+                pq_identity_keys: Vec::new(),
+                pq_handshake_policy: PqHandshakePolicy::PreferHybrid,
+                pq_preferred_suites: vec![
+                    PqNoiseSuite::X25519MlKem768AesGcmSha256,
+                    PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+                ],
                 peers_and_metadata: peers_and_metadata.clone(),
                 enable_proxy_protocol,
             }),
@@ -248,6 +260,23 @@ impl PeerManagerBuilder {
             .expect("Cannot get TransportContext once PeerManager has been built")
     }
 
+    /// Configure post-quantum ML-KEM static keys, policy, and suite preferences on the transport.
+    pub fn with_pq_config(
+        &mut self,
+        pq_identity_keys: Vec<PqPrivateKey>,
+        pq_handshake_policy: PqHandshakePolicy,
+        pq_preferred_suites: Vec<PqNoiseSuite>,
+    ) -> &mut Self {
+        let tc = self
+            .transport_context
+            .as_mut()
+            .expect("Cannot configure PQ settings after PeerManager has been built");
+        tc.pq_identity_keys = pq_identity_keys;
+        tc.pq_handshake_policy = pq_handshake_policy;
+        tc.pq_preferred_suites = pq_preferred_suites;
+        self
+    }
+
     fn peer_manager_context(&mut self) -> &mut PeerManagerContext {
         self.peer_manager_context
             .as_mut()
@@ -267,6 +296,9 @@ impl PeerManagerBuilder {
         let protos = transport_context.supported_protocols;
         let chain_id = transport_context.chain_id;
         let enable_proxy_protocol = transport_context.enable_proxy_protocol;
+        let pq_identity_keys = transport_context.pq_identity_keys;
+        let pq_handshake_policy = transport_context.pq_handshake_policy;
+        let pq_preferred_suites = transport_context.pq_preferred_suites;
 
         let (key, auth_mode) = match transport_context.authentication_mode {
             AuthenticationMode::MaybeMutual(key) => (
@@ -286,11 +318,14 @@ impl PeerManagerBuilder {
         self.peer_manager = match self.listen_address.as_slice() {
             [Ip4(_), Tcp(_)] | [Ip6(_), Tcp(_)] => {
                 Some(TransportPeerManager::Tcp(self.build_with_transport(
-                    AptosNetTransport::new(
+                    AptosNetTransport::new_with_pq(
                         aptos_tcp_transport,
                         self.network_context,
                         self.time_service.clone(),
                         key,
+                        pq_identity_keys,
+                        pq_handshake_policy,
+                        pq_preferred_suites,
                         auth_mode,
                         HANDSHAKE_VERSION,
                         chain_id,
@@ -302,11 +337,14 @@ impl PeerManagerBuilder {
             },
             #[cfg(any(test, feature = "testing", feature = "fuzzing"))]
             [Memory(_)] => Some(TransportPeerManager::Memory(self.build_with_transport(
-                AptosNetTransport::new(
+                AptosNetTransport::new_with_pq(
                     MemoryTransport,
                     self.network_context,
                     self.time_service.clone(),
                     key,
+                    pq_identity_keys,
+                    pq_handshake_policy,
+                    pq_preferred_suites,
                     auth_mode,
                     HANDSHAKE_VERSION,
                     chain_id,

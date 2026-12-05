@@ -605,3 +605,456 @@ fn insert_trusted_peers(
         .set_trusted_peers(&network_id, trusted_peers)
         .unwrap();
 }
+
+#[test]
+fn test_memory_transport_hybrid_pq_and_metadata() {
+    use aptos_config::config::{Peer, PqHandshakePolicy, RoleType};
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use aptos_netcore::transport::memory::MemoryTransport;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let time_service = TimeService::mock();
+    let network_id = NetworkId::Validator;
+    let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+    let mut rng = StdRng::from_seed(TEST_SEED);
+
+    let listener_peer_id = PeerId::random();
+    let dialer_peer_id = PeerId::random();
+    let listener_x = PrivateKey::generate(&mut rng);
+    let dialer_x = PrivateKey::generate(&mut rng);
+    let listener_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+    let dialer_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+
+    let mut trusted = peers_and_metadata.get_trusted_peers(&network_id).unwrap();
+    trusted.insert(
+        listener_peer_id,
+        Peer::new_with_pq(
+            vec![],
+            [listener_x.public_key()].into_iter().collect(),
+            [listener_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        dialer_peer_id,
+        Peer::new_with_pq(
+            vec![],
+            [dialer_x.public_key()].into_iter().collect(),
+            [dialer_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    peers_and_metadata
+        .set_trusted_peers(&network_id, trusted)
+        .unwrap();
+
+    let suites = vec![
+        PqNoiseSuite::X25519MlKem768AesGcmSha256,
+        PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+    ];
+    let protocols = ProtocolIdSet::from_iter([crate::protocols::wire::handshake::v1::ProtocolId::ConsensusRpcBcs]);
+    let listener_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, listener_peer_id),
+        time_service.clone(),
+        listener_x,
+        vec![listener_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites.clone(),
+        HandshakeAuthMode::mutual(peers_and_metadata.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protocols.clone(),
+        false,
+    );
+    let dialer_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, dialer_peer_id),
+        time_service,
+        dialer_x,
+        vec![dialer_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites,
+        HandshakeAuthMode::mutual(peers_and_metadata),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protocols,
+        false,
+    );
+
+    let (mut inbounds, listener_addr) = listener_transport
+        .listen_on("/memory/0".parse().unwrap())
+        .unwrap();
+
+    let listener_task = async move {
+        let (inbound, _addr) = inbounds.next().await.unwrap().unwrap();
+        let mut conn = inbound.await.unwrap();
+        assert_eq!(conn.metadata.remote_peer_id, dialer_peer_id);
+        assert_eq!(
+            conn.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+        let msg = write_read_msg(&mut conn.socket, b"pq-ok").await;
+        assert_eq!(&msg, b"pq-hi".as_ref());
+        conn.socket.close().await.unwrap();
+    };
+
+    let dialer_task = async move {
+        let fut = dialer_transport
+            .dial(listener_peer_id, listener_addr)
+            .unwrap();
+        let mut conn = fut.await.unwrap();
+        assert_eq!(conn.metadata.remote_peer_id, listener_peer_id);
+        assert_eq!(
+            conn.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+        let msg = write_read_msg(&mut conn.socket, b"pq-hi").await;
+        assert_eq!(&msg, b"pq-ok".as_ref());
+        conn.socket.close().await.unwrap();
+    };
+
+    rt.block_on(future::join(listener_task, dialer_task));
+}
+
+#[test]
+fn test_network_protocols_over_same_port_mixed_and_hybrid_transport() {
+    use crate::protocols::wire::handshake::v1::{MessagingProtocolVersion, ProtocolId};
+    use aptos_config::config::{Peer, PqHandshakePolicy, RoleType};
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use aptos_netcore::transport::memory::MemoryTransport;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let time_service = TimeService::mock();
+    let network_id = NetworkId::Validator;
+    let mut rng = StdRng::from_seed(TEST_SEED);
+
+    // Server supports both ML-KEM-768 and ML-KEM-1024 in PreferHybrid mode, plus full validator protocols.
+    let server_id = PeerId::random();
+    let server_x = PrivateKey::generate(&mut rng);
+    let server_pq768 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+    let server_pq1024 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng);
+    let server_protos = ProtocolIdSet::from_iter([
+        ProtocolId::ConsensusRpcBcs,
+        ProtocolId::ConsensusDirectSendBcs,
+        ProtocolId::MempoolDirectSend,
+        ProtocolId::StorageServiceRpc,
+    ]);
+
+    // Three distinct clients: (1) classical-only, (2) ML-KEM-768, (3) ML-KEM-1024.
+    let legacy_id = PeerId::random();
+    let legacy_x = PrivateKey::generate(&mut rng);
+    let legacy_protos =
+        ProtocolIdSet::from_iter([ProtocolId::ConsensusRpcBcs, ProtocolId::MempoolDirectSend]);
+
+    let pq768_id = PeerId::random();
+    let pq768_x = PrivateKey::generate(&mut rng);
+    let pq768_sk = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+    let pq768_protos = ProtocolIdSet::from_iter([
+        ProtocolId::ConsensusRpcBcs,
+        ProtocolId::ConsensusDirectSendBcs,
+        ProtocolId::StorageServiceRpc,
+    ]);
+
+    let pq1024_id = PeerId::random();
+    let pq1024_x = PrivateKey::generate(&mut rng);
+    let pq1024_sk = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng);
+    let pq1024_protos = ProtocolIdSet::from_iter([ProtocolId::ConsensusDirectSendBcs]);
+
+    let pam = PeersAndMetadata::new(&[network_id]);
+    let mut trusted = pam.get_trusted_peers(&network_id).unwrap();
+    trusted.insert(
+        server_id,
+        Peer::new_with_pq(
+            vec![],
+            [server_x.public_key()].into_iter().collect(),
+            [server_pq768.public_key(), server_pq1024.public_key()]
+                .into_iter()
+                .collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        legacy_id,
+        Peer::new(
+            vec![],
+            [legacy_x.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        pq768_id,
+        Peer::new_with_pq(
+            vec![],
+            [pq768_x.public_key()].into_iter().collect(),
+            [pq768_sk.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        pq1024_id,
+        Peer::new_with_pq(
+            vec![],
+            [pq1024_x.public_key()].into_iter().collect(),
+            [pq1024_sk.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    pam.set_trusted_peers(&network_id, trusted).unwrap();
+
+    let server_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, server_id),
+        time_service.clone(),
+        server_x,
+        vec![server_pq768, server_pq1024],
+        PqHandshakePolicy::PreferHybrid,
+        vec![
+            PqNoiseSuite::X25519MlKem768AesGcmSha256,
+            PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+        ],
+        HandshakeAuthMode::mutual(pam.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        server_protos,
+        false,
+    );
+
+    let legacy_transport = AptosNetTransport::new(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, legacy_id),
+        time_service.clone(),
+        legacy_x,
+        HandshakeAuthMode::mutual(pam.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        legacy_protos.clone(),
+        false,
+    );
+    let pq768_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, pq768_id),
+        time_service.clone(),
+        pq768_x,
+        vec![pq768_sk],
+        PqHandshakePolicy::RequireHybrid,
+        vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+        HandshakeAuthMode::mutual(pam.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        pq768_protos.clone(),
+        false,
+    );
+    let pq1024_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, pq1024_id),
+        time_service,
+        pq1024_x,
+        vec![pq1024_sk],
+        PqHandshakePolicy::RequireHybrid,
+        vec![PqNoiseSuite::X25519MlKem1024AesGcmSha256],
+        HandshakeAuthMode::mutual(pam),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        pq1024_protos.clone(),
+        false,
+    );
+
+    let (mut inbounds, listener_addr) = server_transport
+        .listen_on("/memory/0".parse().unwrap())
+        .unwrap();
+
+    // Verify legacy NetworkAddress BCS remains completely unchanged (no new Protocol enum variants).
+    let bcs_bytes = bcs::to_bytes(&listener_addr).unwrap();
+    let decoded_addr: NetworkAddress = bcs::from_bytes(&bcs_bytes).unwrap();
+    assert_eq!(decoded_addr, listener_addr);
+
+    let server_task = async move {
+        let expected = [
+            (legacy_id, HandshakeSuite::ClassicalX25519, legacy_protos),
+            (pq768_id, HandshakeSuite::HybridX25519MlKem768, pq768_protos),
+            (pq1024_id, HandshakeSuite::HybridX25519MlKem1024, pq1024_protos),
+        ];
+        for (exp_peer, exp_suite, exp_protos) in expected {
+            let (inbound, _addr) = inbounds.next().await.unwrap().unwrap();
+            let mut conn = inbound.await.unwrap();
+            assert_eq!(conn.metadata.remote_peer_id, exp_peer);
+            assert_eq!(conn.metadata.handshake_suite, exp_suite);
+            assert_eq!(conn.metadata.messaging_protocol, MessagingProtocolVersion::V1);
+            assert_eq!(conn.metadata.application_protocols, exp_protos);
+            let msg = write_read_msg(&mut conn.socket, b"srv-ack").await;
+            assert_eq!(&msg, b"cli-msg".as_ref());
+            conn.socket.close().await.unwrap();
+        }
+    };
+
+    let clients_task = async move {
+        for (transport, exp_suite) in [
+            (&legacy_transport, HandshakeSuite::ClassicalX25519),
+            (&pq768_transport, HandshakeSuite::HybridX25519MlKem768),
+            (&pq1024_transport, HandshakeSuite::HybridX25519MlKem1024),
+        ] {
+            let mut conn = transport
+                .dial(server_id, listener_addr.clone())
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(conn.metadata.remote_peer_id, server_id);
+            assert_eq!(conn.metadata.handshake_suite, exp_suite);
+            assert_eq!(conn.metadata.messaging_protocol, MessagingProtocolVersion::V1);
+            let msg = write_read_msg(&mut conn.socket, b"cli-msg").await;
+            assert_eq!(&msg, b"srv-ack".as_ref());
+            conn.socket.close().await.unwrap();
+        }
+    };
+
+    rt.block_on(future::join(server_task, clients_task));
+}
+
+#[test]
+fn test_failed_handshake_msg_does_not_commit_hybrid_anti_replay() {
+    use crate::protocols::wire::handshake::v1::ProtocolId;
+    use aptos_config::config::{Peer, PqHandshakePolicy, RoleType};
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use aptos_netcore::transport::memory::MemoryTransport;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let time_service = TimeService::mock();
+    let network_id = NetworkId::Validator;
+    let mut rng = StdRng::from_seed(TEST_SEED);
+
+    let server_id = PeerId::random();
+    let client_id = PeerId::random();
+    let server_x = PrivateKey::generate(&mut rng);
+    let client_x = PrivateKey::generate(&mut rng);
+    let server_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+    let client_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+
+    let pam = PeersAndMetadata::new(&[network_id]);
+    let mut trusted = pam.get_trusted_peers(&network_id).unwrap();
+    trusted.insert(
+        server_id,
+        Peer::new_with_pq(
+            vec![],
+            [server_x.public_key()].into_iter().collect(),
+            [server_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    trusted.insert(
+        client_id,
+        Peer::new_with_pq(
+            vec![],
+            [client_x.public_key()].into_iter().collect(),
+            [client_pq.public_key()].into_iter().collect(),
+            PeerRole::Validator,
+        ),
+    );
+    pam.set_trusted_peers(&network_id, trusted).unwrap();
+
+    let protos = ProtocolIdSet::from_iter([ProtocolId::ConsensusRpcBcs]);
+    let suites = vec![PqNoiseSuite::X25519MlKem768AesGcmSha256];
+
+    let server_transport = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, server_id),
+        time_service.clone(),
+        server_x,
+        vec![server_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites.clone(),
+        HandshakeAuthMode::mutual(pam.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protos.clone(),
+        false,
+    );
+
+    // Wrong ChainId client (Noise pqIK succeeds, but HandshakeMsg v1 rejects mismatched ChainId).
+    let wrong_chain_client = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, client_id),
+        time_service.clone(),
+        client_x.clone(),
+        vec![client_pq.clone()],
+        PqHandshakePolicy::RequireHybrid,
+        suites.clone(),
+        HandshakeAuthMode::mutual(pam.clone()),
+        HANDSHAKE_VERSION,
+        ChainId::new(99),
+        protos.clone(),
+        false,
+    );
+
+    // Legitimate client with matching ChainId::test().
+    let good_client = AptosNetTransport::new_with_pq(
+        MemoryTransport,
+        NetworkContext::new(RoleType::Validator, network_id, client_id),
+        time_service,
+        client_x,
+        vec![client_pq],
+        PqHandshakePolicy::RequireHybrid,
+        suites,
+        HandshakeAuthMode::mutual(pam),
+        HANDSHAKE_VERSION,
+        ChainId::test(),
+        protos,
+        false,
+    );
+
+    let (mut inbounds, listener_addr) = server_transport
+        .listen_on("/memory/0".parse().unwrap())
+        .unwrap();
+
+    let server_task = async move {
+        // First inbound fails HandshakeMsg v1 due to ChainId mismatch -> must NOT commit anti-replay.
+        let (inbound1, _) = inbounds.next().await.unwrap().unwrap();
+        assert!(inbound1.await.is_err());
+
+        // Second inbound with valid ChainId must succeed cleanly.
+        let (inbound2, _) = inbounds.next().await.unwrap().unwrap();
+        let conn = inbound2.await.unwrap();
+        assert_eq!(
+            conn.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+    };
+
+    let client_task = async move {
+        let res1 = wrong_chain_client
+            .dial(server_id, listener_addr.clone())
+            .unwrap()
+            .await;
+        assert!(res1.is_err());
+
+        let conn2 = good_client
+            .dial(server_id, listener_addr)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            conn2.metadata.handshake_suite,
+            HandshakeSuite::HybridX25519MlKem768
+        );
+    };
+
+    rt.block_on(future::join(server_task, client_task));
+}

@@ -4,11 +4,15 @@
 use crate::args::CheckEndpointArgs;
 use anyhow::{bail, Context, Result};
 use aptos_config::{
-    config::{Error, RoleType, HANDSHAKE_VERSION},
+    config::{Error, Peer, PeerRole, PqHandshakePolicy, RoleType, HANDSHAKE_VERSION},
     network_id::{NetworkContext, NetworkId},
 };
-use aptos_crypto::x25519::{self, PRIVATE_KEY_SIZE};
+use aptos_crypto::{
+    ml_kem::{PqPrivateKey, PqPublicKey},
+    x25519::{self, PRIVATE_KEY_SIZE},
+};
 use aptos_network::{
+    application::storage::PeersAndMetadata,
     noise::{HandshakeAuthMode, NoiseUpgrader},
     protocols::wire::handshake::v1::ProtocolIdSet,
     transport::{
@@ -40,12 +44,25 @@ pub async fn check_endpoint(
         args.node_address_args.address,
         timeout
     );
+    let remote_pq_pubkey = args
+        .handshake_args
+        .pq_public_key
+        .as_deref()
+        .map(|raw| {
+            PqPublicKey::parse_str(raw)
+                .with_context(|| format!("Invalid --pq-public-key '{}'", raw))
+        })
+        .transpose()?;
+    let remote_x25519_pubkey = args.node_address_args.address.find_noise_proto();
+
     check_endpoint_wrapper(
         build_upgrade_context(
             args.node_address_args.chain_id,
             args.handshake_args.network_id,
             peer_id,
             private_key,
+            remote_x25519_pubkey,
+            remote_pq_pubkey,
         ),
         &args.node_address_args.address,
         timeout,
@@ -108,7 +125,10 @@ async fn check_endpoint_with_handshake(
             address, error
         ))
     })?;
-    let msg = format!("Successfully connected to {}", conn.metadata.addr);
+    let msg = format!(
+        "Successfully connected to {} (handshake_suite: {})",
+        conn.metadata.addr, conn.metadata.handshake_suite
+    );
 
     // Disconnect.
     drop(conn);
@@ -162,6 +182,8 @@ fn build_upgrade_context(
     network_id: NetworkId,
     peer_id: PeerId,
     private_key: x25519::PrivateKey,
+    remote_x25519_pubkey: Option<x25519::PublicKey>,
+    remote_pq_pubkey: Option<PqPublicKey>,
 ) -> Arc<UpgradeContext> {
     // RoleType doesn't matter, but the `NetworkId` and `PeerId` are used in
     // handshakes.
@@ -171,15 +193,50 @@ fn build_upgrade_context(
     let mut supported_protocols = BTreeMap::new();
     supported_protocols.insert(SUPPORTED_MESSAGING_PROTOCOL, ProtocolIdSet::all_known());
 
-    // Build the noise and network handshake, without running a full Noise server
-    // with listener.
-    Arc::new(UpgradeContext::new(
+    let upgrader = if let Some(remote_pq) = remote_pq_pubkey {
+        let suite = remote_pq.suite();
+        let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+        if let Some(remote_x) = remote_x25519_pubkey {
+            let remote_peer_id = account_address::from_identity_public_key(remote_x);
+            let mut trusted = peers_and_metadata
+                .get_trusted_peers(&network_id)
+                .expect("network_id registered");
+            trusted.insert(
+                remote_peer_id,
+                Peer::new_with_pq(
+                    vec![],
+                    [remote_x].into_iter().collect(),
+                    [remote_pq].into_iter().collect(),
+                    PeerRole::Unknown,
+                ),
+            );
+            peers_and_metadata
+                .set_trusted_peers(&network_id, trusted)
+                .expect("network_id registered");
+        }
+        let mut rng = rand::rngs::OsRng;
+        let ephemeral_pq_sk = PqPrivateKey::generate(suite, &mut rng);
+        NoiseUpgrader::new_with_pq(
+            network_context,
+            private_key,
+            vec![ephemeral_pq_sk],
+            PqHandshakePolicy::RequireHybrid,
+            vec![suite],
+            HandshakeAuthMode::maybe_mutual(peers_and_metadata),
+        )
+    } else {
         NoiseUpgrader::new(
             network_context,
             private_key,
             // If we had an incoming message, auth mode would matter.
             HandshakeAuthMode::server_only(&[network_id]),
-        ),
+        )
+    };
+
+    // Build the noise and network handshake, without running a full Noise server
+    // with listener.
+    Arc::new(UpgradeContext::new(
+        upgrader,
         HANDSHAKE_VERSION,
         supported_protocols,
         chain_id,

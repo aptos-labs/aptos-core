@@ -1004,6 +1004,18 @@ module std::features {
         is_enabled(DISABLE_EAGER_MODULE_INITIALIZATION)
     }
 
+    /// Whether validators may publish post-quantum networking keys in `pq_network_config`.
+    /// Lifetime: transient
+    const PQ_NETWORK_CONFIG: u64 = 133;
+
+    public fun get_pq_network_config_feature(): u64 {
+        PQ_NETWORK_CONFIG
+    }
+
+    public fun is_pq_network_config_enabled(): bool {
+        is_enabled(PQ_NETWORK_CONFIG)
+    }
+
     // ============================================================================================
     // Feature Flag Implementation
 

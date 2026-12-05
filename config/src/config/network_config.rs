@@ -9,7 +9,10 @@ use crate::{
     network_id::NetworkId,
     utils,
 };
-use aptos_crypto::{x25519, Uniform};
+use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPrivateKey, PqPublicKey},
+    x25519, Uniform,
+};
 use aptos_secure_storage::{CryptoStorage, KVStorage, Storage};
 use aptos_short_hex_str::AsShortHexStr;
 use aptos_types::{
@@ -51,6 +54,30 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024; /* 64 MiB */
 pub const CONNECTION_BACKOFF_BASE: u64 = 2;
 pub const DEFAULT_PUBLIC_NETWORK_PORT: u16 = 6182;
 pub const DEFAULT_VALIDATOR_NETWORK_PORT: u16 = 6180;
+/// Maximum number of local post-quantum static private keys active simultaneously (rotation).
+pub const MAX_LOCAL_PQ_KEYS: usize = 2;
+
+/// Post-quantum handshake negotiation and enforcement policy.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PqHandshakePolicy {
+    /// Only use legacy `Noise_IK_25519` (rollback switch).
+    ClassicalOnly,
+    /// Prefer hybrid `pqIK` whenever both peers have a matching PQ key; otherwise use legacy
+    /// `Noise_IK_25519`. Never downgrades to classical on a hybrid handshake failure.
+    #[default]
+    PreferHybrid,
+    /// Require hybrid `pqIK` for all inbound and outbound connections; reject classical
+    /// handshakes and peers missing PQ keys.
+    RequireHybrid,
+}
+
+fn default_pq_preferred_suites() -> Vec<PqNoiseSuite> {
+    vec![
+        PqNoiseSuite::X25519MlKem768AesGcmSha256,
+        PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+    ]
+}
 
 /// Access control policy for peer connections.
 /// Determines which peers are allowed or blocked from connecting.
@@ -165,6 +192,12 @@ pub struct NetworkConfig {
     pub num_dials_before_backoff: usize,
     /// The maximum number of addresses to ping in parallel per peer (for latency aware dialing)
     pub max_parallel_peer_latency_pings: usize,
+    /// Post-quantum handshake policy (`classical_only`, `prefer_hybrid`, `require_hybrid`).
+    #[serde(default)]
+    pub pq_handshake_policy: PqHandshakePolicy,
+    /// Ordered preference list of enabled post-quantum cipher suites.
+    #[serde(default = "default_pq_preferred_suites")]
+    pub pq_preferred_suites: Vec<PqNoiseSuite>,
 }
 
 impl Default for NetworkConfig {
@@ -214,6 +247,8 @@ impl NetworkConfig {
             inbound_rate_limit_config: None,
             num_dials_before_backoff: 2, // Attempt at least 2 dials before backing off
             max_parallel_peer_latency_pings: 3, // Ping up to 3 addresses in parallel
+            pq_handshake_policy: PqHandshakePolicy::default(),
+            pq_preferred_suites: default_pq_preferred_suites(),
         };
 
         // Configure the number of parallel deserialization tasks
@@ -253,6 +288,95 @@ impl NetworkConfig {
             Identity::None => None,
         };
         key.expect("identity key should be present")
+    }
+
+    /// Return all locally configured post-quantum ML-KEM static private keys (empty if not yet configured).
+    pub fn pq_identity_keys(&self) -> Vec<PqPrivateKey> {
+        match &self.identity {
+            Identity::FromConfig(config) => config
+                .pq_keys
+                .iter()
+                .map(|k| k.private_key())
+                .collect(),
+            Identity::FromStorage(config) => {
+                if config.pq_key_names.is_empty() {
+                    return Vec::new();
+                }
+                let storage: Storage = (&config.backend).into();
+                config
+                    .pq_key_names
+                    .iter()
+                    .map(|name| {
+                        storage
+                            .get::<PqPrivateKey>(name)
+                            .expect("Unable to read PQ network private key from storage")
+                            .value
+                    })
+                    .collect()
+            },
+            Identity::FromFile(config) => {
+                let identity_blob: IdentityBlob = IdentityBlob::from_file(&config.path).unwrap();
+                identity_blob.pq_network_private_keys.unwrap_or_default()
+            },
+            Identity::None => Vec::new(),
+        }
+    }
+
+    /// Best-effort read of locally configured PQ keys without panicking if an external
+    /// file/storage backend is unavailable during offline config sanitization.
+    fn try_pq_identity_keys(&self) -> Option<Vec<PqPrivateKey>> {
+        match &self.identity {
+            Identity::FromConfig(config) => Some(
+                config
+                    .pq_keys
+                    .iter()
+                    .map(|k| k.private_key())
+                    .collect(),
+            ),
+            Identity::FromStorage(config) => {
+                if config.pq_key_names.is_empty() {
+                    return Some(Vec::new());
+                }
+                let storage: Storage = (&config.backend).into();
+                config
+                    .pq_key_names
+                    .iter()
+                    .map(|name| storage.get::<PqPrivateKey>(name).ok().map(|r| r.value))
+                    .collect()
+            },
+            Identity::FromFile(config) => IdentityBlob::from_file(&config.path)
+                .ok()
+                .map(|blob| blob.pq_network_private_keys.unwrap_or_default()),
+            Identity::None => Some(Vec::new()),
+        }
+    }
+
+    /// Validate post-quantum networking configuration bounds.
+    pub fn verify_pq_config(&self) -> Result<(), Error> {
+        if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid
+            && self.pq_preferred_suites.is_empty()
+        {
+            return Err(Error::InvariantViolation(
+                "pq_handshake_policy=require_hybrid requires non-empty pq_preferred_suites"
+                    .to_string(),
+            ));
+        }
+        if let Some(pq_keys) = self.try_pq_identity_keys() {
+            if pq_keys.len() > MAX_LOCAL_PQ_KEYS {
+                return Err(Error::InvariantViolation(format!(
+                    "Too many local PQ network private keys configured: {} (max {})",
+                    pq_keys.len(),
+                    MAX_LOCAL_PQ_KEYS
+                )));
+            }
+            if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid && pq_keys.is_empty() {
+                return Err(Error::InvariantViolation(
+                    "pq_handshake_policy=require_hybrid requires at least one local PQ private key"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn identity_from_storage(&self) -> IdentityFromStorage {
@@ -486,6 +610,8 @@ impl fmt::Display for PeerRole {
 pub struct Peer {
     pub addresses: Vec<NetworkAddress>,
     pub keys: HashSet<x25519::PublicKey>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub pq_keys: HashSet<PqPublicKey>,
     pub role: PeerRole,
 }
 
@@ -503,6 +629,26 @@ impl Peer {
         Peer {
             addresses,
             keys,
+            pq_keys: HashSet::new(),
+            role,
+        }
+    }
+
+    /// Combines `Vec<NetworkAddress>`, classical X25519 keys, and post-quantum ML-KEM public keys.
+    pub fn new_with_pq(
+        addresses: Vec<NetworkAddress>,
+        mut keys: HashSet<x25519::PublicKey>,
+        pq_keys: HashSet<PqPublicKey>,
+        role: PeerRole,
+    ) -> Peer {
+        let addr_keys = addresses
+            .iter()
+            .filter_map(NetworkAddress::find_noise_proto);
+        keys.extend(addr_keys);
+        Peer {
+            addresses,
+            keys,
+            pq_keys,
             role,
         }
     }
@@ -518,6 +664,7 @@ impl Peer {
         }
         self.addresses.extend(other.addresses);
         self.keys.extend(other.keys);
+        self.pq_keys.extend(other.pq_keys);
         Ok(())
     }
 
@@ -754,5 +901,83 @@ mod tests {
         let yaml = serde_yaml::to_string(&file_discovery).unwrap();
         let deserialized: FileDiscovery = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(file_discovery, deserialized);
+    }
+
+    #[test]
+    fn test_pq_config_legacy_yaml_backwards_compat() {
+        // Legacy NetworkConfig / Peer / IdentityBlob YAML without any PQ fields must deserialize cleanly.
+        let legacy_net_yaml = "network_id: public\n";
+        let net: NetworkConfig = serde_yaml::from_str(legacy_net_yaml).unwrap();
+        assert_eq!(net.pq_handshake_policy, PqHandshakePolicy::PreferHybrid);
+        assert_eq!(
+            net.pq_preferred_suites,
+            vec![
+                PqNoiseSuite::X25519MlKem768AesGcmSha256,
+                PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+            ]
+        );
+        assert!(net.pq_identity_keys().is_empty());
+
+        let legacy_peer_yaml = "role: Validator\n";
+        let peer: Peer = serde_yaml::from_str(legacy_peer_yaml).unwrap();
+        assert!(peer.pq_keys.is_empty());
+
+        let mut rng = StdRng::from_seed([7u8; 32]);
+        let x_sk = x25519::PrivateKey::generate(&mut rng);
+        let legacy_blob = IdentityBlob {
+            account_address: None,
+            account_private_key: None,
+            consensus_private_key: None,
+            network_private_key: x_sk.clone(),
+            pq_network_private_keys: None,
+        };
+        let blob_yaml = serde_yaml::to_string(&legacy_blob).unwrap();
+        assert!(!blob_yaml.contains("pq_network_private_keys"));
+        let decoded_blob: IdentityBlob = serde_yaml::from_str(&blob_yaml).unwrap();
+        assert!(decoded_blob.pq_network_private_keys.is_none());
+    }
+
+    #[test]
+    fn test_pq_config_roundtrip_and_bounds() {
+        let mut rng = StdRng::from_seed([8u8; 32]);
+        let x_sk = x25519::PrivateKey::generate(&mut rng);
+        let pq_sk_1 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let pq_sk_2 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng);
+        let pq_pk_1 = pq_sk_1.public_key();
+
+        let peer = Peer::new_with_pq(vec![], HashSet::new(), hashset! {pq_pk_1.clone()}, PeerRole::Validator);
+        let peer_yaml = serde_yaml::to_string(&peer).unwrap();
+        let peer_decoded: Peer = serde_yaml::from_str(&peer_yaml).unwrap();
+        assert_eq!(peer, peer_decoded);
+
+        let mut net = NetworkConfig {
+            pq_handshake_policy: PqHandshakePolicy::RequireHybrid,
+            ..NetworkConfig::default()
+        };
+        // RequireHybrid without local PQ keys must fail verify_pq_config.
+        assert!(net.verify_pq_config().is_err());
+
+        net.identity = Identity::from_config_with_pq(
+            x_sk.clone(),
+            vec![pq_sk_1.clone(), pq_sk_2.clone()],
+            PeerId::random(),
+        );
+        assert!(net.verify_pq_config().is_ok());
+        assert_eq!(net.pq_identity_keys().len(), 2);
+
+        // Round-trip NetworkConfig YAML with PQ fields.
+        let net_yaml = serde_yaml::to_string(&net).unwrap();
+        let net_decoded: NetworkConfig = serde_yaml::from_str(&net_yaml).unwrap();
+        assert_eq!(net_decoded.pq_handshake_policy, PqHandshakePolicy::RequireHybrid);
+        assert_eq!(net_decoded.pq_identity_keys(), vec![pq_sk_1.clone(), pq_sk_2.clone()]);
+
+        // More than MAX_LOCAL_PQ_KEYS (2) must fail verify_pq_config.
+        let pq_sk_3 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        net.identity = Identity::from_config_with_pq(
+            x_sk,
+            vec![pq_sk_1, pq_sk_2, pq_sk_3],
+            PeerId::random(),
+        );
+        assert!(net.verify_pq_config().is_err());
     }
 }

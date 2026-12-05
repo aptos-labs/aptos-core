@@ -32,6 +32,11 @@ pub struct HandshakeArgs {
     #[clap(long)]
     #[serde(default)]
     pub no_handshake: bool,
+    /// Optional encoded post-quantum ML-KEM public key of the remote endpoint (`pq-pub-...`)
+    /// to test a hybrid `pqIK` handshake.
+    #[clap(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<String>,
 }
 
 impl HandshakeArgs {
@@ -46,6 +51,7 @@ impl Default for HandshakeArgs {
             network_id: NetworkId::default(),
             timeout_seconds: Self::default_timeout_seconds(),
             no_handshake: bool::default(),
+            pq_public_key: None,
         }
     }
 }

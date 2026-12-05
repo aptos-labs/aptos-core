@@ -8,7 +8,8 @@
 //!
 //! [handshake]: crate::noise::handshake
 
-use aptos_crypto::{noise, x25519};
+use crate::noise::HandshakeSuite;
+use aptos_crypto::{ml_kem::PqPublicKey, noise, x25519};
 use aptos_logger::prelude::*;
 use futures::{
     io::{AsyncRead, AsyncWrite},
@@ -59,6 +60,16 @@ impl<TSocket> NoiseStream<TSocket> {
     /// Pull out the static public key of the remote
     pub fn get_remote_static(&self) -> x25519::PublicKey {
         self.session.get_remote_static()
+    }
+
+    /// Pull out the remote post-quantum static public key, if negotiated via hybrid `pqIK`.
+    pub fn get_remote_pq_static(&self) -> Option<&PqPublicKey> {
+        self.session.get_remote_pq_static()
+    }
+
+    /// Return the negotiated handshake cipher suite for this stream.
+    pub fn handshake_suite(&self) -> HandshakeSuite {
+        HandshakeSuite::from_pq_suite(self.session.pq_suite())
     }
 }
 

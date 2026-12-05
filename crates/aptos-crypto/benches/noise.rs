@@ -10,12 +10,14 @@
 extern crate criterion;
 
 use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPrivateKey},
     noise::{handshake_init_msg_len, handshake_resp_msg_len, NoiseConfig, AES_GCM_TAGLEN},
+    noise_pq::PqNoiseConfig,
     test_utils::TEST_SEED,
     x25519, Uniform as _, ValidCryptoMaterial as _,
 };
 use criterion::{Criterion, Throughput};
-use rand::SeedableRng;
+use rand::{rngs::StdRng, SeedableRng};
 use std::convert::TryFrom as _;
 
 const MSG_SIZE: usize = 4096;
@@ -125,6 +127,43 @@ fn benchmarks(c: &mut Criterion) {
         })
     });
     transport_group.finish();
+
+    let mut pq_group = c.benchmark_group("pqik_handshake");
+    for (label, suite) in [
+        ("x25519_mlkem768", PqNoiseSuite::X25519MlKem768AesGcmSha256),
+        (
+            "x25519_mlkem1024",
+            PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+        ),
+    ] {
+        let mut rng = StdRng::from_seed([0u8; 32]);
+        let initiator = PqNoiseConfig::new(
+            x25519::PrivateKey::generate(&mut rng),
+            PqPrivateKey::generate(suite, &mut rng),
+        );
+        let responder = PqNoiseConfig::new(
+            x25519::PrivateKey::generate(&mut rng),
+            PqPrivateKey::generate(suite, &mut rng),
+        );
+        let resp_x_pub = responder.x25519_public_key();
+        let resp_pq_pub = responder.pq_public_key().clone();
+        pq_group.bench_function(label, move |b| {
+            b.iter(|| {
+                let (init_state, msg1) = initiator
+                    .initiate_connection(&mut rng, b"prologue", resp_x_pub, &resp_pq_pub, None)
+                    .unwrap();
+                let (_, _, resp_state, _) = responder
+                    .parse_client_init_message(b"prologue", &msg1)
+                    .unwrap();
+                let (msg2, _resp_session) = responder
+                    .respond_to_client(&mut rng, resp_state, None)
+                    .unwrap();
+                let (_payload, _init_session) =
+                    initiator.finalize_connection(init_state, &msg2).unwrap();
+            })
+        });
+    }
+    pq_group.finish();
 }
 
 criterion_group!(benches, benchmarks);

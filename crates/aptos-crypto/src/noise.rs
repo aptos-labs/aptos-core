@@ -178,6 +178,10 @@ pub enum NoiseError {
     /// the nonce exceeds the maximum u64 value (in practice this should not happen)
     #[error("noise: the nonce exceeds the maximum u64 value")]
     NonceOverflow,
+
+    /// the peer's post-quantum public key does not match the configured suite
+    #[error("noise: post-quantum cipher suite mismatch")]
+    SuiteMismatch,
 }
 
 //
@@ -579,6 +583,20 @@ impl NoiseConfig {
 // Post-Handshake
 // --------------
 
+/// Remote static public key authenticated during a Noise handshake.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteStaticKey {
+    /// Classical X25519 static key from `Noise_IK_25519_AESGCM_SHA256`.
+    Classical(x25519::PublicKey),
+    /// Hybrid X25519 + ML-KEM static keys from `Noise_pqIK`.
+    Hybrid {
+        /// Classical X25519 static public key.
+        x25519: x25519::PublicKey,
+        /// Post-quantum ML-KEM static public key.
+        pq: crate::ml_kem::PqPublicKey,
+    },
+}
+
 /// A NoiseSession is produced after a successful Noise handshake, and can be use to encrypt and decrypt messages to the other peer.
 #[cfg_attr(test, derive(Clone))]
 pub struct NoiseSession {
@@ -586,6 +604,8 @@ pub struct NoiseSession {
     valid: bool,
     /// the public key of the other peer
     remote_public_key: x25519::PublicKey,
+    /// optional post-quantum static public key authenticated during a hybrid handshake
+    remote_pq_public_key: Option<crate::ml_kem::PqPublicKey>,
     /// key used to encrypt messages to the other peer
     write_key: Vec<u8>,
     /// associated nonce (in practice the maximum u64 value cannot be reached)
@@ -601,6 +621,25 @@ impl NoiseSession {
         Self {
             valid: true,
             remote_public_key,
+            remote_pq_public_key: None,
+            write_key,
+            write_nonce: 0,
+            read_key,
+            read_nonce: 0,
+        }
+    }
+
+    /// Construct a post-handshake session authenticated by both X25519 and ML-KEM static keys.
+    pub(crate) fn new_hybrid(
+        write_key: Vec<u8>,
+        read_key: Vec<u8>,
+        remote_public_key: x25519::PublicKey,
+        remote_pq_public_key: crate::ml_kem::PqPublicKey,
+    ) -> Self {
+        Self {
+            valid: true,
+            remote_public_key,
+            remote_pq_public_key: Some(remote_pq_public_key),
             write_key,
             write_nonce: 0,
             read_key,
@@ -621,6 +660,27 @@ impl NoiseSession {
     /// obtain remote static public key
     pub fn get_remote_static(&self) -> x25519::PublicKey {
         self.remote_public_key
+    }
+
+    /// Obtain the remote post-quantum static public key, if negotiated via hybrid `pqIK`.
+    pub fn get_remote_pq_static(&self) -> Option<&crate::ml_kem::PqPublicKey> {
+        self.remote_pq_public_key.as_ref()
+    }
+
+    /// Obtain the negotiated post-quantum cipher suite, if this session used hybrid `pqIK`.
+    pub fn pq_suite(&self) -> Option<crate::ml_kem::PqNoiseSuite> {
+        self.remote_pq_public_key.as_ref().map(|pk| pk.suite())
+    }
+
+    /// Obtain the full remote static key representation (classical or hybrid).
+    pub fn remote_static_key(&self) -> RemoteStaticKey {
+        match &self.remote_pq_public_key {
+            Some(pq) => RemoteStaticKey::Hybrid {
+                x25519: self.remote_public_key,
+                pq: pq.clone(),
+            },
+            None => RemoteStaticKey::Classical(self.remote_public_key),
+        }
     }
 
     /// encrypts a message for the other peers (post-handshake)

@@ -51,6 +51,7 @@ group = { workspace = true }
 hex = { workspace = true }
 hkdf = { workspace = true }
 itertools = { workspace = true }
+libcrux-ml-kem = { workspace = true }
 libsecp256k1 = { workspace = true }
 merlin = { workspace = true }
 more-asserts = { workspace = true }
@@ -80,6 +81,13 @@ thiserror = { workspace = true }
 tiny-keccak = { workspace = true }
 typenum = { workspace = true }
 x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+libcrux-ml-kem = { workspace = true, features = ["simd128"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+libcrux-ml-kem = { workspace = true, features = ["simd256"] }
 
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }

@@ -364,6 +364,7 @@ fn build_seed_peer(
     let peer = Peer {
         addresses: vec![network_address],
         keys: hashset! {public_key},
+        pq_keys: std::collections::HashSet::new(),
         role: PeerRole::Upstream,
     };
 

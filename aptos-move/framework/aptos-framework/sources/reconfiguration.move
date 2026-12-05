@@ -6,6 +6,7 @@ module aptos_framework::reconfiguration {
 
     use aptos_framework::account;
     use aptos_framework::event;
+    use aptos_framework::pq_network_config;
     use aptos_framework::stake;
     use aptos_framework::system_addresses;
     use aptos_framework::timestamp;
@@ -134,6 +135,7 @@ module aptos_framework::reconfiguration {
 
         // Call stake to compute the new validator set and distribute rewards and transaction fees.
         stake::on_new_epoch();
+        pq_network_config::on_new_epoch();
         storage_gas::on_reconfig();
 
         assert!(
