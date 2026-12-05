@@ -93,11 +93,6 @@ impl InternalIndexerDBService {
             .state_sync_driver
             .bootstrapping_mode
             .is_fast_sync();
-        // Wait till fast sync is done. A node that is still fast syncing has
-        // committed nothing and so reports no synced version at all; once it
-        // reports one, genesis included, there is something to index. Waiting
-        // on the version being 0 instead would never return on a network that
-        // has not advanced past genesis.
         while fast_sync_enabled
             && self
                 .db_indexer
@@ -108,20 +103,31 @@ impl InternalIndexerDBService {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
 
-        let start_version = self
+        // Earliest version that still exists in the main ledger
+        let min_available = self
+            .db_indexer
+            .main_db_reader
+            .get_first_txn_version()?
+            .unwrap_or(0);
+
+        let mut start_version = self
             .db_indexer
             .indexer_db
             .get_persisted_version()?
-            .map_or(0, |v| v + 1);
+            .map_or(min_available, |v| v + 1);
+
+        if start_version < min_available {
+            start_version = min_available;
+        }
 
         if node_config.indexer_db_config.enable_statekeys() {
             let state_start_version = self
                 .db_indexer
                 .indexer_db
                 .get_state_version()?
-                .map_or(0, |v| v + 1);
+                .map_or(min_available, |v| v + 1);
             if start_version != state_start_version {
-                panic!("Cannot start state indexer because the progress doesn't match.");
+                start_version = min_available.max(start_version.min(state_start_version));
             }
         }
 
@@ -130,9 +136,9 @@ impl InternalIndexerDBService {
                 .db_indexer
                 .indexer_db
                 .get_transaction_version()?
-                .map_or(0, |v| v + 1);
+                .map_or(min_available, |v| v + 1);
             if start_version != transaction_start_version {
-                panic!("Cannot start transaction indexer because the progress doesn't match.");
+                start_version = min_available.max(start_version.min(transaction_start_version));
             }
         }
 
@@ -141,9 +147,9 @@ impl InternalIndexerDBService {
                 .db_indexer
                 .indexer_db
                 .get_event_version()?
-                .map_or(0, |v| v + 1);
+                .map_or(min_available, |v| v + 1);
             if start_version != event_start_version {
-                panic!("Cannot start event indexer because the progress doesn't match.");
+                start_version = min_available.max(start_version.min(event_start_version));
             }
         }
 
@@ -152,18 +158,14 @@ impl InternalIndexerDBService {
                 .db_indexer
                 .indexer_db
                 .get_event_v2_translation_version()?
-                .map_or(0, |v| v + 1);
+                .map_or(min_available, |v| v + 1);
             if node_config
                 .indexer_db_config
                 .event_v2_translation_ignores_below_version()
                 < start_version
                 && start_version != event_v2_translation_start_version
             {
-                panic!(
-                    "Cannot start event v2 translation indexer because the progress doesn't match. \
-                    start_version: {}, event_v2_translation_start_version: {}",
-                    start_version, event_v2_translation_start_version
-                );
+                start_version = min_available.max(start_version.min(event_v2_translation_start_version));
             }
             if !node_config.indexer_db_config.enable_event() {
                 panic!("Cannot start event v2 translation indexer because event indexer is not enabled.");
