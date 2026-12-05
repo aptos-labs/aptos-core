@@ -2007,4 +2007,299 @@ mod test {
             Err(NoiseHandshakeError::UnauthenticatedClientPqPubkey(_))
         ));
     }
+
+    #[test]
+    fn test_legacy_wire_format_byte_exact_compatibility() {
+        use crate::noise::HandshakeSuite;
+
+        // Build a PreferHybrid node with ML-KEM-768 configured AND a raw legacy peer speaking
+        // only aptos_crypto::noise::NoiseConfig directly over raw bytes (no NoiseUpgrader).
+        let mut rng = StdRng::from_seed(TEST_SEED);
+        let legacy_x = PrivateKey::generate(&mut rng);
+        let legacy_x_pub = legacy_x.public_key();
+        let legacy_id = PeerId::random();
+        let legacy_noise = noise::NoiseConfig::new(legacy_x);
+
+        let hybrid_x = PrivateKey::generate(&mut rng);
+        let hybrid_x_pub = hybrid_x.public_key();
+        let hybrid_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let hybrid_id = PeerId::random();
+
+        let network_id = NetworkId::Validator;
+        let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+        insert_new_trusted_peers(&peers_and_metadata, network_id, vec![
+            (
+                legacy_id,
+                Peer::new(vec![], [legacy_x_pub].into_iter().collect(), PeerRole::Validator),
+            ),
+            (
+                hybrid_id,
+                Peer::new_with_pq(
+                    vec![],
+                    [hybrid_x_pub].into_iter().collect(),
+                    [hybrid_pq.public_key()].into_iter().collect(),
+                    PeerRole::Validator,
+                ),
+            ),
+        ]);
+
+        let hybrid_node = NoiseUpgrader::new_with_pq(
+            NetworkContext::new(RoleType::Validator, network_id, hybrid_id),
+            hybrid_x,
+            vec![hybrid_pq],
+            PqHandshakePolicy::PreferHybrid,
+            vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+            HandshakeAuthMode::mutual(peers_and_metadata),
+        );
+
+        // Direction 1: Raw 168-byte legacy client -> hybrid PreferHybrid listener.
+        let (mut raw_client_sock, listen_sock) = MemorySocket::new_pair();
+        let raw_client_task = async {
+            let mut client_msg = [0u8; NoiseUpgrader::CLIENT_MESSAGE_SIZE];
+            assert_eq!(client_msg.len(), 168);
+            client_msg[..PeerId::LENGTH].copy_from_slice(legacy_id.as_ref());
+            client_msg[PeerId::LENGTH..NoiseUpgrader::PROLOGUE_SIZE]
+                .copy_from_slice(hybrid_x_pub.as_slice());
+            let (prologue, noise_buf) = client_msg.split_at_mut(NoiseUpgrader::PROLOGUE_SIZE);
+            let ts = 1000u64.to_le_bytes();
+            let mut init_rng = StdRng::from_seed(TEST_SEED_2);
+            let st = legacy_noise
+                .initiate_connection(&mut init_rng, prologue, hybrid_x_pub, Some(&ts), noise_buf)
+                .unwrap();
+            raw_client_sock.write_all(&client_msg).await.unwrap();
+            raw_client_sock.flush().await.unwrap();
+
+            // Must receive exact 48-byte legacy Noise IK response.
+            let mut server_resp = [0u8; NoiseUpgrader::SERVER_MESSAGE_SIZE];
+            assert_eq!(server_resp.len(), 48);
+            raw_client_sock.read_exact(&mut server_resp).await.unwrap();
+            let (_pt, session) = legacy_noise.finalize_connection(st, &server_resp).unwrap();
+            let mut stream = NoiseStream::new(raw_client_sock, session);
+            stream.write_all(b"legacy->hybrid").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let hybrid_server_task = async {
+            let (mut stream, peer_id, role) =
+                hybrid_node.upgrade_inbound(listen_sock).await.unwrap();
+            assert_eq!(peer_id, legacy_id);
+            assert_eq!(role, PeerRole::Validator);
+            assert_eq!(stream.handshake_suite(), HandshakeSuite::ClassicalX25519);
+            let mut buf = [0u8; 14];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"legacy->hybrid");
+        };
+        block_on(join(raw_client_task, hybrid_server_task));
+
+        // Direction 2: Hybrid PreferHybrid dialer -> raw legacy 168B/48B server (no PQ key for legacy peer).
+        let (dial_sock, mut raw_server_sock) = MemorySocket::new_pair();
+        let hybrid_dial_task = async {
+            let (mut stream, role) = hybrid_node
+                .upgrade_outbound(dial_sock, legacy_id, legacy_x_pub, || 2000u64.to_le_bytes())
+                .await
+                .unwrap();
+            assert_eq!(role, PeerRole::Validator);
+            assert_eq!(stream.handshake_suite(), HandshakeSuite::ClassicalX25519);
+            stream.write_all(b"hybrid->legacy").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let raw_server_task = async {
+            let mut client_msg = [0u8; NoiseUpgrader::CLIENT_MESSAGE_SIZE];
+            raw_server_sock.read_exact(&mut client_msg).await.unwrap();
+            assert_eq!(&client_msg[..PeerId::LENGTH], hybrid_id.as_ref());
+            assert_eq!(
+                &client_msg[PeerId::LENGTH..NoiseUpgrader::PROLOGUE_SIZE],
+                legacy_x_pub.as_slice()
+            );
+            let (prologue, noise_init) = client_msg.split_at(NoiseUpgrader::PROLOGUE_SIZE);
+            let (got_pk, st, payload) = legacy_noise
+                .parse_client_init_message(prologue, noise_init)
+                .unwrap();
+            assert_eq!(got_pk, hybrid_x_pub);
+            assert_eq!(payload, 2000u64.to_le_bytes());
+
+            let mut resp_rng = StdRng::from_seed(TEST_SEED_2);
+            let mut resp_msg = [0u8; NoiseUpgrader::SERVER_MESSAGE_SIZE];
+            let session = legacy_noise
+                .respond_to_client(&mut resp_rng, st, None, &mut resp_msg)
+                .unwrap();
+            raw_server_sock.write_all(&resp_msg).await.unwrap();
+            raw_server_sock.flush().await.unwrap();
+
+            let mut stream = NoiseStream::new(raw_server_sock, session);
+            let mut buf = [0u8; 14];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hybrid->legacy");
+        };
+        block_on(join(hybrid_dial_task, raw_server_task));
+    }
+
+    #[test]
+    fn test_hybrid_wire_envelope_exact_layout() {
+        for (suite, expected_c2s, expected_s2c) in [
+            (PqNoiseSuite::X25519MlKem768AesGcmSha256, 3656usize, 2224usize),
+            (PqNoiseSuite::X25519MlKem1024AesGcmSha256, 4904usize, 3184usize),
+        ] {
+            let (client, server, server_x_pub, server_pq_pubs, _) = build_pq_pair(
+                vec![suite],
+                vec![suite],
+                PqHandshakePolicy::RequireHybrid,
+                PqHandshakePolicy::RequireHybrid,
+            );
+            let client_id = client.network_context.peer_id();
+            let server_id = server.network_context.peer_id();
+            let server_pq_pub = &server_pq_pubs[0];
+
+            // Tap raw bytes by wiring client -> proxy -> server over two MemorySocket pairs.
+            let (c_sock, mut proxy_c) = MemorySocket::new_pair();
+            let (mut proxy_s, s_sock) = MemorySocket::new_pair();
+
+            let proxy_task = async {
+                let mut c2s = vec![0u8; expected_c2s];
+                proxy_c.read_exact(&mut c2s).await.unwrap();
+
+                // Verify exact 64-byte hybrid wire envelope header + 32-byte initiator PeerId.
+                assert_eq!(&c2s[0..16], &PQ_WIRE_MAGIC);
+                assert_eq!(&c2s[16..18], &suite.as_u16().to_be_bytes());
+                assert_eq!(&c2s[18..20], &[0u8; 2]);
+                assert_eq!(
+                    &c2s[20..24],
+                    &(suite.expected_client_payload_len() as u32).to_be_bytes()
+                );
+                assert_eq!(&c2s[24..32], &[0u8; 8]);
+                assert_eq!(
+                    &c2s[32..64],
+                    &compute_hybrid_key_id(suite, &server_x_pub, server_pq_pub)
+                );
+                assert_eq!(&c2s[64..96], client_id.as_ref());
+
+                proxy_s.write_all(&c2s).await.unwrap();
+                proxy_s.flush().await.unwrap();
+
+                let mut s2c = vec![0u8; expected_s2c];
+                proxy_s.read_exact(&mut s2c).await.unwrap();
+                proxy_c.write_all(&s2c).await.unwrap();
+                proxy_c.flush().await.unwrap();
+            };
+
+            let (c_res, (s_res, ())) = block_on(join(
+                client.upgrade_outbound_with_pq(
+                    c_sock,
+                    server_id,
+                    server_x_pub,
+                    Some(server_pq_pub),
+                    AntiReplayTimestamps::now,
+                ),
+                join(server.upgrade_inbound(s_sock), proxy_task),
+            ));
+            c_res.unwrap();
+            s_res.unwrap();
+        }
+    }
+
+    #[test]
+    fn test_prefer_hybrid_never_downgrades_on_hybrid_failure() {
+        // Client is PreferHybrid and has server's PQ key in trusted_peers,
+        // but server is ClassicalOnly -> handshake must fail (never silently downgrade).
+        let (client, server, server_x_pub, server_pq_pubs, _) = build_pq_pair(
+            vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+            vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+            PqHandshakePolicy::PreferHybrid,
+            PqHandshakePolicy::ClassicalOnly,
+        );
+        let server_id = server.network_context.peer_id();
+        let (dial, listen) = MemorySocket::new_pair();
+        let (c_res, s_res) = block_on(join(
+            client.upgrade_outbound_with_pq(
+                dial,
+                server_id,
+                server_x_pub,
+                Some(&server_pq_pubs[0]),
+                AntiReplayTimestamps::now,
+            ),
+            server.upgrade_inbound(listen),
+        ));
+        assert!(c_res.is_err(), "PreferHybrid must never fall back to classical on failure");
+        assert!(matches!(
+            s_res,
+            Err(NoiseHandshakeError::PqPolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_maybe_mutual_hybrid_and_legacy_unknown_peer() {
+        use crate::noise::HandshakeSuite;
+
+        let mut rng = StdRng::from_seed(TEST_SEED);
+        let server_x = PrivateKey::generate(&mut rng);
+        let server_x_pub = server_x.public_key();
+        let server_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let server_pq_pub = server_pq.public_key();
+        let server_id = aptos_types::account_address::from_identity_public_key(server_x_pub);
+
+        let pfn_x = PrivateKey::generate(&mut rng);
+        let pfn_x_pub = pfn_x.public_key();
+        let pfn_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let pfn_id = aptos_types::account_address::from_identity_public_key(pfn_x_pub);
+
+        let network_id = NetworkId::Public;
+        let server_pam = PeersAndMetadata::new(&[network_id]);
+        let client_pam = PeersAndMetadata::new(&[network_id]);
+
+        let server = NoiseUpgrader::new_with_pq(
+            NetworkContext::new(RoleType::FullNode, network_id, server_id),
+            server_x,
+            vec![server_pq],
+            PqHandshakePolicy::PreferHybrid,
+            vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+            HandshakeAuthMode::maybe_mutual(server_pam),
+        );
+        let client = NoiseUpgrader::new_with_pq(
+            NetworkContext::new(RoleType::FullNode, network_id, pfn_id),
+            pfn_x,
+            vec![pfn_pq],
+            PqHandshakePolicy::PreferHybrid,
+            vec![PqNoiseSuite::X25519MlKem768AesGcmSha256],
+            HandshakeAuthMode::maybe_mutual(client_pam),
+        );
+
+        // 1. Unknown PFN connects over hybrid pqIK -> PeerId stays derived from x25519_pub.
+        let (dial, listen) = MemorySocket::new_pair();
+        let (c_res, s_res) = block_on(join(
+            client.upgrade_outbound_with_pq(
+                dial,
+                server_id,
+                server_x_pub,
+                Some(&server_pq_pub),
+                AntiReplayTimestamps::now,
+            ),
+            server.upgrade_inbound(listen),
+        ));
+        let (c_stream, _) = c_res.unwrap();
+        let (s_stream, got_id, got_role) = s_res.unwrap();
+        assert_eq!(got_id, pfn_id);
+        assert_eq!(got_role, PeerRole::Unknown);
+        assert_eq!(
+            c_stream.handshake_suite(),
+            HandshakeSuite::HybridX25519MlKem768
+        );
+        assert_eq!(
+            s_stream.handshake_suite(),
+            HandshakeSuite::HybridX25519MlKem768
+        );
+
+        // 2. Same unknown PFN connects over legacy Noise_IK -> same PeerId, ClassicalX25519.
+        let (dial, listen) = MemorySocket::new_pair();
+        let (c_res, s_res) = block_on(join(
+            client.upgrade_outbound(dial, server_id, server_x_pub, AntiReplayTimestamps::now),
+            server.upgrade_inbound(listen),
+        ));
+        let (c_stream, _) = c_res.unwrap();
+        let (s_stream, got_id, got_role) = s_res.unwrap();
+        assert_eq!(got_id, pfn_id);
+        assert_eq!(got_role, PeerRole::Unknown);
+        assert_eq!(c_stream.handshake_suite(), HandshakeSuite::ClassicalX25519);
+        assert_eq!(s_stream.handshake_suite(), HandshakeSuite::ClassicalX25519);
+    }
 }
