@@ -1,0 +1,135 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:20:9
+   │
+20 │         ensures result > 1;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:21:9
+   │
+21 │         ensures result > 2;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:21: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:22:9
+   │
+22 │         ensures result > 3;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:21: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:22: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:23:9
+   │
+23 │         ensures result > 4;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:21: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:22: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:23: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:24:9
+   │
+24 │         ensures result > 5;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:21: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:22: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:23: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:24: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:25:9
+   │
+25 │         ensures result > 6;
+   │         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:16: six_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:17: six_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:20: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:21: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:22: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:23: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:24: six_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:25: six_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:34:9
+   │
+34 │         ensures result * 2 == x;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:29: one_false
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:30: one_false
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:33: one_false (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:34: one_false (spec)
+
+error: base case of the loop invariant does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:61:17
+   │
+61 │                 invariant i < n;
+   │                 ^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:57: count_false
+   =         n = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:58: count_false
+   =         i = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:60: count_false
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:61: count_false
+
+error: induction case of the loop invariant does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_global.move:61:17
+   │
+61 │                 invariant i < n;
+   │                 ^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:57: count_false
+   =         n = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:58: count_false
+   =         i = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:60: count_false
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:61: count_false
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:63: count_false
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:59: count_false
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:65: count_false
+   =         i = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:59: count_false
+   =     at tests/sources/functional/split_vcs_by_assert_global.move:61: count_false
