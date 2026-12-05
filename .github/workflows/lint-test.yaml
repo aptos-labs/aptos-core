@@ -62,6 +62,8 @@ jobs:
       run_full_tests: ${{ steps.classify_event.outputs.run_full_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Classify Lint+Test event
         id: classify_event
         run: python3 .github/actions/lint-test-classifier/classify_lint_event.py
@@ -81,6 +83,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.file_change_determinator.outputs.only_docs_changed != 'true'
         with:
+          persist-credentials: false
           fetch-depth: 0 # get all the history because python-lint-tests requires it.
       - name: Run general lints
         uses: ./.github/actions/general-lints
@@ -99,6 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.file_change_determinator.outputs.only_docs_changed != 'true'
         with:
+          persist-credentials: false
           fetch-depth: 0 # get all the history because cargo xtest --change-since origin/main requires it.
       - uses: ./.github/actions/rust-prebuilt-setup
         if: ${{ needs.file_change_determinator.outputs.only_docs_changed != 'true' && needs.rust-ci-provider.outputs.provider == 'hosted' }}
@@ -118,8 +122,10 @@ jobs:
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         if: needs.file_change_determinator.outputs.only_docs_changed != 'true'
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         if: needs.file_change_determinator.outputs.only_docs_changed != 'true'
         with:
           command: check licenses
@@ -134,6 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0 # Fetch all git history for accurate target determination
       - uses: ./.github/actions/rust-prebuilt-setup
@@ -154,6 +161,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0 # Fetch all git history for accurate target determination
 

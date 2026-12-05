@@ -54,16 +54,20 @@ runs:
     - name: Check AWS args
       shell: bash
       if: inputs.AWS_ACCESS_KEY_ID != '' || inputs.AWS_SECRET_ACCESS_KEY != '' || inputs.AWS_DOCKER_ARTIFACT_REPO != ''
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.AWS_SECRET_ACCESS_KEY }}
+        AWS_DOCKER_ARTIFACT_REPO: ${{ inputs.AWS_DOCKER_ARTIFACT_REPO }}
       run: |
-        if [[ -z "${{ inputs.AWS_ACCESS_KEY_ID }}" ]]; then
+        if [[ -z "$AWS_ACCESS_KEY_ID" ]]; then
           echo "AWS_ACCESS_KEY_ID is required if AWS_SECRET_ACCESS_KEY or AWS_DOCKER_ARTIFACT_REPO is provided"
           exit 1
         fi
-        if [[ -z "${{ inputs.AWS_SECRET_ACCESS_KEY }}" ]]; then
+        if [[ -z "$AWS_SECRET_ACCESS_KEY" ]]; then
           echo "AWS_SECRET_ACCESS_KEY is required if AWS_ACCESS_KEY_ID or AWS_DOCKER_ARTIFACT_REPO is provided"
           exit 1
         fi
-        if [[ -z "${{ inputs.AWS_DOCKER_ARTIFACT_REPO }}" ]]; then
+        if [[ -z "$AWS_DOCKER_ARTIFACT_REPO" ]]; then
           echo "AWS_DOCKER_ARTIFACT_REPO is required if AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is provided"
           exit 1
         fi
@@ -77,7 +81,7 @@ runs:
 
     - id: auth
       name: "Authenticate to Google Cloud"
-      uses: "google-github-actions/auth@v2"
+      uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2
       with:
         create_credentials_file: false
         token_format: "access_token"
@@ -87,21 +91,21 @@ runs:
         export_environment_variables: ${{ inputs.EXPORT_GCP_PROJECT_VARIABLES }}
 
     - name: Login to us-west1 Google Artifact Registry
-      uses: docker/login-action@v2
+      uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
       with:
         registry: us-west1-docker.pkg.dev
         username: oauth2accesstoken
         password: ${{ steps.auth.outputs.access_token }}
 
     - name: Login to US multi-region Google Artifact Registry
-      uses: docker/login-action@v2
+      uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
       with:
         registry: us-docker.pkg.dev
         username: oauth2accesstoken
         password: ${{ steps.auth.outputs.access_token }}
 
     - name: Login to ECR
-      uses: docker/login-action@v2
+      uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
       if: inputs.AWS_ACCESS_KEY_ID != ''
       with:
         registry: ${{ inputs.AWS_DOCKER_ARTIFACT_REPO }}
@@ -111,6 +115,8 @@ runs:
     - name: Setup git credentials
       if: inputs.GIT_CREDENTIALS != ''
       shell: bash
+      env:
+        GIT_CREDENTIALS: ${{ inputs.GIT_CREDENTIALS }}
       run: |
         git config --global credential.helper store
-        echo "${{ inputs.GIT_CREDENTIALS }}" > ~/.git-credentials
+        echo "$GIT_CREDENTIALS" > ~/.git-credentials

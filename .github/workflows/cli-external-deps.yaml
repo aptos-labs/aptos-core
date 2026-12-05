@@ -14,9 +14,10 @@ jobs:
   check-dynamic-deps:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: ${{ !inputs.SKIP_JOB }}
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA }}
 
       # This will exit with failure if any of the banned dynamic deps are found.
