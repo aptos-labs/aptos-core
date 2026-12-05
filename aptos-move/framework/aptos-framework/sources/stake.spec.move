@@ -286,6 +286,7 @@ spec aptos_framework::stake {
 
     spec withdraw(owner: &signer, withdraw_amount: u64) {
         use aptos_framework::fungible_asset;
+        pragma opaque;
         pragma aborts_if_is_partial;
         // Partial: the abort conditions of `coin::deposit` beyond its summary are not specified.
         let owner_address = signer::address_of(owner);
@@ -304,6 +305,43 @@ spec aptos_framework::stake {
             amount: stake_pool.inactive.value + stake_pool.pending_inactive.value
                 - post_stake_pool.inactive.value - post_stake_pool.pending_inactive.value
         };
+        include OwnerStakeAndStoreFrame { owner_address, pool_address: owner_cap.pool_address };
+    }
+
+    /// Only the stake pool at `pool_address` and the paired APT store of `owner_address` change; an existing
+    /// pairing of APT with its fungible asset never changes.
+    spec schema OwnerStakeAndStoreFrame {
+        use aptos_framework::fungible_asset;
+        owner_address: address;
+        pool_address: address;
+        let paired = coin::spec_paired_metadata(aptos_std::type_info::type_of<AptosCoin>());
+        let post post_paired = coin::spec_paired_metadata(aptos_std::type_info::type_of<AptosCoin>());
+        ensures option::is_some(paired) ==> post_paired == paired;
+        let stake_pool = global<StakePool>(pool_address);
+        let post post_stake_pool = global<StakePool>(pool_address);
+        ensures exists<StakePool>(pool_address);
+        ensures post_stake_pool.locked_until_secs == stake_pool.locked_until_secs;
+        ensures post_stake_pool.operator_address == stake_pool.operator_address;
+        ensures post_stake_pool.delegated_voter == stake_pool.delegated_voter;
+        ensures forall addr: address {exists<StakePool>(addr)}: addr != pool_address ==>
+            exists<StakePool>(addr) == old(exists<StakePool>(addr));
+        ensures forall addr: address {global<StakePool>(addr)}: addr != pool_address ==>
+            global<StakePool>(addr) == old(global<StakePool>(addr));
+        let post post_store_addr = spec_apt_paired_store_address(owner_address);
+        ensures forall addr: address {exists<fungible_asset::FungibleStore>(addr)}:
+            addr != post_store_addr ==>
+                exists<fungible_asset::FungibleStore>(addr) == old(exists<fungible_asset::FungibleStore>(addr));
+        ensures forall addr: address {global<fungible_asset::FungibleStore>(addr)}:
+            addr != post_store_addr ==>
+                global<fungible_asset::FungibleStore>(addr) == old(global<fungible_asset::FungibleStore>(addr));
+        ensures forall addr: address {exists<fungible_asset::ConcurrentFungibleBalance>(addr)}:
+            addr != post_store_addr ==>
+                exists<fungible_asset::ConcurrentFungibleBalance>(addr)
+                    == old(exists<fungible_asset::ConcurrentFungibleBalance>(addr));
+        ensures forall addr: address {global<fungible_asset::ConcurrentFungibleBalance>(addr)}:
+            addr != post_store_addr ==>
+                global<fungible_asset::ConcurrentFungibleBalance>(addr)
+                    == old(global<fungible_asset::ConcurrentFungibleBalance>(addr));
     }
 
     spec withdraw_with_cap(owner_cap: &OwnerCapability, withdraw_amount: u64): Coin<AptosCoin> {
@@ -1006,6 +1044,7 @@ spec aptos_framework::stake {
             == stake_pool.pending_active.value + if (current) { amount } else { 0 };
         ensures post_stake_pool.inactive == stake_pool.inactive;
         ensures post_stake_pool.pending_inactive == stake_pool.pending_inactive;
+        include OwnerStakeAndStoreFrame { owner_address, pool_address };
     }
 
     spec initialize_stake_owner(
