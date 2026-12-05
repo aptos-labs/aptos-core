@@ -197,4 +197,33 @@ module aptos_framework::pq_network_config_tests {
         pq_network_config::on_new_epoch_for_test();
         assert!(pq_network_config::get_active_validator_count() == 0, 8);
     }
+
+    #[test(aptos_framework = @0x1, validator = @0x123)]
+    fun test_feature_disable_clears_validator_pq_network_set_on_next_epoch(
+        aptos_framework: &signer,
+        validator: &signer,
+    ) {
+        setup_test_validator(aptos_framework, validator, true);
+
+        let pk768 = make_bytes(MLKEM768_PUBLIC_KEY_LEN, 9);
+        pq_network_config::update_pq_network_keys(
+            validator,
+            @0x123,
+            vector[SUITE_X25519_MLKEM768],
+            vector[pk768],
+            vector[],
+            vector[],
+        );
+        pq_network_config::on_new_epoch_for_test();
+        assert!(pq_network_config::get_active_validator_count() == 1, 1);
+
+        // Governance kill switch: disable PQ_NETWORK_CONFIG and advance epoch.
+        features::change_feature_flags_for_testing(
+            aptos_framework,
+            vector[],
+            vector[features::get_pq_network_config_feature()],
+        );
+        pq_network_config::on_new_epoch_for_test();
+        assert!(pq_network_config::get_active_validator_count() == 0, 2);
+    }
 }

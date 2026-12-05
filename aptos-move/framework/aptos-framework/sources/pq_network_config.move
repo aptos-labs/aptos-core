@@ -153,12 +153,24 @@ module aptos_framework::pq_network_config {
     }
 
     /// Snapshot published validator PQ configs into `ValidatorPqNetworkSet` at epoch boundary.
+    /// If `PQ_NETWORK_CONFIG` is disabled via governance, clears `ValidatorPqNetworkSet` so
+    /// disabling the feature flag acts as a clean one-epoch rollback kill switch.
     public(friend) fun on_new_epoch() acquires PendingValidatorPqConfigs, ValidatorPqNetworkSet {
-        if (!features::is_pq_network_config_enabled()) {
+        if (!exists<ValidatorPqNetworkSet>(@aptos_framework)) {
             return
         };
-        if (!exists<PendingValidatorPqConfigs>(@aptos_framework)
-            || !exists<ValidatorPqNetworkSet>(@aptos_framework)) {
+        if (!features::is_pq_network_config_enabled()) {
+            let pq_set = borrow_global_mut<ValidatorPqNetworkSet>(@aptos_framework);
+            if (!pq_set.active_validators.is_empty()
+                || !pq_set.pending_inactive.is_empty()
+                || !pq_set.pending_active.is_empty()) {
+                pq_set.active_validators = vector::empty();
+                pq_set.pending_inactive = vector::empty();
+                pq_set.pending_active = vector::empty();
+            };
+            return
+        };
+        if (!exists<PendingValidatorPqConfigs>(@aptos_framework)) {
             return
         };
 
