@@ -1192,20 +1192,18 @@ impl CliCommand<TransactionSummary> for UpdatePqNetworkKeys {
     }
 
     async fn execute(mut self) -> CliTypedResult<TransactionSummary> {
-        use aptos_crypto::{ml_kem::PqPublicKey, ValidCryptoMaterialStringExt};
+        use aptos_crypto::ml_kem::PqPublicKey;
 
         let parse_pq_keys = |inputs: &[String]| -> CliTypedResult<(Vec<u16>, Vec<Vec<u8>>)> {
             let mut suites = Vec::with_capacity(inputs.len());
             let mut keys = Vec::with_capacity(inputs.len());
             for raw in inputs {
-                let pk = serde_json::from_str::<PqPublicKey>(&format!("\"{}\"", raw))
-                    .or_else(|_| PqPublicKey::from_encoded_string(raw))
-                    .map_err(|err| {
-                        CliError::CommandArgumentError(format!(
-                            "Invalid PQ public key '{}': {}",
-                            raw, err
-                        ))
-                    })?;
+                let pk = PqPublicKey::parse_str(raw).map_err(|err| {
+                    CliError::CommandArgumentError(format!(
+                        "Invalid PQ public key '{}': {}",
+                        raw, err
+                    ))
+                })?;
                 suites.push(pk.suite().as_u16());
                 keys.push(pk.as_bytes().to_vec());
             }

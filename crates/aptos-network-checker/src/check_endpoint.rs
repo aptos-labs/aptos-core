@@ -10,7 +10,6 @@ use aptos_config::{
 use aptos_crypto::{
     ml_kem::{PqPrivateKey, PqPublicKey},
     x25519::{self, PRIVATE_KEY_SIZE},
-    ValidCryptoMaterialStringExt,
 };
 use aptos_network::{
     application::storage::PeersAndMetadata,
@@ -50,7 +49,7 @@ pub async fn check_endpoint(
         .pq_public_key
         .as_deref()
         .map(|raw| {
-            PqPublicKey::from_encoded_string(raw)
+            PqPublicKey::parse_str(raw)
                 .with_context(|| format!("Invalid --pq-public-key '{}'", raw))
         })
         .transpose()?;
@@ -215,7 +214,8 @@ fn build_upgrade_context(
                 .set_trusted_peers(&network_id, trusted)
                 .expect("network_id registered");
         }
-        let ephemeral_pq_sk = PqPrivateKey::from_seed(suite, [0u8; 64]);
+        let mut rng = rand::rngs::OsRng;
+        let ephemeral_pq_sk = PqPrivateKey::generate(suite, &mut rng);
         NoiseUpgrader::new_with_pq(
             network_context,
             private_key,
