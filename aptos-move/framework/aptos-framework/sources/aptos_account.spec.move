@@ -92,10 +92,41 @@ spec aptos_framework::aptos_account {
     }
 
     spec transfer(source: &signer, to: address, amount: u64) {
+        use aptos_std::type_info;
+        use std::option;
+        pragma opaque;
         include CreateAccountTransferAbortsIf;
         include AptTransfer;
         /// [high-level-req-5.1]
         ensures account::spec_exists_at(to);
+        // An existing pairing of APT with its fungible asset never changes.
+        let paired = coin::spec_paired_metadata(type_info::type_of<AptosCoin>());
+        let post post_paired = coin::spec_paired_metadata(type_info::type_of<AptosCoin>());
+        ensures option::is_some(paired) ==> post_paired == paired;
+        let from_store = spec_apt_store_address(signer::address_of(source));
+        let to_store = spec_apt_store_address(to);
+        // A zero transfer leaves the balance of `to` unchanged, and the store of `source` is kept.
+        ensures amount == 0 ==> fungible_asset::spec_balance(to_store)
+            == if (old(exists<fungible_asset::FungibleStore>(to_store))) {
+                old(fungible_asset::spec_balance(to_store))
+            } else { 0 };
+        ensures old(exists<fungible_asset::FungibleStore>(from_store))
+            ==> exists<fungible_asset::FungibleStore>(from_store);
+        // Only the APT stores of `source` and `to` change.
+        ensures forall addr: address {exists<fungible_asset::FungibleStore>(addr)}:
+            addr != from_store && addr != to_store ==>
+                exists<fungible_asset::FungibleStore>(addr) == old(exists<fungible_asset::FungibleStore>(addr));
+        ensures forall addr: address {global<fungible_asset::FungibleStore>(addr)}:
+            addr != from_store && addr != to_store ==>
+                global<fungible_asset::FungibleStore>(addr) == old(global<fungible_asset::FungibleStore>(addr));
+        ensures forall addr: address {exists<fungible_asset::ConcurrentFungibleBalance>(addr)}:
+            addr != from_store && addr != to_store ==>
+                exists<fungible_asset::ConcurrentFungibleBalance>(addr)
+                    == old(exists<fungible_asset::ConcurrentFungibleBalance>(addr));
+        ensures forall addr: address {global<fungible_asset::ConcurrentFungibleBalance>(addr)}:
+            addr != from_store && addr != to_store ==>
+                global<fungible_asset::ConcurrentFungibleBalance>(addr)
+                    == old(global<fungible_asset::ConcurrentFungibleBalance>(addr));
     }
 
     spec assert_account_exists(addr: address) {
