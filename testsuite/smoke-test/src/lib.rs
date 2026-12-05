@@ -42,6 +42,8 @@ mod keyless;
 #[cfg(test)]
 mod network;
 #[cfg(test)]
+mod network_pq;
+#[cfg(test)]
 mod priority_fee;
 #[cfg(test)]
 mod randomness;
