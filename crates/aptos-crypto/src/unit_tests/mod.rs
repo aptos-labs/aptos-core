@@ -17,3 +17,4 @@ mod multi_ed25519_test;
 mod noise_test;
 mod secp256k1_ecdsa_test;
 mod secp256r1_ecdsa_test;
+mod slh_dsa_sha2_128s_test;
