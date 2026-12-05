@@ -38,7 +38,10 @@ use aptos_config::{
     config::{AccessControlPolicy, Peer, PeerRole, PeerSet},
     network_id::NetworkContext,
 };
-use aptos_crypto::{ml_kem::PqPublicKey, x25519};
+use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPublicKey},
+    x25519,
+};
 use aptos_infallible::RwLock;
 use aptos_logger::prelude::*;
 use aptos_netcore::transport::ConnectionOrigin;
@@ -136,6 +139,9 @@ pub struct ConnectivityManager<TBackoff> {
     num_dials_before_backoff: usize,
     /// The maximum number of addresses to ping in parallel per peer (for latency aware dialing)
     max_parallel_peer_latency_pings: usize,
+    /// Locally enabled PQ suites (empty when ClassicalOnly or no local PQ keys configured).
+    /// Used to gracefully upgrade long-lived classical connections when both peers publish PQ keys.
+    local_pq_suites: HashSet<PqNoiseSuite>,
 }
 
 /// Different sources for peer addresses, ordered by priority (Onchain=highest,
@@ -444,11 +450,16 @@ where
             access_control_policy,
             num_dials_before_backoff,
             max_parallel_peer_latency_pings,
+            local_pq_suites: HashSet::new(),
         };
-
         // Set the initial seed config addresses and public keys
         connmgr.handle_update_discovered_peers(DiscoverySource::Config, seeds);
         connmgr
+    }
+
+    /// Set the locally enabled PQ suites for automatic staggered classical -> hybrid upgrades.
+    pub fn set_local_pq_suites(&mut self, suites: HashSet<PqNoiseSuite>) {
+        self.local_pq_suites = suites;
     }
 
     /// Checks if a peer is allowed based on the access control policy
@@ -582,6 +593,53 @@ where
                         stale_peer.short_str(),
                         disconnect_error
                     );
+                }
+            }
+
+            // Phase 2 live upgrade: if our own PQ key is published on-chain for a locally enabled
+            // suite, gracefully disconnect at most ONE long-lived classical connection per tick
+            // (initiated only by the lower PeerId) so it immediately reconnects over hybrid pqIK.
+            if !self.local_pq_suites.is_empty() {
+                let local_peer_id = self.network_context.peer_id();
+                let published_self_suites: HashSet<PqNoiseSuite> = trusted_peers
+                    .get(&local_peer_id)
+                    .map(|p| {
+                        p.pq_keys
+                            .iter()
+                            .map(|k| k.suite())
+                            .filter(|s| self.local_pq_suites.contains(s))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if !published_self_suites.is_empty() {
+                    let upgrade_candidate = self
+                        .connected
+                        .iter()
+                        .filter(|(peer_id, metadata)| {
+                            !metadata.handshake_suite.is_post_quantum()
+                                && local_peer_id < **peer_id
+                                && trusted_peers.get(peer_id).is_some_and(|peer| {
+                                    peer.pq_keys
+                                        .iter()
+                                        .any(|k| published_self_suites.contains(&k.suite()))
+                                })
+                        })
+                        .map(|(peer_id, _)| *peer_id)
+                        .min();
+
+                    if let Some(peer_id) = upgrade_candidate {
+                        info!(
+                            NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
+                            "{} Gracefully reconnecting classical peer {} to upgrade to hybrid PQ",
+                            self.network_context,
+                            peer_id.short_str()
+                        );
+                        let _ = self
+                            .connection_reqs_tx
+                            .disconnect_peer(peer_id, DisconnectReason::StaleConnection)
+                            .await;
+                    }
                 }
             }
         }

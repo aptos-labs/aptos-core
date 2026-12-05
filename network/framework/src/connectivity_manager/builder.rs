@@ -75,6 +75,16 @@ impl ConnectivityManagerBuilder {
         self.conn_mgr_reqs_tx.clone()
     }
 
+    pub fn with_local_pq_suites(
+        &mut self,
+        suites: std::collections::HashSet<aptos_crypto::ml_kem::PqNoiseSuite>,
+    ) -> &mut Self {
+        if let Some(cm) = self.connectivity_manager.as_mut() {
+            cm.set_local_pq_suites(suites);
+        }
+        self
+    }
+
     pub fn start(&mut self, executor: &Handle) {
         let conn_mgr = self
             .connectivity_manager
