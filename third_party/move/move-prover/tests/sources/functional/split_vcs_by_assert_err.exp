@@ -1,0 +1,16 @@
+Move prover returns: exiting with compilation errors
+error: property `split_vcs_by_assert` is not valid in this context
+   ┌─ tests/sources/functional/split_vcs_by_assert_err.move:10:9
+   │
+10 │         pragma split_vcs_by_assert;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   = valid pragmas here are: aborts_if_is_partial, aborts_if_is_strict, emits_is_partial, emits_is_strict, heartbeats, inference, intrinsic, unroll, verex_verify, verify
+
+error: property `split_vcs_by_assert` is not valid in this context
+   ┌─ tests/sources/functional/split_vcs_by_assert_err.move:15:9
+   │
+15 │         pragma split_vcs_by_assert;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   = valid pragmas here are: bv, intrinsic

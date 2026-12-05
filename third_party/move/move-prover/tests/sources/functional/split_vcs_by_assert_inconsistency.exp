@@ -1,0 +1,9 @@
+Move prover returns: exiting with verification errors
+error: there is an inconsistent assumption in the function, which may allow any post-condition (including false) to be proven
+   ┌─ tests/sources/functional/split_vcs_by_assert_inconsistency.move:13:5
+   │
+13 │ ╭     fun always_abort(x: u64): u64 {
+14 │ │         if (x == x) { abort 0 };
+15 │ │         x
+16 │ │     }
+   │ ╰─────^
