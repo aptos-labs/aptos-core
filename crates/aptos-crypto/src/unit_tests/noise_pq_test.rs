@@ -169,3 +169,40 @@ fn test_pq_ik_rejects_suite_mismatch_and_truncated_messages() {
         Err(NoiseError::MsgTooShort)
     ));
 }
+
+#[test]
+fn test_pq_ik_rejects_low_order_x25519_point() {
+    let mut rng = StdRng::from_seed(TEST_SEED);
+    let suite = PqNoiseSuite::X25519MlKem768AesGcmSha256;
+    let initiator = PqNoiseConfig::new(
+        x25519::PrivateKey::generate(&mut rng),
+        PqPrivateKey::generate(suite, &mut rng),
+    );
+    let responder = PqNoiseConfig::new(
+        x25519::PrivateKey::generate(&mut rng),
+        PqPrivateKey::generate(suite, &mut rng),
+    );
+
+    // Low-order all-zero X25519 public key must be rejected on initiate_connection.
+    let zero_x = x25519::PublicKey::from([0u8; x25519::PUBLIC_KEY_SIZE]);
+    assert!(matches!(
+        initiator.initiate_connection(&mut rng, b"p", zero_x, responder.pq_public_key(), None),
+        Err(NoiseError::WrongPublicKeyReceived)
+    ));
+
+    // Low-order all-zero ephemeral X25519 in Message 1 must be rejected by responder.
+    let (_st, mut msg1) = initiator
+        .initiate_connection(
+            &mut rng,
+            b"p",
+            responder.x25519_public_key(),
+            responder.pq_public_key(),
+            None,
+        )
+        .unwrap();
+    msg1[..x25519::PUBLIC_KEY_SIZE].fill(0);
+    assert!(matches!(
+        responder.parse_client_init_message(b"p", &msg1),
+        Err(NoiseError::WrongPublicKeyReceived)
+    ));
+}

@@ -23,6 +23,25 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Length of an AES-256-GCM nonce in bytes (4 zero bytes + 8-byte counter, 0 for handshake AEAD).
 const HANDSHAKE_NONCE: [u8; 12] = [0u8; 12];
 
+/// Execute X25519 DH and reject low-order points producing an all-zero shared secret
+/// (RFC 7748 Section 6.1) in constant time so classical security cannot be stripped.
+#[inline]
+fn x25519_dh_checked(
+    sk: &x25519::PrivateKey,
+    pk: &x25519::PublicKey,
+) -> Result<[u8; x25519::PUBLIC_KEY_SIZE], NoiseError> {
+    let mut shared = sk.diffie_hellman(pk);
+    let mut acc = 0u8;
+    for byte in shared {
+        acc |= byte;
+    }
+    if acc == 0 {
+        shared.zeroize();
+        return Err(NoiseError::WrongPublicKeyReceived);
+    }
+    Ok(shared)
+}
+
 /// Mix arbitrary data into the running Noise transcript hash `h`.
 #[inline]
 fn mix_hash(h: &mut [u8; 32], data: &[u8]) {
@@ -227,7 +246,7 @@ impl PqNoiseConfig {
         mix_hash(&mut h, e_kem_pub_bytes);
 
         // 3. Hybrid es: X25519 DH + ML-KEM encaps to responder static KEM key.
-        let mut es_dh = e_x25519.diffie_hellman(&remote_x25519);
+        let mut es_dh = x25519_dh_checked(&e_x25519, &remote_x25519)?;
         let mut unused_k = mix_key(&mut ck, &es_dh)?;
         es_dh.zeroize();
         unused_k.zeroize();
@@ -249,7 +268,7 @@ impl PqNoiseConfig {
         mix_hash(&mut h, &enc_s);
 
         // 5. Classical ss_dh for immediate Message 1 static binding + encrypt payload (anti-replay timestamp).
-        let mut ss_dh = self.x25519_private_key.diffie_hellman(&remote_x25519);
+        let mut ss_dh = x25519_dh_checked(&self.x25519_private_key, &remote_x25519)?;
         let mut k = mix_key(&mut ck, &ss_dh)?;
         ss_dh.zeroize();
 
@@ -299,7 +318,7 @@ impl PqNoiseConfig {
         off += x25519::PUBLIC_KEY_SIZE;
 
         // 2. Hybrid ee: X25519 DH + ML-KEM decaps with initiator ephemeral KEM key.
-        let mut ee_dh = state.e_x25519.diffie_hellman(&re_x25519);
+        let mut ee_dh = x25519_dh_checked(&state.e_x25519, &re_x25519)?;
         let mut k_tmp = mix_key(&mut state.ck, &ee_dh)?;
         ee_dh.zeroize();
         k_tmp.zeroize();
@@ -317,7 +336,7 @@ impl PqNoiseConfig {
         k_tmp.zeroize();
 
         // 3. Hybrid se: X25519 DH + ML-KEM decaps with initiator static KEM key.
-        let mut se_dh = self.x25519_private_key.diffie_hellman(&re_x25519);
+        let mut se_dh = x25519_dh_checked(&self.x25519_private_key, &re_x25519)?;
         let mut k_tmp = mix_key(&mut state.ck, &se_dh)?;
         se_dh.zeroize();
         k_tmp.zeroize();
@@ -398,7 +417,7 @@ impl PqNoiseConfig {
         off += pk_len;
 
         // 3. Hybrid es: X25519 DH + ML-KEM decaps using cached responder static decapsulation key.
-        let mut es_dh = self.x25519_private_key.diffie_hellman(&re_x25519);
+        let mut es_dh = x25519_dh_checked(&self.x25519_private_key, &re_x25519)?;
         let mut k_tmp = mix_key(&mut ck, &es_dh)?;
         es_dh.zeroize();
         k_tmp.zeroize();
@@ -430,7 +449,7 @@ impl PqNoiseConfig {
             .map_err(|_| NoiseError::WrongPublicKeyReceived)?;
 
         // 5. Classical ss_dh + decrypt payload (anti-replay timestamp).
-        let mut ss_dh = self.x25519_private_key.diffie_hellman(&rs_x25519);
+        let mut ss_dh = x25519_dh_checked(&self.x25519_private_key, &rs_x25519)?;
         let mut k = mix_key(&mut ck, &ss_dh)?;
         ss_dh.zeroize();
 
@@ -483,7 +502,7 @@ impl PqNoiseConfig {
         mix_hash(&mut state.h, e_x25519_pub.as_slice());
 
         // 2. Hybrid ee: X25519 DH + ML-KEM encaps to initiator ephemeral KEM key.
-        let mut ee_dh = e_x25519.diffie_hellman(&state.re_x25519);
+        let mut ee_dh = x25519_dh_checked(&e_x25519, &state.re_x25519)?;
         let mut k_tmp = mix_key(&mut state.ck, &ee_dh)?;
         ee_dh.zeroize();
         k_tmp.zeroize();
@@ -498,7 +517,7 @@ impl PqNoiseConfig {
         k_tmp.zeroize();
 
         // 3. Hybrid se: X25519 DH + ML-KEM encaps to initiator static KEM key.
-        let mut se_dh = e_x25519.diffie_hellman(&state.rs_x25519);
+        let mut se_dh = x25519_dh_checked(&e_x25519, &state.rs_x25519)?;
         let mut k_tmp = mix_key(&mut state.ck, &se_dh)?;
         se_dh.zeroize();
         k_tmp.zeroize();
