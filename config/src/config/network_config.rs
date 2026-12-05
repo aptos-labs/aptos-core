@@ -322,26 +322,56 @@ impl NetworkConfig {
         }
     }
 
+    /// Best-effort read of locally configured PQ keys without panicking if an external
+    /// file/storage backend is unavailable during offline config sanitization.
+    fn try_pq_identity_keys(&self) -> Option<Vec<PqPrivateKey>> {
+        match &self.identity {
+            Identity::FromConfig(config) => Some(
+                config
+                    .pq_keys
+                    .iter()
+                    .map(|k| k.private_key())
+                    .collect(),
+            ),
+            Identity::FromStorage(config) => {
+                if config.pq_key_names.is_empty() {
+                    return Some(Vec::new());
+                }
+                let storage: Storage = (&config.backend).into();
+                config
+                    .pq_key_names
+                    .iter()
+                    .map(|name| storage.get::<PqPrivateKey>(name).ok().map(|r| r.value))
+                    .collect()
+            },
+            Identity::FromFile(config) => IdentityBlob::from_file(&config.path)
+                .ok()
+                .map(|blob| blob.pq_network_private_keys.unwrap_or_default()),
+            Identity::None => Some(Vec::new()),
+        }
+    }
+
     /// Validate post-quantum networking configuration bounds.
     pub fn verify_pq_config(&self) -> Result<(), Error> {
-        let pq_keys = self.pq_identity_keys();
-        if pq_keys.len() > MAX_LOCAL_PQ_KEYS {
-            return Err(Error::InvariantViolation(format!(
-                "Too many local PQ network private keys configured: {} (max {})",
-                pq_keys.len(),
-                MAX_LOCAL_PQ_KEYS
-            )));
+        if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid
+            && self.pq_preferred_suites.is_empty()
+        {
+            return Err(Error::InvariantViolation(
+                "pq_handshake_policy=require_hybrid requires non-empty pq_preferred_suites"
+                    .to_string(),
+            ));
         }
-        if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid {
-            if pq_keys.is_empty() {
+        if let Some(pq_keys) = self.try_pq_identity_keys() {
+            if pq_keys.len() > MAX_LOCAL_PQ_KEYS {
+                return Err(Error::InvariantViolation(format!(
+                    "Too many local PQ network private keys configured: {} (max {})",
+                    pq_keys.len(),
+                    MAX_LOCAL_PQ_KEYS
+                )));
+            }
+            if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid && pq_keys.is_empty() {
                 return Err(Error::InvariantViolation(
                     "pq_handshake_policy=require_hybrid requires at least one local PQ private key"
-                        .to_string(),
-                ));
-            }
-            if self.pq_preferred_suites.is_empty() {
-                return Err(Error::InvariantViolation(
-                    "pq_handshake_policy=require_hybrid requires non-empty pq_preferred_suites"
                         .to_string(),
                 ));
             }

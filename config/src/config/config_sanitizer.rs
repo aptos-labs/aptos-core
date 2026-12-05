@@ -147,6 +147,17 @@ fn sanitize_fullnode_network_configs(
                 ),
             ));
         }
+
+        // Validate post-quantum handshake policy and key bounds
+        if let Err(err) = fullnode_network_config.verify_pq_config() {
+            return Err(Error::ConfigSanitizerFailed(
+                sanitizer_name,
+                format!(
+                    "Invalid PQ config for fullnode network {}: {}",
+                    network_id, err
+                ),
+            ));
+        }
     }
 
     Ok(())
@@ -192,6 +203,14 @@ fn sanitize_validator_network_config(
             return Err(Error::ConfigSanitizerFailed(
                 sanitizer_name,
                 "Mutual authentication must be enabled for the validator network!".into(),
+            ));
+        }
+
+        // Validate post-quantum handshake policy and key bounds
+        if let Err(err) = validator_network_config.verify_pq_config() {
+            return Err(Error::ConfigSanitizerFailed(
+                sanitizer_name,
+                format!("Invalid PQ config for validator network: {}", err),
             ));
         }
     }
@@ -402,5 +421,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, Error::ConfigSanitizerFailed(_, _)));
+    }
+
+    #[test]
+    fn test_sanitize_rejects_require_hybrid_without_pq_keys() {
+        use crate::config::PqHandshakePolicy;
+
+        let validator_cfg = NodeConfig {
+            validator_network: Some(NetworkConfig {
+                network_id: NetworkId::Validator,
+                mutual_authentication: true,
+                pq_handshake_policy: PqHandshakePolicy::RequireHybrid,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = sanitize_validator_network_config(
+            &validator_cfg,
+            NodeType::Validator,
+            Some(ChainId::testnet()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ConfigSanitizerFailed(_, _)));
+
+        let fullnode_cfg = NodeConfig {
+            full_node_networks: vec![NetworkConfig {
+                network_id: NetworkId::Public,
+                pq_handshake_policy: PqHandshakePolicy::RequireHybrid,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = sanitize_fullnode_network_configs(
+            &fullnode_cfg,
+            NodeType::PublicFullnode,
+            Some(ChainId::testnet()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ConfigSanitizerFailed(_, _)));
     }
 }
