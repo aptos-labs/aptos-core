@@ -242,8 +242,8 @@ pub struct UpgradeContext {
     supported_protocols: Arc<BTreeMap<MessagingProtocolVersion, ProtocolIdSet>>,
     chain_id: ChainId,
     network_id: NetworkId,
-    /// Round-robin index for cycling across rotated PQ keys when a peer advertises 2 keys.
-    pq_dial_attempt: std::sync::atomic::AtomicUsize,
+    /// Per-peer round-robin index for cycling across rotated PQ keys when a peer advertises 2 keys.
+    pq_dial_attempts: aptos_infallible::Mutex<std::collections::HashMap<PeerId, usize>>,
 }
 
 impl UpgradeContext {
@@ -260,8 +260,16 @@ impl UpgradeContext {
             supported_protocols: Arc::new(supported_protocols),
             chain_id,
             network_id,
-            pq_dial_attempt: std::sync::atomic::AtomicUsize::new(0),
+            pq_dial_attempts: aptos_infallible::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn next_pq_dial_attempt(&self, peer_id: PeerId) -> usize {
+        let mut map = self.pq_dial_attempts.lock();
+        let entry = map.entry(peer_id).or_insert(0);
+        let idx = *entry;
+        *entry = entry.wrapping_add(1);
+        idx
     }
 }
 
@@ -392,9 +400,7 @@ pub async fn upgrade_outbound<T: TSocket>(
     let socket = fut_socket.await?;
 
     // Deterministically select peer's PQ key if both sides support a common suite.
-    let dial_idx = ctxt
-        .pq_dial_attempt
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dial_idx = ctxt.next_pq_dial_attempt(remote_peer_id);
     let remote_pq_pubkey = ctxt.noise.select_outbound_pq_key(remote_peer_id, dial_idx);
 
     // noise handshake (strict no-downgrade enforced inside upgrade_outbound_with_pq)

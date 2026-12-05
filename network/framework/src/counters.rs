@@ -83,6 +83,23 @@ pub fn connections_rejected(
     ])
 }
 
+pub static APTOS_CONNECTIONS_BY_SUITE: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "aptos_connections_by_suite",
+        "Number of currently active peer connections by negotiated Noise handshake suite",
+        &["role_type", "network_id", "handshake_suite"]
+    )
+    .unwrap()
+});
+
+pub fn connections_by_suite(network_context: &NetworkContext, suite: HandshakeSuite) -> IntGauge {
+    APTOS_CONNECTIONS_BY_SUITE.with_label_values(&[
+        network_context.role().as_str(),
+        network_context.network_id().as_str(),
+        suite.as_str(),
+    ])
+}
+
 pub static APTOS_NETWORK_HANDSHAKES_COMPLETED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_handshakes_completed",

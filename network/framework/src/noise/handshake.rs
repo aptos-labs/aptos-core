@@ -258,10 +258,22 @@ impl NoiseUpgrader {
         pq_preferred_suites: Vec<PqNoiseSuite>,
         auth_mode: HandshakeAuthMode,
     ) -> Self {
-        let pq_configs = pq_keys
-            .into_iter()
-            .map(|pq_sk| noise_pq::PqNoiseConfig::new(key.clone(), pq_sk))
-            .collect();
+        let pq_configs = if pq_keys.is_empty() {
+            Vec::new()
+        } else {
+            let mut key_bytes = aptos_crypto::ValidCryptoMaterial::to_bytes(&key);
+            let configs = pq_keys
+                .into_iter()
+                .map(|pq_sk| {
+                    let x_sk = x25519::PrivateKey::try_from(key_bytes.as_slice())
+                        .expect("valid x25519 private key bytes");
+                    noise_pq::PqNoiseConfig::new(x_sk, pq_sk)
+                })
+                .collect();
+            key_bytes.fill(0);
+            std::hint::black_box(&key_bytes);
+            configs
+        };
         Self {
             network_context,
             noise_config: noise::NoiseConfig::new(key),
