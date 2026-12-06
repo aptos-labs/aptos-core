@@ -535,6 +535,14 @@ pub fn verify(
     // The paths the verifier receives are absolute but for the source, which
     // the export records relative to the current directory.
     let mut command = Command::new(&runner.program);
+    let mut verex_options: Vec<String> = std::env::var("VEREX_OPTIONS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|entry| !entry.is_empty() && !entry.trim_start().starts_with("verex.certify="))
+        .map(str::to_owned)
+        .collect();
+    verex_options.push("verex.certify=true".to_owned());
+    command.env("VEREX_OPTIONS", verex_options.join(","));
     command
         .envs(runner.env.iter().map(|(name, value)| (name, value)))
         .args(&runner.prefix_args)

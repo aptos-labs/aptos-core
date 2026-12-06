@@ -337,7 +337,7 @@ fn elaborate_source(
     let verex_move_package = move_model_exchange::roots::verex_root()?.join("verex-move");
     let _elaboration_permit = ElaborationPermit::acquire();
     let output = Command::new("lake")
-        .args(["env", "lean", "--json"])
+        .args(["env", "lean", "-Dweak.verex.certify=true", "--json"])
         .arg(&source_path)
         .current_dir(&verex_move_package)
         .env("VEREX_XIR_OUTPUT", &xir_path)
