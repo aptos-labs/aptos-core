@@ -1,6 +1,39 @@
 processed 4 tasks
 task 1 lines 9-66:  publish [//! A generic function whose type parameter's `drop` is inferred, published]
+Error: compilation errors:
+ error: a function whose body the crate does not state is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:31:5
+   │
+31 │     pub fn left<T>(both: Both<T>) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.dependency` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:31:5
+   │
+31 │     pub fn left<T>(both: Both<T>) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.refused` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:31:5
+   │
+31 │     pub fn left<T>(both: Both<T>) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+
+exiting with Verex elaboration errors
 task 2 lines 68-68:  run 0x42::drop_inferred::first_of --args 4u64 6u64
-return values: 4
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 3 lines 70-70:  run 0x42::drop_inferred::settle_passed --args 7u64
-return values: 7
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}

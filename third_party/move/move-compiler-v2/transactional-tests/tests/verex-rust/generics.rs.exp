@@ -1,11 +1,63 @@
 processed 7 tasks
 task 1 lines 9-77:  publish [/// Type parameters bounded only by abilities: a generic function called at an]
+Error: compilation errors:
+ error: the function property `function.boundedTypeParameters` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:33:5
+   │
+33 │     pub fn first_of_two<T: Copy>(value: &Pair<T>) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.boundedTypeParameters` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:39:5
+   │
+39 │     pub fn publish<T: Store + 'static>(account: &Signer, value: T) {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.boundedTypeParameters` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:42:5
+   │
+42 │     pub fn stored<T: Copy + Store + 'static>(addr: Address) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+
+exiting with Verex elaboration errors
 task 2 lines 79-79:  run 0x42::generics::identity_u64 --args 7u64
-return values: 7
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 3 lines 81-81:  run 0x42::generics::pair_first_copied --args 8u64 9u64
-return values: 8
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 4 lines 83-83:  run 0x42::generics::pair_borrowed --args 11u64 12u64
-return values: 11
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 5 lines 85-85:  run 0x42::generics::publish_u64 --signers 0x42 --args 23u64
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 6 lines 87-87:  run 0x42::generics::stored_u64 --args @0x42
-return values: 23
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
