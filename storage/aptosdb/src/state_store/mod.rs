@@ -909,7 +909,7 @@ impl LiveState {
         );
         let current_state = self.current_state_locked().clone();
         let (hot_state, state) = self.persisted_state.get_state();
-        let (new_state, _state_reads, hot_state_updates) = current_state
+        let (new_state, _state_reads, hot_state_updates, _cold_state_updates) = current_state
             .ledger_state()
             .update_with_db_reader(&state, hot_state, &state_update_refs, state_db.clone())?;
         let state_summary = self.persisted_state.get_state_summary();
@@ -1009,12 +1009,13 @@ impl StateStore {
         let live = self.live()?;
         let current = live.current_state_locked().ledger_state();
         let (hot_state, persisted) = live.persisted_state.get_state();
-        let (new_state, reads, hot_state_updates) = current.update_with_db_reader(
-            &persisted,
-            hot_state,
-            state_update_refs,
-            self.state_db.clone(),
-        )?;
+        let (new_state, reads, hot_state_updates, _cold_state_updates) = current
+            .update_with_db_reader(
+                &persisted,
+                hot_state,
+                state_update_refs,
+                self.state_db.clone(),
+            )?;
 
         self.put_state_updates(
             &new_state,
@@ -1043,8 +1044,8 @@ impl StateStore {
             self.get_usage(base_version)?,
             EffectiveHotStateConfig::from_local(HotStateConfig::default()),
         );
-        let (new_state, reads, _hot_state_updates) = LedgerState::new(base.clone())
-            .update_with_db_reader(
+        let (new_state, reads, _hot_state_updates, _cold_state_updates) =
+            LedgerState::new(base.clone()).update_with_db_reader(
                 &base,
                 Arc::new(EmptyHotState),
                 state_update_refs,
