@@ -165,8 +165,8 @@ impl StateComputeResult {
             state: &self.execution_output.result_state,
             state_summary: &self.state_checkpoint_output.state_summary,
             state_update_refs: self.execution_output.to_commit.state_update_refs(),
-            state_reads: &self.execution_output.state_reads,
             hot_state_updates: &self.execution_output.hot_state_updates,
+            cold_state_updates: &self.execution_output.cold_state_updates,
             position_state_summary: self.state_checkpoint_output.position_state_summary.as_ref(),
             order_state_summary: self.state_checkpoint_output.order_state_summary.as_ref(),
             collateral_state_summary: self

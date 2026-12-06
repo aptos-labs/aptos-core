@@ -11,7 +11,7 @@ use aptos_config::config::HotStateConfig;
 use aptos_drop_helper::DropHelper;
 use aptos_storage_interface::state_store::{
     collateral::CollateralOverlay, orders::OrderOverlay, positions::PositionOverlay,
-    state::LedgerState, state_view::cached_state_view::ShardedStateCache, HotStateUpdates,
+    state::LedgerState, ColdStateUpdates, HotStateUpdates,
 };
 use aptos_types::{
     contract_event::ContractEvent,
@@ -43,8 +43,8 @@ impl ExecutionOutput {
         positions: Option<PositionOverlay>,
         orders: Option<OrderOverlay>,
         collateral: Option<CollateralOverlay>,
-        state_reads: ShardedStateCache,
         hot_state_updates: HotStateUpdates,
+        cold_state_updates: ColdStateUpdates,
         block_end_info: Option<BlockEndInfo>,
         next_epoch_state: Option<EpochState>,
         subscribable_events: Planned<Vec<ContractEvent>>,
@@ -73,8 +73,8 @@ impl ExecutionOutput {
             positions,
             orders,
             collateral,
-            state_reads,
             hot_state_updates,
+            cold_state_updates,
             block_end_info,
             next_epoch_state,
             subscribable_events,
@@ -97,12 +97,12 @@ impl ExecutionOutput {
             to_commit: TransactionsToKeep::new_empty(),
             to_discard: TransactionsWithOutput::new_empty(),
             to_retry: TransactionsWithOutput::new_empty(),
-            state_reads: ShardedStateCache::new_empty(state.version()),
             result_state: state,
             positions,
             orders,
             collateral,
             hot_state_updates: HotStateUpdates::new_empty(),
+            cold_state_updates: ColdStateUpdates::new_empty(),
             block_end_info: None,
             next_epoch_state: None,
             subscribable_events: Planned::ready(vec![]),
@@ -126,8 +126,8 @@ impl ExecutionOutput {
             positions: None,
             orders: None,
             collateral: None,
-            state_reads: ShardedStateCache::new_empty(None),
             hot_state_updates: HotStateUpdates::new_empty(),
+            cold_state_updates: ColdStateUpdates::new_empty(),
             block_end_info: None,
             next_epoch_state: None,
             subscribable_events: Planned::ready(vec![]),
@@ -154,8 +154,8 @@ impl ExecutionOutput {
             positions: self.positions.clone(),
             orders: self.orders.clone(),
             collateral: self.collateral.clone(),
-            state_reads: ShardedStateCache::new_empty(self.next_version().checked_sub(1)),
             hot_state_updates: HotStateUpdates::new_empty(),
+            cold_state_updates: ColdStateUpdates::new_empty(),
             block_end_info: None,
             next_epoch_state: self.next_epoch_state.clone(),
             subscribable_events: Planned::ready(vec![]),
@@ -207,11 +207,10 @@ pub struct Inner {
     /// Native collateral index after this chunk. `None` when trading-native
     /// storage is off.
     pub collateral: Option<CollateralOverlay>,
-    /// State items read during execution, useful for calculating the state storge usage and
-    /// indices used by the db pruner.
-    pub state_reads: ShardedStateCache,
     /// Updates to hot state, mainly used to compute hot state root hashes.
     pub hot_state_updates: HotStateUpdates,
+    /// Writes to cold state, used to compute the state root hash and to persist the cold state.
+    pub cold_state_updates: ColdStateUpdates,
 
     /// Optional StateCheckpoint payload
     pub block_end_info: Option<BlockEndInfo>,
