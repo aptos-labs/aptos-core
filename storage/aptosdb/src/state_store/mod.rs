@@ -928,6 +928,7 @@ impl LiveState {
         self.buffered_state.lock().update_and_report(
             updated,
             hot_state_updates,
+            cold_state_updates,
             0,    /* estimated_items, doesn't matter since we sync-commit */
             true, /* sync_commit */
         )?;
@@ -1727,7 +1728,7 @@ mod test_only {
                         new_ledger_state,
                         new_state_summary,
                     ),
-                    hot_state_updates,
+                    (hot_state_updates, cold_state_updates),
                     0,    /* estimated_items, doesn't matter since we sync-commit */
                     true, /* sync_commit */
                 )
