@@ -286,6 +286,26 @@ impl StateSlot {
         self.value_version_opt().expect("expecting occupied")
     }
 
+    /// Version of the cold KV row with the key's current cold value. `None` if cold has no value.
+    pub fn cold_value_version_opt(&self) -> Option<Version> {
+        match &self.kind {
+            ColdVacant => None,
+            ColdOccupied { value_version, .. } => Some(*value_version),
+            HotVacant { cold_copy, .. } => match cold_copy {
+                ColdCopy::InSync => None,
+                ColdCopy::Behind { version } => *version,
+            },
+            HotOccupied {
+                value_version,
+                cold_copy,
+                ..
+            } => match cold_copy {
+                ColdCopy::InSync => Some(*value_version),
+                ColdCopy::Behind { version } => *version,
+            },
+        }
+    }
+
     pub fn to_hot(self, hot_since_version: Version) -> Self {
         let kind = match self.kind {
             ColdOccupied {
@@ -423,6 +443,29 @@ mod tests {
             value: StateValue::new_legacy(b"v".to_vec().into()),
         });
         assert_eq!(hot_vacant(ColdCopy::InSync).to_cold(30).kind(), &ColdVacant);
+    }
+
+    #[test]
+    fn test_cold_value_version() {
+        let cold = |value_opt: Option<(Version, StateValue)>| {
+            StateSlot::from_db_get(StateKey::raw(b"k"), value_opt)
+        };
+        assert_eq!(cold(None).cold_value_version_opt(), None);
+        assert_eq!(
+            cold(Some((10, StateValue::new_legacy(b"v".to_vec().into())))).cold_value_version_opt(),
+            Some(10)
+        );
+
+        assert_eq!(
+            hot_occupied(10, ColdCopy::InSync).cold_value_version_opt(),
+            Some(10)
+        );
+        assert_eq!(hot_vacant(ColdCopy::InSync).cold_value_version_opt(), None);
+        for version in [None, Some(5)] {
+            let behind = ColdCopy::Behind { version };
+            assert_eq!(hot_occupied(10, behind).cold_value_version_opt(), version);
+            assert_eq!(hot_vacant(behind).cold_value_version_opt(), version);
+        }
     }
 
     #[test]

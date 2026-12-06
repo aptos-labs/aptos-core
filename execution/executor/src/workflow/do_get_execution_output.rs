@@ -465,12 +465,13 @@ impl Parser {
             },
         )?;
 
-        let (result_state, hot_state_updates) = parent_state.update_with_memorized_reads(
-            base_state_view.persisted_hot_state(),
-            base_state_view.persisted_state(),
-            to_commit.state_update_refs(),
-            base_state_view.memorized_reads(),
-        )?;
+        let (result_state, hot_state_updates, _cold_state_updates) = parent_state
+            .update_with_memorized_reads(
+                base_state_view.persisted_hot_state(),
+                base_state_view.persisted_state(),
+                to_commit.state_update_refs(),
+                base_state_view.memorized_reads(),
+            )?;
         let state_reads = base_state_view.into_memorized_reads();
         // Beside `result_state`: same inputs, same chaining off the parent,
         // and the same split at the inner state checkpoint.
