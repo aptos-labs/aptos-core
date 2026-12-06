@@ -353,6 +353,7 @@ impl ProverOptions {
                 use_cvc5: self.cvc5 || base_opts.backend.use_cvc5,
                 boogie_flags: vec![],
                 generate_smt: self.dump || base_opts.backend.generate_smt,
+                random_seed: self.random_seed.unwrap_or(base_opts.backend.random_seed),
                 proc_cores: self.proc_cores.unwrap_or(base_opts.backend.proc_cores),
                 vc_timeout: self.vc_timeout.unwrap_or(base_opts.backend.vc_timeout),
                 global_timeout_overwrite: !self.disallow_global_timeout_to_be_overwritten,
@@ -479,4 +480,23 @@ pub fn configure_aptos_custom_natives(options: &mut Options) {
             module_instance_names: move_prover_boogie_backend::options::custom_native_options(),
             provides_cmp_model: true,
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProverOptions;
+    use tempfile::TempDir;
+
+    #[test]
+    fn random_seed_overrides_boogie_backend_default() {
+        let package_path = TempDir::new().unwrap();
+        let options = ProverOptions {
+            random_seed: Some(42),
+            ..ProverOptions::default()
+        };
+
+        let converted = options.convert_options(package_path.path()).unwrap();
+
+        assert_eq!(converted.backend.random_seed, 42);
+    }
 }
