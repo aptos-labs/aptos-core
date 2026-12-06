@@ -597,12 +597,7 @@ impl LedgerState {
         hot_state: Arc<dyn HotStateView>,
         updates: &StateUpdateRefs,
         reader: Arc<dyn CheckpointStateReader>,
-    ) -> Result<(
-        LedgerState,
-        ShardedStateCache,
-        HotStateUpdates,
-        ColdStateUpdates,
-    )> {
+    ) -> Result<(LedgerState, HotStateUpdates, ColdStateUpdates)> {
         let state_view = CachedStateView::new_impl(
             StateViewId::Miscellaneous,
             reader,
@@ -612,14 +607,12 @@ impl LedgerState {
         );
         state_view.prime_cache(updates, PrimingPolicy::All)?;
 
-        let (updated, hot_state_updates, cold_state_updates) = self.update_with_memorized_reads(
+        self.update_with_memorized_reads(
             hot_state,
             persisted_snapshot,
             updates,
             state_view.memorized_reads(),
-        )?;
-        let state_reads = state_view.into_memorized_reads();
-        Ok((updated, state_reads, hot_state_updates, cold_state_updates))
+        )
     }
 
     pub fn is_the_same(&self, other: &Self) -> bool {
