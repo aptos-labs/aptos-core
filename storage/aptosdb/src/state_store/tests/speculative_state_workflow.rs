@@ -783,7 +783,7 @@ fn update_state(
     state_by_version: Arc<StateByVersion>,
     empty: LedgerStateWithSummary,
     persisted_state: PersistedState,
-    to_summary_update: Sender<(Chunk, LedgerState, HotStateUpdates)>,
+    to_summary_update: Sender<(Chunk, LedgerState, HotStateUpdates, ColdStateUpdates)>,
 ) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -843,7 +843,7 @@ fn update_state(
         parent_state = next_state.clone();
 
         to_summary_update
-            .send((block, next_state, hot_state_updates))
+            .send((block, next_state, hot_state_updates, cold_state_updates))
             .expect("send() failed.");
     }
 
@@ -855,12 +855,14 @@ fn update_state_summary(
     state_by_version: Arc<StateByVersion>,
     empty: LedgerStateWithSummary,
     persisted_state: PersistedState,
-    from_state_update: Receiver<(Chunk, LedgerState, HotStateUpdates)>,
+    from_state_update: Receiver<(Chunk, LedgerState, HotStateUpdates, ColdStateUpdates)>,
     to_db_commit: Sender<LedgerStateWithSummary>,
 ) {
     let mut parent_summary = empty.ledger_state_summary();
 
-    while let Ok((block, ledger_state, hot_state_updates)) = from_state_update.recv() {
+    while let Ok((block, ledger_state, hot_state_updates, cold_state_updates)) =
+        from_state_update.recv()
+    {
         let persisted_summary = persisted_state.get_state_summary();
 
         let next_summary = parent_summary
@@ -868,6 +870,7 @@ fn update_state_summary(
                 &ProvableStateSummary::new(persisted_summary, state_by_version.as_ref())
                     .with_full_proof_one_in(2),
                 &hot_state_updates,
+                &cold_state_updates,
                 block.update_refs(),
             )
             .unwrap();
