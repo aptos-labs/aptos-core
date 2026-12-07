@@ -6,12 +6,13 @@
 //! Each test drives a small block through real Move execution and inspects the block epilogue's
 //! `to_make_hot` set. The invariants under test are: a slot only *read* in the block is promoted, a
 //! slot the block *writes* (by any transaction) is not, and the promotion set is identical under
-//! sequential and parallel execution. Targeted tests cover each kind of read the VM records (plain
-//! resources, resource-group members, table items, modules, on-chain configs) plus the `exists`
-//! behavior and discard handling, and — for each write kind enumerated by `storage_keys_written`
-//! (plain resources, resource groups, aggregator v1 materializations/deltas, in-place delayed
-//! fields, and modules) — that a written slot is excluded from promotion. On top of `to_make_hot`,
-//! the epilogue's write set also promotes the slots the epilogue itself reads.
+//! sequential and parallel execution, and with cold and warm node-local caches. Targeted tests
+//! cover each kind of read the VM records (plain resources, resource-group members, table items,
+//! modules, on-chain configs) plus the `exists` behavior and discard handling, and — for each write
+//! kind enumerated by `storage_keys_written` (plain resources, resource groups, aggregator v1
+//! materializations/deltas, in-place delayed fields, and modules) — that a written slot is excluded
+//! from promotion. On top of `to_make_hot`, the epilogue's write set also promotes the slots the
+//! epilogue itself reads.
 
 use crate::{aggregator, assert_success, tests::common, MoveHarness};
 use aptos_block_executor::txn_provider::default::DefaultTxnProvider;
@@ -27,7 +28,7 @@ use aptos_types::{
     },
     chain_id::ChainId,
     move_utils::MemberId,
-    on_chain_config::{CurrentTimeMicroseconds, FeatureFlag, Features},
+    on_chain_config::{BlockGasLimitType, CurrentTimeMicroseconds, FeatureFlag, Features},
     state_store::{
         state_key::{inner::StateKeyInner, StateKey},
         table::TableHandle,
@@ -86,6 +87,13 @@ fn new_block_executor(concurrency_level: usize) -> AptosVMBlockExecutor {
     )
 }
 
+/// The hot state accumulator requires `add_block_limit_outcome_onchain`; `with_features` turns on
+/// `hotness_in_epilogue` (in default features), which selects the V2 epilogue payload carrying
+/// `to_make_hot`.
+fn onchain_config() -> BlockExecutorConfigFromOnchain {
+    BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default())
+}
+
 /// As [`execute_and_get_hot_state_promotions`], on the given executor. Blocks with consecutive
 /// `block_number`s chain, so the executor keeps its cross-block caches between them.
 fn execute_on(
@@ -99,11 +107,21 @@ fn execute_on(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
-    // The hot state accumulator requires `add_block_limit_outcome_onchain`;
-    // `with_features` turns on `hotness_in_epilogue` (in default features), which
-    // selects the V2 epilogue payload carrying `to_make_hot`.
-    let onchain_config =
-        BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default());
+    execute_with_config(executor, h, txns, block_number, onchain_config())
+}
+
+fn execute_with_config(
+    executor: &AptosVMBlockExecutor,
+    h: &MoveHarness,
+    txns: Vec<Transaction>,
+    block_number: u8,
+    onchain_config: BlockExecutorConfigFromOnchain,
+) -> (
+    Vec<TransactionStatus>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+) {
     let txn_provider = DefaultTxnProvider::new_without_info(into_signature_verified_block(txns));
     let block_output = executor
         .execute_block(
@@ -161,9 +179,9 @@ fn execute_on(
 }
 
 /// Executes `txns` as a block at sequential (concurrency 1) and parallel (concurrency 4) settings,
-/// asserts both promote exactly the same keys, and returns the sequential run's statuses, the
-/// shared promotion set, and the keys the block wrote. Routing every test through here gives
-/// sequential/parallel parity coverage for free.
+/// and on an executor with warm caches. Asserts all promote exactly the same keys, and returns the
+/// sequential run's statuses, the shared promotion set, and the keys the block wrote. Routing
+/// every test through here gives sequential/parallel and cold/warm parity coverage for free.
 fn promotions(
     h: &MoveHarness,
     txns: Vec<Transaction>,
@@ -186,9 +204,13 @@ fn promotions_with_epilogue_hotness(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
+    // As on a node, where it is on by default.
+    set_layout_caches(true);
+
     let (statuses, sequential, sequential_hotness, written) =
         execute_and_get_hot_state_promotions(h, txns.clone(), 1);
-    let (_, parallel, parallel_hotness, _) = execute_and_get_hot_state_promotions(h, txns, 4);
+    let (_, parallel, parallel_hotness, _) =
+        execute_and_get_hot_state_promotions(h, txns.clone(), 4);
     assert_eq!(
         sequential, parallel,
         "sequential and parallel execution must promote the same keys",
@@ -196,6 +218,19 @@ fn promotions_with_epilogue_hotness(
     assert_eq!(
         sequential_hotness, parallel_hotness,
         "sequential and parallel execution must produce the same epilogue hotness",
+    );
+
+    // Running the block once fills the executor's caches (modules, layouts) for the second run.
+    let executor = new_block_executor(4);
+    execute_on(&executor, h, txns.clone(), 0);
+    let (_, warm, warm_hotness, _) = execute_on(&executor, h, txns, 1);
+    assert_eq!(
+        sequential, warm,
+        "execution with cold and warm caches must promote the same keys",
+    );
+    assert_eq!(
+        sequential_hotness, warm_hotness,
+        "execution with cold and warm caches must produce the same epilogue hotness",
     );
     (statuses, sequential, sequential_hotness, written)
 }
@@ -807,6 +842,82 @@ fn test_epilogue_reads_are_promoted() {
         assert!(!to_make_hot.contains(&key), "{:?} is in the payload", key);
         assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
         assert!(!written.contains(&key));
+    }
+}
+
+fn onchain_config_with_block_gas_limit(block_gas_limit: u64) -> BlockExecutorConfigFromOnchain {
+    let mut config = onchain_config();
+    match &mut config.block_gas_limit_type {
+        BlockGasLimitType::ComplexLimitV1 {
+            effective_block_gas_limit,
+            ..
+        } => *effective_block_gas_limit = block_gas_limit,
+        BlockGasLimitType::NoLimit | BlockGasLimitType::Limit(_) => {
+            unreachable!("the test config has a complex limit")
+        },
+    }
+    config
+}
+
+/// A block cut short by the block gas limit only promotes what the transactions before the cut
+/// read. Parallel execution also runs later transactions speculatively, and their reads must not
+/// leak into the promotions.
+#[test]
+fn test_block_cut_by_gas_limit_promotes_committed_reads_only() {
+    const NUM_TXNS: usize = 12;
+
+    let (mut h, _owner) = setup();
+    // Each transaction looks for a resource under an address no other transaction touches.
+    let targets: Vec<_> = (0..NUM_TXNS)
+        .map(|_| *h.new_account_with_key_pair().address())
+        .collect();
+    let txns: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            let sender = h.new_account_with_key_pair();
+            read_txn(&mut h, &sender, "check_exists", target)
+        })
+        .collect();
+    let num_committed = |statuses: &[TransactionStatus]| {
+        statuses[..NUM_TXNS]
+            .iter()
+            .filter(|status| !status.is_retry())
+            .count()
+    };
+
+    // Find a limit that cuts the block partway.
+    let mut block_gas_limit = 1;
+    let (statuses, sequential, sequential_hotness) = loop {
+        let (statuses, to_make_hot, hotness, _) = execute_with_config(
+            &new_block_executor(1),
+            &h,
+            txns.clone(),
+            0,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        if num_committed(&statuses) >= 3 {
+            break (statuses, to_make_hot, hotness);
+        }
+        block_gas_limit *= 2;
+    };
+    assert!(num_committed(&statuses) < NUM_TXNS, "the block is not cut");
+    for (i, target) in targets.iter().enumerate() {
+        let key = StateKey::resource(target, &helper_struct("Plain")).unwrap();
+        assert_eq!(sequential.contains(&key), i < num_committed(&statuses));
+    }
+
+    // How far speculation gets past the cut varies from run to run.
+    for _ in 0..10 {
+        let (parallel_statuses, parallel, parallel_hotness, _) = execute_with_config(
+            &new_block_executor(8),
+            &h,
+            txns.clone(),
+            0,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        assert_eq!(statuses, parallel_statuses);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential_hotness, parallel_hotness);
     }
 }
 
