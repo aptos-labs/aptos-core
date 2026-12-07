@@ -58,13 +58,10 @@ fn run_pq_handshake(suite: PqNoiseSuite) {
     assert_eq!(init_session.get_remote_static(), resp_x_pub);
     assert_eq!(init_session.get_remote_pq_static(), Some(&resp_pq_pub));
     assert_eq!(init_session.pq_suite(), Some(suite));
-    assert_eq!(
-        init_session.remote_static_key(),
-        RemoteStaticKey::Hybrid {
-            x25519: resp_x_pub,
-            pq: resp_pq_pub,
-        }
-    );
+    assert_eq!(init_session.remote_static_key(), RemoteStaticKey::Hybrid {
+        x25519: resp_x_pub,
+        pq: resp_pq_pub,
+    });
     assert_eq!(resp_session.get_remote_static(), init_x_pub);
     assert_eq!(resp_session.get_remote_pq_static(), Some(&init_pq_pub));
 

@@ -249,18 +249,18 @@ impl NetworkBuilder {
             config.max_parallel_peer_latency_pings,
         );
 
-        let local_pq_suites: HashSet<_> =
-            if config.pq_handshake_policy == aptos_config::config::PqHandshakePolicy::ClassicalOnly
-            {
-                HashSet::new()
-            } else {
-                config
-                    .pq_identity_keys()
-                    .into_iter()
-                    .map(|sk| sk.suite())
-                    .filter(|s| config.pq_preferred_suites.contains(s))
-                    .collect()
-            };
+        let local_pq_suites: HashSet<_> = if config.pq_handshake_policy
+            == aptos_config::config::PqHandshakePolicy::ClassicalOnly
+        {
+            HashSet::new()
+        } else {
+            config
+                .pq_identity_keys()
+                .into_iter()
+                .map(|sk| sk.suite())
+                .filter(|s| config.pq_preferred_suites.contains(s))
+                .collect()
+        };
         if let Some(cm_builder) = network_builder.connectivity_manager_builder.as_mut() {
             cm_builder.with_local_pq_suites(local_pq_suites);
         }

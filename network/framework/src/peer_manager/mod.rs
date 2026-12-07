@@ -231,11 +231,8 @@ where
         }
         counters::connections_by_suite(&self.network_context, HandshakeSuite::ClassicalX25519)
             .set(classical);
-        counters::connections_by_suite(
-            &self.network_context,
-            HandshakeSuite::HybridX25519MlKem768,
-        )
-        .set(hybrid768);
+        counters::connections_by_suite(&self.network_context, HandshakeSuite::HybridX25519MlKem768)
+            .set(hybrid768);
         counters::connections_by_suite(
             &self.network_context,
             HandshakeSuite::HybridX25519MlKem1024,

@@ -121,8 +121,10 @@ impl Stream for RestStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aptos_rest_client::aptos_api_types::{AptosError, AptosErrorCode};
-    use aptos_rest_client::error::AptosErrorResponse;
+    use aptos_rest_client::{
+        aptos_api_types::{AptosError, AptosErrorCode},
+        error::AptosErrorResponse,
+    };
 
     fn make_api_error(status: u16, code: AptosErrorCode) -> RestError {
         let status_code = match status {
@@ -147,7 +149,10 @@ mod tests {
 
         // 404 ResourceNotFound -> graceful None for pre-PQ chains.
         let not_found = make_api_error(404, AptosErrorCode::ResourceNotFound);
-        assert_eq!(handle_optional_pq_set_response(Err(not_found)).unwrap(), None);
+        assert_eq!(
+            handle_optional_pq_set_response(Err(not_found)).unwrap(),
+            None
+        );
 
         // 500 InternalError -> propagated as Err (must NOT silently downgrade PQ keys).
         let server_err = make_api_error(500, AptosErrorCode::InternalError);

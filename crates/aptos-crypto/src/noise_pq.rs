@@ -326,8 +326,8 @@ impl PqNoiseConfig {
         let ct_ee_bytes = &received_message[off..off + ct_len];
         mix_hash(&mut state.h, ct_ee_bytes);
         off += ct_len;
-        let ct_ee = PqCiphertext::from_bytes(suite, ct_ee_bytes)
-            .map_err(|_| NoiseError::Decrypt)?;
+        let ct_ee =
+            PqCiphertext::from_bytes(suite, ct_ee_bytes).map_err(|_| NoiseError::Decrypt)?;
         let ss_ee = state
             .e_kem
             .decapsulate(&ct_ee)
@@ -344,8 +344,8 @@ impl PqNoiseConfig {
         let ct_se_bytes = &received_message[off..off + ct_len];
         mix_hash(&mut state.h, ct_se_bytes);
         off += ct_len;
-        let ct_se = PqCiphertext::from_bytes(suite, ct_se_bytes)
-            .map_err(|_| NoiseError::Decrypt)?;
+        let ct_se =
+            PqCiphertext::from_bytes(suite, ct_se_bytes).map_err(|_| NoiseError::Decrypt)?;
         let ss_se = self
             .pq_decapsulation_key
             .decapsulate(&ct_se)
@@ -359,12 +359,8 @@ impl PqNoiseConfig {
         mix_hash(&mut state.h, enc_payload);
 
         let (k1, k2) = split_keys(&state.ck)?;
-        let session = NoiseSession::new_hybrid(
-            k1,
-            k2,
-            state.remote_x25519,
-            state.remote_pq.clone(),
-        );
+        let session =
+            NoiseSession::new_hybrid(k1, k2, state.remote_x25519, state.remote_pq.clone());
         Ok((payload, session))
     }
 
@@ -425,8 +421,8 @@ impl PqNoiseConfig {
         let ct_es_bytes = &received_message[off..off + ct_len];
         mix_hash(&mut h, ct_es_bytes);
         off += ct_len;
-        let ct_es = PqCiphertext::from_bytes(suite, ct_es_bytes)
-            .map_err(|_| NoiseError::Decrypt)?;
+        let ct_es =
+            PqCiphertext::from_bytes(suite, ct_es_bytes).map_err(|_| NoiseError::Decrypt)?;
         let ss_es = self
             .pq_decapsulation_key
             .decapsulate(&ct_es)
@@ -537,12 +533,7 @@ impl PqNoiseConfig {
         mix_hash(&mut state.h, &enc_payload);
 
         let (k1, k2) = split_keys(&state.ck)?;
-        let session = NoiseSession::new_hybrid(
-            k2,
-            k1,
-            state.rs_x25519,
-            state.rs_kem.clone(),
-        );
+        let session = NoiseSession::new_hybrid(k2, k1, state.rs_x25519, state.rs_kem.clone());
         Ok((msg2, session))
     }
 }

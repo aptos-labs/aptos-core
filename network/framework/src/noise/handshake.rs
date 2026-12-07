@@ -345,7 +345,10 @@ impl NoiseUpgrader {
     }
 
     /// Find the first locally configured `PqNoiseConfig` matching `suite` (if enabled by preference list).
-    fn find_local_pq_config_for_suite(&self, suite: PqNoiseSuite) -> Option<&noise_pq::PqNoiseConfig> {
+    fn find_local_pq_config_for_suite(
+        &self,
+        suite: PqNoiseSuite,
+    ) -> Option<&noise_pq::PqNoiseConfig> {
         if !self.pq_preferred_suites.contains(&suite) {
             return None;
         }
@@ -915,7 +918,8 @@ impl NoiseUpgrader {
             ));
         }
 
-        let payload_len = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
+        let payload_len =
+            u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
         let expected_payload_len = suite.expected_client_payload_len();
         if payload_len != expected_payload_len {
             return Err(NoiseHandshakeError::InvalidPqHeader(format!(
@@ -984,25 +988,21 @@ impl NoiseUpgrader {
 
         // Authenticate both X25519 and ML-KEM static public keys.
         let peer_role = match (&self.auth_mode, prechecked_peer) {
-            (HandshakeAuthMode::Mutual { .. }, Some(peer)) => {
-                Self::authenticate_inbound_hybrid(
-                    remote_peer_short,
-                    &peer,
-                    &remote_x25519_pk,
-                    &remote_pq_pk,
-                )
-            },
+            (HandshakeAuthMode::Mutual { .. }, Some(peer)) => Self::authenticate_inbound_hybrid(
+                remote_peer_short,
+                &peer,
+                &remote_x25519_pk,
+                &remote_pq_pk,
+            ),
             (HandshakeAuthMode::Mutual { .. }, None) => Err(
                 NoiseHandshakeError::UnauthenticatedClient(remote_peer_short, remote_peer_id),
             ),
-            (HandshakeAuthMode::MaybeMutual(_), Some(peer)) => {
-                Self::authenticate_inbound_hybrid(
-                    remote_peer_short,
-                    &peer,
-                    &remote_x25519_pk,
-                    &remote_pq_pk,
-                )
-            },
+            (HandshakeAuthMode::MaybeMutual(_), Some(peer)) => Self::authenticate_inbound_hybrid(
+                remote_peer_short,
+                &peer,
+                &remote_x25519_pk,
+                &remote_pq_pk,
+            ),
             (HandshakeAuthMode::MaybeMutual(_), None) => {
                 let derived_remote_peer_id =
                     aptos_types::account_address::from_identity_public_key(remote_x25519_pk);
@@ -1023,37 +1023,35 @@ impl NoiseUpgrader {
 
         // Check anti-replay timestamp in Mutual mode, but DEFER storing it until encrypted
         // HandshakeMsg v1 provides PQ key confirmation.
-        let pending_commit = if let Some(anti_replay_timestamps) =
-            self.auth_mode.anti_replay_timestamps()
-        {
-            if payload.len() != AntiReplayTimestamps::TIMESTAMP_SIZE {
-                return Err(NoiseHandshakeError::MissingAntiReplayTimestamp(
-                    remote_peer_short,
-                ));
-            }
-            let mut ts_bytes = [0u8; AntiReplayTimestamps::TIMESTAMP_SIZE];
-            ts_bytes.copy_from_slice(&payload);
-            let client_timestamp = u64::from_le_bytes(ts_bytes);
-            let client_key_id =
-                compute_hybrid_key_id(suite, &remote_x25519_pk, &remote_pq_pk);
+        let pending_commit =
+            if let Some(anti_replay_timestamps) = self.auth_mode.anti_replay_timestamps() {
+                if payload.len() != AntiReplayTimestamps::TIMESTAMP_SIZE {
+                    return Err(NoiseHandshakeError::MissingAntiReplayTimestamp(
+                        remote_peer_short,
+                    ));
+                }
+                let mut ts_bytes = [0u8; AntiReplayTimestamps::TIMESTAMP_SIZE];
+                ts_bytes.copy_from_slice(&payload);
+                let client_timestamp = u64::from_le_bytes(ts_bytes);
+                let client_key_id = compute_hybrid_key_id(suite, &remote_x25519_pk, &remote_pq_pk);
 
-            if anti_replay_timestamps
-                .read()
-                .is_replay_key_id(&client_key_id, client_timestamp)
-            {
-                return Err(NoiseHandshakeError::ServerReplayDetected(
-                    remote_peer_short,
-                    client_timestamp,
-                ));
-            }
-            Some(PendingAntiReplayCommit {
-                anti_replay_timestamps: anti_replay_timestamps.clone(),
-                key_id: client_key_id,
-                timestamp: client_timestamp,
-            })
-        } else {
-            None
-        };
+                if anti_replay_timestamps
+                    .read()
+                    .is_replay_key_id(&client_key_id, client_timestamp)
+                {
+                    return Err(NoiseHandshakeError::ServerReplayDetected(
+                        remote_peer_short,
+                        client_timestamp,
+                    ));
+                }
+                Some(PendingAntiReplayCommit {
+                    anti_replay_timestamps: anti_replay_timestamps.clone(),
+                    key_id: client_key_id,
+                    timestamp: client_timestamp,
+                })
+            } else {
+                None
+            };
 
         let mut rng = rand::rngs::OsRng;
         let (server_response, session) = local_pq_cfg
@@ -1623,11 +1621,10 @@ mod test {
                 PeerRole::ValidatorFullNode,
             ),
         );
-        insert_new_trusted_peers(
-            &peers_and_metadata,
-            NetworkId::Public,
-            vec![client_peer, server_peer],
-        );
+        insert_new_trusted_peers(&peers_and_metadata, NetworkId::Public, vec![
+            client_peer,
+            server_peer,
+        ]);
 
         // Create an in-memory socket for testing
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
@@ -1751,7 +1748,13 @@ mod test {
             all_suites,
             HandshakeAuthMode::mutual(peers_and_metadata.clone()),
         );
-        (client, server, server_x_pub, server_pq_pubs, peers_and_metadata)
+        (
+            client,
+            server,
+            server_x_pub,
+            server_pq_pubs,
+            peers_and_metadata,
+        )
     }
 
     #[test]
@@ -1915,7 +1918,10 @@ mod test {
             },
             server.upgrade_inbound(listen),
         ));
-        assert!(matches!(s_res, Err(NoiseHandshakeError::InvalidPqHeader(_))));
+        assert!(matches!(
+            s_res,
+            Err(NoiseHandshakeError::InvalidPqHeader(_))
+        ));
     }
 
     #[test]
@@ -2034,8 +2040,7 @@ mod test {
 
         let hybrid_x = PrivateKey::generate(&mut rng);
         let hybrid_x_pub = hybrid_x.public_key();
-        let hybrid_pq =
-            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let hybrid_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
         let hybrid_id = PeerId::random();
 
         let network_id = NetworkId::Validator;
@@ -2043,7 +2048,11 @@ mod test {
         insert_new_trusted_peers(&peers_and_metadata, network_id, vec![
             (
                 legacy_id,
-                Peer::new(vec![], [legacy_x_pub].into_iter().collect(), PeerRole::Validator),
+                Peer::new(
+                    vec![],
+                    [legacy_x_pub].into_iter().collect(),
+                    PeerRole::Validator,
+                ),
             ),
             (
                 hybrid_id,
@@ -2149,8 +2158,16 @@ mod test {
     #[test]
     fn test_hybrid_wire_envelope_exact_layout() {
         for (suite, expected_c2s, expected_s2c) in [
-            (PqNoiseSuite::X25519MlKem768AesGcmSha256, 3656usize, 2224usize),
-            (PqNoiseSuite::X25519MlKem1024AesGcmSha256, 4904usize, 3184usize),
+            (
+                PqNoiseSuite::X25519MlKem768AesGcmSha256,
+                3656usize,
+                2224usize,
+            ),
+            (
+                PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+                4904usize,
+                3184usize,
+            ),
         ] {
             let (client, server, server_x_pub, server_pq_pubs, _) = build_pq_pair(
                 vec![suite],
@@ -2231,7 +2248,10 @@ mod test {
             ),
             server.upgrade_inbound(listen),
         ));
-        assert!(c_res.is_err(), "PreferHybrid must never fall back to classical on failure");
+        assert!(
+            c_res.is_err(),
+            "PreferHybrid must never fall back to classical on failure"
+        );
         assert!(matches!(
             s_res,
             Err(NoiseHandshakeError::PqPolicyViolation(_))
@@ -2245,8 +2265,7 @@ mod test {
         let mut rng = StdRng::from_seed(TEST_SEED);
         let server_x = PrivateKey::generate(&mut rng);
         let server_x_pub = server_x.public_key();
-        let server_pq =
-            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
+        let server_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
         let server_pq_pub = server_pq.public_key();
         let server_id = aptos_types::account_address::from_identity_public_key(server_x_pub);
 

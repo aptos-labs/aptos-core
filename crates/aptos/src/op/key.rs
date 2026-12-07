@@ -16,7 +16,9 @@ use crate::{
 };
 use aptos_config::config::{Peer, PeerRole};
 use aptos_crypto::{
-    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType,
+    bls12381, ed25519,
+    ed25519::Ed25519PrivateKey,
+    encoding_type::EncodingType,
     ml_kem::{PqNoiseSuite, PqPrivateKey},
     x25519, PrivateKey, ValidCryptoMaterial,
 };

@@ -86,21 +86,26 @@ async fn publish_validator_pq_key(
             .unwrap()
             .into_inner()
             .sequence_number;
-        let operator_account =
-            LocalAccount::new(pool_addr, AccountKey::from_private_key(operator_sk.clone()), seq);
-        let txn = operator_account.sign_with_transaction_builder(
-            info.transaction_factory()
-                .payload(aptos_stdlib::pq_network_config_update_pq_network_keys(
+        let operator_account = LocalAccount::new(
+            pool_addr,
+            AccountKey::from_private_key(operator_sk.clone()),
+            seq,
+        );
+        let txn =
+            operator_account.sign_with_transaction_builder(info.transaction_factory().payload(
+                aptos_stdlib::pq_network_config_update_pq_network_keys(
                     pool_addr,
                     vec![pq_pubkey.suite().as_u16()],
                     vec![pq_pubkey.as_bytes().to_vec()],
                     vec![],
                     vec![],
-                )),
-        );
+                ),
+            ));
         match info.client().submit_and_wait(&txn).await {
             Ok(_) => return,
-            Err(err) if err.to_string().contains("ERECONFIGURATION_IN_PROGRESS") && attempt < 19 => {
+            Err(err)
+                if err.to_string().contains("ERECONFIGURATION_IN_PROGRESS") && attempt < 19 =>
+            {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             },
             Err(err) => panic!("update_pq_network_keys transaction failed: {:?}", err),
@@ -244,8 +249,14 @@ async fn test_pq_local_testnet_comparison() {
         a_classical += sum_handshakes_for_suite(v, "classical_x25519").await;
         a_hybrid += sum_handshakes_for_suite(v, "hybrid_x25519_mlkem768").await;
     }
-    assert!(a_classical > 0, "baseline must complete classical handshakes");
-    assert_eq!(a_hybrid, 0, "baseline ClassicalOnly must have 0 hybrid handshakes");
+    assert!(
+        a_classical > 0,
+        "baseline must complete classical handshakes"
+    );
+    assert_eq!(
+        a_hybrid, 0,
+        "baseline ClassicalOnly must have 0 hybrid handshakes"
+    );
     drop(swarm_a);
 
     // -------------------------------------------------------------------------
@@ -292,7 +303,12 @@ async fn test_pq_local_testnet_comparison() {
     publish_validator_pq_key(&mut swarm_b, 0, &pq_keys_b[0].public_key()).await;
     publish_validator_pq_key(&mut swarm_b, 1, &pq_keys_b[1].public_key()).await;
     let rest_b = swarm_b.validators().next().unwrap().rest_client();
-    let cur_epoch_b = rest_b.get_ledger_information().await.unwrap().into_inner().epoch;
+    let cur_epoch_b = rest_b
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .epoch;
     wait_until_epoch(&rest_b, cur_epoch_b + 1, Duration::from_secs(60)).await;
 
     // Restart validator 0 to trigger fresh handshakes: 0<->1 must upgrade to hybrid_x25519_mlkem768
@@ -365,7 +381,12 @@ async fn test_pq_local_testnet_comparison() {
         publish_validator_pq_key(&mut swarm_c, idx, &pq_keys_c[idx].public_key()).await;
     }
     let rest_c = swarm_c.validators().next().unwrap().rest_client();
-    let cur_epoch_c = rest_c.get_ledger_information().await.unwrap().into_inner().epoch;
+    let cur_epoch_c = rest_c
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .epoch;
     wait_until_epoch(&rest_c, cur_epoch_c + 1, Duration::from_secs(60)).await;
 
     // Phase 3: rolling-update all 4 validators to RequireHybrid and restart them.
@@ -419,7 +440,14 @@ async fn test_pq_local_testnet_comparison() {
     println!("\n================ LIVE 4-VALIDATOR LOCAL TESTNET COMPARISON ================");
     println!(
         "{:<34} | {:>10} | {:>11} | {:>11} | {:>11} | {:>8} | {:>10} | {:>10}",
-        "Scenario", "Boot (s)", "Restart (s)", "Tx p50 (ms)", "Tx p95 (ms)", "Seq TPS", "Classical", "Hybrid768"
+        "Scenario",
+        "Boot (s)",
+        "Restart (s)",
+        "Tx p50 (ms)",
+        "Tx p95 (ms)",
+        "Seq TPS",
+        "Classical",
+        "Hybrid768"
     );
     println!("{}", "-".repeat(122));
     println!(
@@ -491,7 +519,12 @@ async fn test_pq_mixed_fleet_migration() {
     for idx in 0..2 {
         let mut rng = StdRng::from_seed([idx as u8 + 1; 32]);
         let pq_sk = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
-        configure_validator_pq_identity(&mut swarm, idx, vec![pq_sk], PqHandshakePolicy::PreferHybrid);
+        configure_validator_pq_identity(
+            &mut swarm,
+            idx,
+            vec![pq_sk],
+            PqHandshakePolicy::PreferHybrid,
+        );
         restart_and_measure_reconnect(&mut swarm, idx).await;
     }
 

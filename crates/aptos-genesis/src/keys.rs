@@ -109,8 +109,14 @@ mod tests {
             Some(PqNoiseSuite::X25519MlKem768AesGcmSha256),
         )
         .unwrap();
-        assert_eq!(val_pq_blob.pq_network_private_keys.as_ref().unwrap().len(), 1);
-        assert_eq!(vfn_pq_blob.pq_network_private_keys.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            val_pq_blob.pq_network_private_keys.as_ref().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            vfn_pq_blob.pq_network_private_keys.as_ref().unwrap().len(),
+            1
+        );
         assert_ne!(
             val_pq_blob.pq_network_private_keys.unwrap()[0].public_key(),
             vfn_pq_blob.pq_network_private_keys.unwrap()[0].public_key()

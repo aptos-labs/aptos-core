@@ -509,6 +509,7 @@ impl PqPublicKey {
         randomness.zeroize();
         result
     }
+
     /// Parse a human-readable PQ public key string in either canonical AIP-80 (`pq-pub-0x...`)
     /// or hyphenated suite format (`pq-pub-<suite_hex>-<bytes_hex>`).
     pub fn parse_str(s: &str) -> Result<Self, CryptoMaterialError> {
@@ -668,16 +669,12 @@ mod tests {
         assert!(err.is_err());
 
         // FIPS 203 Section 7.2 modulus check: all-0xFF coefficients (>= q=3329) must be rejected.
-        let invalid_mod_768 = PqPublicKey::from_bytes(
-            PqNoiseSuite::X25519MlKem768AesGcmSha256,
-            &[0xFFu8; 1184],
-        );
+        let invalid_mod_768 =
+            PqPublicKey::from_bytes(PqNoiseSuite::X25519MlKem768AesGcmSha256, &[0xFFu8; 1184]);
         assert!(invalid_mod_768.is_err());
 
-        let invalid_mod_1024 = PqPublicKey::from_bytes(
-            PqNoiseSuite::X25519MlKem1024AesGcmSha256,
-            &[0xFFu8; 1568],
-        );
+        let invalid_mod_1024 =
+            PqPublicKey::from_bytes(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &[0xFFu8; 1568]);
         assert!(invalid_mod_1024.is_err());
 
         let mut rng = StdRng::from_seed(TEST_SEED);
@@ -691,8 +688,8 @@ mod tests {
     fn test_hybrid_key_id_domain_separation() {
         let mut rng = StdRng::from_seed(TEST_SEED);
         let x_pk = x25519::PrivateKey::generate(&mut rng).public_key();
-        let pq_pk = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-            .public_key();
+        let pq_pk =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
         let id1 = compute_hybrid_key_id(pq_pk.suite(), &x_pk, &pq_pk);
         let id2 = compute_hybrid_key_id(pq_pk.suite(), &x_pk, &pq_pk);
         assert_eq!(id1, id2);

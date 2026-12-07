@@ -1053,12 +1053,12 @@ async fn test_phase2_live_pq_upgrade_reconnect() {
         protocols::wire::handshake::v1::{MessagingProtocolVersion, ProtocolIdSet},
         transport::ConnectionId,
     };
-    use futures::FutureExt;
     use aptos_crypto::{
         ml_kem::{PqNoiseSuite, PqPrivateKey},
         test_utils::TEST_SEED,
         Uniform,
     };
+    use futures::FutureExt;
     use rand::{rngs::StdRng, SeedableRng};
 
     let mut rng = StdRng::from_seed(TEST_SEED);
@@ -1068,19 +1068,20 @@ async fn test_phase2_live_pq_upgrade_reconnect() {
     let network_context = NetworkContext::mock_with_peer_id(local_peer_id);
     let network_id = network_context.network_id();
     let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
-    let (connection_reqs_tx, mut connection_reqs_rx) = aptos_channel::new(QueueStyle::FIFO, 8, None);
+    let (connection_reqs_tx, mut connection_reqs_rx) =
+        aptos_channel::new(QueueStyle::FIFO, 8, None);
     let (_, connection_notifs_rx) = conn_notifs_channel::new();
     let (_, conn_mgr_reqs_rx) = aptos_channels::new_test(0);
 
     let local_x = x25519::PrivateKey::generate(&mut rng).public_key();
     let higher_x = x25519::PrivateKey::generate(&mut rng).public_key();
     let lower_x = x25519::PrivateKey::generate(&mut rng).public_key();
-    let local_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-        .public_key();
-    let higher_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-        .public_key();
-    let lower_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-        .public_key();
+    let local_pq =
+        PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
+    let higher_pq =
+        PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
+    let lower_pq =
+        PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
 
     let mut cm = ConnectivityManager::new(
         network_context,

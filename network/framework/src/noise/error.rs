@@ -80,7 +80,9 @@ pub enum NoiseHandshakeError {
     #[error("noise server: client {0}: error sending server handshake response message: {1}")]
     ServerWriteFailed(ShortHexStr, io::Error),
 
-    #[error("noise server: client {0}: classical X25519 handshake rejected by RequireHybrid policy")]
+    #[error(
+        "noise server: client {0}: classical X25519 handshake rejected by RequireHybrid policy"
+    )]
     ClassicalHandshakeRejected(ShortHexStr),
 
     #[error("noise: unsupported or disabled PQ cipher suite id {0}")]

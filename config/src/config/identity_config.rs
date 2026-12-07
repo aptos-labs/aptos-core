@@ -33,7 +33,7 @@ pub struct IdentityBlob {
     /// Optional consensus key. Only used for validators
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus_private_key: Option<bls12381::PrivateKey>,
-        /// Network private key.  Peer id is derived from this if account address is not present
+    /// Network private key.  Peer id is derived from this if account address is not present
     pub network_private_key: x25519::PrivateKey,
     /// Optional post-quantum ML-KEM network private keys (up to 2 for zero-downtime rotation).
     #[serde(default, skip_serializing_if = "Option::is_none")]

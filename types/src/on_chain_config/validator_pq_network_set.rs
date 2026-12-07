@@ -94,8 +94,8 @@ mod tests {
     #[test]
     fn test_bcs_roundtrip_and_unknown_or_invalid_keys_ignored() {
         let mut rng = StdRng::from_seed(TEST_SEED);
-        let pk768 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-            .public_key();
+        let pk768 =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
         let pk1024 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng)
             .public_key();
 

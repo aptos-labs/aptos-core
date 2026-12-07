@@ -658,7 +658,9 @@ fn test_memory_transport_hybrid_pq_and_metadata() {
         PqNoiseSuite::X25519MlKem768AesGcmSha256,
         PqNoiseSuite::X25519MlKem1024AesGcmSha256,
     ];
-    let protocols = ProtocolIdSet::from_iter([crate::protocols::wire::handshake::v1::ProtocolId::ConsensusRpcBcs]);
+    let protocols = ProtocolIdSet::from_iter([
+        crate::protocols::wire::handshake::v1::ProtocolId::ConsensusRpcBcs,
+    ]);
     let listener_transport = AptosNetTransport::new_with_pq(
         MemoryTransport,
         NetworkContext::new(RoleType::Validator, network_id, listener_peer_id),
@@ -885,14 +887,21 @@ fn test_network_protocols_over_same_port_mixed_and_hybrid_transport() {
         let expected = [
             (legacy_id, HandshakeSuite::ClassicalX25519, legacy_protos),
             (pq768_id, HandshakeSuite::HybridX25519MlKem768, pq768_protos),
-            (pq1024_id, HandshakeSuite::HybridX25519MlKem1024, pq1024_protos),
+            (
+                pq1024_id,
+                HandshakeSuite::HybridX25519MlKem1024,
+                pq1024_protos,
+            ),
         ];
         for (exp_peer, exp_suite, exp_protos) in expected {
             let (inbound, _addr) = inbounds.next().await.unwrap().unwrap();
             let mut conn = inbound.await.unwrap();
             assert_eq!(conn.metadata.remote_peer_id, exp_peer);
             assert_eq!(conn.metadata.handshake_suite, exp_suite);
-            assert_eq!(conn.metadata.messaging_protocol, MessagingProtocolVersion::V1);
+            assert_eq!(
+                conn.metadata.messaging_protocol,
+                MessagingProtocolVersion::V1
+            );
             assert_eq!(conn.metadata.application_protocols, exp_protos);
             let msg = write_read_msg(&mut conn.socket, b"srv-ack").await;
             assert_eq!(&msg, b"cli-msg".as_ref());
@@ -913,7 +922,10 @@ fn test_network_protocols_over_same_port_mixed_and_hybrid_transport() {
                 .unwrap();
             assert_eq!(conn.metadata.remote_peer_id, server_id);
             assert_eq!(conn.metadata.handshake_suite, exp_suite);
-            assert_eq!(conn.metadata.messaging_protocol, MessagingProtocolVersion::V1);
+            assert_eq!(
+                conn.metadata.messaging_protocol,
+                MessagingProtocolVersion::V1
+            );
             let msg = write_read_msg(&mut conn.socket, b"cli-msg").await;
             assert_eq!(&msg, b"srv-ack".as_ref());
             conn.socket.close().await.unwrap();

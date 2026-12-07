@@ -607,13 +607,10 @@ mod tests {
         );
         let payload = OnChainConfigPayload::new(1, InMemoryOnChainConfig::new(configs));
         reconfig_tx
-            .push(
-                (),
-                ReconfigNotification {
-                    version: 1,
-                    on_chain_configs: payload,
-                },
-            )
+            .push((), ReconfigNotification {
+                version: 1,
+                on_chain_configs: payload,
+            })
             .unwrap();
     }
 
@@ -632,8 +629,8 @@ mod tests {
 
         let (validator_peer_id, validator_set) = build_test_validator_set([9u8; 32], 1000, 2000);
         let mut rng = StdRng::from_seed([10u8; 32]);
-        let val_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-            .public_key();
+        let val_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
         let fn_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng)
             .public_key();
 
@@ -681,8 +678,7 @@ mod tests {
         );
 
         // 3. Regular PFN gets fullnode_pq_keys only.
-        let pfn_ctx =
-            NetworkContext::new(RoleType::FullNode, NetworkId::Public, validator_peer_id);
+        let pfn_ctx = NetworkContext::new(RoleType::FullNode, NetworkId::Public, validator_peer_id);
         let peers_pfn = extract_validator_set_updates_with_pq(
             pfn_ctx,
             validator_set.clone(),
@@ -720,10 +716,10 @@ mod tests {
         use aptos_crypto::ml_kem::{PqNoiseSuite, PqPrivateKey};
 
         let mut rng = StdRng::from_seed([11u8; 32]);
-        let local_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-            .public_key();
-        let other_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
-            .public_key();
+        let local_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
+        let other_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
         let peer_id = PeerId::random();
         let network_context = NetworkContext::mock_with_peer_id(peer_id);
         let (_tx, rx) = aptos_channel::new(QueueStyle::LIFO, 1, None);

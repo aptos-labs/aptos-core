@@ -293,11 +293,9 @@ impl NetworkConfig {
     /// Return all locally configured post-quantum ML-KEM static private keys (empty if not yet configured).
     pub fn pq_identity_keys(&self) -> Vec<PqPrivateKey> {
         match &self.identity {
-            Identity::FromConfig(config) => config
-                .pq_keys
-                .iter()
-                .map(|k| k.private_key())
-                .collect(),
+            Identity::FromConfig(config) => {
+                config.pq_keys.iter().map(|k| k.private_key()).collect()
+            },
             Identity::FromStorage(config) => {
                 if config.pq_key_names.is_empty() {
                     return Vec::new();
@@ -326,13 +324,9 @@ impl NetworkConfig {
     /// file/storage backend is unavailable during offline config sanitization.
     fn try_pq_identity_keys(&self) -> Option<Vec<PqPrivateKey>> {
         match &self.identity {
-            Identity::FromConfig(config) => Some(
-                config
-                    .pq_keys
-                    .iter()
-                    .map(|k| k.private_key())
-                    .collect(),
-            ),
+            Identity::FromConfig(config) => {
+                Some(config.pq_keys.iter().map(|k| k.private_key()).collect())
+            },
             Identity::FromStorage(config) => {
                 if config.pq_key_names.is_empty() {
                     return Some(Vec::new());
@@ -909,13 +903,10 @@ mod tests {
         let legacy_net_yaml = "network_id: public\n";
         let net: NetworkConfig = serde_yaml::from_str(legacy_net_yaml).unwrap();
         assert_eq!(net.pq_handshake_policy, PqHandshakePolicy::PreferHybrid);
-        assert_eq!(
-            net.pq_preferred_suites,
-            vec![
-                PqNoiseSuite::X25519MlKem768AesGcmSha256,
-                PqNoiseSuite::X25519MlKem1024AesGcmSha256,
-            ]
-        );
+        assert_eq!(net.pq_preferred_suites, vec![
+            PqNoiseSuite::X25519MlKem768AesGcmSha256,
+            PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+        ]);
         assert!(net.pq_identity_keys().is_empty());
 
         let legacy_peer_yaml = "role: Validator\n";
@@ -945,7 +936,12 @@ mod tests {
         let pq_sk_2 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem1024AesGcmSha256, &mut rng);
         let pq_pk_1 = pq_sk_1.public_key();
 
-        let peer = Peer::new_with_pq(vec![], HashSet::new(), hashset! {pq_pk_1.clone()}, PeerRole::Validator);
+        let peer = Peer::new_with_pq(
+            vec![],
+            HashSet::new(),
+            hashset! {pq_pk_1.clone()},
+            PeerRole::Validator,
+        );
         let peer_yaml = serde_yaml::to_string(&peer).unwrap();
         let peer_decoded: Peer = serde_yaml::from_str(&peer_yaml).unwrap();
         assert_eq!(peer, peer_decoded);
@@ -968,16 +964,19 @@ mod tests {
         // Round-trip NetworkConfig YAML with PQ fields.
         let net_yaml = serde_yaml::to_string(&net).unwrap();
         let net_decoded: NetworkConfig = serde_yaml::from_str(&net_yaml).unwrap();
-        assert_eq!(net_decoded.pq_handshake_policy, PqHandshakePolicy::RequireHybrid);
-        assert_eq!(net_decoded.pq_identity_keys(), vec![pq_sk_1.clone(), pq_sk_2.clone()]);
+        assert_eq!(
+            net_decoded.pq_handshake_policy,
+            PqHandshakePolicy::RequireHybrid
+        );
+        assert_eq!(net_decoded.pq_identity_keys(), vec![
+            pq_sk_1.clone(),
+            pq_sk_2.clone()
+        ]);
 
         // More than MAX_LOCAL_PQ_KEYS (2) must fail verify_pq_config.
         let pq_sk_3 = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng);
-        net.identity = Identity::from_config_with_pq(
-            x_sk,
-            vec![pq_sk_1, pq_sk_2, pq_sk_3],
-            PeerId::random(),
-        );
+        net.identity =
+            Identity::from_config_with_pq(x_sk, vec![pq_sk_1, pq_sk_2, pq_sk_3], PeerId::random());
         assert!(net.verify_pq_config().is_err());
     }
 }
