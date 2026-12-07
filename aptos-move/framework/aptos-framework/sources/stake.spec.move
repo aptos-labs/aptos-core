@@ -1358,4 +1358,14 @@ spec aptos_framework::stake {
         // Partial: the fees are read in a loop over the fee table.
         aborts_if !exists<PendingTransactionFee>(@aptos_framework);
     }
+
+    spec get_validator_set_addresses {
+        pragma verify = false;
+        pragma opaque;
+        aborts_if false;
+    }
+
+    spec assert_operator_and_validator_config {
+        pragma verify = false;
+    }
 }

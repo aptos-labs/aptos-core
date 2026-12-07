@@ -1057,6 +1057,9 @@ module aptos_framework::stake {
         vector<address>,
         vector<address>,
     ) acquires ValidatorSet {
+        if (!exists<ValidatorSet>(@aptos_framework)) {
+            return (vector::empty(), vector::empty(), vector::empty())
+        };
         let validator_set = borrow_global<ValidatorSet>(@aptos_framework);
         let active = vector::empty<address>();
         validator_set.active_validators.for_each_ref(|v| {
