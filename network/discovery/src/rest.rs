@@ -7,7 +7,7 @@ use aptos_config::{
     network_id::NetworkContext,
 };
 use aptos_logger::info;
-use aptos_rest_client::error::RestError;
+use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError};
 use aptos_time_service::{Interval, TimeService, TimeServiceTrait};
 use aptos_types::{
     account_address::AccountAddress,
@@ -25,15 +25,22 @@ const VALIDATOR_PQ_NETWORK_SET_RESOURCE: &str = "0x1::pq_network_config::Validat
 
 /// Classify the REST response for the optional `ValidatorPqNetworkSet` resource:
 /// - `Ok(resp)` -> `Ok(Some(pq_set))`
-/// - `404` API error (resource not yet initialized on a legacy chain) -> `Ok(None)`
-/// - Any other error (5xx, timeout, decode failure) -> `Err(DiscoveryError::Rest(err))`
-///   so transient/adversarial REST failures never silently clear discovered PQ keys.
+/// - `404` + `AptosErrorCode::ResourceNotFound` (resource not yet initialized on a legacy chain)
+///   -> `Ok(None)`
+/// - Any other error (including `404 VersionNotFound` from a lagging replica, 5xx, timeout, or
+///   decode failure) -> `Err(DiscoveryError::Rest(err))` so transient/adversarial REST failures
+///   never silently clear discovered PQ keys.
 fn handle_optional_pq_set_response(
     response: Result<ValidatorPqNetworkSet, RestError>,
 ) -> Result<Option<ValidatorPqNetworkSet>, DiscoveryError> {
     match response {
         Ok(pq_set) => Ok(Some(pq_set)),
-        Err(RestError::Api(api_err)) if api_err.status_code.as_u16() == 404 => Ok(None),
+        Err(RestError::Api(api_err))
+            if api_err.status_code.as_u16() == 404
+                && api_err.error.error_code == AptosErrorCode::ResourceNotFound =>
+        {
+            Ok(None)
+        },
         Err(err) => Err(DiscoveryError::Rest(err)),
     }
 }
@@ -153,6 +160,13 @@ mod tests {
             handle_optional_pq_set_response(Err(not_found)).unwrap(),
             None
         );
+
+        // 404 VersionNotFound (e.g. lagging REST replica) -> propagated as Err (must NOT clear PQ keys).
+        let version_not_found = make_api_error(404, AptosErrorCode::VersionNotFound);
+        assert!(matches!(
+            handle_optional_pq_set_response(Err(version_not_found)),
+            Err(DiscoveryError::Rest(_))
+        ));
 
         // 500 InternalError -> propagated as Err (must NOT silently downgrade PQ keys).
         let server_err = make_api_error(500, AptosErrorCode::InternalError);
