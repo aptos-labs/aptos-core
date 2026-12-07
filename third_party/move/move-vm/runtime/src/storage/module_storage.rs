@@ -194,8 +194,8 @@ pub trait ModuleStorage: WithRuntimeEnvironment + LayoutCache {
     }
 
     /// Marks the module as read without fetching it. Called where a cache above the module
-    /// storage (verified scripts) stands in for the fetch, so that a storage tracking the modules
-    /// an execution reads sees the same ones on a cache hit and on a miss. Such caches are
+    /// storage (verified scripts, layouts) stands in for the fetch, so that a storage tracking the
+    /// modules an execution reads sees the same ones on a cache hit and on a miss. Such caches are
     /// node-local, and what a transaction reads must not depend on them.
     fn record_module_read(&self, _address: &AccountAddress, _module_name: &IdentStr) {}
 }

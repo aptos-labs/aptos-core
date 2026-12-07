@@ -122,13 +122,16 @@ impl<C: ModuleStorage> ModuleStorage for ReadRecordingCodeStorage<'_, C> {
             .unmetered_get_module_bytes(address, module_name)
     }
 
+    /// Not recorded. The loader calls this to check a cached layout against the current version of
+    /// every module the layout is built from, before it knows how many of them the transaction
+    /// has the gas to load. It marks the ones that count with
+    /// [`ModuleStorage::record_module_read`]. Any other caller has fetched the module already.
     #[inline]
     fn unmetered_get_module_hash_and_size(
         &self,
         address: &AccountAddress,
         module_name: &IdentStr,
     ) -> VMResult<Option<([u8; 32], usize)>> {
-        self.record(address, module_name);
         self.code_storage
             .unmetered_get_module_hash_and_size(address, module_name)
     }
