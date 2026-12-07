@@ -141,26 +141,47 @@ async fn test_batch_request_exists() {
     let expected: PersistedValue<BatchInfoExt> = PersistedValue::from(batch.clone()).into();
     assert_ok_eq!(result, expected);
 
-    let other_author = BatchInfo::new(
-        validator_signer.author(),
-        batch.batch_id(),
-        batch.epoch(),
-        batch.expiration(),
-        *batch.digest(),
-        batch.num_txns(),
-        batch.num_bytes(),
-        batch.gas_bucket_start(),
-    );
-    let (_subscriber_tx, subscriber_rx) = oneshot::channel();
-    let error = batch_requester
-        .request_batch(
-            &other_author,
-            Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
-            subscriber_rx,
-        )
-        .await
-        .expect_err("batch author must match the proposal");
-    assert!(error.to_string().contains("but the batch author is"));
+    for (author, num_txns, num_bytes, expected_error) in [
+        (
+            validator_signer.author(),
+            batch.num_txns(),
+            batch.num_bytes(),
+            "but the batch author is",
+        ),
+        (
+            batch.author(),
+            batch.num_txns() + 1,
+            batch.num_bytes(),
+            "but the batch has",
+        ),
+        (
+            batch.author(),
+            batch.num_txns(),
+            batch.num_bytes() + 1,
+            "but the batch has",
+        ),
+    ] {
+        let proposal_info = BatchInfo::new(
+            author,
+            batch.batch_id(),
+            batch.epoch(),
+            batch.expiration(),
+            *batch.digest(),
+            num_txns,
+            num_bytes,
+            batch.gas_bucket_start(),
+        );
+        let (_subscriber_tx, subscriber_rx) = oneshot::channel();
+        let error = batch_requester
+            .request_batch(
+                &proposal_info,
+                Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
+                subscriber_rx,
+            )
+            .await
+            .expect_err("batch metadata must match the proposal");
+        assert!(error.to_string().contains(expected_error));
+    }
 }
 
 #[tokio::test]
@@ -184,6 +205,16 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
         digest,
         batch.num_txns(),
         batch.num_bytes(),
+        batch.gas_bucket_start(),
+    );
+    let mismatched_proposal = BatchInfo::new(
+        batch.author(),
+        batch.batch_id(),
+        batch.epoch(),
+        proposal_expiration,
+        digest,
+        batch.num_txns(),
+        batch.num_bytes() + 1,
         batch.gas_bucket_start(),
     );
     let signer = ValidatorSigner::random(None);
@@ -213,10 +244,13 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
         ),
     );
 
-    reader
-        .get_batch(proposal, vec![AccountAddress::random()])
-        .await
-        .unwrap();
+    let responder = AccountAddress::random();
+    let valid_fetch = reader.get_batch(proposal, vec![responder]);
+    let invalid_fetch = reader.get_batch(mismatched_proposal, vec![responder]);
+    let (valid, invalid) = tokio::join!(valid_fetch, invalid_fetch);
+    valid.unwrap();
+    let error = invalid.expect_err("a shared fetch must validate each proposal's metadata");
+    assert!(error.to_string().contains("but the batch has"));
     let stored: Batch<BatchInfoExt> = store
         .get_batch_from_local(&digest)
         .unwrap()

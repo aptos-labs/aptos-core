@@ -7,7 +7,6 @@ use aptos_consensus_types::{
     block::Block,
     common::{Author, Payload},
 };
-use aptos_crypto::HashValue;
 use aptos_executor_types::*;
 use aptos_types::transaction::SignedTransaction;
 use async_trait::async_trait;
@@ -27,12 +26,8 @@ pub use quorum_store_payload_manager::{QuorumStoreCommitNotifier, QuorumStorePay
 pub enum PayloadAvailabilityError {
     #[error("Optimistic batches missing from local storage")]
     Missing(BitVec),
-    #[error("Batch {digest} claims author {claimed}, but the stored author is {stored}")]
-    AuthorMismatch {
-        digest: HashValue,
-        claimed: Author,
-        stored: Author,
-    },
+    #[error(transparent)]
+    MetadataMismatch(#[from] anyhow::Error),
 }
 
 /// A trait that defines the interface for a payload manager. The payload manager is responsible for

@@ -7,7 +7,7 @@ use crate::{
         batch_requester::BatchRequester,
         counters,
         quorum_store_db::QuorumStoreStorage,
-        types::{ensure_batch_author, Batch, PersistedValue, StorageMode},
+        types::{ensure_batch_metadata, Batch, PersistedValue, StorageMode},
         utils::TimeExpirations,
     },
 };
@@ -586,8 +586,7 @@ impl BatchWriter for BatchStore {
 }
 
 pub trait BatchReader: Send + Sync {
-    /// Check if the batch corresponding to the digest exists, return the batch author if true
-    fn exists(&self, digest: &HashValue) -> Option<PeerId>;
+    fn get_batch_info(&self, digest: &HashValue) -> Option<BatchInfo>;
 
     fn get_batch(
         &self,
@@ -603,10 +602,18 @@ struct BatchFetchUnit {
     fut: Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct BatchFetchKey {
+    digest: HashValue,
+    author: PeerId,
+    num_txns: u64,
+    num_bytes: u64,
+}
+
 pub struct BatchReaderImpl<T> {
     batch_store: Arc<BatchStore>,
     batch_requester: Arc<BatchRequester<T>>,
-    inflight_fetch_requests: Arc<Mutex<HashMap<(HashValue, PeerId), BatchFetchUnit>>>,
+    inflight_fetch_requests: Arc<Mutex<HashMap<BatchFetchKey, BatchFetchUnit>>>,
 }
 
 impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
@@ -625,7 +632,12 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
     ) -> Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>> {
         let mut responders = responders.into_iter().collect();
         let batch_digest = *batch_info.digest();
-        let fetch_key = (batch_digest, batch_info.author());
+        let fetch_key = BatchFetchKey {
+            digest: batch_digest,
+            author: batch_info.author(),
+            num_txns: batch_info.num_txns(),
+            num_bytes: batch_info.num_bytes(),
+        };
 
         self.inflight_fetch_requests
             .lock()
@@ -646,7 +658,7 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                         inflight_requests_clone.lock().remove(&fetch_key);
                     });
                     if let Ok(mut value) = batch_store.get_batch_from_local(&batch_digest) {
-                        ensure_batch_author(&batch_info, value.author())?;
+                        ensure_batch_metadata(&batch_info, value.batch_info())?;
                         Ok(value.take_payload().expect("Must have payload"))
                     } else {
                         // Quorum store metrics
@@ -680,10 +692,10 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
 }
 
 impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReader for BatchReaderImpl<T> {
-    fn exists(&self, digest: &HashValue) -> Option<PeerId> {
+    fn get_batch_info(&self, digest: &HashValue) -> Option<BatchInfo> {
         self.batch_store
             .get_batch_from_local(digest)
-            .map(|v| v.author())
+            .map(|value| value.batch_info().info().clone())
             .ok()
     }
 

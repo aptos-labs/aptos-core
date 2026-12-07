@@ -1100,7 +1100,7 @@ impl RoundManager {
                 Err(PayloadAvailabilityError::Missing(missing_authors)) => {
                     RoundTimeoutReason::PayloadUnavailable { missing_authors }
                 },
-                Err(PayloadAvailabilityError::AuthorMismatch { .. }) | Ok(()) => {
+                Err(PayloadAvailabilityError::MetadataMismatch(_)) | Ok(()) => {
                     RoundTimeoutReason::Unknown
                 },
             },
@@ -1457,7 +1457,7 @@ impl RoundManager {
                 self.futures.push(future);
                 return Ok(());
             },
-            Err(error @ PayloadAvailabilityError::AuthorMismatch { .. }) => {
+            Err(error @ PayloadAvailabilityError::MetadataMismatch(_)) => {
                 return Err(error.into());
             },
         }

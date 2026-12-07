@@ -18,13 +18,25 @@ use std::{
     ops::Deref,
 };
 
-pub(super) fn ensure_batch_author(expected: &BatchInfo, actual: PeerId) -> anyhow::Result<()> {
+pub(crate) fn ensure_batch_metadata(
+    expected: &impl TBatchInfo,
+    actual: &impl TBatchInfo,
+) -> anyhow::Result<()> {
     ensure!(
-        expected.author() == actual,
+        expected.author() == actual.author(),
         "Batch {} claims author {}, but the batch author is {}",
         expected.digest(),
         expected.author(),
-        actual,
+        actual.author(),
+    );
+    ensure!(
+        expected.num_txns() == actual.num_txns() && expected.num_bytes() == actual.num_bytes(),
+        "Batch {} claims {} transactions and {} bytes, but the batch has {} transactions and {} bytes",
+        expected.digest(),
+        expected.num_txns(),
+        expected.num_bytes(),
+        actual.num_txns(),
+        actual.num_bytes(),
     );
     Ok(())
 }

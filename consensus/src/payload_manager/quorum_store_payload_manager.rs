@@ -7,7 +7,10 @@ use crate::{
         publisher::consensus_publisher::ConsensusPublisher,
     },
     payload_manager::{PayloadAvailabilityError, TPayloadManager},
-    quorum_store::{batch_store::BatchReader, quorum_store_coordinator::CoordinatorCommand},
+    quorum_store::{
+        batch_store::BatchReader, quorum_store_coordinator::CoordinatorCommand,
+        types::ensure_batch_metadata,
+    },
 };
 use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
@@ -89,15 +92,8 @@ impl QuorumStorePayloadManager {
         let mut missing_authors = BitVec::with_num_bits(self.ordered_authors.len() as u16);
         for batch in batches {
             let claimed = batch.author();
-            match self.batch_reader.exists(batch.digest()) {
-                Some(stored) if stored != claimed => {
-                    return Err(PayloadAvailabilityError::AuthorMismatch {
-                        digest: *batch.digest(),
-                        claimed,
-                        stored,
-                    });
-                },
-                Some(_) => {},
+            match self.batch_reader.get_batch_info(batch.digest()) {
+                Some(stored) => ensure_batch_metadata(batch, &stored)?,
                 None if block_timestamp <= batch.expiration() => {
                     let index = self
                         .address_to_validator_index
@@ -467,4 +463,57 @@ async fn process_optqs_payload<T: TDataInfo>(
         batch_reader,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_types::quorum_store::BatchId;
+
+    struct LocalBatchReader(BatchInfo);
+
+    impl BatchReader for LocalBatchReader {
+        fn get_batch_info(&self, digest: &HashValue) -> Option<BatchInfo> {
+            (digest == self.0.digest()).then(|| self.0.clone())
+        }
+
+        fn get_batch(
+            &self,
+            _batch_info: BatchInfo,
+            _signers: Vec<PeerId>,
+        ) -> Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>
+        {
+            unreachable!("availability checks only inspect local storage")
+        }
+
+        fn update_certified_timestamp(&self, _certified_time: u64) {}
+    }
+
+    #[test]
+    fn test_opt_batch_availability_checks_stored_size() {
+        let author = PeerId::random();
+        let digest = HashValue::random();
+        let batch_id = BatchId::new_for_test(1);
+        let batch_info = |num_txns, num_bytes| {
+            BatchInfo::new(author, batch_id, 1, 20, digest, num_txns, num_bytes, 0)
+        };
+        let (commit_tx, _commit_rx) = futures::channel::mpsc::channel(1);
+        let manager = QuorumStorePayloadManager::new(
+            Arc::new(LocalBatchReader(batch_info(2, 200))),
+            Box::new(QuorumStoreCommitNotifier::new(commit_tx)),
+            None,
+            vec![author],
+            HashMap::from([(author, 0)]),
+        );
+
+        assert!(manager
+            .check_opt_batch_availability(&[batch_info(2, 200)], 10)
+            .is_ok());
+        for metadata in [batch_info(1, 200), batch_info(2, 199)] {
+            assert!(matches!(
+                manager.check_opt_batch_availability(&[metadata], 10),
+                Err(PayloadAvailabilityError::MetadataMismatch(_)),
+            ));
+        }
+    }
 }
