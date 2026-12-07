@@ -67,7 +67,7 @@ where
             if self.writes.contains(key) {
                 continue;
             }
-            // Most reads repeat keys seen in earlier transactions (e.g. framework modules),
+            // Most reads repeat keys seen in earlier transactions (e.g. on-chain configs),
             // so clone only when the key is new to the set.
             self.to_make_hot.get_or_insert_owned(key);
         }
