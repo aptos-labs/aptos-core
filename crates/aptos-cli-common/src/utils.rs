@@ -286,7 +286,7 @@ where
     for pair in str.split_terminator(',') {
         // Split pairs by = then trim off any spacing
         let (first, second): (&str, &str) = pair
-            .split_terminator('=')
+            .split('=')
             .collect_tuple()
             .ok_or_else(|| anyhow::Error::msg(PARSE_MAP_SYNTAX_MSG))?;
         let first = first.trim();
@@ -557,4 +557,25 @@ pub fn cli_build_information() -> BTreeMap<String, String> {
         env!("CARGO_PKG_VERSION").to_string(),
     );
     info
+}
+
+#[cfg(test)]
+mod parse_map_tests {
+    use super::parse_map;
+
+    #[test]
+    fn rejects_extra_equals_and_empty_fields() {
+        for input in ["module=0x1=", "module==0x1", "module=", "=0x1", "module=0x1=0x2"] {
+            assert!(parse_map::<String, String>(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn retains_valid_pairs_and_comma_termination() {
+        let pairs = parse_map::<String, String>("module = 0x1, other=0x2,").unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs["module"], "0x1");
+        assert_eq!(pairs["other"], "0x2");
+        assert!(parse_map::<String, String>("").unwrap().is_empty());
+    }
 }
