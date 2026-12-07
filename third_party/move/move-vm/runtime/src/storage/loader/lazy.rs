@@ -134,6 +134,8 @@ where
                 // Before returning early, meter modules because script might have been cached by
                 // other thread.
                 for (addr, name) in script.immediate_dependencies_iter() {
+                    // On a miss, the module is fetched to verify the script against it.
+                    self.module_storage.record_module_read(addr, name);
                     let module_id = ModuleId::new(*addr, name.to_owned());
                     self.charge_module(gas_meter, traversal_context, &module_id)
                         .map_err(|err| err.finish(Location::Undefined))?;

@@ -187,6 +187,11 @@ impl<C: ModuleStorage> ModuleStorage for ReadRecordingCodeStorage<'_, C> {
         self.code_storage
             .unmetered_get_module_skip_verification(address, module_name)
     }
+
+    #[inline]
+    fn record_module_read(&self, address: &AccountAddress, module_name: &IdentStr) {
+        self.record(address, module_name);
+    }
 }
 
 impl<C: AptosModuleStorage> AptosModuleStorage for ReadRecordingCodeStorage<'_, C> {
@@ -199,11 +204,6 @@ impl<C: AptosModuleStorage> AptosModuleStorage for ReadRecordingCodeStorage<'_, 
         self.record(address, module_name);
         self.code_storage
             .unmetered_get_module_state_value_metadata(address, module_name)
-    }
-
-    #[inline]
-    fn record_module_read(&self, address: &AccountAddress, module_name: &IdentStr) {
-        self.record(address, module_name);
     }
 }
 

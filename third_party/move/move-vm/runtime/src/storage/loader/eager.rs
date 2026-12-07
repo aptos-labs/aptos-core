@@ -111,7 +111,13 @@ where
 
         let hash = sha3_256(serialized_script);
         let deserialized_script = match self.module_storage.get_script(&hash) {
-            Some(Verified(script)) => return Ok(script),
+            Some(Verified(script)) => {
+                // On a miss, the modules are fetched to verify the script against them.
+                for (addr, name) in script.immediate_dependencies_iter() {
+                    self.module_storage.record_module_read(addr, name);
+                }
+                return Ok(script);
+            },
             Some(Deserialized(deserialized_script)) => deserialized_script,
             None => self
                 .runtime_environment()
