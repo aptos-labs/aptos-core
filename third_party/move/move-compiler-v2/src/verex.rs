@@ -35,6 +35,7 @@ use std::{
 };
 
 const MAX_CONCURRENT_ELABORATIONS: usize = 2;
+const VEREX_OPTIONS_ENV: &str = "VEREX_OPTIONS";
 
 // A Lean process opens enough library artifacts during startup that launching
 // one per parallel transactional test can exceed the host descriptor limit.
@@ -323,6 +324,67 @@ pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<SourceElaborat
     })
 }
 
+/// Parses comma-separated `name=value` entries from `VEREX_OPTIONS` into
+/// `-Dweak.<name>=<value>` flags for Lean elaboration.
+///
+/// Empty entries are skipped, matching `move-prover`'s `VEREX_OPTIONS`
+/// parsing. Duplicate assignments follow left-to-right last-assignment-wins
+/// precedence. Malformed entries fail explicitly rather than silently
+/// corrupting child arguments.
+fn parse_verex_options(raw: &str) -> Result<Vec<String>> {
+    let mut effective: Vec<(String, String)> = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_value)) = trimmed.split_once('=') else {
+            bail!("invalid {VEREX_OPTIONS_ENV} entry `{trimmed}`: expected `name=value`");
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty()
+            || name.chars().any(char::is_whitespace)
+            || value.contains('=')
+            || value.chars().any(char::is_whitespace)
+        {
+            bail!("invalid {VEREX_OPTIONS_ENV} entry `{trimmed}`: expected `name=value`");
+        }
+        effective.retain(|(key, _)| key != name);
+        effective.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(effective
+        .into_iter()
+        .map(|(name, value)| format!("-Dweak.{name}={value}"))
+        .collect())
+}
+
+fn verex_options_from_env() -> Result<Vec<String>> {
+    match std::env::var(VEREX_OPTIONS_ENV) {
+        Ok(raw) => parse_verex_options(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{VEREX_OPTIONS_ENV} is not valid UTF-8")
+        },
+    }
+}
+
+fn lean_elaboration_command(
+    verex_move_package: &Path,
+    source_path: &Path,
+    xir_path: &Path,
+    option_args: &[String],
+) -> Command {
+    let mut command = Command::new("lake");
+    command
+        .args(["env", "lean", "--json"])
+        .args(option_args)
+        .arg(source_path)
+        .current_dir(verex_move_package)
+        .env("VEREX_XIR_OUTPUT", xir_path);
+    command
+}
+
 fn elaborate_source(
     source: &str,
     is_target: bool,
@@ -330,6 +392,7 @@ fn elaborate_source(
     let source_path = fs::canonicalize(source)
         .with_context(|| format!("unable to resolve Lean source `{source}`"))?;
     let source_text = fs::read_to_string(&source_path)?;
+    let option_args = verex_options_from_env()?;
     // Keep the output path in a private, randomly named directory. The Lean
     // exporter requires that its output does not already exist, and a unique
     // directory prevents another local user from replacing the emitted XIR
@@ -341,19 +404,16 @@ fn elaborate_source(
     let xir_path = xir_dir.path().join("module.xir.json");
     let verex_move_package = move_model_exchange::roots::verex_root()?.join("verex-move");
     let _elaboration_permit = ElaborationPermit::acquire();
-    let output = Command::new("lake")
-        .args(["env", "lean", "--json"])
-        .arg(&source_path)
-        .current_dir(&verex_move_package)
-        .env("VEREX_XIR_OUTPUT", &xir_path)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to launch `lake` in `{}` for `{}`",
-                verex_move_package.display(),
-                source_path.display()
-            )
-        })?;
+    let output =
+        lean_elaboration_command(&verex_move_package, &source_path, &xir_path, &option_args)
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to launch `lake` in `{}` for `{}`",
+                    verex_move_package.display(),
+                    source_path.display()
+                )
+            })?;
     let diagnostics = SourceDiagnostics {
         path: source_path.clone(),
         text: source_text.clone(),
@@ -621,5 +681,157 @@ mod tests {
             .find(|module| module.get_name().display(&env).to_string() == "Math")
             .expect("Math dependency was imported");
         assert!(!math.is_target());
+    }
+
+    #[test]
+    fn parse_verex_options_handles_empty_precedence_and_invalid_entries() {
+        assert_eq!(parse_verex_options("").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_verex_options(" , , ").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_verex_options("verex.certify=true").unwrap(), vec![
+            "-Dweak.verex.certify=true"
+        ]);
+        assert_eq!(
+            parse_verex_options(
+                " , verex.stageLog=/tmp/stage.log , verex.certify=false , verex.jobs=2 , verex.certify = true , "
+            )
+            .unwrap(),
+            vec![
+                "-Dweak.verex.stageLog=/tmp/stage.log",
+                "-Dweak.verex.jobs=2",
+                "-Dweak.verex.certify=true",
+            ]
+        );
+        assert_eq!(
+            parse_verex_options("verex.certify=true,verex.certify=false").unwrap(),
+            vec!["-Dweak.verex.certify=false"]
+        );
+        assert_eq!(parse_verex_options("verex.stageLog=").unwrap(), vec![
+            "-Dweak.verex.stageLog="
+        ]);
+
+        for invalid in [
+            "verex.certify",
+            "=true",
+            "verex certify=true",
+            "verex.certify=true=false",
+            "verex.certify=true verex.jobs=2",
+        ] {
+            let err = parse_verex_options(invalid).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid VEREX_OPTIONS entry"),
+                "unexpected error for `{invalid}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lean_elaboration_command_propagates_verex_options_and_defaults_to_dev_mode() {
+        let package = Path::new("/tmp/verex/verex-move");
+        let source = Path::new("/tmp/Account.lean");
+        let xir = Path::new("/tmp/out/module.xir.json");
+
+        let default_args: Vec<String> = lean_elaboration_command(package, source, xir, &[])
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(default_args, vec![
+            "env",
+            "lean",
+            "--json",
+            "/tmp/Account.lean"
+        ]);
+
+        let option_args = parse_verex_options("verex.certify=false,verex.certify=true").unwrap();
+        let certified_args: Vec<String> =
+            lean_elaboration_command(package, source, xir, &option_args)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(certified_args, vec![
+            "env",
+            "lean",
+            "--json",
+            "-Dweak.verex.certify=true",
+            "/tmp/Account.lean",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "needs VEREX_ROOT (a verex checkout)"]
+    fn lean_child_respects_verex_options_and_certified_baseline_update_mode() -> Result<()> {
+        if let Ok(case) = std::env::var("VEREX_COMPILER_V2_CHILD_MODE_TEST_CASE") {
+            let fixtures = fixtures();
+            let options = Options {
+                sources: vec![fixtures.join("Account.lean").to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let mut buffer = codespan_reporting::term::termcolor::Buffer::no_color();
+            let result = {
+                let mut emitter = options.error_emitter(&mut buffer);
+                crate::run_move_compiler(emitter.as_mut(), options)
+            };
+            let diagnostics = String::from_utf8_lossy(buffer.as_slice()).into_owned();
+            match case.as_str() {
+                "unset" | "dev" => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        diagnostics.contains("refusing to update baselines (UB=1) in development mode (verex.certify=false)"),
+                        "expected dev-mode baseline-update refusal diagnostic, got:\nerr: {err:#}\ndiagnostics:\n{diagnostics}"
+                    );
+                },
+                "certified" | "certified_override" => {
+                    let (env, units) = result?;
+                    assert!(!env.has_errors(), "unexpected diagnostics:\n{diagnostics}");
+                    assert_eq!(units.len(), 1);
+                },
+                "invalid" => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(
+                        err.contains("invalid VEREX_OPTIONS entry"),
+                        "expected invalid VEREX_OPTIONS error, got: {err}"
+                    );
+                },
+                other => panic!("unexpected case {other}"),
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()?;
+        for (case, verex_options) in [
+            ("unset", None),
+            ("dev", Some("verex.certify=true,verex.certify=false")),
+            ("certified", Some("verex.certify=true")),
+            (
+                "certified_override",
+                Some("verex.certify=false,verex.verifyHeartbeats=500000,verex.certify=true"),
+            ),
+            ("invalid", Some("bogus")),
+        ] {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "verex::tests::lean_child_respects_verex_options_and_certified_baseline_update_mode",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("VEREX_COMPILER_V2_CHILD_MODE_TEST_CASE", case)
+            .env("UB", "1");
+            match verex_options {
+                Some(value) => {
+                    cmd.env(VEREX_OPTIONS_ENV, value);
+                },
+                None => {
+                    cmd.env_remove(VEREX_OPTIONS_ENV);
+                },
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "case {case} failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 }
