@@ -142,6 +142,9 @@ pub struct ConnectivityManager<TBackoff> {
     /// Locally enabled PQ suites (empty when ClassicalOnly or no local PQ keys configured).
     /// Used to gracefully upgrade long-lived classical connections when both peers publish PQ keys.
     local_pq_suites: HashSet<PqNoiseSuite>,
+    /// Post-quantum public keys discovered for the local node itself (tracked separately because
+    /// `discovered_peers` / `trusted_peers` exclude `self.network_context.peer_id()`).
+    self_pq_keys: PqPublicKeys,
 }
 
 /// Different sources for peer addresses, ordered by priority (Onchain=highest,
@@ -451,6 +454,7 @@ where
             num_dials_before_backoff,
             max_parallel_peer_latency_pings,
             local_pq_suites: HashSet::new(),
+            self_pq_keys: PqPublicKeys::default(),
         };
         // Set the initial seed config addresses and public keys
         connmgr.handle_update_discovered_peers(DiscoverySource::Config, seeds);
@@ -601,16 +605,13 @@ where
             // (initiated only by the lower PeerId) so it immediately reconnects over hybrid pqIK.
             if !self.local_pq_suites.is_empty() {
                 let local_peer_id = self.network_context.peer_id();
-                let published_self_suites: HashSet<PqNoiseSuite> = trusted_peers
-                    .get(&local_peer_id)
-                    .map(|p| {
-                        p.pq_keys
-                            .iter()
-                            .map(|k| k.suite())
-                            .filter(|s| self.local_pq_suites.contains(s))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let published_self_suites: HashSet<PqNoiseSuite> = self
+                    .self_pq_keys
+                    .union()
+                    .into_iter()
+                    .map(|k| k.suite())
+                    .filter(|s| self.local_pq_suites.contains(s))
+                    .collect();
 
                 if !published_self_suites.is_empty() {
                     let upgrade_candidate = self
@@ -1057,10 +1058,19 @@ where
             self.discovered_peers.write().remove_peer_if_empty(&peer_id);
         }
 
+        // Track discovered PQ keys for the local node itself (since self is excluded from
+        // `discovered_peers` and `trusted_peers`), clearing this source if self is absent.
+        let local_peer_id = self.network_context.peer_id();
+        if let Some(self_peer) = new_discovered_peers.get(&local_peer_id) {
+            self.self_pq_keys.update(src, self_peer.pq_keys.clone());
+        } else {
+            self.self_pq_keys.clear_src(src);
+        }
+
         // Make updates to the peers accordingly
         for (peer_id, discovered_peer) in new_discovered_peers {
             // Don't include ourselves, because we don't need to dial ourselves
-            if peer_id == self.network_context.peer_id() {
+            if peer_id == local_peer_id {
                 continue;
             }
 

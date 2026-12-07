@@ -1045,3 +1045,129 @@ fn verify_trusted_peers(
         expected_peer_set
     );
 }
+
+#[tokio::test]
+async fn test_phase2_live_pq_upgrade_reconnect() {
+    use crate::{
+        noise::HandshakeSuite,
+        protocols::wire::handshake::v1::{MessagingProtocolVersion, ProtocolIdSet},
+        transport::ConnectionId,
+    };
+    use futures::FutureExt;
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::from_seed(TEST_SEED);
+    let local_peer_id = PeerId::from_hex_literal("0x1").unwrap();
+    let higher_peer_id = PeerId::from_hex_literal("0x2").unwrap();
+    let lower_peer_id = PeerId::from_hex_literal("0x0").unwrap();
+    let network_context = NetworkContext::mock_with_peer_id(local_peer_id);
+    let network_id = network_context.network_id();
+    let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+    let (connection_reqs_tx, mut connection_reqs_rx) = aptos_channel::new(QueueStyle::FIFO, 8, None);
+    let (_, connection_notifs_rx) = conn_notifs_channel::new();
+    let (_, conn_mgr_reqs_rx) = aptos_channels::new_test(0);
+
+    let local_x = x25519::PrivateKey::generate(&mut rng).public_key();
+    let higher_x = x25519::PrivateKey::generate(&mut rng).public_key();
+    let lower_x = x25519::PrivateKey::generate(&mut rng).public_key();
+    let local_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+        .public_key();
+    let higher_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+        .public_key();
+    let lower_pq = PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng)
+        .public_key();
+
+    let mut cm = ConnectivityManager::new(
+        network_context,
+        TimeService::mock(),
+        peers_and_metadata,
+        HashMap::new(),
+        ConnectionRequestSender::new(connection_reqs_tx),
+        connection_notifs_rx,
+        conn_mgr_reqs_rx,
+        CONNECTIVITY_CHECK_INTERVAL,
+        FixedInterval::new(CONNECTION_DELAY),
+        MAX_CONNECTION_DELAY,
+        Some(MAX_TEST_CONNECTIONS),
+        true,
+        false,
+        None,
+        2,
+        2,
+    );
+    cm.set_local_pq_suites(
+        [PqNoiseSuite::X25519MlKem768AesGcmSha256]
+            .into_iter()
+            .collect(),
+    );
+
+    // Connect both higher_peer_id and lower_peer_id over classical Noise_IK_25519.
+    cm.connected.insert(
+        higher_peer_id,
+        ConnectionMetadata::mock_with_role_and_origin(
+            higher_peer_id,
+            PeerRole::Validator,
+            ConnectionOrigin::Outbound,
+        ),
+    );
+    cm.connected.insert(
+        lower_peer_id,
+        ConnectionMetadata::mock_with_role_and_origin(
+            lower_peer_id,
+            PeerRole::Validator,
+            ConnectionOrigin::Inbound,
+        ),
+    );
+
+    // 1. Only remote peers publish PQ keys (self has NOT published yet) -> must NOT disconnect.
+    cm.handle_update_discovered_peers(DiscoverySource::OnChainValidatorSet, hashmap! {
+        local_peer_id => Peer::new(vec![], [local_x].into_iter().collect(), PeerRole::Validator),
+        higher_peer_id => Peer::new_with_pq(vec![], [higher_x].into_iter().collect(), [higher_pq.clone()].into_iter().collect(), PeerRole::Validator),
+        lower_peer_id => Peer::new_with_pq(vec![], [lower_x].into_iter().collect(), [lower_pq.clone()].into_iter().collect(), PeerRole::Validator),
+    });
+    cm.close_stale_connections().await;
+    assert!(connection_reqs_rx.next().now_or_never().is_none());
+
+    // 2. Self ALSO publishes PQ key -> lower-PeerId tie-breaker disconnects ONLY higher_peer_id.
+    cm.handle_update_discovered_peers(DiscoverySource::OnChainValidatorSet, hashmap! {
+        local_peer_id => Peer::new_with_pq(vec![], [local_x].into_iter().collect(), [local_pq].into_iter().collect(), PeerRole::Validator),
+        higher_peer_id => Peer::new_with_pq(vec![], [higher_x].into_iter().collect(), [higher_pq].into_iter().collect(), PeerRole::Validator),
+        lower_peer_id => Peer::new_with_pq(vec![], [lower_x].into_iter().collect(), [lower_pq].into_iter().collect(), PeerRole::Validator),
+    });
+    let (_, req) = futures::future::join(cm.close_stale_connections(), async {
+        let req = connection_reqs_rx.next().await.unwrap();
+        match req {
+            ConnectionRequest::DisconnectPeer(peer_id, DisconnectReason::StaleConnection, tx) => {
+                let _ = tx.send(Ok(()));
+                peer_id
+            },
+            other => panic!("unexpected ConnectionRequest: {:?}", other),
+        }
+    })
+    .await;
+    assert_eq!(req, higher_peer_id);
+    // lower_peer_id must NOT be disconnected (remote has lower PeerId and initiates upgrade).
+    assert!(connection_reqs_rx.next().now_or_never().is_none());
+
+    // 3. Once higher_peer_id reconnects over hybrid pqIK, no further disconnect occurs.
+    cm.connected.insert(
+        higher_peer_id,
+        ConnectionMetadata::new_with_handshake_suite(
+            higher_peer_id,
+            ConnectionId::from(99),
+            NetworkAddress::mock(),
+            ConnectionOrigin::Outbound,
+            MessagingProtocolVersion::V1,
+            ProtocolIdSet::empty(),
+            PeerRole::Validator,
+            HandshakeSuite::HybridX25519MlKem768,
+        ),
+    );
+    cm.close_stale_connections().await;
+    assert!(connection_reqs_rx.next().now_or_never().is_none());
+}
