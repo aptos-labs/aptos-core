@@ -34,9 +34,6 @@ cargo xclippy
 # build of cargo fmt to provide stricter rust formatting.
 cargo +nightly fmt $CHECK_ARG
 
-# Once cargo-sort correctly handles workspace dependencies,
-# we can move to cleaner workspace dependency notation.
-# See: https://github.com/DevinR528/cargo-sort/issues/47
 cargo sort --grouped --workspace $CHECK_ARG
 
 # Check for unused rust dependencies.
