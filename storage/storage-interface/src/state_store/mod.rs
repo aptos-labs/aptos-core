@@ -123,12 +123,16 @@ impl HotStateUpdates {
     }
 }
 
-/// A write to the cold state. There is one per value write, with no squashing: a key written
-/// several times in a block has several, and each later one supersedes the previous write.
+/// A write to the cold state. There is one per value write, and one per eviction of a slot that
+/// cold is behind on. There is no squashing: a key written several times in a block has several,
+/// and each later one supersedes the previous write.
 #[derive(Clone, Debug)]
 pub struct ColdWrite {
     pub version: Version,
-    pub state_key: StateKey,
+    pub key_hash: HashValue,
+    /// `None` if the write is made for a slot without the key, like the ones in the hot state base.
+    /// Only the cold JMT leaf needs it, and the snapshot committer looks it up.
+    pub state_key: Option<StateKey>,
     /// `None` for a deletion.
     pub value: Option<StateValue>,
     /// Version of the cold row this one supersedes. `None` if cold has no value for the key.
@@ -137,8 +141,8 @@ pub struct ColdWrite {
 
 #[derive(Clone, Debug)]
 pub struct ColdStateUpdates {
-    /// Per shard, the writes of each block in the chunk, in order. Within a block, writes are in
-    /// `(version, key_hash)` order.
+    /// Per shard, the writes of each block in the chunk, in order. Within a block, value writes are
+    /// in `(version, key_hash)` order, followed by the writes of the evictions at the block end.
     pub shards: [Vec<Vec<ColdWrite>>; NUM_STATE_SHARDS],
 }
 
@@ -202,7 +206,7 @@ fn last_writes_per_block(blocks: &[Vec<ColdWrite>]) -> Vec<ColdKvWrite<'_>> {
         // Index in `kv_writes` of each key's write.
         let mut kept_idx = AHashMap::new();
         for write in writes.iter().rev() {
-            match kept_idx.entry(write.state_key.crypto_hash_ref()) {
+            match kept_idx.entry(write.key_hash) {
                 Entry::Vacant(entry) => {
                     entry.insert(kv_writes.len());
                     kv_writes.push(ColdKvWrite::from(write));
@@ -335,7 +339,8 @@ mod tests {
         let key = |k: &str| StateKey::raw(k.as_bytes());
         let write = |version, k: &str, value: Option<&str>, superseded| ColdWrite {
             version,
-            state_key: key(k),
+            key_hash: *key(k).crypto_hash_ref(),
+            state_key: Some(key(k)),
             value: value.map(|v| StateValue::new_legacy(v.as_bytes().to_vec().into())),
             superseded_version: superseded,
         };
@@ -345,7 +350,7 @@ mod tests {
                 .map(|w| {
                     (
                         w.write.version,
-                        w.write.state_key.clone(),
+                        w.write.state_key.clone().unwrap(),
                         w.superseded_version,
                     )
                 })

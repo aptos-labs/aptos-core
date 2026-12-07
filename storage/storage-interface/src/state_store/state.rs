@@ -28,8 +28,11 @@ use aptos_logger::{info, warn};
 use aptos_metrics_core::TimerHelper;
 use aptos_types::{
     state_store::{
-        hot_state::HotStateValue, state_key::StateKey, state_slot::StateSlot,
-        state_storage_usage::StateStorageUsage, StateViewId, NUM_STATE_SHARDS,
+        hot_state::HotStateValue,
+        state_key::StateKey,
+        state_slot::{ColdCopy, StateSlot},
+        state_storage_usage::StateStorageUsage,
+        StateViewId, NUM_STATE_SHARDS,
     },
     transaction::Version,
 };
@@ -283,6 +286,16 @@ impl State {
                         );
                         for (key_hash, slot) in lru.maybe_evict(*ckpt_version) {
                             assert!(slot.is_hot());
+                            // Cold has an in-sync slot's value already.
+                            if let ColdCopy::Behind { version } = slot.expect_cold_copy() {
+                                cold_writes.push(ColdWrite {
+                                    version: *ckpt_version,
+                                    key_hash,
+                                    state_key: slot.state_key().cloned(),
+                                    value: slot.as_state_value_opt().cloned(),
+                                    superseded_version: version,
+                                });
+                            }
                             shard_updates
                                 .evict(key_hash, HotEvictionOp {
                                     eviction_version: *ckpt_version,
@@ -397,7 +410,8 @@ impl State {
             // TODO(HotState): skip when `defer_cold_writes_to_eviction` is on.
             cold_writes.push(ColdWrite {
                 version: update.version,
-                state_key: key.clone(),
+                key_hash,
+                state_key: Some(key.clone()),
                 value: state_value_opt.cloned(),
                 superseded_version: match &old_slot {
                     Some(slot) => slot.cold_value_version_opt(),
@@ -779,7 +793,8 @@ mod tests {
             Some(val(b"v0")),
             None
         )]);
-        assert_eq!(cold_writes[0].state_key, k);
+        assert_eq!(cold_writes[0].key_hash, khash(&k));
+        assert_eq!(cold_writes[0].state_key, Some(k.clone()));
         assert_eq!(result.state_key, k);
         assert_eq!(result.value.value_opt(), Some(&val(b"v0")));
         assert_eq!(result.value.hot_since_version(), 7);
@@ -1467,6 +1482,23 @@ mod tests {
         write_sets: &[Vec<(StateKey, BaseStateOp)>],
         checkpoint_indices: Vec<usize>,
     ) -> (LedgerState, HotStateUpdates, ColdStateUpdates) {
+        apply_write_sets_on_hot_state(
+            Arc::new(EmptyHotState),
+            persisted,
+            parent,
+            write_sets,
+            checkpoint_indices,
+        )
+    }
+
+    /// Like `apply_write_sets`, with `persisted_hot_state` as the hot state at `persisted`.
+    fn apply_write_sets_on_hot_state(
+        persisted_hot_state: Arc<dyn HotStateView>,
+        persisted: &State,
+        parent: &LedgerState,
+        write_sets: &[Vec<(StateKey, BaseStateOp)>],
+        checkpoint_indices: Vec<usize>,
+    ) -> (LedgerState, HotStateUpdates, ColdStateUpdates) {
         let updates = StateUpdateRefs::index(
             parent.next_version(),
             write_sets.iter().map(|ws| ws.iter().map(|(k, op)| (k, op))),
@@ -1481,7 +1513,7 @@ mod tests {
             }
         }
         parent
-            .update_with_memorized_reads(Arc::new(EmptyHotState), persisted, &updates, &reads)
+            .update_with_memorized_reads(persisted_hot_state, persisted, &updates, &reads)
             .unwrap()
     }
 
@@ -1686,7 +1718,7 @@ mod tests {
                     .map(|w| {
                         (
                             w.version,
-                            w.state_key.clone(),
+                            w.state_key.clone().unwrap(),
                             w.value.clone(),
                             w.superseded_version,
                         )
@@ -1709,5 +1741,142 @@ mod tests {
                 assert!(blocks.iter().all(Vec::is_empty));
             }
         }
+    }
+
+    struct BaseHotState(HashMap<HashValue, StateSlot>);
+
+    impl HotStateView for BaseHotState {
+        fn get_state_slot(&self, key_hash: &HashValue) -> Option<StateSlot> {
+            self.0.get(key_hash).cloned()
+        }
+    }
+
+    #[test]
+    fn test_cold_writes_of_evictions() {
+        let [a, b, c, d, e, f, g, h, i] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(9)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let config = HotStateConfig {
+            max_items_per_shard: 4,
+            refresh_interval_versions: 1,
+            ..TEST_CONFIG
+        };
+
+        // The hot state base at v9, from newest to oldest: d, c, b, a. Cold is behind on all but c.
+        // Like every slot in the base, they have no key.
+        let occupied = |version, value: &[u8], cold_copy| StateSlotKind::HotOccupied {
+            value_version: version,
+            value: val(value),
+            hot_since_version: version,
+            cold_copy,
+            lru_info: LRUEntry::uninitialized(),
+        };
+        let base = [
+            (&a, occupied(5, b"a", ColdCopy::Behind { version: Some(1) })),
+            (&b, StateSlotKind::HotVacant {
+                hot_since_version: 6,
+                cold_copy: ColdCopy::Behind { version: Some(2) },
+                lru_info: LRUEntry::uninitialized(),
+            }),
+            (&c, occupied(7, b"c", ColdCopy::InSync)),
+            (&d, occupied(8, b"d", ColdCopy::Behind { version: Some(3) })),
+        ];
+        let base: HashMap<_, _> = base
+            .iter()
+            .enumerate()
+            .map(|(i, (k, kind))| {
+                let lru_info = LRUEntry {
+                    prev: base.get(i + 1).map(|(k, _)| khash(k)),
+                    next: i.checked_sub(1).map(|i| khash(base[i].0)),
+                };
+                let slot = StateSlot::new_without_state_key(kind.clone().with_lru_info(lru_info));
+                (khash(k), slot)
+            })
+            .collect();
+        let mut metadata: [HotStateMetadata; NUM_STATE_SHARDS] = Default::default();
+        metadata[0] = HotStateMetadata::new(
+            Some(khash(&d)),
+            Some(khash(&a)),
+            4,
+            base.values().map(StateSlot::size).sum(),
+        );
+        let persisted = State::new_at_version_with_hot_state_metadata(
+            Some(9),
+            StateStorageUsage::zero(),
+            EffectiveHotStateConfig::from_local(config),
+            metadata,
+        );
+
+        // Blocks [v10], [v11] and [v12]. Refreshing d at v10 gives it its key back.
+        let write_sets = [
+            vec![
+                (e.clone(), BaseStateOp::Creation(val(b"v"))),
+                (d.clone(), BaseStateOp::MakeHot),
+            ],
+            creations(&[f.clone(), g.clone()]),
+            creations(&[h.clone(), i.clone()]),
+        ];
+        let (_state, _hot, cold) = apply_write_sets_on_hot_state(
+            Arc::new(BaseHotState(base)),
+            &persisted,
+            &LedgerState::new(persisted.clone()),
+            &write_sets,
+            vec![0, 1, 2],
+        );
+
+        let blocks = cold.shards[0]
+            .iter()
+            .map(|writes| {
+                writes
+                    .iter()
+                    .map(|w| {
+                        if let Some(k) = &w.state_key {
+                            assert_eq!(khash(k), w.key_hash);
+                        }
+                        (
+                            w.version,
+                            w.key_hash,
+                            w.state_key.is_some(),
+                            w.value.clone(),
+                            w.superseded_version,
+                        )
+                    })
+                    .collect_vec()
+            })
+            .collect_vec();
+        let creations_at = |version, keys: &[&StateKey]| {
+            keys.iter()
+                .map(|k| khash(k))
+                .sorted()
+                .map(|key_hash| (version, key_hash, true, Some(val(b"v")), None))
+                .collect_vec()
+        };
+        let eviction = |version, k: &StateKey, has_key, value, superseded_version| {
+            vec![(version, khash(k), has_key, value, superseded_version)]
+        };
+        assert_eq!(blocks, vec![
+            // Evictions come after the value writes.
+            [
+                creations_at(10, &[&e]),
+                eviction(10, &a, false, Some(val(b"a")), Some(1)),
+            ]
+            .concat(),
+            // b is written as a deletion. Cold already has c.
+            [
+                creations_at(11, &[&f, &g]),
+                eviction(11, &b, false, None, Some(2)),
+            ]
+            .concat(),
+            // Cold already has e.
+            [
+                creations_at(12, &[&h, &i]),
+                eviction(12, &d, true, Some(val(b"d")), Some(3)),
+            ]
+            .concat(),
+        ]);
     }
 }
