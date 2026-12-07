@@ -95,6 +95,7 @@ impl BlockStore {
     pub fn need_sync_for_ledger_info(
         &self,
         li: &LedgerInfoWithSignatures,
+        allow_small_gap_skip: bool,
     ) -> Option<StateSyncTriggerReason> {
         const MAX_PRECOMMIT_GAP: u64 = 200;
 
@@ -128,7 +129,8 @@ impl BlockStore {
         // Skip sync if the block is in the pending buffer, or if the gap is small
         // enough that the block is likely in-flight from an optimistic proposal.
         let gap = commit_round.saturating_sub(ordered_root_round);
-        let skip_small_gap = block_not_exist
+        let skip_small_gap = allow_small_gap_skip
+            && block_not_exist
             && self
                 .skip_sync_small_gap_rounds
                 .is_some_and(|threshold| gap <= threshold);
@@ -223,6 +225,7 @@ impl BlockStore {
             sync_info.highest_quorum_cert().clone(),
             sync_info.highest_commit_cert().clone(),
             &mut retriever,
+            /* allow_small_gap_skip = */ true,
         )
         .await?;
 
@@ -236,8 +239,30 @@ impl BlockStore {
         // is already stored in block_store. So, we first call insert_quorum_cert(highest_quorum_cert).
         // This call will ensure that the highest ceritified block along with all its ancestors are inserted
         // into the block store.
-        self.insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
-            .await?;
+        if let Err(err) = self
+            .insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
+            .await
+        {
+            // A small gap skips state sync above, assuming peers can still serve the missing
+            // blocks. They can't after a restart, and on a halted chain the gap never grows.
+            let synced = self
+                .sync_to_highest_quorum_cert(
+                    sync_info.highest_quorum_cert().clone(),
+                    sync_info.highest_commit_cert().clone(),
+                    &mut retriever,
+                    /* allow_small_gap_skip = */ false,
+                )
+                .await?;
+            if !synced {
+                return Err(err);
+            }
+            warn!(
+                error = ?err,
+                "Synced to the highest commit cert after failing to fetch the missing blocks"
+            );
+            self.insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
+                .await?;
+        }
 
         // Even though we inserted the highest_quorum_cert (and its ancestors) in the above step,
         // we still need to insert ordered cert explicitly. This will send the highest ordered block
@@ -371,15 +396,20 @@ impl BlockStore {
     /// 2. We persist the gap blocks to storage before start sync to ensure we could restart if we
     /// crash in the middle of the sync.
     /// 3. We prune the old tree and replace with a new tree built with the 3-chain.
+    ///
+    /// Returns whether it synced.
     async fn sync_to_highest_quorum_cert(
         &self,
         highest_quorum_cert: QuorumCert,
         highest_commit_cert: WrappedLedgerInfo,
         retriever: &mut BlockRetriever,
-    ) -> anyhow::Result<()> {
-        let reason = match self.need_sync_for_ledger_info(highest_commit_cert.ledger_info()) {
+        allow_small_gap_skip: bool,
+    ) -> anyhow::Result<bool> {
+        let reason = match self
+            .need_sync_for_ledger_info(highest_commit_cert.ledger_info(), allow_small_gap_skip)
+        {
             Some(reason) => reason,
-            None => return Ok(()),
+            None => return Ok(false),
         };
 
         if let Some(pre_commit_status) = self.pre_commit_status() {
@@ -438,7 +468,7 @@ impl BlockStore {
                 ))
                 .await;
         }
-        Ok(())
+        Ok(true)
     }
 
     // If execution pool is enabled, use round based block retrieval, else use target block id
