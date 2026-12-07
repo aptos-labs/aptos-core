@@ -183,6 +183,7 @@ pub enum FeatureFlag {
     DisableEagerModuleInitialization,
     CheckPhantomParamsBehindReferences,
     CheckBorrowFieldHandleShape,
+    PqNetworkConfig,
 }
 
 fn generate_features_blob(writer: &CodeWriter, data: &[u64]) {
@@ -481,6 +482,7 @@ impl From<FeatureFlag> for AptosFeatureFlag {
             FeatureFlag::CheckBorrowFieldHandleShape => {
                 AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE
             },
+            FeatureFlag::PqNetworkConfig => AptosFeatureFlag::PQ_NETWORK_CONFIG,
         }
     }
 }
@@ -706,6 +708,7 @@ impl From<AptosFeatureFlag> for FeatureFlag {
             AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE => {
                 FeatureFlag::CheckBorrowFieldHandleShape
             },
+            AptosFeatureFlag::PQ_NETWORK_CONFIG => FeatureFlag::PqNetworkConfig,
         }
     }
 }
