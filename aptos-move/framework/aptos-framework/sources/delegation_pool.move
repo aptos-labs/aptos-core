@@ -1555,6 +1555,9 @@ module aptos_framework::delegation_pool {
             delegator_address,
             amount,
         );
+        // the min-stake adjustment may raise `amount` to the delegator's whole active balance, which includes
+        // `pending_active` stake that `stake::unlock` cannot unlock; keep both pools in sync by failing instead
+        assert!(amount <= active, error::invalid_argument(ENOT_ENOUGH_ACTIVE_STAKE_TO_UNLOCK));
         amount = redeem_active_shares(pool, delegator_address, amount);
 
         stake::unlock(&retrieve_stake_pool_owner(pool), amount);
@@ -2711,6 +2714,45 @@ module aptos_framework::delegation_pool {
         // 1010 * 1.01 active stake + 250 pending_active stake
         assert_delegation(validator_address, pool_address, 127009999998, 0, 0);
         stake::assert_stake_pool(pool_address, 162260000000, 0, 0, 0);
+    }
+
+    #[test(aptos_framework = @aptos_framework, validator = @0x123, victim = @0x234, attacker = @0x345)]
+    #[expected_failure(abort_code = 0x10006, location = Self)]
+    public entry fun test_unlock_cannot_exceed_active_after_min_stake_adjustment(
+        aptos_framework: &signer,
+        validator: &signer,
+        victim: &signer,
+        attacker: &signer,
+    ) {
+        initialize_for_test(aptos_framework);
+        initialize_test_validator(validator, 100 * ONE_APT, true, true);
+        let pool_address = get_owned_pool_address(signer::address_of(validator));
+        let victim_address = signer::address_of(victim);
+        let attacker_address = signer::address_of(attacker);
+        account::create_account_for_test(victim_address);
+        account::create_account_for_test(attacker_address);
+
+        // victim ends up holding only pending_inactive stake
+        stake::mint(victim, 100 * ONE_APT);
+        add_stake(victim, pool_address, 100 * ONE_APT);
+        end_aptos_epoch();
+        let (victim_active, _, _) = get_stake(pool_address, victim_address);
+        unlock(victim, pool_address, victim_active);
+
+        stake::mint(attacker, 100 * ONE_APT);
+        add_stake(attacker, pool_address, 100 * ONE_APT);
+        end_aptos_epoch();
+
+        // attacker's active shares balance (active + pending_active) exceeds the stake pool's `active`
+        // by less than the minimum stake
+        let (active, _, _, _) = stake::get_stake(pool_address);
+        let (attacker_active, _, _) = get_stake(pool_address, attacker_address);
+        let top_up = active - attacker_active + 5 * ONE_APT;
+        stake::mint(attacker, top_up);
+        add_stake(attacker, pool_address, top_up);
+
+        // passes the `amount <= active` check, but the min-stake adjustment raises it above `active`
+        unlock(attacker, pool_address, active);
     }
 
     #[test(aptos_framework = @aptos_framework, validator = @0x123, delegator = @0x010)]
