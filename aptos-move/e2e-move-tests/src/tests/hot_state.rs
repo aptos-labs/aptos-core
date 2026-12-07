@@ -39,7 +39,7 @@ use aptos_types::{
     utility_coin::AptosCoinType,
 };
 use aptos_vm::{aptos_vm::AptosVMBlockExecutor, VMBlockExecutor};
-use aptos_vm_environment::environment::AptosEnvironment;
+use aptos_vm_environment::{environment::AptosEnvironment, prod_configs::set_layout_caches};
 use aptos_vm_types::module_and_script_storage::{
     read_recording::ReadRecordingCodeStorage, AptosCodeStorageAdapter, AsAptosCodeStorage,
 };
@@ -48,7 +48,7 @@ use move_core_types::{
     account_address::AccountAddress,
     gas_algebra::NumBytes,
     ident_str,
-    identifier::IdentStr,
+    identifier::{IdentStr, Identifier},
     language_storage::{StructTag, TypeTag},
     parser::parse_struct_tag,
     vm_status::StatusCode,
@@ -77,19 +77,43 @@ fn execute_and_get_hot_state_promotions(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
-    let local_config = BlockExecutorLocalConfig::default_with_concurrency_level(concurrency_level);
+    execute_on(&new_block_executor(concurrency_level), h, txns, 0)
+}
+
+fn new_block_executor(concurrency_level: usize) -> AptosVMBlockExecutor {
+    AptosVMBlockExecutor::new_with_local_config(
+        BlockExecutorLocalConfig::default_with_concurrency_level(concurrency_level),
+    )
+}
+
+/// As [`execute_and_get_hot_state_promotions`], on the given executor. Blocks with consecutive
+/// `block_number`s chain, so the executor keeps its cross-block caches between them.
+fn execute_on(
+    executor: &AptosVMBlockExecutor,
+    h: &MoveHarness,
+    txns: Vec<Transaction>,
+    block_number: u8,
+) -> (
+    Vec<TransactionStatus>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+) {
     // The hot state accumulator requires `add_block_limit_outcome_onchain`;
     // `with_features` turns on `hotness_in_epilogue` (in default features), which
     // selects the V2 epilogue payload carrying `to_make_hot`.
     let onchain_config =
         BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default());
     let txn_provider = DefaultTxnProvider::new_without_info(into_signature_verified_block(txns));
-    let block_output = AptosVMBlockExecutor::new_with_local_config(local_config)
+    let block_output = executor
         .execute_block(
             &txn_provider,
             h.executor.get_state_view(),
             onchain_config,
-            TransactionSliceMetadata::block(HashValue::zero(), HashValue::new([1; 32])),
+            TransactionSliceMetadata::block(
+                HashValue::new([block_number; 32]),
+                HashValue::new([block_number + 1; 32]),
+            ),
         )
         .expect("Block execution should succeed");
     let (outputs, epilogue_txn) = block_output.into_inner();
@@ -784,6 +808,96 @@ fn test_epilogue_reads_are_promoted() {
         assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
         assert!(!written.contains(&key));
     }
+}
+
+const NUM_LEAVES: usize = 30;
+
+fn leaf_module(i: usize) -> StateKey {
+    StateKey::module(
+        &helper_address(),
+        &Identifier::new(format!("leaf_{i}")).unwrap(),
+    )
+}
+
+/// The layout cache is node-local (config, warmth), so a transaction must record the same reads
+/// whether a layout is served from it or built from scratch. This includes a transaction that runs
+/// out of gas while it is charged for the modules of the layout: it is kept, and its reads count.
+///
+/// `read` has the VM build the layout to load a resource, `read_table` has the table natives build
+/// it for the table's value type.
+#[test_case("read"; "resource")]
+#[test_case("read_table"; "table value")]
+fn test_out_of_gas_in_layout_is_independent_of_layout_cache(function: &str) {
+    set_layout_caches(true);
+
+    let mut h = MoveHarness::new();
+    let publisher = h.new_account_at(helper_address());
+    assert_success!(h.publish_package(
+        &publisher,
+        &common::test_dir_path("hot_state.data/layout_pack")
+    ));
+    let owner = h.new_account_with_key_pair();
+    let wide_fn = |name: &str| -> MemberId {
+        str::parse(&format!("{HELPER_ADDR}::wide_layout::{name}")).unwrap()
+    };
+    assert_success!(h.run_entry_function(&owner, wide_fn("init"), vec![], vec![]));
+
+    let warmer = h.new_account_with_key_pair();
+    let reader = h.new_account_with_key_pair();
+    let read_payload = |h: &mut MoveHarness, account: &Account| {
+        h.create_entry_function(account, wide_fn(function), vec![], vec![bcs::to_bytes(
+            owner.address(),
+        )
+        .unwrap()])
+            .payload()
+            .clone()
+    };
+    let payload = read_payload(&mut h, &warmer);
+    let warm_up = Transaction::UserTransaction(
+        h.create_transaction_without_sign(&warmer, payload)
+            .sequence_number(0)
+            .sign(),
+    );
+
+    let mut num_out_of_gas_in_layout = 0;
+    for max_gas_amount in 1..=40 {
+        let payload = read_payload(&mut h, &reader);
+        let txn = Transaction::UserTransaction(
+            h.create_transaction_without_sign(&reader, payload)
+                .sequence_number(0)
+                .max_gas_amount(max_gas_amount)
+                .sign(),
+        );
+
+        // A node that builds the layout from scratch.
+        let (cold_statuses, cold, _, _) =
+            execute_on(&new_block_executor(1), &h, vec![txn.clone()], 0);
+
+        // A node that has the layout cached by an earlier block.
+        let executor = new_block_executor(1);
+        let (warm_up_statuses, warm_up_promoted, _, _) =
+            execute_on(&executor, &h, vec![warm_up.clone()], 0);
+        assert_all_success(&warm_up_statuses[..1]);
+        assert!((0..NUM_LEAVES).all(|i| warm_up_promoted.contains(&leaf_module(i))));
+        let (warm_statuses, warm, _, _) = execute_on(&executor, &h, vec![txn], 1);
+
+        assert_eq!(cold_statuses, warm_statuses);
+        assert_eq!(
+            cold, warm,
+            "promotions depend on the layout cache with max_gas_amount {max_gas_amount}",
+        );
+
+        let num_leaves_read = (0..NUM_LEAVES)
+            .filter(|i| cold.contains(&leaf_module(*i)))
+            .count();
+        if 0 < num_leaves_read && num_leaves_read < NUM_LEAVES {
+            num_out_of_gas_in_layout += 1;
+        }
+    }
+    assert!(
+        num_out_of_gas_in_layout > 0,
+        "no transaction ran out of gas while building the layout",
+    );
 }
 
 /// Fails the charge for a module once the given number of charges went through, like a transaction
