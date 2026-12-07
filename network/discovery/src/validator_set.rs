@@ -159,6 +159,7 @@ impl<P: OnChainConfigProvider> Stream for ValidatorSetStream<P> {
 }
 
 /// Extracts a set of ConnectivityRequests from a ValidatorSet which are appropriate for a network with type role.
+#[cfg(test)]
 pub(crate) fn extract_validator_set_updates(
     network_context: NetworkContext,
     node_set: ValidatorSet,
