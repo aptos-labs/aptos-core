@@ -134,6 +134,8 @@ where
                 // Before returning early, meter modules because script might have been cached by
                 // other thread.
                 for (addr, name) in script.immediate_dependencies_iter() {
+                    // On a miss, the module is fetched to verify the script against it.
+                    self.module_storage.record_module_read(addr, name);
                     let module_id = ModuleId::new(*addr, name.to_owned());
                     self.charge_module(gas_meter, traversal_context, &module_id)
                         .map_err(|err| err.finish(Location::Undefined))?;
@@ -250,6 +252,11 @@ where
         // validation above, so that we never charge gas for a stale cache hit that
         // will be discarded.
         for (module_id, size) in module_sizes {
+            // On a miss, the module is fetched when layout construction gets to it, and not at
+            // all if the gas runs out earlier.
+            self.module_storage
+                .record_module_read(module_id.address(), module_id.name());
+
             // Go over all modules for this layout, charging gas in exactly the same order as
             // they were traversed during layout construction, so gas charging should be exactly
             // the same as on the cache miss.

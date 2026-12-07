@@ -6,12 +6,13 @@
 //! Each test drives a small block through real Move execution and inspects the block epilogue's
 //! `to_make_hot` set. The invariants under test are: a slot only *read* in the block is promoted, a
 //! slot the block *writes* (by any transaction) is not, and the promotion set is identical under
-//! sequential and parallel execution. Targeted tests cover each kind of read the VM records (plain
-//! resources, resource-group members, table items, modules, on-chain configs) plus the `exists`
-//! behavior and discard handling, and — for each write kind enumerated by `storage_keys_written`
-//! (plain resources, resource groups, aggregator v1 materializations/deltas, in-place delayed
-//! fields, and modules) — that a written slot is excluded from promotion. On top of `to_make_hot`,
-//! the epilogue's write set also promotes the slots the epilogue itself reads.
+//! sequential and parallel execution, and with cold and warm node-local caches. Targeted tests
+//! cover each kind of read the VM records (plain resources, resource-group members, table items,
+//! modules, on-chain configs) plus the `exists` behavior and discard handling, and — for each write
+//! kind enumerated by `storage_keys_written` (plain resources, resource groups, aggregator v1
+//! materializations/deltas, in-place delayed fields, and modules) — that a written slot is excluded
+//! from promotion. On top of `to_make_hot`, the epilogue's write set also promotes the slots the
+//! epilogue itself reads.
 
 use crate::{aggregator, assert_success, tests::common, MoveHarness};
 use aptos_block_executor::txn_provider::default::DefaultTxnProvider;
@@ -27,7 +28,7 @@ use aptos_types::{
     },
     chain_id::ChainId,
     move_utils::MemberId,
-    on_chain_config::{CurrentTimeMicroseconds, Features},
+    on_chain_config::{BlockGasLimitType, CurrentTimeMicroseconds, FeatureFlag, Features},
     state_store::{
         state_key::{inner::StateKeyInner, StateKey},
         table::TableHandle,
@@ -39,11 +40,28 @@ use aptos_types::{
     utility_coin::AptosCoinType,
 };
 use aptos_vm::{aptos_vm::AptosVMBlockExecutor, VMBlockExecutor};
-use move_core_types::{
-    account_address::AccountAddress, ident_str, language_storage::StructTag,
-    parser::parse_struct_tag,
+use aptos_vm_environment::{environment::AptosEnvironment, prod_configs::set_layout_caches};
+use aptos_vm_types::module_and_script_storage::{
+    read_recording::ReadRecordingCodeStorage, AptosCodeStorageAdapter, AsAptosCodeStorage,
 };
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{
+    account_address::AccountAddress,
+    gas_algebra::NumBytes,
+    ident_str,
+    identifier::{IdentStr, Identifier},
+    language_storage::{StructTag, TypeTag},
+    parser::parse_struct_tag,
+    vm_status::StatusCode,
+};
+use move_vm_runtime::{
+    dispatch_loader,
+    module_traversal::{TraversalContext, TraversalStorage},
+    LegacyLoaderConfig, ScriptLoader, WithRuntimeEnvironment,
+};
+use move_vm_types::gas::{DependencyGasMeter, DependencyKind};
 use std::collections::BTreeSet;
+use test_case::test_case;
 
 const HELPER_ADDR: &str = "0xcafe";
 
@@ -60,19 +78,60 @@ fn execute_and_get_hot_state_promotions(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
-    let local_config = BlockExecutorLocalConfig::default_with_concurrency_level(concurrency_level);
-    // The hot state accumulator requires `add_block_limit_outcome_onchain`;
-    // `with_features` turns on `hotness_in_epilogue` (in default features), which
-    // selects the V2 epilogue payload carrying `to_make_hot`.
-    let onchain_config =
-        BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default());
+    execute_on(&new_block_executor(concurrency_level), h, txns, 0)
+}
+
+fn new_block_executor(concurrency_level: usize) -> AptosVMBlockExecutor {
+    AptosVMBlockExecutor::new_with_local_config(
+        BlockExecutorLocalConfig::default_with_concurrency_level(concurrency_level),
+    )
+}
+
+/// The hot state accumulator requires `add_block_limit_outcome_onchain`; `with_features` turns on
+/// `hotness_in_epilogue` (in default features), which selects the V2 epilogue payload carrying
+/// `to_make_hot`.
+fn onchain_config() -> BlockExecutorConfigFromOnchain {
+    BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default())
+}
+
+/// As [`execute_and_get_hot_state_promotions`], on the given executor. Blocks with consecutive
+/// `block_number`s chain, so the executor keeps its cross-block caches between them.
+fn execute_on(
+    executor: &AptosVMBlockExecutor,
+    h: &MoveHarness,
+    txns: Vec<Transaction>,
+    block_number: u8,
+) -> (
+    Vec<TransactionStatus>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+) {
+    execute_with_config(executor, h, txns, block_number, onchain_config())
+}
+
+fn execute_with_config(
+    executor: &AptosVMBlockExecutor,
+    h: &MoveHarness,
+    txns: Vec<Transaction>,
+    block_number: u8,
+    onchain_config: BlockExecutorConfigFromOnchain,
+) -> (
+    Vec<TransactionStatus>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+) {
     let txn_provider = DefaultTxnProvider::new_without_info(into_signature_verified_block(txns));
-    let block_output = AptosVMBlockExecutor::new_with_local_config(local_config)
+    let block_output = executor
         .execute_block(
             &txn_provider,
             h.executor.get_state_view(),
             onchain_config,
-            TransactionSliceMetadata::block(HashValue::zero(), HashValue::new([1; 32])),
+            TransactionSliceMetadata::block(
+                HashValue::new([block_number; 32]),
+                HashValue::new([block_number + 1; 32]),
+            ),
         )
         .expect("Block execution should succeed");
     let (outputs, epilogue_txn) = block_output.into_inner();
@@ -120,9 +179,9 @@ fn execute_and_get_hot_state_promotions(
 }
 
 /// Executes `txns` as a block at sequential (concurrency 1) and parallel (concurrency 4) settings,
-/// asserts both promote exactly the same keys, and returns the sequential run's statuses, the
-/// shared promotion set, and the keys the block wrote. Routing every test through here gives
-/// sequential/parallel parity coverage for free.
+/// and on an executor with warm caches. Asserts all promote exactly the same keys, and returns the
+/// sequential run's statuses, the shared promotion set, and the keys the block wrote. Routing
+/// every test through here gives sequential/parallel and cold/warm parity coverage for free.
 fn promotions(
     h: &MoveHarness,
     txns: Vec<Transaction>,
@@ -145,9 +204,13 @@ fn promotions_with_epilogue_hotness(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
+    // As on a node, where it is on by default.
+    set_layout_caches(true);
+
     let (statuses, sequential, sequential_hotness, written) =
         execute_and_get_hot_state_promotions(h, txns.clone(), 1);
-    let (_, parallel, parallel_hotness, _) = execute_and_get_hot_state_promotions(h, txns, 4);
+    let (_, parallel, parallel_hotness, _) =
+        execute_and_get_hot_state_promotions(h, txns.clone(), 4);
     assert_eq!(
         sequential, parallel,
         "sequential and parallel execution must promote the same keys",
@@ -155,6 +218,19 @@ fn promotions_with_epilogue_hotness(
     assert_eq!(
         sequential_hotness, parallel_hotness,
         "sequential and parallel execution must produce the same epilogue hotness",
+    );
+
+    // Running the block once fills the executor's caches (modules, layouts) for the second run.
+    let executor = new_block_executor(4);
+    execute_on(&executor, h, txns.clone(), 0);
+    let (_, warm, warm_hotness, _) = execute_on(&executor, h, txns, 1);
+    assert_eq!(
+        sequential, warm,
+        "execution with cold and warm caches must promote the same keys",
+    );
+    assert_eq!(
+        sequential_hotness, warm_hotness,
+        "execution with cold and warm caches must produce the same epilogue hotness",
     );
     (statuses, sequential, sequential_hotness, written)
 }
@@ -464,13 +540,9 @@ fn test_module_reads_are_promoted() {
     assert!(promoted.contains(&StateKey::module(&AccountAddress::ONE, ident_str!("coin"))));
 }
 
-/// A script transaction's declared module dependencies are recorded as reads and promoted. This
-/// exercises the recording hook in `validate_and_execute_script`, which records the script's
-/// immediate dependencies directly from the loaded script rather than from the loader's
-/// verified-script-cache-gated dependency fetches — the property that keeps the promotion set
-/// independent of execution schedule. (A block test can't force the committing incarnation to hit
-/// a warm script cache, so this asserts the deps are recorded and promoted and that sequential and
-/// parallel agree, not the schedule-independence directly.)
+/// A script transaction's declared module dependencies are recorded as reads and promoted. (A
+/// block test can't force the committing incarnation to hit a warm script cache, see
+/// `test_script_reads_are_independent_of_script_cache` for that.)
 #[test]
 fn test_script_module_dependencies_are_promoted() {
     let (mut h, owner) = setup();
@@ -771,4 +843,302 @@ fn test_epilogue_reads_are_promoted() {
         assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
         assert!(!written.contains(&key));
     }
+}
+
+fn onchain_config_with_block_gas_limit(block_gas_limit: u64) -> BlockExecutorConfigFromOnchain {
+    let mut config = onchain_config();
+    match &mut config.block_gas_limit_type {
+        BlockGasLimitType::ComplexLimitV1 {
+            effective_block_gas_limit,
+            ..
+        } => *effective_block_gas_limit = block_gas_limit,
+        BlockGasLimitType::NoLimit | BlockGasLimitType::Limit(_) => {
+            unreachable!("the test config has a complex limit")
+        },
+    }
+    config
+}
+
+/// A block cut short by the block gas limit only promotes what the transactions before the cut
+/// read. Parallel execution also runs later transactions speculatively, and their reads must not
+/// leak into the promotions.
+#[test]
+fn test_block_cut_by_gas_limit_promotes_committed_reads_only() {
+    const NUM_TXNS: usize = 12;
+
+    let (mut h, _owner) = setup();
+    // Each transaction looks for a resource under an address no other transaction touches.
+    let targets: Vec<_> = (0..NUM_TXNS)
+        .map(|_| *h.new_account_with_key_pair().address())
+        .collect();
+    let txns: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            let sender = h.new_account_with_key_pair();
+            read_txn(&mut h, &sender, "check_exists", target)
+        })
+        .collect();
+    let num_committed = |statuses: &[TransactionStatus]| {
+        statuses[..NUM_TXNS]
+            .iter()
+            .filter(|status| !status.is_retry())
+            .count()
+    };
+
+    // Find a limit that cuts the block partway.
+    let mut block_gas_limit = 1;
+    let (statuses, sequential, sequential_hotness) = loop {
+        let (statuses, to_make_hot, hotness, _) = execute_with_config(
+            &new_block_executor(1),
+            &h,
+            txns.clone(),
+            0,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        if num_committed(&statuses) >= 3 {
+            break (statuses, to_make_hot, hotness);
+        }
+        block_gas_limit *= 2;
+    };
+    assert!(num_committed(&statuses) < NUM_TXNS, "the block is not cut");
+    for (i, target) in targets.iter().enumerate() {
+        let key = StateKey::resource(target, &helper_struct("Plain")).unwrap();
+        assert_eq!(sequential.contains(&key), i < num_committed(&statuses));
+    }
+
+    // How far speculation gets past the cut varies from run to run.
+    for _ in 0..10 {
+        let (parallel_statuses, parallel, parallel_hotness, _) = execute_with_config(
+            &new_block_executor(8),
+            &h,
+            txns.clone(),
+            0,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        assert_eq!(statuses, parallel_statuses);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential_hotness, parallel_hotness);
+    }
+}
+
+const NUM_LEAVES: usize = 30;
+
+fn leaf_module(i: usize) -> StateKey {
+    StateKey::module(
+        &helper_address(),
+        &Identifier::new(format!("leaf_{i}")).unwrap(),
+    )
+}
+
+/// The layout cache is node-local (config, warmth), so a transaction must record the same reads
+/// whether a layout is served from it or built from scratch. This includes a transaction that runs
+/// out of gas while it is charged for the modules of the layout: it is kept, and its reads count.
+///
+/// `read` has the VM build the layout to load a resource, `read_table` has the table natives build
+/// it for the table's value type.
+#[test_case("read"; "resource")]
+#[test_case("read_table"; "table value")]
+fn test_out_of_gas_in_layout_is_independent_of_layout_cache(function: &str) {
+    set_layout_caches(true);
+
+    let mut h = MoveHarness::new();
+    let publisher = h.new_account_at(helper_address());
+    assert_success!(h.publish_package(
+        &publisher,
+        &common::test_dir_path("hot_state.data/layout_pack")
+    ));
+    let owner = h.new_account_with_key_pair();
+    let wide_fn = |name: &str| -> MemberId {
+        str::parse(&format!("{HELPER_ADDR}::wide_layout::{name}")).unwrap()
+    };
+    assert_success!(h.run_entry_function(&owner, wide_fn("init"), vec![], vec![]));
+
+    let warmer = h.new_account_with_key_pair();
+    let reader = h.new_account_with_key_pair();
+    let read_payload = |h: &mut MoveHarness, account: &Account| {
+        h.create_entry_function(account, wide_fn(function), vec![], vec![bcs::to_bytes(
+            owner.address(),
+        )
+        .unwrap()])
+            .payload()
+            .clone()
+    };
+    let payload = read_payload(&mut h, &warmer);
+    let warm_up = Transaction::UserTransaction(
+        h.create_transaction_without_sign(&warmer, payload)
+            .sequence_number(0)
+            .sign(),
+    );
+
+    let mut num_out_of_gas_in_layout = 0;
+    for max_gas_amount in 1..=40 {
+        let payload = read_payload(&mut h, &reader);
+        let txn = Transaction::UserTransaction(
+            h.create_transaction_without_sign(&reader, payload)
+                .sequence_number(0)
+                .max_gas_amount(max_gas_amount)
+                .sign(),
+        );
+
+        // A node that builds the layout from scratch.
+        let (cold_statuses, cold, _, _) =
+            execute_on(&new_block_executor(1), &h, vec![txn.clone()], 0);
+
+        // A node that has the layout cached by an earlier block.
+        let executor = new_block_executor(1);
+        let (warm_up_statuses, warm_up_promoted, _, _) =
+            execute_on(&executor, &h, vec![warm_up.clone()], 0);
+        assert_all_success(&warm_up_statuses[..1]);
+        assert!((0..NUM_LEAVES).all(|i| warm_up_promoted.contains(&leaf_module(i))));
+        let (warm_statuses, warm, _, _) = execute_on(&executor, &h, vec![txn], 1);
+
+        assert_eq!(cold_statuses, warm_statuses);
+        assert_eq!(
+            cold, warm,
+            "promotions depend on the layout cache with max_gas_amount {max_gas_amount}",
+        );
+
+        let num_leaves_read = (0..NUM_LEAVES)
+            .filter(|i| cold.contains(&leaf_module(*i)))
+            .count();
+        if 0 < num_leaves_read && num_leaves_read < NUM_LEAVES {
+            num_out_of_gas_in_layout += 1;
+        }
+    }
+    assert!(
+        num_out_of_gas_in_layout > 0,
+        "no transaction ran out of gas while building the layout",
+    );
+}
+
+/// Fails the charge for a module once the given number of charges went through, like a transaction
+/// running out of gas there.
+struct FailingGasMeter {
+    num_charges_left: usize,
+}
+
+impl DependencyGasMeter for FailingGasMeter {
+    fn charge_dependency(
+        &mut self,
+        _kind: DependencyKind,
+        _addr: &AccountAddress,
+        _name: &IdentStr,
+        _size: NumBytes,
+    ) -> PartialVMResult<()> {
+        match self.num_charges_left.checked_sub(1) {
+            Some(num_charges_left) => {
+                self.num_charges_left = num_charges_left;
+                Ok(())
+            },
+            None => Err(PartialVMError::new(StatusCode::OUT_OF_GAS)),
+        }
+    }
+}
+
+/// The verified script cache is filled by whichever execution loads a script first in a block,
+/// including a speculative one that never commits. A transaction must therefore record the same
+/// module reads whether the script is served from the cache or not, including when loading the
+/// script fails: the transaction is kept, and its reads count.
+#[test_case(true; "lazy loading")]
+#[test_case(false; "eager loading")]
+fn test_script_reads_are_independent_of_script_cache(lazy_loading: bool) {
+    let (mut h, _owner) = setup();
+    if !lazy_loading {
+        h.enable_features(vec![], vec![FeatureFlag::ENABLE_LAZY_LOADING]);
+    }
+    let script = BuiltPackage::build(
+        common::test_dir_path("hot_state.data/pack"),
+        BuildOptions::move_2().set_latest_language(),
+    )
+    .expect("package must build")
+    .extract_script_code()
+    .pop()
+    .expect("read_script must exist");
+
+    let state_view = h.executor.get_state_view();
+    let environment = AptosEnvironment::new(state_view);
+    assert_eq!(
+        environment
+            .runtime_environment()
+            .vm_config()
+            .enable_lazy_loading,
+        lazy_loading
+    );
+
+    // Loads the script through `code_storage`, with gas for `num_charges` modules. Returns whether
+    // it loaded and the modules read.
+    let load =
+        |code_storage: &AptosCodeStorageAdapter<_, _>, num_charges: usize, ty_args: &[TypeTag]| {
+            let code_storage = ReadRecordingCodeStorage::new(code_storage);
+            let traversal_storage = TraversalStorage::new();
+            let mut traversal_context = TraversalContext::new(&traversal_storage);
+            let mut gas_meter = FailingGasMeter {
+                num_charges_left: num_charges,
+            };
+            let config = LegacyLoaderConfig {
+                charge_for_dependencies: true,
+                charge_for_ty_tag_dependencies: true,
+            };
+            let loaded = dispatch_loader!(&code_storage, loader, {
+                loader
+                    .load_script(
+                        &config,
+                        &mut gas_meter,
+                        &mut traversal_context,
+                        &script,
+                        ty_args,
+                    )
+                    .is_ok()
+            });
+            let reads: BTreeSet<_> = code_storage.into_recorded_reads().into_iter().collect();
+            (loaded, reads)
+        };
+
+    // `main` takes no type arguments, so instantiating it with one fails after the script itself
+    // was loaded.
+    let no_ty_args = vec![];
+    let bad_ty_args = vec![TypeTag::U8];
+    let enough_charges = 1000;
+
+    let mut num_failures_with_reads = 0;
+    let mut mismatches = vec![];
+    for ty_args in [&no_ty_args, &bad_ty_args] {
+        for num_charges in (0..10).chain([enough_charges]) {
+            let cold_storage = state_view.as_aptos_code_storage(&environment);
+            let (cold_loaded, cold_reads) = load(&cold_storage, num_charges, ty_args);
+
+            let warm_storage = state_view.as_aptos_code_storage(&environment);
+            let (warmed_up, all_reads) = load(&warm_storage, enough_charges, &no_ty_args);
+            assert!(warmed_up);
+            for module in [
+                StateKey::module(&helper_address(), ident_str!("read_helper")),
+                StateKey::module(&AccountAddress::ONE, ident_str!("coin")),
+                StateKey::module(&AccountAddress::ONE, ident_str!("aptos_coin")),
+            ] {
+                assert!(all_reads.contains(&module), "{module:?} is not read");
+            }
+            let (warm_loaded, warm_reads) = load(&warm_storage, num_charges, ty_args);
+
+            assert_eq!(cold_loaded, warm_loaded);
+            if cold_reads != warm_reads {
+                mismatches.push(format!(
+                    "gas for {num_charges} modules, type arguments {ty_args:?}, loaded: \
+                     {cold_loaded}, differing reads: {:?}",
+                    cold_reads.symmetric_difference(&warm_reads),
+                ));
+            }
+            if !cold_loaded && !cold_reads.is_empty() {
+                num_failures_with_reads += 1;
+            }
+            if num_charges == enough_charges {
+                assert_eq!(cold_loaded, ty_args.is_empty());
+                assert_eq!(cold_reads, all_reads);
+            }
+        }
+    }
+    assert!(num_failures_with_reads > 0);
+    assert!(
+        mismatches.is_empty(),
+        "reads depend on the script cache: {mismatches:#?}",
+    );
 }
