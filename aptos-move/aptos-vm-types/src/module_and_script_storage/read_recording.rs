@@ -29,7 +29,8 @@ use std::{cell::RefCell, sync::Arc};
 
 /// Wraps a code storage and records every module the VM fetches through it, so that module
 /// accesses become part of the transaction's observed read set (the basis for hot state
-/// promotion).
+/// promotion). The exception is [`ModuleStorage::unmetered_get_module_hash_and_size`], which is
+/// not recorded.
 ///
 /// Scripts are not state items, so script cache accesses are not recorded.
 pub struct ReadRecordingCodeStorage<'a, C> {

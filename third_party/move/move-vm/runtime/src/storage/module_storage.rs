@@ -58,6 +58,11 @@ pub trait ModuleStorage: WithRuntimeEnvironment + LayoutCache {
     /// if there is a storage error.
     ///
     /// Note: this API is not metered!
+    ///
+    /// Note: a storage tracking module reads does not count this call as one, so that a cache
+    /// entry can be checked against module hashes without reading the modules. If the module
+    /// should count as read, the caller has to fetch it through another method, or mark it with
+    /// [`ModuleStorage::record_module_read`].
     fn unmetered_get_module_hash_and_size(
         &self,
         address: &AccountAddress,
