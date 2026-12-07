@@ -1,0 +1,12 @@
+processed 7 tasks
+task 1 lines 9-39:  publish [//! Structured control: a conditional, a `while` loop that sums, and a `loop`]
+task 2 lines 41-41:  run 0x42::control::choose --args true 7u64 9u64
+return values: 7
+task 3 lines 43-43:  run 0x42::control::choose --args false 7u64 9u64
+return values: 9
+task 4 lines 45-45:  run 0x42::control::total --args 5u64
+return values: 10
+task 5 lines 47-47:  run 0x42::control::first_above --args 3u64
+return values: 4
+task 6 lines 49-49:  run 0x42::control::total --args 10u64
+return values: 45

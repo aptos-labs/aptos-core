@@ -1,0 +1,11 @@
+processed 2 tasks
+task 1 lines 9-38:  publish [//! A parameter of a linear type the function never consumes.]
+Error: compilation errors:
+ error: a value `receipt` of a type without Move's `drop` is discarded here: `Receipt` is linear, which a declaration is where it derives `Linear` or holds a linear field, and a linear value is consumed by destructuring it in its own module, moved into storage, passed on or returned, never discarded (VIR-RUST-MOVE-DROP)
+   ┌─ TEMPFILE:29:19
+   │
+29 │     pub fn unused(receipt: Receipt, amount: u64) -> u64 {
+   │                   ^^^^^^^
+
+
+exiting with Verex elaboration errors

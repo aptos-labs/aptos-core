@@ -1,0 +1,6 @@
+processed 3 tasks
+task 1 lines 9-14:  publish --syntax=move [module user::hidden {]
+task 2 lines 16-30:  publish [//! A `public(friend)` function of the declared Move module, which the]
+Error: compilation errors:
+ 
+loading XIR from `TEMPFILE1`: function `friended`, block 0, instruction 0: Function(1): friend function `0x43::hidden::friended` cannot be called from `0x42::reject_external_friend_function` (not a friend of `0x43::hidden`)
