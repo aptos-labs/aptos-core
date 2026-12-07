@@ -1,6 +1,45 @@
 processed 4 tasks
 task 1 lines 9-42:  publish [/// A copy through the ability's bound on the MoveVM. `T: Clone` is Move's]
+Error: compilation errors:
+ error: the function property `function.boundedTypeParameters` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:21:5
+   │
+21 │     pub fn copied<T: Clone>(value: &T) -> T {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a function whose body the crate does not state is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:30:5
+   │
+30 │     pub fn tallied(label: u64) -> u64 {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.dependency` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:30:5
+   │
+30 │     pub fn tallied(label: u64) -> u64 {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the function property `function.refused` is outside the Rust subset compiled to Move (VIR-RUST-MOVE-FUNCTION)
+   ┌─ TEMPFILE:30:5
+   │
+30 │     pub fn tallied(label: u64) -> u64 {
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+
+exiting with Verex elaboration errors
 task 2 lines 44-44:  run 0x42::clone_bound::twice --args 21u64
-return values: 42
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
 task 3 lines 46-46:  run 0x42::clone_bound::tallied --args 7u64
-return values: 14
+Error: Function execution failed with VMError: {
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+}
