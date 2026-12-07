@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 
 members = [
     "api",
@@ -890,8 +890,8 @@ x25519-dalek = { git = "https://github.com/aptos-labs/x25519-dalek", rev = "b9cd
 z3tracer = "0.11.2"
 
 # MOVE DEPENDENCIES
-aptos-move-stdlib = { path = "aptos-move/framework/move-stdlib" }
 aptos-collateral-natives = { path = "aptos-move/framework/collateral-natives" }
+aptos-move-stdlib = { path = "aptos-move/framework/move-stdlib" }
 aptos-order-natives = { path = "aptos-move/framework/order-natives" }
 aptos-position-natives = { path = "aptos-move/framework/position-natives" }
 aptos-table-natives = { path = "aptos-move/framework/table-natives" }
@@ -921,8 +921,6 @@ move-bytecode-verifier-invalid-mutations = { path = "third_party/move/move-bytec
 move-command-line-common = { path = "third_party/move/move-command-line-common" }
 move-compiler-v2 = { path = "third_party/move/move-compiler-v2" }
 move-core-types = { path = "third_party/move/move-core/types" }
-move-value-view = { path = "third_party/move/move-value-view" }
-move-value-view-derive = { path = "third_party/move/move-value-view-derive" }
 move-coverage = { path = "third_party/move/tools/move-coverage" }
 move-decompiler = { path = "third_party/move/tools/move-decompiler" }
 move-docgen = { path = "third_party/move/tools/move-docgen" }
@@ -948,6 +946,8 @@ move-transactional-test-runner = { path = "third_party/move/testing-infra/transa
 move-unit-test = { path = "third_party/move/tools/move-unit-test", features = [
     "table-extension",
 ] }
+move-value-view = { path = "third_party/move/move-value-view" }
+move-value-view-derive = { path = "third_party/move/move-value-view-derive" }
 move-vm-metrics = { path = "third_party/move/move-vm/metrics" }
 move-vm-profiler = { path = "third_party/move/move-vm/profiler" }
 move-vm-runtime = { path = "third_party/move/move-vm/runtime" }

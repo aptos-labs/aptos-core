@@ -2,9 +2,8 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use aptos_crypto::{hash::CryptoHash, HashValue};
-use aptos_types::{
-    state_store::{state_key::StateKey, state_slot::StateSlot, state_value::StateValue},
-    transaction::Version,
+use aptos_types::state_store::{
+    state_key::StateKey, state_slot::StateSlot, state_value::StateValue,
 };
 
 /// Read-shape for any leaf-style slot. `state_key()` is `Option`
@@ -16,13 +15,6 @@ pub trait LeafEntry: Clone {
     fn state_key(&self) -> Option<&StateKey>;
     fn value(&self) -> Option<&Self::Value>;
     fn value_hash(&self) -> Option<HashValue>;
-
-    /// Filter for `merklize_snapshot`: when `false` the slot is skipped.
-    /// Main state filters by `value_version >= min_version`; others
-    /// rely on the caller having already filtered the delta.
-    fn passes_jmt_filter(&self, _min_version: Version) -> bool {
-        true
-    }
 }
 
 impl LeafEntry for StateSlot {
@@ -38,10 +30,6 @@ impl LeafEntry for StateSlot {
 
     fn value_hash(&self) -> Option<HashValue> {
         self.as_state_value_opt().map(CryptoHash::hash)
-    }
-
-    fn passes_jmt_filter(&self, min_version: Version) -> bool {
-        StateSlot::passes_jmt_filter(self, min_version)
     }
 }
 

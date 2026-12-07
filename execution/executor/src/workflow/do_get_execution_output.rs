@@ -11,6 +11,7 @@ use aptos_block_executor::txn_provider::default::DefaultTxnProvider;
 #[cfg(feature = "consensus-only-perf-test")]
 use aptos_block_executor::txn_provider::TxnProvider;
 use aptos_crypto::HashValue;
+use aptos_drop_helper::DEFAULT_DROPPER;
 use aptos_executor_service::{
     local_executor_helper::SHARDED_BLOCK_EXECUTOR,
     remote_executor_client::{get_remote_addresses, REMOTE_SHARDED_BLOCK_EXECUTOR},
@@ -465,13 +466,15 @@ impl Parser {
             },
         )?;
 
-        let (result_state, hot_state_updates) = parent_state.update_with_memorized_reads(
-            base_state_view.persisted_hot_state(),
-            base_state_view.persisted_state(),
-            to_commit.state_update_refs(),
-            base_state_view.memorized_reads(),
-        )?;
-        let state_reads = base_state_view.into_memorized_reads();
+        let (result_state, hot_state_updates, cold_state_updates) = parent_state
+            .update_with_memorized_reads(
+                base_state_view.persisted_hot_state(),
+                base_state_view.persisted_state(),
+                to_commit.state_update_refs(),
+                base_state_view.memorized_reads(),
+            )?;
+        // Dropping the read cache is slow, so leave it to the dropper threads.
+        DEFAULT_DROPPER.schedule_drop(base_state_view.into_memorized_reads());
         // Beside `result_state`: same inputs, same chaining off the parent,
         // and the same split at the inner state checkpoint.
         let positions = DoPositions::run(&to_commit, first_version, parent_positions)?;
@@ -489,8 +492,8 @@ impl Parser {
             .maybe_positions(positions)
             .maybe_orders(orders)
             .maybe_collateral(collateral)
-            .state_reads(state_reads)
             .hot_state_updates(hot_state_updates)
+            .cold_state_updates(cold_state_updates)
             .maybe_block_end_info(block_end_info)
             .maybe_next_epoch_state(next_epoch_state)
             .subscribable_events(Planned::place_holder())

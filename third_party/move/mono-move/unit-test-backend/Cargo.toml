@@ -12,6 +12,11 @@ publish = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+# Registers the test-only natives (signer creation, key generation, event
+# queries), as `aptos-vm/testing` does for V1.
+testing = ["mono-move-natives/testing"]
+
 [dependencies]
 anyhow = { workspace = true }
 aptos-types = { workspace = true }
@@ -29,8 +34,3 @@ move-core-types = { workspace = true }
 move-unit-test = { workspace = true }
 shared-dsa = { workspace = true }
 thiserror = { workspace = true }
-
-[features]
-# Registers the test-only natives (signer creation, key generation, event
-# queries), as `aptos-vm/testing` does for V1.
-testing = ["mono-move-natives/testing"]

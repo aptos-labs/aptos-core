@@ -9,9 +9,8 @@ use crate::state_store::{
     state::LedgerState,
     state_summary::LedgerStateSummary,
     state_update_refs::StateUpdateRefs,
-    state_view::cached_state_view::ShardedStateCache,
     state_with_summary::{LedgerStateWithSummary, LedgerWithSummary, StateWithSummary},
-    HotStateUpdates,
+    ColdStateUpdates, HotStateUpdates,
 };
 use aptos_types::transaction::{
     PersistedAuxiliaryInfo, Transaction, TransactionInfo, TransactionOutput, Version,
@@ -27,8 +26,8 @@ pub struct ChunkToCommit<'a> {
     pub state: &'a LedgerState,
     pub state_summary: &'a LedgerStateSummary,
     pub state_update_refs: &'a StateUpdateRefs<'a>,
-    pub state_reads: &'a ShardedStateCache,
     pub hot_state_updates: &'a HotStateUpdates,
+    pub cold_state_updates: &'a ColdStateUpdates,
     /// Position summary computed at execution time (checkpoint stage), to
     /// be persisted/merklized at commit without recomputation. `None` when
     /// native position is disabled.
