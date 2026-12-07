@@ -27,7 +27,7 @@ use aptos_types::{
     },
     chain_id::ChainId,
     move_utils::MemberId,
-    on_chain_config::{CurrentTimeMicroseconds, Features},
+    on_chain_config::{CurrentTimeMicroseconds, FeatureFlag, Features},
     state_store::{
         state_key::{inner::StateKeyInner, StateKey},
         table::TableHandle,
@@ -39,11 +39,28 @@ use aptos_types::{
     utility_coin::AptosCoinType,
 };
 use aptos_vm::{aptos_vm::AptosVMBlockExecutor, VMBlockExecutor};
-use move_core_types::{
-    account_address::AccountAddress, ident_str, language_storage::StructTag,
-    parser::parse_struct_tag,
+use aptos_vm_environment::environment::AptosEnvironment;
+use aptos_vm_types::module_and_script_storage::{
+    read_recording::ReadRecordingCodeStorage, AptosCodeStorageAdapter, AsAptosCodeStorage,
 };
+use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_core_types::{
+    account_address::AccountAddress,
+    gas_algebra::NumBytes,
+    ident_str,
+    identifier::IdentStr,
+    language_storage::{StructTag, TypeTag},
+    parser::parse_struct_tag,
+    vm_status::StatusCode,
+};
+use move_vm_runtime::{
+    dispatch_loader,
+    module_traversal::{TraversalContext, TraversalStorage},
+    LegacyLoaderConfig, ScriptLoader, WithRuntimeEnvironment,
+};
+use move_vm_types::gas::{DependencyGasMeter, DependencyKind};
 use std::collections::BTreeSet;
+use test_case::test_case;
 
 const HELPER_ADDR: &str = "0xcafe";
 
@@ -464,13 +481,9 @@ fn test_module_reads_are_promoted() {
     assert!(promoted.contains(&StateKey::module(&AccountAddress::ONE, ident_str!("coin"))));
 }
 
-/// A script transaction's declared module dependencies are recorded as reads and promoted. This
-/// exercises the recording hook in `validate_and_execute_script`, which records the script's
-/// immediate dependencies directly from the loaded script rather than from the loader's
-/// verified-script-cache-gated dependency fetches — the property that keeps the promotion set
-/// independent of execution schedule. (A block test can't force the committing incarnation to hit
-/// a warm script cache, so this asserts the deps are recorded and promoted and that sequential and
-/// parallel agree, not the schedule-independence directly.)
+/// A script transaction's declared module dependencies are recorded as reads and promoted. (A
+/// block test can't force the committing incarnation to hit a warm script cache, see
+/// `test_script_reads_are_independent_of_script_cache` for that.)
 #[test]
 fn test_script_module_dependencies_are_promoted() {
     let (mut h, owner) = setup();
@@ -771,4 +784,136 @@ fn test_epilogue_reads_are_promoted() {
         assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
         assert!(!written.contains(&key));
     }
+}
+
+/// Fails the charge for a module once the given number of charges went through, like a transaction
+/// running out of gas there.
+struct FailingGasMeter {
+    num_charges_left: usize,
+}
+
+impl DependencyGasMeter for FailingGasMeter {
+    fn charge_dependency(
+        &mut self,
+        _kind: DependencyKind,
+        _addr: &AccountAddress,
+        _name: &IdentStr,
+        _size: NumBytes,
+    ) -> PartialVMResult<()> {
+        match self.num_charges_left.checked_sub(1) {
+            Some(num_charges_left) => {
+                self.num_charges_left = num_charges_left;
+                Ok(())
+            },
+            None => Err(PartialVMError::new(StatusCode::OUT_OF_GAS)),
+        }
+    }
+}
+
+/// The verified script cache is filled by whichever execution loads a script first in a block,
+/// including a speculative one that never commits. A transaction must therefore record the same
+/// module reads whether the script is served from the cache or not, including when loading the
+/// script fails: the transaction is kept, and its reads count.
+#[test_case(true; "lazy loading")]
+#[test_case(false; "eager loading")]
+fn test_script_reads_are_independent_of_script_cache(lazy_loading: bool) {
+    let (mut h, _owner) = setup();
+    if !lazy_loading {
+        h.enable_features(vec![], vec![FeatureFlag::ENABLE_LAZY_LOADING]);
+    }
+    let script = BuiltPackage::build(
+        common::test_dir_path("hot_state.data/pack"),
+        BuildOptions::move_2().set_latest_language(),
+    )
+    .expect("package must build")
+    .extract_script_code()
+    .pop()
+    .expect("read_script must exist");
+
+    let state_view = h.executor.get_state_view();
+    let environment = AptosEnvironment::new(state_view);
+    assert_eq!(
+        environment
+            .runtime_environment()
+            .vm_config()
+            .enable_lazy_loading,
+        lazy_loading
+    );
+
+    // Loads the script through `code_storage`, with gas for `num_charges` modules. Returns whether
+    // it loaded and the modules read.
+    let load =
+        |code_storage: &AptosCodeStorageAdapter<_, _>, num_charges: usize, ty_args: &[TypeTag]| {
+            let code_storage = ReadRecordingCodeStorage::new(code_storage);
+            let traversal_storage = TraversalStorage::new();
+            let mut traversal_context = TraversalContext::new(&traversal_storage);
+            let mut gas_meter = FailingGasMeter {
+                num_charges_left: num_charges,
+            };
+            let config = LegacyLoaderConfig {
+                charge_for_dependencies: true,
+                charge_for_ty_tag_dependencies: true,
+            };
+            let loaded = dispatch_loader!(&code_storage, loader, {
+                loader
+                    .load_script(
+                        &config,
+                        &mut gas_meter,
+                        &mut traversal_context,
+                        &script,
+                        ty_args,
+                    )
+                    .is_ok()
+            });
+            let reads: BTreeSet<_> = code_storage.into_recorded_reads().into_iter().collect();
+            (loaded, reads)
+        };
+
+    // `main` takes no type arguments, so instantiating it with one fails after the script itself
+    // was loaded.
+    let no_ty_args = vec![];
+    let bad_ty_args = vec![TypeTag::U8];
+    let enough_charges = 1000;
+
+    let mut num_failures_with_reads = 0;
+    let mut mismatches = vec![];
+    for ty_args in [&no_ty_args, &bad_ty_args] {
+        for num_charges in (0..10).chain([enough_charges]) {
+            let cold_storage = state_view.as_aptos_code_storage(&environment);
+            let (cold_loaded, cold_reads) = load(&cold_storage, num_charges, ty_args);
+
+            let warm_storage = state_view.as_aptos_code_storage(&environment);
+            let (warmed_up, all_reads) = load(&warm_storage, enough_charges, &no_ty_args);
+            assert!(warmed_up);
+            for module in [
+                StateKey::module(&helper_address(), ident_str!("read_helper")),
+                StateKey::module(&AccountAddress::ONE, ident_str!("coin")),
+                StateKey::module(&AccountAddress::ONE, ident_str!("aptos_coin")),
+            ] {
+                assert!(all_reads.contains(&module), "{module:?} is not read");
+            }
+            let (warm_loaded, warm_reads) = load(&warm_storage, num_charges, ty_args);
+
+            assert_eq!(cold_loaded, warm_loaded);
+            if cold_reads != warm_reads {
+                mismatches.push(format!(
+                    "gas for {num_charges} modules, type arguments {ty_args:?}, loaded: \
+                     {cold_loaded}, differing reads: {:?}",
+                    cold_reads.symmetric_difference(&warm_reads),
+                ));
+            }
+            if !cold_loaded && !cold_reads.is_empty() {
+                num_failures_with_reads += 1;
+            }
+            if num_charges == enough_charges {
+                assert_eq!(cold_loaded, ty_args.is_empty());
+                assert_eq!(cold_reads, all_reads);
+            }
+        }
+    }
+    assert!(num_failures_with_reads > 0);
+    assert!(
+        mismatches.is_empty(),
+        "reads depend on the script cache: {mismatches:#?}",
+    );
 }
