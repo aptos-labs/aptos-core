@@ -1,7 +1,5 @@
-// `debug::native_print` of a String that is not UTF-8 is an invariant violation on MonoMove.
-// The String comes from the friend-only `from_bcs::from_bytes`, declared public here;
-// ordinary code cannot build it. Checked on MonoMove only: V1 panics on it in this harness.
-// The control prints a one-byte UTF-8 String built the same way and succeeds on both VMs.
+// The test makes the friend-only `from_bytes` public to decode a `String` without validating UTF-8.
+// Checks that both VMs return `1` for valid UTF-8 and fail with "Every string must be UTF-8" for `0xff`.
 
 // RUN: publish
 module 0x1::from_bcs {
@@ -32,4 +30,4 @@ module 0x1::debug {
 // CHECK: results: 1
 
 // RUN: execute 0x1::debug::print_invalid
-// CHECK-V2: error: native function invariant violation: Every string must be UTF-8
+// CHECK-SUBSTR: Every string must be UTF-8

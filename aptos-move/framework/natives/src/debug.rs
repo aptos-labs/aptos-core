@@ -10,6 +10,7 @@ use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
     SafeNativeResult,
 };
+use move_binary_format::errors::PartialVMError;
 use move_vm_runtime::native_functions::NativeFunction;
 #[allow(unused_imports)]
 use move_vm_types::{
@@ -37,12 +38,24 @@ fn native_print(
 
     if should_print {
         let val = safely_pop_arg!(args, Struct);
-        let bytes = val.unpack()?.next().unwrap();
+        let bytes = val
+            .unpack()
+            .map_err(SafeNativeError::InvariantViolation)?
+            .next()
+            .ok_or_else(|| {
+                SafeNativeError::InvariantViolation(PartialVMError::new_invariant_violation(
+                    "String has one field",
+                ))
+            })?
+            .value_as::<Vec<u8>>()
+            .map_err(SafeNativeError::InvariantViolation)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            SafeNativeError::InvariantViolation(PartialVMError::new_invariant_violation(
+                "Every string must be UTF-8",
+            ))
+        })?;
 
-        println!(
-            "[debug] {}",
-            std::str::from_utf8(&bytes.value_as::<Vec<u8>>()?).unwrap()
-        );
+        println!("[debug] {text}");
     }
 
     Ok(smallvec![])
@@ -84,11 +97,13 @@ fn native_old_debug_print(
     if should_print {
         let x = safely_pop_arg!(args, Reference);
         let val = x.read_ref().map_err(SafeNativeError::InvariantViolation)?;
+        let Some(ty) = ty_args.first() else {
+            return Err(SafeNativeError::InvariantViolation(
+                PartialVMError::new_invariant_violation("wrong number of type arguments"),
+            ));
+        };
 
-        println!(
-            "[debug] {}",
-            native_format_debug(context, &ty_args[0], val)?
-        );
+        println!("[debug] {}", native_format_debug(context, ty, val)?);
     }
     Ok(smallvec![])
 }
