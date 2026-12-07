@@ -1,5 +1,0 @@
-processed 2 tasks
-task 1 lines 9-31:  publish [//! A binding with one parameter more than the Move function has.]
-Error: compilation errors:
- 
-loading XIR from `TEMPFILE`: function `size`, block 0, instruction 5: Function(2) expects 1 destinations and 1 sources

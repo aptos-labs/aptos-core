@@ -18,7 +18,12 @@ use codespan::Span;
 use codespan_reporting::diagnostic::Severity;
 use move_command_line_common::files::{extension_equals, find_filenames, FileHash, LEAN_EXTENSION};
 use move_model::model::{GlobalEnv, Loc};
-pub use move_model_exchange::roots::{verex_root, verex_root_is_set, VEREX_ROOT_UNSET_MESSAGE};
+pub use move_model_exchange::{
+    overlay::{resolve_expectation_baseline, OVERLAY_APTOS_CORE_REL},
+    roots::{
+        aptos_core_root_for_workspace, verex_root, verex_root_is_set, VEREX_ROOT_UNSET_MESSAGE,
+    },
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,

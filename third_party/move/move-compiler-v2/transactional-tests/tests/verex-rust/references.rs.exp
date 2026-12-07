@@ -1,4 +1,0 @@
-processed 3 tasks
-task 1 lines 9-69:  publish [//! References: parameters, locals and results of reference type; a borrow of]
-task 2 lines 71-71:  run 0x42::references::borrow_local --args 9u64
-return values: 9
