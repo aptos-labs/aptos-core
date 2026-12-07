@@ -23,10 +23,12 @@ use std::{
 async fn wait_until_epoch(rest_client: &RestClient, target_epoch: u64, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(info) = rest_client.get_ledger_information().await {
-            if info.into_inner().epoch >= target_epoch {
-                return;
-            }
+        if rest_client
+            .get_ledger_information()
+            .await
+            .is_ok_and(|info| info.into_inner().epoch >= target_epoch)
+        {
+            return;
         }
         assert!(
             Instant::now() < deadline,
@@ -289,11 +291,11 @@ async fn test_pq_local_testnet_comparison() {
     // Phase 2: operators for validators 0 & 1 add ML-KEM-768 keys to validator-identity.yaml,
     // restart in PreferHybrid mode, and publish their PQ public keys on-chain.
     // Validators 2 & 3 remain untouched (simulating un-upgraded legacy nodes).
-    for idx in 0..2 {
+    for (idx, pq_key) in pq_keys_b.iter().enumerate() {
         configure_validator_pq_identity(
             &mut swarm_b,
             idx,
-            vec![pq_keys_b[idx].clone()],
+            vec![pq_key.clone()],
             PqHandshakePolicy::PreferHybrid,
         );
         restart_and_measure_reconnect(&mut swarm_b, idx).await;
@@ -367,18 +369,18 @@ async fn test_pq_local_testnet_comparison() {
 
     // Phase 2: all 4 validators install local ML-KEM-768 keys in validator-identity.yaml,
     // restart in PreferHybrid, and publish their PQ keys on-chain.
-    for idx in 0..4 {
+    for (idx, pq_key) in pq_keys_c.iter().enumerate() {
         configure_validator_pq_identity(
             &mut swarm_c,
             idx,
-            vec![pq_keys_c[idx].clone()],
+            vec![pq_key.clone()],
             PqHandshakePolicy::PreferHybrid,
         );
         restart_and_measure_reconnect(&mut swarm_c, idx).await;
     }
 
-    for idx in 0..4 {
-        publish_validator_pq_key(&mut swarm_c, idx, &pq_keys_c[idx].public_key()).await;
+    for (idx, pq_key) in pq_keys_c.iter().enumerate() {
+        publish_validator_pq_key(&mut swarm_c, idx, &pq_key.public_key()).await;
     }
     let rest_c = swarm_c.validators().next().unwrap().rest_client();
     let cur_epoch_c = rest_c
