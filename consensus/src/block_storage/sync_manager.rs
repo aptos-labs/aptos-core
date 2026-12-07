@@ -96,6 +96,14 @@ impl BlockStore {
         &self,
         li: &LedgerInfoWithSignatures,
     ) -> Option<StateSyncTriggerReason> {
+        self.need_sync_for_ledger_info_internal(li, true)
+    }
+
+    fn need_sync_for_ledger_info_internal(
+        &self,
+        li: &LedgerInfoWithSignatures,
+        allow_skip: bool,
+    ) -> Option<StateSyncTriggerReason> {
         const MAX_PRECOMMIT_GAP: u64 = 200;
 
         let ordered_root_round = self.ordered_root().round();
@@ -128,14 +136,19 @@ impl BlockStore {
         // Skip sync if the block is in the pending buffer, or if the gap is small
         // enough that the block is likely in-flight from an optimistic proposal.
         let gap = commit_round.saturating_sub(ordered_root_round);
-        let skip_small_gap = block_not_exist
+        let skip_small_gap = allow_skip
+            && block_not_exist
             && self
                 .skip_sync_small_gap_rounds
                 .is_some_and(|threshold| gap <= threshold);
         let min_commit_round = commit_round.saturating_sub(max_commit_gap);
         let current_commit_round = self.commit_root().round();
 
-        let need_sync = block_not_exist && !skip_small_gap;
+        let need_sync = if allow_skip {
+            block_not_exist && !skip_small_gap
+        } else {
+            block_not_in_tree
+        };
 
         if let Some(pre_commit_status) = self.pre_commit_status() {
             let mut status_guard = pre_commit_status.lock();
@@ -219,12 +232,14 @@ impl BlockStore {
         // highest_quorum_cert.certified_block().id() into the block store and storage
         // (3) insert the quorum cert for all the above blocks into the block store and storage
         // (4) executes all the blocks that are ordered while inserting the above quorum certs
-        self.sync_to_highest_quorum_cert(
-            sync_info.highest_quorum_cert().clone(),
-            sync_info.highest_commit_cert().clone(),
-            &mut retriever,
-        )
-        .await?;
+        let synced = self
+            .sync_to_highest_quorum_cert(
+                sync_info.highest_quorum_cert().clone(),
+                sync_info.highest_commit_cert().clone(),
+                &mut retriever,
+                /* allow_skip = */ true,
+            )
+            .await?;
 
         self.sync_to_highest_commit_cert(
             sync_info.highest_commit_cert().ledger_info(),
@@ -236,8 +251,29 @@ impl BlockStore {
         // is already stored in block_store. So, we first call insert_quorum_cert(highest_quorum_cert).
         // This call will ensure that the highest ceritified block along with all its ancestors are inserted
         // into the block store.
-        self.insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
-            .await?;
+        if let Err(err) = self
+            .insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
+            .await
+        {
+            // When state sync was skipped (e.g., due to skip_sync_small_gap_rounds or pending_blocks),
+            // block retrieval can fail if peers have already pruned ancestor blocks below their commit root.
+            // Fall back to state sync so we don't livelock when the round gap stops growing.
+            if !synced
+                && self
+                    .sync_to_highest_quorum_cert(
+                        sync_info.highest_quorum_cert().clone(),
+                        sync_info.highest_commit_cert().clone(),
+                        &mut retriever,
+                        /* allow_skip = */ false,
+                    )
+                    .await?
+            {
+                self.insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Even though we inserted the highest_quorum_cert (and its ancestors) in the above step,
         // we still need to insert ordered cert explicitly. This will send the highest ordered block
@@ -376,10 +412,15 @@ impl BlockStore {
         highest_quorum_cert: QuorumCert,
         highest_commit_cert: WrappedLedgerInfo,
         retriever: &mut BlockRetriever,
-    ) -> anyhow::Result<()> {
-        let reason = match self.need_sync_for_ledger_info(highest_commit_cert.ledger_info()) {
+        allow_skip: bool,
+    ) -> anyhow::Result<bool> {
+        let reason = match if allow_skip {
+            self.need_sync_for_ledger_info(highest_commit_cert.ledger_info())
+        } else {
+            self.need_sync_for_ledger_info_internal(highest_commit_cert.ledger_info(), false)
+        } {
             Some(reason) => reason,
-            None => return Ok(()),
+            None => return Ok(false),
         };
 
         if let Some(pre_commit_status) = self.pre_commit_status() {
@@ -406,6 +447,7 @@ impl BlockStore {
             current_commit_round = self.commit_root().round(),
             gap = gap,
             commit_block_id = highest_commit_cert.ledger_info().commit_info().id(),
+            fallback_after_fetch_failure = !allow_skip,
         );
 
         let (root, root_metadata, blocks, quorum_certs) = Self::fast_forward_sync(
@@ -438,7 +480,7 @@ impl BlockStore {
                 ))
                 .await;
         }
-        Ok(())
+        Ok(true)
     }
 
     // If execution pool is enabled, use round based block retrieval, else use target block id
