@@ -78,7 +78,13 @@ pub fn generate_vanity_account_ed25519(
     let vanity_prefix_ref = vanity_prefix_ref
         .strip_prefix("0x")
         .unwrap_or(vanity_prefix_ref); // Optionally strip leading 0x from input string.
-    let mut to_check_if_is_hex = String::from(vanity_prefix_ref);
+    if vanity_prefix_ref.len() > 64 || (vanity_prefix_ref.len() > 1 && vanity_prefix_ref.starts_with('0')) {
+        return Err(CliError::CommandArgumentError(
+            "Vanity prefix cannot match a short-form account address".to_string(),
+        ));
+    }
+    let vanity_prefix = vanity_prefix_ref.to_ascii_lowercase();
+    let mut to_check_if_is_hex = vanity_prefix.clone();
     // If an odd number of characters append a 0 for verifying that prefix contains valid hex.
     if to_check_if_is_hex.len() % 2 != 0 {
         to_check_if_is_hex += "0"
@@ -97,7 +103,7 @@ pub fn generate_vanity_account_ed25519(
         };
         if account_address
             .short_str_lossless()
-            .starts_with(vanity_prefix_ref)
+            .starts_with(&vanity_prefix)
         {
             return Ok(private_key);
         };
