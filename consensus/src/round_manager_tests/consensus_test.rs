@@ -43,7 +43,13 @@ use aptos_types::{
     validator_verifier::generate_validator_verifier,
 };
 use futures::{channel::oneshot, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{runtime::Runtime, time::timeout};
 
 pub(super) fn process_and_vote_opt_proposal(
@@ -1689,6 +1695,112 @@ fn block_retrieval_test() {
         }
 
         handle.join().await;
+    });
+}
+
+#[test]
+/// A node behind by a small round gap skips state sync and fetches the missing blocks
+/// instead. If the peers no longer have them, it has to state sync.
+fn state_sync_when_small_gap_blocks_are_unavailable() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let mut nodes = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        4,
+        Some(vec![0, 1]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    runtime.spawn(playground.start());
+
+    let behind_node = 3;
+    let num_rounds = 8;
+    assert!(
+        num_rounds
+            < ConsensusConfig::default()
+                .skip_sync_small_gap_rounds
+                .unwrap()
+    );
+    for i in 0..num_rounds {
+        process_and_vote_on_proposal(
+            &runtime,
+            &mut nodes,
+            i as usize % 2,
+            &[behind_node],
+            true,
+            None,
+            true,
+            i + 1,
+            i.saturating_sub(1),
+            0,
+        );
+    }
+
+    timed_block_on(&runtime, async {
+        let mut behind_node = nodes.pop().unwrap();
+
+        // The mock execution client commits with dummy vote data, which state sync rejects, so
+        // derive the commit cert from the QC instead.
+        let hqc = nodes[0].block_store.highest_quorum_cert().as_ref().clone();
+        let sync_info = SyncInfo::new(hqc.clone(), hqc.into_wrapped_ledger_info(), None);
+        let commit_round = sync_info.highest_commit_round();
+        let author = nodes[0].signer.author();
+
+        // Peers only serve blocks from the commit round onwards, as if they had restarted.
+        let done = Arc::new(AtomicBool::new(false));
+        let handles: Vec<_> = nodes
+            .into_iter()
+            .map(|mut node| {
+                let done = done.clone();
+                tokio::spawn(async move {
+                    while !done.load(Ordering::Relaxed) {
+                        match node.poll_next_network_event() {
+                            Some(Event::RpcRequest(
+                                _,
+                                ConsensusMsg::BlockRetrievalRequest(req),
+                                protocol,
+                                response_sender,
+                            )) => {
+                                let req = match node.block_store.get_block(req.block_id()) {
+                                    Some(block) if block.round() >= commit_round => *req,
+                                    _ => BlockRetrievalRequest::V1(BlockRetrievalRequestV1::new(
+                                        HashValue::random(),
+                                        1,
+                                    )),
+                                };
+                                node.block_store
+                                    .process_block_retrieval(IncomingBlockRetrievalRequest {
+                                        req,
+                                        protocol,
+                                        response_sender,
+                                    })
+                                    .await
+                                    .unwrap();
+                            },
+                            Some(_) => {},
+                            None => tokio::time::sleep(Duration::from_millis(10)).await,
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        behind_node
+            .round_manager
+            .ensure_round_and_sync_up(sync_info.highest_round() + 1, &sync_info, author)
+            .await
+            .unwrap();
+        assert_eq!(behind_node.block_store.commit_root().round(), commit_round);
+
+        done.store(true, Ordering::Relaxed);
+        for handle in handles {
+            handle.await.unwrap();
+        }
     });
 }
 
