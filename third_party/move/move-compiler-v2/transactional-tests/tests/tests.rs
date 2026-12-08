@@ -31,6 +31,9 @@ fn aptos_core_root() -> Result<PathBuf, String> {
 }
 
 fn effective_expectation_path(ordinary: &Path) -> Result<PathBuf, String> {
+    if !move_compiler_v2::verex::verex_root_is_set() {
+        return Ok(ordinary.to_path_buf());
+    }
     move_compiler_v2::verex::resolve_expectation_baseline(ordinary, &aptos_core_root()?)
         .map_err(|err| format!("{err:#}"))
 }
