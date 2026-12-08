@@ -609,7 +609,8 @@ enum_dispatch = "0.3.12"
 env_logger = "0.11.11"
 equivalent = "1.0"
 erased-serde = "0.4.11"
-ethers = { version = "2", default-features = false }
+ethers-core = { version = "2", default-features = false }
+ethers-signers = { version = "2", default-features = false }
 ethnum = "1.5.2"
 fail = "0.5.0"
 ff = { version = "0.13", features = ["derive"] }
@@ -686,7 +687,7 @@ jemallocator = { package = "tikv-jemallocator", version = "0.7.0", features = [
     "stats",
     "unprefixed_malloc_on_supported_platforms",
 ] }
-json-patch = "0.2.6"
+json-patch = "4"
 jsonwebtoken = "8.1"
 lazy_static = "1.5.1"
 libc = "0.2.191"
