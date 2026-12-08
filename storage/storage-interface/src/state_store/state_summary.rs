@@ -194,7 +194,7 @@ impl StateSummary {
                 let mut writes = blocks
                     .iter()
                     .flatten()
-                    .map(|write| (write.state_key.crypto_hash_ref(), &write.value))
+                    .map(|write| (&write.key_hash, &write.value))
                     .collect_vec();
                 // Shards are ordered by the first nibble of the key hash.
                 // `batch_update_sorted_uniq` can be called if within each shard items are
@@ -322,7 +322,7 @@ fn cold_updates_cover_writes(
             let written: HashSet<_> = blocks
                 .iter()
                 .flatten()
-                .map(|write| write.state_key.crypto_hash_ref())
+                .map(|write| &write.key_hash)
                 .collect();
             shard
                 .iter()

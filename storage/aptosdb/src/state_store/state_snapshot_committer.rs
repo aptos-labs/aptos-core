@@ -4,15 +4,21 @@
 use crate::{
     common::MerkleBatch,
     metrics::OTHER_TIMERS_SECONDS,
+    state_merkle_db::StateMerkleDb,
     state_store::{state_merkle_batch_committer::StateMerkleCommit, StateDb},
     versioned_node_cache::VersionedNodeCache,
 };
 use aptos_crypto::{hash::CryptoHash, HashValue};
+use aptos_experimental_runtimes::thread_manager::THREAD_MANAGER;
 use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::state_store::{
     state_with_summary::StateWithSummary, ColdWrite, HotStateShardUpdates,
 };
-use aptos_types::state_store::NUM_STATE_SHARDS;
+use aptos_types::{
+    state_store::{state_key::StateKey, NUM_STATE_SHARDS},
+    transaction::Version,
+};
+use rayon::prelude::*;
 use static_assertions::const_assert;
 use std::collections::HashMap;
 
@@ -46,18 +52,32 @@ pub(crate) fn merklize_main_state(
         .unwrap()
         .map(|(v, _e)| v);
 
-    let all_updates: Vec<_> = cold_writes
-        .into_iter()
-        .map(|shard| {
-            let _timer = OTHER_TIMERS_SECONDS.timer_with(&["hash_jmt_updates"]);
-            shard
-                .into_iter()
-                .map(|(key_hash, write)| {
-                    (key_hash, write.value.map(|v| (v.hash(), write.state_key)))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let all_updates: Vec<_> = THREAD_MANAGER.get_non_exe_cpu_pool().install(|| {
+        cold_writes
+            .into_par_iter()
+            .map(|shard| {
+                let _timer = OTHER_TIMERS_SECONDS.timer_with(&["hash_jmt_updates"]);
+                shard
+                    .into_iter()
+                    .map(|(key_hash, write)| {
+                        let leaf = write.value.map(|value| {
+                            let state_key = write.state_key.unwrap_or_else(|| {
+                                // The item was evicted after `base_version`, so the hot JMT
+                                // still has its leaf there.
+                                state_key_from_hot_jmt(
+                                    &state_db.hot_state_merkle_db,
+                                    &key_hash,
+                                    base_version,
+                                )
+                            });
+                            (value.hash(), state_key)
+                        });
+                        (key_hash, leaf)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
 
     let hot_updates: Vec<_> = hot_state_updates
         .into_iter()
@@ -135,5 +155,72 @@ pub(crate) fn merklize_main_state(
         snapshot,
         hot_batch: hot_state_merkle_batch,
         cold_batch: state_merkle_batch,
+    }
+}
+
+/// Finds the key of a cold write made for a slot without one.
+///
+/// Such a slot comes from the hot state base, and the key has had no insertion since, as an
+/// insertion puts the key back. The base only merges persisted snapshots, so the key's leaf is in
+/// the hot JMT at the last snapshot.
+fn state_key_from_hot_jmt(
+    hot_state_merkle_db: &StateMerkleDb,
+    key_hash: &HashValue,
+    last_snapshot_version: Option<Version>,
+) -> StateKey {
+    let version = last_snapshot_version.expect("The hot state is empty before the first snapshot.");
+    // A root depth past the leaves skips collecting the proof.
+    let (leaf, _proof) = hot_state_merkle_db
+        .get_with_proof_ext(key_hash, version, HashValue::LENGTH_IN_BITS)
+        .expect("Failed to read the hot JMT.");
+    let (_value_hash, (state_key, _version)) = leaf
+        .unwrap_or_else(|| panic!("Key {key_hash} is not in the hot JMT at version {version}."));
+    assert_eq!(state_key.crypto_hash_ref(), key_hash);
+    state_key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AptosDB;
+    use aptos_temppath::TempPath;
+    use aptos_types::state_store::state_value::StateValue;
+
+    #[test]
+    fn test_state_key_from_hot_jmt() {
+        let tmp = TempPath::new();
+        let db = AptosDB::new_for_test(&tmp);
+        let store = &db.state_store;
+        let [a, b] = ["a", "b"].map(|k| StateKey::raw(k.as_bytes()));
+        let value = StateValue::from(b"v".to_vec());
+        store.commit_block_for_test(0, [vec![(a.clone(), Some(value.clone()))]]);
+        store.commit_block_for_test(1, [vec![(b.clone(), Some(value))]]);
+
+        let hot_jmt = &store.hot_state_merkle_db;
+        assert_eq!(
+            state_key_from_hot_jmt(hot_jmt, a.crypto_hash_ref(), Some(0)),
+            a
+        );
+        // Unchanged at 1.
+        assert_eq!(
+            state_key_from_hot_jmt(hot_jmt, a.crypto_hash_ref(), Some(1)),
+            a
+        );
+        assert_eq!(
+            state_key_from_hot_jmt(hot_jmt, b.crypto_hash_ref(), Some(1)),
+            b
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not in the hot JMT")]
+    fn test_state_key_from_hot_jmt_missing() {
+        let tmp = TempPath::new();
+        let db = AptosDB::new_for_test(&tmp);
+        let store = &db.state_store;
+        let [a, b] = ["a", "b"].map(|k| StateKey::raw(k.as_bytes()));
+        store.commit_block_for_test(0, [vec![(a, Some(StateValue::from(b"v".to_vec())))]]);
+
+        state_key_from_hot_jmt(&store.hot_state_merkle_db, b.crypto_hash_ref(), Some(0));
     }
 }
