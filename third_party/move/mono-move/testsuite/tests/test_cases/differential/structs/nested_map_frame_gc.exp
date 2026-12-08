@@ -61,7 +61,7 @@ fun arg_live() {
     16: Move8 [8] <- [104] @13
     17: Return @13
   safe_point_layouts:
-    7: []
+    7: [] nested=[104]
     8: [] nested=[104]
 }
 

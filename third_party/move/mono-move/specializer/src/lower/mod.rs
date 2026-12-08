@@ -48,6 +48,17 @@ enum LoweringError {
     #[error("pointer map: {0}")]
     PointerMap(#[from] PointerMapError),
 
+    #[error(
+        "allocating micro-op at code offset {code_offset} is not the first micro-op of its lowering step"
+    )]
+    AllocatingOpNotFirstInStep { code_offset: u32 },
+
+    #[error("micro-op emitted while a deep copy is staged")]
+    MicroOpEmittedWhileDeepCopyStaged,
+
+    #[error("one IR instruction staged two deep copies")]
+    DeepCopyStagedTwice,
+
     // ---- closures ----
     #[error("a closure's captured values have no derivable layout")]
     CapturedLayoutNotDerivable,
@@ -206,6 +217,9 @@ impl IntoExecutionError for LoweringError {
             | LayoutIdUnresolved
             | LayoutWithoutType
             | PointerMap(_)
+            | AllocatingOpNotFirstInStep { .. }
+            | MicroOpEmittedWhileDeepCopyStaged
+            | DeepCopyStagedTwice
             | CapturedLayoutNotDerivable
             | CapturedValuesOverflow
             | NoConcreteSize { .. }

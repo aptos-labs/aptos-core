@@ -39,6 +39,6 @@ fun run() {
     11: Return @26
   safe_point_layouts:
     0: []
-    5: []
+    5: [56]
     6: [56]
 }

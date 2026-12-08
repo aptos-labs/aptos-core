@@ -90,8 +90,10 @@ pub(super) fn lower_function(
             state.resolve_block_cost(&func_ir.block_costs[block.label.0 as usize])?;
         for (instr, origin) in block.instrs.iter_with_origins() {
             state.current_origin = origin;
+            state.begin_step();
             state.lower_instr(func_ir, instr)?;
             state.commit_transfer_bindings_after(instr);
+            state.emit_staged_deep_copy()?;
         }
         // Record a conditional branch's fallthrough block (the next in emission
         // order) on its fixup, so `fixup_branches` can write that block's cost
@@ -178,6 +180,12 @@ struct LoweringState<'a> {
     /// committed by `commit_transfer_bindings_after`. Each tuple is
     /// `(j, typed_slot)`: the Transfer position `j` and the value bound there.
     pending_def_binds: Vec<(TransferPosition, TypedSlot)>,
+    /// `out_buf` index where the current step began. A step covers one IR instruction's micro-ops
+    /// or a deep copy deferred until after it. `emit` accepts an allocating micro-op only at this
+    /// index because `transfer_bindings` describe the frame only at the start of a step.
+    step_start: usize,
+    /// Pending `DeepCopyHeapPtrs` for the current IR instruction.
+    staged_deep_copy: Option<MicroOp>,
     /// Safe-point entries in code-offset order. Populated by `emit`
     /// when `op.is_allocating()`.
     pending_safe_points: Vec<SafePointEntry>,
@@ -215,6 +223,8 @@ impl<'a> LoweringState<'a> {
             home_slot_types: view_type_list(ctx.home_types),
             transfer_bindings: vec![None; num_transfer_positions],
             pending_def_binds: Vec::new(),
+            step_start: 0,
+            staged_deep_copy: None,
             pending_safe_points: Vec::new(),
             origins_buf: Vec::new(),
             current_origin: 0,
@@ -353,7 +363,7 @@ impl<'a> LoweringState<'a> {
             align: local_info.align,
         };
         self.emit_single_move(dst_info.slot.offset, src)?;
-        self.maybe_deep_copy(dst_info.ty, dst_info.slot.offset)
+        self.stage_deep_copy(dst_info.ty, dst_info.slot.offset)
     }
 
     /// By-value write into an inline-struct local's field: a frame move.
@@ -408,7 +418,7 @@ impl<'a> LoweringState<'a> {
             offset: field_offset,
             size: field_size,
         })?;
-        self.maybe_deep_copy(dst_info.ty, dst_info.slot.offset)
+        self.stage_deep_copy(dst_info.ty, dst_info.slot.offset)
     }
 
     /// By-value write into a field through a reference.
@@ -502,13 +512,42 @@ impl<'a> LoweringState<'a> {
         Ok(())
     }
 
+    /// Requires `transfer_bindings` to match the live Transfer slots at this offset.
+    fn begin_step(&mut self) {
+        self.step_start = self.out_buf.len();
+    }
+
+    /// Call after committing Transfer bindings so the deep copy's safe point
+    /// includes any Transfer destination and excludes consumed Transfer values.
+    fn emit_staged_deep_copy(&mut self) -> VMResult<()> {
+        if let Some(op) = self.staged_deep_copy.take() {
+            self.begin_step();
+            self.emit(op)?;
+        }
+        Ok(())
+    }
+
     /// Append `op`, stamped with `current_origin`. The sole emission path,
     /// so origins stay parallel to the code by construction. An allocating
     /// `op` also gets a `SafePointEntry` at its index, with a pointer map
-    /// built from the live `transfer_bindings`.
+    /// built from the live `transfer_bindings`. An allocating micro-op must
+    /// start its step because an earlier micro-op could make those bindings
+    /// stale or leave a live heap pointer in an untracked scratch slot.
     fn emit(&mut self, op: MicroOp) -> VMResult<()> {
+        if self.staged_deep_copy.is_some() {
+            return Err(VMInternalError::new(
+                LoweringError::MicroOpEmittedWhileDeepCopyStaged,
+            ));
+        }
         if op.is_allocating() {
             let code_offset = CodeOffset(self.out_buf.len() as u32);
+            if self.out_buf.len() != self.step_start {
+                return Err(VMInternalError::new(
+                    LoweringError::AllocatingOpNotFirstInStep {
+                        code_offset: code_offset.0,
+                    },
+                ));
+            }
             let pointers = self.live_transfer_pointers()?;
             self.pending_safe_points.push(SafePointEntry {
                 code_offset,
@@ -623,15 +662,10 @@ impl<'a> LoweringState<'a> {
         Ok(view_type(self.slot_interned_type(slot)?))
     }
 
-    /// After an op materializes an owned value into a slot (`Copy`, `ReadRef`,
-    /// `Read*Field`), append a `DeepCopyHeapPtrs` when the value is heap-backed so the
-    /// byte copy does not alias the source's heap object (Move value semantics).
-    /// `dst_ty` is the materialized value's type (from [`Self::def_typed_slot`]),
-    /// `dst_off` its frame offset. A reference is shallow-copied (a copy of a
-    /// reference is another reference); a value with no owned heap pointers
-    /// (scalar, inline-scalar struct) needs nothing, keeping those hot paths a
-    /// bare byte copy.
-    fn maybe_deep_copy(&mut self, dst_ty: InternedType, dst_off: FrameOffset) -> VMResult<()> {
+    /// After a byte copy to `dst_off`, stage a deep copy of any heap objects
+    /// owned by the copied value. References remain shallow copies.
+    /// Call as the instruction's last lowering action.
+    fn stage_deep_copy(&mut self, dst_ty: InternedType, dst_off: FrameOffset) -> VMResult<()> {
         if matches!(
             view_type(dst_ty),
             Type::ImmutRef { .. } | Type::MutRef { .. }
@@ -641,7 +675,10 @@ impl<'a> LoweringState<'a> {
         let pointers =
             PointerMap::of_type(self.ctx.layouts, dst_ty).map_err(LoweringError::from)?;
         if !pointers.is_empty() {
-            self.emit(MicroOp::deep_copy_heap_ptrs(dst_off, pointers))?;
+            if self.staged_deep_copy.is_some() {
+                return Err(VMInternalError::new(LoweringError::DeepCopyStagedTwice));
+            }
+            self.staged_deep_copy = Some(MicroOp::deep_copy_heap_ptrs(dst_off, pointers));
         }
         Ok(())
     }
@@ -820,7 +857,7 @@ impl<'a> LoweringState<'a> {
                 let src_info = self.slot(*src)?;
                 let dst_info = self.def_typed_slot(*dst)?;
                 self.emit_single_move(dst_info.slot.offset, src_info)?;
-                self.maybe_deep_copy(dst_info.ty, dst_info.slot.offset)?;
+                self.stage_deep_copy(dst_info.ty, dst_info.slot.offset)?;
             },
 
             // --- Binary ops ---
@@ -1184,7 +1221,7 @@ impl<'a> LoweringState<'a> {
                     ref_ptr: ref_info.offset,
                     size,
                 })?;
-                self.maybe_deep_copy(dst_info.ty, dst_info.slot.offset)?;
+                self.stage_deep_copy(dst_info.ty, dst_info.slot.offset)?;
             },
             Instr::WriteRef { dst_ref, val } => {
                 // TODO(perf): `size` could equivalently come from `src_info.size`
@@ -2169,7 +2206,7 @@ impl<'a> LoweringState<'a> {
                 }
                 // A by-value variant-field read materializes the field; if it is
                 // itself heap-backed, make it independent.
-                self.maybe_deep_copy(dst_typed.ty, dst_off)?;
+                self.stage_deep_copy(dst_typed.ty, dst_off)?;
             },
             Instr::WriteVariantField {
                 dst_ref,
