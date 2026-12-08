@@ -1,0 +1,6 @@
+processed 3 tasks
+task 0 lines 3-23:  publish [module 0xc0ffee::moved_matched {]
+task 1 lines 26-26:  run 0xc0ffee::moved_matched::wrapped_matched_unused --args 5u64
+return values: 1
+task 2 lines 28-28:  run 0xc0ffee::moved_matched::wrapped_matched_unused --args 1u64
+return values: 0

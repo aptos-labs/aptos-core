@@ -108,7 +108,7 @@ Match expressions were first introduced in Move 2.0 for enum values: see [Matchi
 
 ### Guards
 
-A guard runs after its arm's pattern has matched. While it runs, the value being matched and the variables bound by the pattern are read-only: the guard cannot assign to them, move them, mutably borrow them, or write through a mutable reference bound to them.
+A guard runs after its arm's pattern has matched and decides whether that arm is taken. It can read the value being matched and the variables bound by the pattern, but cannot modify, move, or mutably borrow them.
 
 ### Matching Primitive Values
 

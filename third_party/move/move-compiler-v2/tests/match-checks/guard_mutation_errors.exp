@@ -255,3 +255,323 @@ error: cannot move `e` inside a match guard
     │                                                ^
     │
     = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:227:55
+    │
+227 │             amount if ({ apply(|| if (amount > limit) amount = limit); amount <= limit }) => amount,
+    │                                                       ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot mutably borrow `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:234:52
+    │
+234 │             amount if ({ apply(|| { let ptr = &mut amount; if (*ptr > limit) *ptr = limit }); amount <= limit }) => amount,
+    │                                                    ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:241:36
+    │
+241 │             amount if ({ apply2(|| amount = limit); amount <= limit }) => amount,
+    │                                    ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:248:44
+    │
+248 │             amount if ({ apply(|| apply(|| amount = limit)); amount <= limit }) => amount,
+    │                                            ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:255:50
+    │
+255 │             amount if ({ 0xc0ffee::lib::apply(|| amount = limit); amount <= limit }) => amount,
+    │                                                  ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:263:39
+    │
+263 │             amount if ({ token.run(|| amount = limit); amount <= limit }) => amount,
+    │                                       ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:271:87
+    │
+271 │             amount if ({ std::vector::for_each_ref(&items, |item| if (amount > *item) amount = *item); amount <= limit }) => amount,
+    │                                                                                       ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:278:42
+    │
+278 │             amount if ({ twice(|| (), || amount = limit); amount <= limit }) => amount,
+    │                                          ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:285:71
+    │
+285 │             amount if ({ apply_arg(limit, |bound| if (amount > bound) amount = bound); amount <= limit }) => amount,
+    │                                                                       ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:292:43
+    │
+292 │             amount if ({ apply_wrapped(|| amount = limit); amount <= limit }) => amount,
+    │                                           ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:299:40
+    │
+299 │             amount if ({ apply(move || amount = limit); amount <= limit }) => amount,
+    │                                        ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `lhs` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:306:39
+    │
+306 │             (lhs, rhs) if ({ apply(|| lhs = rhs); lhs > 1 }) => lhs,
+    │                                       ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot mutably borrow `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:313:60
+    │
+313 │             val if ({ apply(|| std::vector::push_back(&mut val, 1)); std::vector::length(&val) > 1 }) => std::vector::length(&val),
+    │                                                            ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:320:44
+    │
+320 │             (W::W1(_), val) if ({ apply(|| val = limit); val <= limit }) => val,
+    │                                            ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `ptr` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:327:32
+    │
+327 │             ptr if ({ apply(|| ptr = other); *ptr == 2 }) => *ptr,
+    │                                ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:337:30
+    │
+337 │             1 if ({ apply(|| val = 2); false }) => 10,
+    │                              ^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `num` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:345:30
+    │
+345 │             1 if ({ apply(|| num = 2); false }) => 10,
+    │                              ^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `wref` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:353:37
+    │
+353 │             W::W1(_) if ({ apply(|| wref = other); false }) => 0,
+    │                                     ^^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `wref` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:363:37
+    │
+363 │             W::W1(_) if ({ apply(|| wref = other); false }) => 0,
+    │                                     ^^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:372:43
+    │
+372 │             W::W1(payload) if ({ apply(|| val = W::W2(0)); true }) => payload,
+    │                                           ^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:380:37
+    │
+380 │             W::W1(_) if ({ apply(|| val = W::W2(0)); false }) => 1,
+    │                                     ^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot modify `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:389:39
+    │
+389 │             S { f: 1 } if ({ apply(|| val.f = 2); false }) => 1,
+    │                                       ^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:399:42
+    │
+399 │             W::W1(amount) if ({ apply(|| amount = limit); amount <= limit }) => amount,
+    │                                          ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `field` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:406:43
+    │
+406 │             S { f: field } if ({ apply(|| field = 0); field == 0 }) => field,
+    │                                           ^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot mutably borrow `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:413:59
+    │
+413 │             W::W1(amount) if ({ apply(|| { let ptr = &mut amount; if (*ptr > limit) *ptr = limit }); amount <= limit }) => amount,
+    │                                                           ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot modify `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:420:38
+    │
+420 │             P::V(val) if ({ apply(|| val.f = 5); val.f == 5 }) => val.f,
+    │                                      ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot move `coin` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:427:45
+    │
+427 │             E::V(coin) if (holds(|| consume(coin))) => 1,
+    │                                             ^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:436:39
+    │
+436 │             W::W1(val) if ({ apply(|| val = &7); true }) => *val,
+    │                                       ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `field` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:443:43
+    │
+443 │             S { f: field } if ({ apply(|| field = &0); *field == 0 }) => *field,
+    │                                           ^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot write through mutable reference `ptr` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:450:40
+    │
+450 │             W::W1(ptr) if (holds(|| { *ptr = 7; false })) => 0,
+    │                                        ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot write through mutable reference `wref` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:457:38
+    │
+457 │             W::W1(_) if (holds(|| { *wref = W::W2(1); false })) => 0,
+    │                                      ^^^^
+    │
+    = the value being matched must not change while guards are evaluated
+
+error: cannot modify `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:467:40
+    │
+467 │             val if ({ let check = || { val.f = 5; val.f == 5 }; check() }) => val.f,
+    │                                        ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `amount` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:474:52
+    │
+474 │             amount if ({ let check = || { apply(|| amount = 0); amount == 0 }; check() }) => amount,
+    │                                                    ^^^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:481:32
+    │
+481 │             val if ({ apply(|| val = 0); val == 0 }) => val,
+    │                                ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot move `coin` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:495:49
+    │
+495 │             E::V(coin) if (run_fv(|| peek_coin(&coin))) => 1,
+    │                                                 ^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot move `coin` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:502:64
+    │
+502 │             E::V(coin) if (0xc0ffee::lib::run_fv(|| peek_coin(&coin))) => 1,
+    │                                                                ^^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot pass or copy mutable reference `ptr` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:509:39
+    │
+509 │             W::W1(ptr) if (run_fv(|| *ptr > 10)) => 0,
+    │                                       ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot pass or copy mutable reference `ptr` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:516:48
+    │
+516 │             W::W1(ptr) if ({ let check = || { *ptr = 7; false }; check() }) => 0,
+    │                                                ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot pass or copy mutable reference `ptr` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:525:64
+    │
+525 │             (W::W1(ptr), val) if (holds(|| { let check = || { *ptr = 7; val = 0; false }; check() })) => val,
+    │                                                                ^^^
+    │
+    = pattern variables are read-only until an arm is selected
+
+error: cannot assign to `val` inside a match guard
+    ┌─ tests/match-checks/guard_mutation_errors.move:525:73
+    │
+525 │             (W::W1(ptr), val) if (holds(|| { let check = || { *ptr = 7; val = 0; false }; check() })) => val,
+    │                                                                         ^^^
+    │
+    = pattern variables are read-only until an arm is selected

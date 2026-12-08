@@ -1,7 +1,7 @@
-// Match guards cannot modify pattern bindings or the matched value.
-// Each function containing a match must fail guard checking.
-// These cases cover assignment, mutable borrows, writes through references,
-// moves, and closure captures.
+// These guards use pattern bindings and matched variables directly and inside lambdas.
+// Checks that both stay read-only until an arm is selected. The cases cover assignment,
+// mutable borrows, writes through references, moves of non-copyable values, and captures
+// that would move a value or expose a mutable reference.
 module 0xc0ffee::m {
     enum W has copy, drop { W1(u64), W2(u64) }
     struct Coin has drop { v: u64 }
@@ -208,4 +208,331 @@ module 0xc0ffee::m {
             _ => 0,
         }
     }
+
+    // A guard passes a lambda to an inline function. Checks that the lambda cannot
+    // assign to a pattern binding or borrow it mutably.
+
+    struct Act(||) has copy, drop;
+    enum P has copy, drop { V(S), N }
+
+    inline fun apply(action: ||) { action() }
+    inline fun apply2(action: ||) { apply(|| action()) }
+    inline fun apply_arg(arg: u64, action: |u64|) { action(arg) }
+    inline fun twice(first: ||, second: ||) { first(); second() }
+    inline fun apply_wrapped(action: Act) { action() }
+    inline fun holds(pred: || bool): bool { pred() }
+
+    fun lambda_assign_primitive(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply(|| if (amount > limit) amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_borrow_primitive(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply(|| { let ptr = &mut amount; if (*ptr > limit) *ptr = limit }); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_through_nested_inline(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply2(|| amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_nested_in_lambda(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply(|| apply(|| amount = limit)); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_cross_module(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ 0xc0ffee::lib::apply(|| amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_receiver_call(requested: u64, limit: u64): u64 {
+        let token = 0xc0ffee::lib::token();
+        match (requested) {
+            amount if ({ token.run(|| amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_for_each_ref(requested: u64, limit: u64): u64 {
+        let items = vector[limit];
+        match (requested) {
+            amount if ({ std::vector::for_each_ref(&items, |item| if (amount > *item) amount = *item); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_second_argument(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ twice(|| (), || amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_with_parameter(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply_arg(limit, |bound| if (amount > bound) amount = bound); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_wrapper_parameter(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply_wrapped(|| amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_move_capture(requested: u64, limit: u64): u64 {
+        match (requested) {
+            amount if ({ apply(move || amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_assign_tuple(first: u64, second: u64): u64 {
+        match ((first, second)) {
+            (lhs, rhs) if ({ apply(|| lhs = rhs); lhs > 1 }) => lhs,
+            _ => 0,
+        }
+    }
+
+    fun lambda_push_byte_string(bytes: vector<u8>): u64 {
+        match (bytes) {
+            val if ({ apply(|| std::vector::push_back(&mut val, 1)); std::vector::length(&val) > 1 }) => std::vector::length(&val),
+            _ => 0,
+        }
+    }
+
+    fun lambda_assign_mixed_tuple(wref: &W, num: u64, limit: u64): u64 {
+        match ((wref, num)) {
+            (W::W1(_), val) if ({ apply(|| val = limit); val <= limit }) => val,
+            _ => 0,
+        }
+    }
+
+    fun lambda_repoint_primitive_ref(num: &u64, other: &u64): u64 {
+        match (num) {
+            ptr if ({ apply(|| ptr = other); *ptr == 2 }) => *ptr,
+            _ => 30,
+        }
+    }
+
+    // Checks that a guard lambda cannot change the local or parameter being matched.
+
+    fun lambda_assign_matched_local(num: u64): u64 {
+        let val = num;
+        match (val) {
+            1 if ({ apply(|| val = 2); false }) => 10,
+            2 => 20,
+            _ => 30,
+        }
+    }
+
+    fun lambda_assign_matched_param(num: u64): u64 {
+        match (num) {
+            1 if ({ apply(|| num = 2); false }) => 10,
+            2 => 20,
+            _ => 30,
+        }
+    }
+
+    fun lambda_repoint_matched_param(wref: &W, other: &W): u64 {
+        match (wref) {
+            W::W1(_) if ({ apply(|| wref = other); false }) => 0,
+            W::W1(_) => 1,
+            W::W2(val) => *val,
+        }
+    }
+
+    fun lambda_repoint_matched_local(other: &W): u64 {
+        let orig = W::W1(1);
+        let wref = &orig;
+        match (wref) {
+            W::W1(_) if ({ apply(|| wref = other); false }) => 0,
+            W::W1(_) => 1,
+            W::W2(val) => *val,
+        }
+    }
+
+    fun lambda_replace_matched_enum(num: u64): u64 {
+        let val = W::W1(num);
+        match (val) {
+            W::W1(payload) if ({ apply(|| val = W::W2(0)); true }) => payload,
+            _ => 0,
+        }
+    }
+
+    fun lambda_replace_matched_enum_later_arm(num: u64): u64 {
+        let val = W::W1(num);
+        match (val) {
+            W::W1(_) if ({ apply(|| val = W::W2(0)); false }) => 1,
+            W::W1(_) => 2,
+            W::W2(_) => 3,
+        }
+    }
+
+    fun lambda_field_write_matched_local(num: u64): u64 {
+        let val = S { f: num };
+        match (val) {
+            S { f: 1 } if ({ apply(|| val.f = 2); false }) => 1,
+            S { f: 2 } => 2,
+            _ => 3,
+        }
+    }
+
+    // Checks that guard lambdas cannot mutate fields bound by value or move a non-copyable payload.
+
+    fun lambda_assign_by_value_enum(num: u64, limit: u64): u64 {
+        match (W::W1(num)) {
+            W::W1(amount) if ({ apply(|| amount = limit); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_assign_by_value_struct(num: u64): u64 {
+        match (S { f: num }) {
+            S { f: field } if ({ apply(|| field = 0); field == 0 }) => field,
+            _ => 1,
+        }
+    }
+
+    fun lambda_borrow_by_value_enum(num: u64, limit: u64): u64 {
+        match (W::W1(num)) {
+            W::W1(amount) if ({ apply(|| { let ptr = &mut amount; if (*ptr > limit) *ptr = limit }); amount <= limit }) => amount,
+            _ => 0,
+        }
+    }
+
+    fun lambda_field_write_payload(num: u64): u64 {
+        match (P::V(S { f: num })) {
+            P::V(val) if ({ apply(|| val.f = 5); val.f == 5 }) => val.f,
+            _ => 0,
+        }
+    }
+
+    fun lambda_move_payload(val: E): u64 {
+        match (val) {
+            E::V(coin) if (holds(|| consume(coin))) => 1,
+            _ => 0,
+        }
+    }
+
+    // Checks that guard lambdas cannot reassign bound references or write through bound or matched references.
+
+    fun lambda_repoint_enum_binding(wref: &W): u64 {
+        match (wref) {
+            W::W1(val) if ({ apply(|| val = &7); true }) => *val,
+            _ => 0,
+        }
+    }
+
+    fun lambda_repoint_struct_binding(sref: &S): u64 {
+        match (sref) {
+            S { f: field } if ({ apply(|| field = &0); *field == 0 }) => *field,
+            _ => 1,
+        }
+    }
+
+    fun lambda_write_through_binding(wref: &mut W): u64 {
+        match (wref) {
+            W::W1(ptr) if (holds(|| { *ptr = 7; false })) => 0,
+            _ => 99,
+        }
+    }
+
+    fun lambda_write_through_matched_ref(wref: &mut W): u64 {
+        match (wref) {
+            W::W1(_) if (holds(|| { *wref = W::W2(1); false })) => 0,
+            _ => 99,
+        }
+    }
+
+    // A guard uses a local closure or calls an inline function with a lambda.
+    // Checks that writes to a pattern binding or its fields are rejected even in a nested lambda.
+
+    fun closure_field_write(num: u64): u64 {
+        match (S { f: num }) {
+            val if ({ let check = || { val.f = 5; val.f == 5 }; check() }) => val.f,
+            _ => 0,
+        }
+    }
+
+    fun closure_with_inline_lambda(requested: u64): u64 {
+        match (requested) {
+            amount if ({ let check = || { apply(|| amount = 0); amount == 0 }; check() }) => amount,
+            _ => 1,
+        }
+    }
+
+    inline fun lambda_in_inline_guard(num: u64): u64 {
+        match (num) {
+            val if ({ apply(|| val = 0); val == 0 }) => val,
+            _ => 1,
+        }
+    }
+
+    // These guards pass a closure to a non-inline function or call it locally.
+    // Checks that capturing a non-copyable payload or a bound mutable reference fails.
+    // Writing through that reference in the closure should produce no second error.
+
+    fun peek_coin(coin: &Coin): bool { coin.v > 3 }
+    fun run_fv(pred: || bool has drop): bool { pred() }
+
+    fun lambda_to_non_inline_payload(val: E): u64 {
+        match (val) {
+            E::V(coin) if (run_fv(|| peek_coin(&coin))) => 1,
+            _ => 0,
+        }
+    }
+
+    fun lambda_to_cross_module_non_inline(val: E): u64 {
+        match (val) {
+            E::V(coin) if (0xc0ffee::lib::run_fv(|| peek_coin(&coin))) => 1,
+            _ => 0,
+        }
+    }
+
+    fun lambda_to_non_inline_mut_binding(wref: &mut W): u64 {
+        match (wref) {
+            W::W1(ptr) if (run_fv(|| *ptr > 10)) => 0,
+            _ => 99,
+        }
+    }
+
+    fun closure_captures_and_writes(wref: &mut W): u64 {
+        match (wref) {
+            W::W1(ptr) if ({ let check = || { *ptr = 7; false }; check() }) => 0,
+            _ => 99,
+        }
+    }
+
+    // A closure captures `ptr` and assigns to `val`.
+    // Checks that both the invalid capture and the assignment are reported.
+    fun closure_in_lambda_two_bindings(wref: &mut W, num: u64): u64 {
+        match ((wref, num)) {
+            (W::W1(ptr), val) if (holds(|| { let check = || { *ptr = 7; val = 0; false }; check() })) => val,
+            _ => 99,
+        }
+    }
+}
+
+module 0xc0ffee::lib {
+    struct Token has copy, drop {}
+
+    public fun token(): Token { Token {} }
+    public inline fun apply(action: ||) { action() }
+    public inline fun run(self: &Token, action: ||) { action() }
+    public fun run_fv(pred: || bool has drop): bool { pred() }
 }
