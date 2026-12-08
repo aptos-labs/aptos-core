@@ -397,7 +397,8 @@ impl State {
             // TODO(HotState): skip when `defer_cold_writes_to_eviction` is on.
             cold_writes.push(ColdWrite {
                 version: update.version,
-                state_key: key.clone(),
+                key_hash,
+                state_key: Some(key.clone()),
                 value: state_value_opt.cloned(),
                 superseded_version: match &old_slot {
                     Some(slot) => slot.cold_value_version_opt(),
@@ -779,7 +780,8 @@ mod tests {
             Some(val(b"v0")),
             None
         )]);
-        assert_eq!(cold_writes[0].state_key, k);
+        assert_eq!(cold_writes[0].key_hash, khash(&k));
+        assert_eq!(cold_writes[0].state_key, Some(k.clone()));
         assert_eq!(result.state_key, k);
         assert_eq!(result.value.value_opt(), Some(&val(b"v0")));
         assert_eq!(result.value.hot_since_version(), 7);
@@ -1686,7 +1688,7 @@ mod tests {
                     .map(|w| {
                         (
                             w.version,
-                            w.state_key.clone(),
+                            w.state_key.clone().unwrap(),
                             w.value.clone(),
                             w.superseded_version,
                         )
