@@ -68,7 +68,7 @@ impl BufferedStateExtras<SnapshotToCommit, StateWithSummary> for SnapshotAccumul
         }
         for (cold_writes, blocks) in self.cold_writes.iter_mut().zip_eq(cold.shards) {
             for write in blocks.into_iter().flatten() {
-                cold_writes.insert(*write.state_key.crypto_hash_ref(), write);
+                cold_writes.insert(write.key_hash, write);
             }
         }
     }

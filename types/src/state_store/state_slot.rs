@@ -296,8 +296,6 @@ impl StateSlot {
             } => ColdOccupied {
                 value_version: match cold_copy {
                     ColdCopy::InSync => value_version,
-                    // TODO(HotState): the cold write at this version needs the `StateKey` for the
-                    // cold JMT leaf, but slots from the hot state base don't have it.
                     ColdCopy::Behind { .. } => eviction_version,
                 },
                 value,
