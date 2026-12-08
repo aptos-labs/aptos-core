@@ -52,18 +52,19 @@ impl StateValueWriter<StateKey, HotStateValue> for HotStateValueWriter {
                 },
             };
             let hot_since_version = hot_value.hot_since_version();
-            // The cold state restore saves every value at `version`, and they match the hot ones
-            // since every write goes to both. So the entry is in sync with cold at `version`.
-            // TODO(HotState): mark as behind once writes to hot items can skip cold.
+            // The source's cold state doesn't have the hot value if writes to hot items skip cold
+            // there, so eviction has to write it. The cold state restore puts the key's cold row,
+            // if any, at `version`.
+            let cold_copy = ColdCopy::Behind {
+                version: Some(version),
+            };
             let entry = match hot_value.value_opt() {
                 Some(value) => HotStateEntry::Occupied {
                     value: value.clone(),
                     value_version: version,
-                    cold_copy: ColdCopy::InSync,
+                    cold_copy,
                 },
-                None => HotStateEntry::Vacant {
-                    cold_copy: ColdCopy::InSync,
-                },
+                None => HotStateEntry::Vacant { cold_copy },
             };
             sharded_batches[state_key.get_shard_id()].put::<HotStateValueByKeyHashSchema>(
                 &(*state_key.crypto_hash_ref(), hot_since_version),

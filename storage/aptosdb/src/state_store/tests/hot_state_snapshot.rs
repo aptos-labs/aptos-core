@@ -27,6 +27,7 @@ use aptos_types::{
     state_store::{
         hot_state::{HotStateValue, HotStateValueChunkWithProof},
         state_key::StateKey,
+        state_slot::ColdCopy,
         state_value::StateValue,
         NUM_STATE_SHARDS,
     },
@@ -482,6 +483,13 @@ proptest! {
 
 /// Opens a DB that keeps hot state across restarts, as a fast-syncing node must.
 fn open_persistent_hot_state_db(path: &TempPath) -> AptosDB {
+    open_hot_state_db(path, HotStateConfig {
+        delete_on_restart: false,
+        ..HotStateConfig::default()
+    })
+}
+
+fn open_hot_state_db(path: &TempPath, hot_state_config: HotStateConfig) -> AptosDB {
     AptosDB::open(
         StorageDirPaths::from_path(path.path()),
         false, /* readonly */
@@ -490,10 +498,7 @@ fn open_persistent_hot_state_db(path: &TempPath) -> AptosDB {
         BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
         DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
         None, /* internal_indexer_db */
-        HotStateConfig {
-            delete_on_restart: false,
-            ..HotStateConfig::default()
-        },
+        hot_state_config,
     )
     .unwrap()
 }
@@ -830,6 +835,195 @@ fn fast_sync_empty_hot_state(hot_root: Option<HashValue>) {
             .get_root_hash(version + 1)
             .unwrap()
     );
+}
+
+/// Room for three hot items per shard, so that a few writes to a shard evict its oldest items.
+fn small_hot_state_config() -> HotStateConfig {
+    HotStateConfig {
+        max_items_per_shard: 3,
+        delete_on_restart: false,
+        ..HotStateConfig::default()
+    }
+}
+
+/// Fast syncs a DB to a source at version 4, where the hot state of shard 0 is, from newest to
+/// oldest, z, y (vacant) and x. Returns both DBs with their directories, and x, y, z followed by
+/// three more keys of shard 0.
+fn fast_sync_small_hot_state() -> (TempPath, AptosDB, TempPath, AptosDB, [StateKey; 6]) {
+    let keys: [StateKey; 6] = (0..)
+        .map(|i| key(&format!("k{i}")))
+        .filter(|k| k.get_shard_id() == 0)
+        .take(6)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let [x, y, z, ..] = &keys;
+
+    let src_dir = TempPath::new();
+    let src = open_hot_state_db(&src_dir, small_hot_state_config());
+    let version = commit_blocks(&src, vec![
+        vec![(x.clone(), Some(val(b"x0")))],
+        vec![(y.clone(), Some(val(b"y1")))],
+        vec![(y.clone(), None)],
+        vec![(z.clone(), Some(val(b"z3")))],
+    ]);
+    let root_hash = src
+        .state_store
+        .hot_state_merkle_db
+        .get_root_hash(version)
+        .unwrap();
+    let version = version + 1;
+    src.save_transactions_for_test(
+        &[fast_sync_target_txn(Some(root_hash))],
+        version,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let dst_dir = TempPath::new();
+    let dst = open_hot_state_db(&dst_dir, small_hot_state_config());
+    restore_cold_state(&src, &dst, version);
+    let mut receiver = dst
+        .get_hot_state_snapshot_receiver(version, root_hash)
+        .unwrap();
+    for chunk in collect_chunks_with_proof(&src, version, 2) {
+        receiver.add_chunk(chunk.raw_values, chunk.proof).unwrap();
+    }
+    receiver.finish_box().unwrap();
+    finalize_fast_sync(&src, &dst, version);
+    (src_dir, src, dst_dir, dst, keys)
+}
+
+/// Blocks from version 5 on, each writing one of `keys`.
+fn block_per_key(keys: &[StateKey]) -> Vec<(Version, TransactionToCommit)> {
+    keys.iter()
+        .zip(5..)
+        .map(|(k, version)| {
+            (
+                version,
+                block_epilogue_txn(vec![(k.clone(), Some(val(b"new")))]),
+            )
+        })
+        .collect()
+}
+
+/// Commits the blocks at or after `first_version` to `db`, calling `check` after each one.
+fn commit_blocks_from(
+    db: &AptosDB,
+    blocks: &[(Version, TransactionToCommit)],
+    first_version: Version,
+    check: impl Fn(Version),
+) {
+    for (version, txn) in blocks.iter().filter(|(v, _)| *v >= first_version) {
+        db.save_transactions_for_test(std::slice::from_ref(txn), *version, None, true)
+            .unwrap();
+        check(*version);
+    }
+}
+
+/// Checks that both DBs have the same roots and usage at `version`.
+fn assert_same_state(expected: &AptosDB, actual: &AptosDB, version: Version) {
+    assert_eq!(
+        actual.state_store.get_root_hash(version).unwrap(),
+        expected.state_store.get_root_hash(version).unwrap()
+    );
+    assert_eq!(
+        actual
+            .state_store
+            .hot_state_merkle_db
+            .get_root_hash(version)
+            .unwrap(),
+        expected
+            .state_store
+            .hot_state_merkle_db
+            .get_root_hash(version)
+            .unwrap()
+    );
+    assert_eq!(
+        actual.get_state_storage_usage(Some(version)).unwrap(),
+        expected.get_state_storage_usage(Some(version)).unwrap()
+    );
+}
+
+/// The latest cold KV row of `key` at or before 7, including tombstones.
+fn cold_row(db: &AptosDB, key: &StateKey) -> Option<(Version, Option<StateValue>)> {
+    db.state_store
+        .state_kv_db
+        .get_state_value_row_by_version(key, 7)
+        .unwrap()
+}
+
+#[test]
+fn test_evict_restored_hot_state() {
+    let (_src_dir, src, dst_dir, dst, keys) = fast_sync_small_hot_state();
+    let [x, y, z, rest @ ..] = &keys;
+    let blocks = block_per_key(rest);
+    commit_blocks_from(&src, &blocks, 5, |_| ());
+
+    // Cold may be behind on every restored entry.
+    let (hot_view, _) = dst.get_persisted_state().unwrap();
+    for k in [x, y, z] {
+        let slot = hot_view.get_state_slot(k.crypto_hash_ref()).unwrap();
+        assert_eq!(slot.expect_cold_copy(), ColdCopy::Behind {
+            version: Some(4)
+        });
+    }
+    drop(hot_view);
+
+    // Slots loaded on restart have no keys, so the evictions below need the lookup in the hot JMT.
+    drop(dst);
+    let dst = open_hot_state_db(&dst_dir, small_hot_state_config());
+    // Keeps the hot state base at 4. z is relinked at 5, when it stops being the newest, so it is
+    // evicted from a delta over the base.
+    let (base_view, _) = dst.get_persisted_state().unwrap();
+    // Each block evicts the oldest of x, y and z.
+    commit_blocks_from(&dst, &blocks, 5, |v| assert_same_state(&src, &dst, v));
+    // The base still has x, which was evicted at 5.
+    let hot_state = dst
+        .state_store
+        .live()
+        .unwrap()
+        .persisted_state
+        .get_hot_state();
+    assert!(hot_state
+        .get_all_entries(0)
+        .contains_key(x.crypto_hash_ref()));
+    drop(hot_state);
+    drop(base_view);
+
+    // The source had every value in cold. The synced DB writes the same values again on eviction.
+    assert_eq!(cold_row(&src, x), Some((0, Some(val(b"x0")))));
+    assert_eq!(cold_row(&dst, x), Some((5, Some(val(b"x0")))));
+    // y was deleted before the snapshot, so its deletion is a no-op in the cold trees.
+    assert_eq!(cold_row(&src, y), Some((2, None)));
+    assert_eq!(cold_row(&dst, y), Some((6, None)));
+    assert_eq!(cold_row(&src, z), Some((3, Some(val(b"z3")))));
+    assert_eq!(cold_row(&dst, z), Some((7, Some(val(b"z3")))));
+}
+
+#[test]
+fn test_truncate_around_evictions_of_restored_hot_state() {
+    let (_src_dir, src, dst_dir, dst, keys) = fast_sync_small_hot_state();
+    let [x, y, z, rest @ ..] = &keys;
+    let blocks = block_per_key(rest);
+    commit_blocks_from(&src, &blocks, 5, |_| ());
+    commit_blocks_from(&dst, &blocks, 5, |_| ());
+    drop(dst);
+
+    // Right after the eviction of x, then before all three.
+    for target_version in [5, 4] {
+        AptosDB::truncate_to_version(&StorageDirPaths::from_path(dst_dir.path()), target_version)
+            .unwrap();
+        let dst = open_hot_state_db(&dst_dir, small_hot_state_config());
+        // The row of the eviction at 5, or the restored one at 4.
+        assert_eq!(cold_row(&dst, x), Some((target_version, Some(val(b"x0")))));
+        assert_eq!(cold_row(&dst, y), None);
+        assert_eq!(cold_row(&dst, z), Some((4, Some(val(b"z3")))));
+        commit_blocks_from(&dst, &blocks, target_version + 1, |v| {
+            assert_same_state(&src, &dst, v)
+        });
+    }
 }
 
 /// A restore-mode open has no in-memory state until `reload` loads the state on disk.
