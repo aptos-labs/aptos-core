@@ -143,12 +143,10 @@ fn run_case(input: TransactionState) -> Result<(), Corpus> {
 
                     // Build an authenticator
                     let authenticator = TransactionAuthenticator::SingleSender {
-                        sender: AccountAuthenticator::SingleKey {
-                            authenticator: SingleKeyAuthenticator::new(
-                                any_public_key,
-                                any_signature,
-                            ),
-                        },
+                        sender: AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+                            any_public_key,
+                            any_signature,
+                        )),
                     };
 
                     // Construct the SignedTransaction
@@ -370,9 +368,10 @@ fn run_case(input: TransactionState) -> Result<(), Corpus> {
 
                     // Build an authenticator
                     let authenticator = TransactionAuthenticator::SingleSender {
-                        sender: AccountAuthenticator::SingleKey {
-                            authenticator: SingleKeyAuthenticator::new(any_public_key, any_signature),
-                        },
+                        sender: AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+                            any_public_key,
+                            any_signature,
+                        )),
                     };
 
                     // Construct the SignedTransaction

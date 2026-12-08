@@ -439,7 +439,8 @@ async fn test_post_invalid_bcs_format_transaction_batch(
         .expect_status_code(400)
         .post_bcs_txn(
             "/transactions/batch",
-            bcs::to_bytes("invalid data").unwrap(),
+            // Short enough that its first byte, read as the batch size, is within the limit.
+            bcs::to_bytes("invalid").unwrap(),
         )
         .await;
     context.check_golden_output(resp);
@@ -3143,4 +3144,96 @@ async fn test_get_transactions_auxiliary_info_empty_range() {
         .await;
 
     context.check_golden_output(resp);
+}
+
+/// A small request declaring millions of one-byte secondary signers used to decode into
+/// gigabytes of heap before being rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_txn_with_oversized_secondary_signers_is_rejected() {
+    use aptos_types::transaction::authenticator::{AccountAuthenticator, TransactionAuthenticator};
+
+    let mut context = new_test_context(current_function_name!());
+    let account = context.gen_account();
+    let raw_txn = context
+        .create_user_account(&account)
+        .await
+        .into_raw_transaction();
+
+    // Small enough to stay under the body size limit, so that the decoder is what rejects it.
+    let num_signers = 100_000;
+    let no_auth = bcs::to_bytes(&AccountAuthenticator::NoAccountAuthenticator).unwrap();
+    assert_eq!(no_auth.len(), 1);
+
+    // SignedTransaction { raw_txn, MultiAgent { sender, addresses: [], signers: [NoAuth; 3M] } }
+    let mut body = bcs::to_bytes(&raw_txn).unwrap();
+    body.extend(
+        bcs::to_bytes(&TransactionAuthenticator::multi_agent(
+            AccountAuthenticator::NoAccountAuthenticator,
+            vec![],
+            vec![],
+        ))
+        .unwrap(),
+    );
+    assert_eq!(body.pop(), Some(0), "expected an empty signers vector");
+    body.extend(bcs::to_bytes(&vec![(); num_signers]).unwrap());
+    body.extend(std::iter::repeat_n(no_auth[0], num_signers));
+
+    for path in ["/transactions", "/transactions/simulate"] {
+        let resp = context
+            .expect_status_code(400)
+            .post_bcs_txn(path, &body)
+            .await;
+        let message = resp["message"].as_str().unwrap();
+        assert!(
+            message.contains("too many secondary signers"),
+            "unexpected error: {}",
+            message
+        );
+    }
+}
+
+/// A BCS body larger than any valid transaction must be rejected without being decoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_oversized_bcs_txn_is_rejected_before_decoding() {
+    let context = new_test_context(current_function_name!());
+    let limit = context.context.max_submit_transaction_bcs_bytes();
+
+    // Not a transaction at all: decoding this would fail with a deserialization error instead.
+    let body = vec![0u8; limit + 1];
+    for path in ["/transactions", "/transactions/simulate"] {
+        let resp = context
+            .expect_status_code(400)
+            .post_bcs_txn(path, &body)
+            .await;
+        let message = resp["message"].as_str().unwrap();
+        assert!(
+            message.contains("Transaction is too large"),
+            "unexpected error: {}",
+            message
+        );
+    }
+}
+
+/// An oversized BCS batch must be rejected without being decoded first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_transactions_too_many_is_rejected_before_decoding() {
+    let context = new_test_context(current_function_name!());
+
+    // Just the length prefix: decoding this would fail with a deserialization error instead.
+    let num_transactions = 100_000;
+    let body = bcs::to_bytes(&vec![(); num_transactions]).unwrap();
+    let response = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", &body)
+        .await;
+
+    let response_message = response["message"].as_str().unwrap();
+    assert!(
+        response_message.contains(&format!(
+            "Submitted too many transactions: {}, while limit is",
+            num_transactions
+        )),
+        "unexpected error: {}",
+        response_message
+    );
 }

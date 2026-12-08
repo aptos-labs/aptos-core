@@ -31,7 +31,7 @@ use aptos_types::{
         authenticator::{
             AbstractAuthenticator, AccountAuthenticator, AnyPublicKey, AnySignature, MultiKey,
             MultiKeyAuthenticator, SingleKeyAuthenticator, TransactionAuthenticator,
-            MAX_NUM_OF_SIGS,
+            MAX_NUM_OF_SECONDARY_SIGNERS, MAX_NUM_OF_SIGS,
         },
         webauthn::{PartialAuthenticatorAssertionResponse, MAX_WEBAUTHN_SIGNATURE_BYTES},
         Script, SignedTransaction, TransactionOutput, TransactionWithProof,
@@ -2430,10 +2430,10 @@ impl TryFrom<&AbstractSignature> for AccountAuthenticator {
 
     fn try_from(value: &AbstractSignature) -> Result<Self, Self::Error> {
         Ok(AccountAuthenticator::Abstract {
-            authenticator: AbstractAuthenticator::new(
+            authenticator: Box::new(AbstractAuthenticator::new(
                 FunctionInfo::from_str(&value.function_info)?,
                 bcs::from_bytes(value.auth_data.inner())?,
-            ),
+            )),
         })
     }
 }
@@ -2497,6 +2497,19 @@ pub struct MultiAgentSignature {
     pub secondary_signers: Vec<AccountSignature>,
 }
 
+/// BCS decoding rejects more secondary signers than this, so a JSON request must not be allowed
+/// to build such a transaction: other nodes could not decode it.
+fn verify_num_secondary_signers(num_secondary_signers: usize) -> anyhow::Result<()> {
+    if num_secondary_signers > MAX_NUM_OF_SECONDARY_SIGNERS {
+        bail!(
+            "too many secondary signers: {}, while limit is {}",
+            num_secondary_signers,
+            MAX_NUM_OF_SECONDARY_SIGNERS
+        )
+    }
+    Ok(())
+}
+
 impl VerifyInput for MultiAgentSignature {
     fn verify(&self) -> anyhow::Result<()> {
         self.sender.verify()?;
@@ -2508,6 +2521,7 @@ impl VerifyInput for MultiAgentSignature {
         } else if self.secondary_signers.len() != self.secondary_signer_addresses.len() {
             bail!("MultiAgent signatures don't match addresses length")
         }
+        verify_num_secondary_signers(self.secondary_signers.len())?;
 
         for signer in self.secondary_signers.iter() {
             signer.verify()?;
@@ -2620,7 +2634,7 @@ impl From<&AccountAuthenticator> for AccountSignature {
             Ed25519 {
                 public_key,
                 signature,
-            } => Self::Ed25519Signature((public_key, signature).into()),
+            } => Self::Ed25519Signature((public_key.as_ref(), signature).into()),
             MultiEd25519 {
                 public_key,
                 signature,
@@ -2701,6 +2715,7 @@ pub struct FeePayerSignature {
 impl VerifyInput for FeePayerSignature {
     fn verify(&self) -> anyhow::Result<()> {
         self.sender.verify()?;
+        verify_num_secondary_signers(self.secondary_signers.len())?;
 
         for signer in self.secondary_signers.iter() {
             signer.verify()?;
@@ -2901,6 +2916,45 @@ mod tests {
         },
     };
     use std::str::FromStr;
+
+    fn secondary_signers(n: usize) -> (Vec<Address>, Vec<AccountSignature>) {
+        (
+            vec![AccountAddress::ONE.into(); n],
+            vec![AccountSignature::NoAccountSignature(NoAccountSignature); n],
+        )
+    }
+
+    #[test]
+    fn json_signatures_reject_too_many_secondary_signers() {
+        let sender = AccountSignature::NoAccountSignature(NoAccountSignature);
+        for (n, accepted) in [
+            (MAX_NUM_OF_SECONDARY_SIGNERS, true),
+            (MAX_NUM_OF_SECONDARY_SIGNERS + 1, false),
+        ] {
+            let (secondary_signer_addresses, secondary_signers) = secondary_signers(n);
+            let multi_agent = MultiAgentSignature {
+                sender: sender.clone(),
+                secondary_signer_addresses: secondary_signer_addresses.clone(),
+                secondary_signers: secondary_signers.clone(),
+            };
+            let fee_payer = FeePayerSignature {
+                sender: sender.clone(),
+                secondary_signer_addresses,
+                secondary_signers,
+                fee_payer_address: AccountAddress::ONE.into(),
+                fee_payer_signer: sender.clone(),
+            };
+            for result in [multi_agent.verify(), fee_payer.verify()] {
+                match result {
+                    Ok(()) => assert!(accepted, "{} secondary signers were accepted", n),
+                    Err(err) => {
+                        assert!(!accepted, "{} secondary signers were rejected: {}", n, err);
+                        assert!(err.to_string().contains("too many secondary signers"));
+                    },
+                }
+            }
+        }
+    }
 
     fn multipliers() -> ProtocolMultipliers {
         ProtocolMultipliers::V1 {
