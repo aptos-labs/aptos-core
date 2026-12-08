@@ -34,9 +34,10 @@ use aptos_types::{
     account_address::AccountAddress,
     mempool_status::MempoolStatusCode,
     transaction::{
-        EntryFunction, ExecutionStatus, MultisigTransactionPayload, RawTransaction,
-        RawTransactionWithData, Script, SignedTransaction, TransactionExecutable,
-        TransactionPayload, TransactionPayloadInner,
+        authenticator::AnySignature, webauthn::MAX_WEBAUTHN_SIGNATURE_BYTES, EntryFunction,
+        ExecutionStatus, MultisigTransactionPayload, RawTransaction, RawTransactionWithData,
+        Script, SignedTransaction, TransactionExecutable, TransactionPayload,
+        TransactionPayloadInner,
     },
     vm_status::StatusCode,
     AptosCoinType, CoinType,
@@ -102,6 +103,23 @@ impl VerifyInput for SubmitTransactionPost {
             SubmitTransactionPost::Bcs(_) => Ok(()),
         }
     }
+}
+
+/// Returns the number of elements in a BCS-encoded sequence without decoding it, or `None` if
+/// the length prefix is malformed.
+///
+/// BCS writes the length of a sequence before its elements as a ULEB128 integer: 7 bits per
+/// byte, least significant group first, with the high bit set on every byte but the last.
+fn bcs_sequence_length(bytes: &[u8]) -> Option<usize> {
+    let mut length: u64 = 0;
+    // BCS sequence lengths fit in a u32, i.e. at most 5 bytes of 7 bits each.
+    for (i, byte) in bytes.iter().take(5).enumerate() {
+        length |= u64::from(byte & 0x7F) << (7 * i);
+        if byte & 0x80 == 0 {
+            return usize::try_from(length).ok();
+        }
+    }
+    None
 }
 
 // We need a custom type here because we use different types for each of the
@@ -563,20 +581,31 @@ impl TransactionsApi {
                 )
             })?;
 
-        // Verify that the batch is not too large (for BCS requests). We have to do this after
-        // parsing, since we don't know how many transactions there are until we parse it.
+        // Verify that the batch is not too large (for BCS requests). Do this before decoding:
+        // transactions take far more space in memory than on the wire, so an oversized batch
+        // must not be materialized just to be rejected.
         let ledger_info = self.context.get_latest_ledger_info()?;
-        let signed_transactions_batch = self.get_signed_transactions_batch(&ledger_info, data)?;
-        if max_transaction_batch_size < signed_transactions_batch.len() {
-            return Err(SubmitTransactionError::bad_request_with_code(
+        let too_many_transactions = |num_submitted_transactions: usize| {
+            SubmitTransactionError::bad_request_with_code(
                 format!(
                     "Submitted too many transactions: {}, while limit is {}",
-                    signed_transactions_batch.len(),
-                    self.context.max_submit_transaction_batch_size(),
+                    num_submitted_transactions, max_transaction_batch_size,
                 ),
                 AptosErrorCode::InvalidInput,
                 &ledger_info,
-            ));
+            )
+        };
+        if let SubmitTransactionsBatchPost::Bcs(data) = &data {
+            // A malformed prefix is left for the decoder to report.
+            if let Some(num_submitted_transactions) = bcs_sequence_length(&data.0) {
+                if num_submitted_transactions > max_transaction_batch_size {
+                    return Err(too_many_transactions(num_submitted_transactions));
+                }
+            }
+        }
+        let signed_transactions_batch = self.get_signed_transactions_batch(&ledger_info, data)?;
+        if max_transaction_batch_size < signed_transactions_batch.len() {
+            return Err(too_many_transactions(signed_transactions_batch.len()));
         }
 
         self.create_batch(&accept_type, &ledger_info, signed_transactions_batch)
@@ -1235,6 +1264,20 @@ impl TransactionsApi {
     ) -> Result<SignedTransaction, SubmitTransactionError> {
         match data {
             SubmitTransactionPost::Bcs(data) => {
+                // No transaction this large can be valid, so do not decode it: decoded
+                // transactions take far more space in memory than on the wire.
+                let max_transaction_bytes = self.context.max_submit_transaction_bcs_bytes();
+                if data.0.len() > max_transaction_bytes {
+                    return Err(SubmitTransactionError::bad_request_with_code(
+                        format!(
+                            "Transaction is too large: {} bytes, while limit is {} bytes",
+                            data.0.len(),
+                            max_transaction_bytes
+                        ),
+                        AptosErrorCode::InvalidInput,
+                        ledger_info,
+                    ));
+                }
                 let signed_transaction: SignedTransaction =
                     bcs::from_bytes_with_limit(&data.0, Self::MAX_SIGNED_TRANSACTION_DEPTH)
                         .context("Failed to deserialize input into SignedTransaction")
@@ -1246,6 +1289,7 @@ impl TransactionsApi {
                             )
                         })?;
                 // Verify the signed transaction
+                Self::validate_webauthn_signature_sizes(ledger_info, &signed_transaction)?;
                 self.validate_signed_transaction_payload(ledger_info, &signed_transaction)?;
                 // TODO: Verify script args?
 
@@ -1269,6 +1313,39 @@ impl TransactionsApi {
                     Ok(signed_transaction)
                 }),
         }
+    }
+
+    /// Applies to BCS submissions the WebAuthn signature size limit that JSON submissions get
+    /// from `WebAuthnSignature::verify`. Verifying a WebAuthn signature parses its client data
+    /// as JSON, so an oversized one must be rejected before the transaction is verified.
+    fn validate_webauthn_signature_sizes(
+        ledger_info: &LedgerInfo,
+        signed_transaction: &SignedTransaction,
+    ) -> Result<(), SubmitTransactionError> {
+        for signature in signed_transaction.authenticator_ref().any_signatures() {
+            if let AnySignature::WebAuthn { signature } = signature {
+                let signature_len = bcs::serialized_size(signature)
+                    .context("Failed to compute the size of a WebAuthn signature")
+                    .map_err(|err| {
+                        SubmitTransactionError::bad_request_with_code(
+                            err,
+                            AptosErrorCode::InvalidInput,
+                            ledger_info,
+                        )
+                    })?;
+                if signature_len > MAX_WEBAUTHN_SIGNATURE_BYTES {
+                    return Err(SubmitTransactionError::bad_request_with_code(
+                        format!(
+                            "The WebAuthn signature length is greater than the maximum number of {} bytes: found {} bytes.",
+                            MAX_WEBAUTHN_SIGNATURE_BYTES, signature_len
+                        ),
+                        AptosErrorCode::InvalidInput,
+                        ledger_info,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validates a signed transaction's payload
@@ -1425,6 +1502,7 @@ impl TransactionsApi {
                         })?;
                 // Verify each signed transaction
                 for signed_transaction in signed_transactions.iter() {
+                    Self::validate_webauthn_signature_sizes(ledger_info, signed_transaction)?;
                     self.validate_signed_transaction_payload(ledger_info, signed_transaction)?;
                 }
                 Ok(signed_transactions)

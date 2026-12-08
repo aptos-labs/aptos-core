@@ -33,12 +33,27 @@ use thiserror::Error;
 /// across all `AccountAuthenticator`s included.
 pub const MAX_NUM_OF_SIGS: usize = 32;
 
+/// Maximum number of secondary signers in a `TransactionAuthenticator`, enforced when decoding
+/// and in `verify`.
+///
+/// This keeps a small input from decoding into a huge authenticator. It is a safety bound, not
+/// a validity rule: it must stay above what any valid transaction can carry, or nodes with and
+/// without it would disagree on whether a block can be decoded. Every secondary signer that
+/// passes verification takes at least 70 bytes, so the transaction size limit (64 KB) is hit
+/// well before this many. Revisit the value if that limit is raised.
+///
+/// TODO: This bound is loose. A tighter limit changes which transactions are valid, so it has to
+/// be introduced as a feature-gated validation rule before it can be enforced here.
+pub const MAX_NUM_OF_SECONDARY_SIGNERS: usize = 1024;
+
 /// An error enum for issues related to transaction or account authentication.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("{:?}", self)]
 pub enum AuthenticationError {
     /// The number of signatures exceeds the maximum supported.
     MaxSignaturesExceeded,
+    /// The number of secondary signers exceeds the maximum supported.
+    MaxSecondarySignersExceeded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +80,57 @@ impl AuthenticationProof {
     }
 }
 
+/// Enforces `MAX_NUM_OF_SECONDARY_SIGNERS` before the signers are allocated.
+fn deserialize_secondary_signers<'de, D>(
+    deserializer: D,
+) -> Result<Vec<AccountAuthenticator>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedSigners;
+
+    impl BoundedSigners {
+        fn check<E: serde::de::Error>(num_signers: usize) -> Result<(), E> {
+            if num_signers > MAX_NUM_OF_SECONDARY_SIGNERS {
+                return Err(E::custom(format!(
+                    "too many secondary signers (max {})",
+                    MAX_NUM_OF_SECONDARY_SIGNERS
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for BoundedSigners {
+        type Value = Vec<AccountAuthenticator>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {} secondary signers",
+                MAX_NUM_OF_SECONDARY_SIGNERS
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            if let Some(len) = seq.size_hint() {
+                Self::check(len)?;
+            }
+            let mut signers = Vec::new();
+            while let Some(signer) = seq.next_element()? {
+                Self::check(signers.len() + 1)?;
+                signers.push(signer);
+            }
+            Ok(signers)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedSigners)
+}
+
 /// Each transaction submitted to the Aptos blockchain contains a `TransactionAuthenticator`. During
 /// transaction execution, the executor will check if every `AccountAuthenticator`'s signature on
 /// the transaction hash is well-formed and whether the sha3 hash of the
@@ -86,12 +152,14 @@ pub enum TransactionAuthenticator {
     MultiAgent {
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
+        #[serde(deserialize_with = "deserialize_secondary_signers")]
         secondary_signers: Vec<AccountAuthenticator>,
     },
     /// Optional Multi-agent transaction with a fee payer.
     FeePayer {
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
+        #[serde(deserialize_with = "deserialize_secondary_signers")]
         secondary_signers: Vec<AccountAuthenticator>,
         fee_payer_address: AccountAddress,
         fee_payer_signer: AccountAuthenticator,
@@ -158,12 +226,42 @@ impl TransactionAuthenticator {
 
     /// Return Ok if all AccountAuthenticator's public keys match their signatures, Err otherwise
     pub fn verify(&self, raw_txn: &RawTransaction) -> Result<()> {
-        let num_sigs: usize = self.sender().number_of_signatures()
-            + self
-                .secondary_signers()
-                .iter()
-                .map(|auth| auth.number_of_signatures())
-                .sum::<usize>();
+        // Decoding enforces the same limit. Checking it here as well means an authenticator
+        // built in memory (e.g. from a JSON request) can always be decoded by other nodes.
+        let num_secondary_signers = match self {
+            Self::Ed25519 { .. } | Self::MultiEd25519 { .. } | Self::SingleSender { .. } => 0,
+            Self::MultiAgent {
+                secondary_signers, ..
+            }
+            | Self::FeePayer {
+                secondary_signers, ..
+            } => secondary_signers.len(),
+        };
+        if num_secondary_signers > MAX_NUM_OF_SECONDARY_SIGNERS {
+            return Err(Error::new(AuthenticationError::MaxSecondarySignersExceeded));
+        }
+        // Avoid `sender()` and `secondary_signers()` here: they clone.
+        let num_sigs: usize = match self {
+            Self::Ed25519 { .. } => 1,
+            Self::MultiEd25519 { signature, .. } => signature.signatures().len(),
+            Self::SingleSender { sender } => sender.number_of_signatures(),
+            Self::MultiAgent {
+                sender,
+                secondary_signers,
+                ..
+            }
+            | Self::FeePayer {
+                sender,
+                secondary_signers,
+                ..
+            } => {
+                sender.number_of_signatures()
+                    + secondary_signers
+                        .iter()
+                        .map(|auth| auth.number_of_signatures())
+                        .sum::<usize>()
+            },
+        };
         if num_sigs > MAX_NUM_OF_SIGS {
             return Err(Error::new(AuthenticationError::MaxSignaturesExceeded));
         }
@@ -330,6 +428,73 @@ impl TransactionAuthenticator {
         }
     }
 
+    /// Returns every `AnySignature` carried by the signers of this transaction authenticator
+    /// (sender, secondary signers and fee payer), without cloning them.
+    pub fn any_signatures(&self) -> Vec<&AnySignature> {
+        match self {
+            Self::Ed25519 { .. } | Self::MultiEd25519 { .. } => vec![],
+            Self::SingleSender { sender } => sender.any_signatures(),
+            Self::MultiAgent {
+                sender,
+                secondary_signer_addresses: _,
+                secondary_signers,
+            } => sender
+                .any_signatures()
+                .into_iter()
+                .chain(secondary_signers.iter().flat_map(|s| s.any_signatures()))
+                .collect(),
+            Self::FeePayer {
+                sender,
+                secondary_signer_addresses: _,
+                secondary_signers,
+                fee_payer_address: _,
+                fee_payer_signer,
+            } => sender
+                .any_signatures()
+                .into_iter()
+                .chain(secondary_signers.iter().flat_map(|s| s.any_signatures()))
+                .chain(fee_payer_signer.any_signatures())
+                .collect(),
+        }
+    }
+
+    /// Returns an estimate of the memory held behind a `Box` across every `AccountAuthenticator`
+    /// in this transaction authenticator (sender, secondary signers and fee payer).
+    ///
+    /// Memory accounting based on `size_of` does not see these payloads, so callers that
+    /// estimate the size of a transaction in memory should add this.
+    pub fn get_estimated_memory_footprint_in_bytes(&self) -> usize {
+        match self {
+            Self::Ed25519 { .. } | Self::MultiEd25519 { .. } => 0,
+            Self::SingleSender { sender } => sender.get_estimated_memory_footprint_in_bytes(),
+            Self::MultiAgent {
+                sender,
+                secondary_signer_addresses: _,
+                secondary_signers,
+            } => {
+                sender.get_estimated_memory_footprint_in_bytes()
+                    + secondary_signers
+                        .iter()
+                        .map(|signer| signer.get_estimated_memory_footprint_in_bytes())
+                        .sum::<usize>()
+            },
+            Self::FeePayer {
+                sender,
+                secondary_signer_addresses: _,
+                secondary_signers,
+                fee_payer_address: _,
+                fee_payer_signer,
+            } => {
+                sender.get_estimated_memory_footprint_in_bytes()
+                    + secondary_signers
+                        .iter()
+                        .map(|signer| signer.get_estimated_memory_footprint_in_bytes())
+                        .sum::<usize>()
+                    + fee_payer_signer.get_estimated_memory_footprint_in_bytes()
+            },
+        }
+    }
+
     /// Return the total number of public keys carried across every `AccountAuthenticator` in
     /// this transaction authenticator (sender, secondary signers and fee payer).
     pub fn number_of_public_keys(&self) -> usize {
@@ -435,8 +600,8 @@ impl TransactionAuthenticator {
                     signature,
                 } => {
                     let authenticator = SingleKeyAuthenticator {
-                        public_key: AnyPublicKey::ed25519(public_key.clone()),
-                        signature: AnySignature::ed25519(signature.clone()),
+                        public_key: AnyPublicKey::ed25519(*public_key),
+                        signature: AnySignature::ed25519(signature),
                     };
                     single_key_authenticators.push(authenticator);
                 },
@@ -459,7 +624,7 @@ impl TransactionAuthenticator {
                     single_key_authenticators.extend(authenticator.to_single_key_authenticators()?);
                 },
                 AccountAuthenticator::SingleKey { authenticator } => {
-                    single_key_authenticators.push(authenticator);
+                    single_key_authenticators.push(*authenticator);
                 },
                 AccountAuthenticator::MultiKey { authenticator } => {
                     single_key_authenticators.extend(authenticator.to_single_key_authenticators()?);
@@ -600,11 +765,17 @@ impl fmt::Display for Scheme {
 /// (public_key | signature_scheme_id).
 /// Each on-chain `Account` must store an `AuthenticationKey` (computed via a sha3 hash of `(public
 /// key bytes | scheme as u8)`).
+///
+/// Large payloads are boxed so that the small variants, which can be a single byte on the wire,
+/// do not take the space of the largest one in memory.
+///
+/// TODO: Explore boxing the remaining variants, here and in `TransactionAuthenticator`. They are
+/// on the path of the most common transactions, so this may require some more benchmarking.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum AccountAuthenticator {
     /// Ed25519 Single signature
     Ed25519 {
-        public_key: Ed25519PublicKey,
+        public_key: Box<Ed25519PublicKey>,
         signature: Ed25519Signature,
     },
     /// Ed25519 K-of-N multisignature
@@ -613,14 +784,14 @@ pub enum AccountAuthenticator {
         signature: MultiEd25519Signature,
     },
     SingleKey {
-        authenticator: SingleKeyAuthenticator,
+        authenticator: Box<SingleKeyAuthenticator>,
     },
     MultiKey {
         authenticator: MultiKeyAuthenticator,
     },
     NoAccountAuthenticator,
     Abstract {
-        authenticator: AbstractAuthenticator,
+        authenticator: Box<AbstractAuthenticator>,
     }, // ... add more schemes here
 }
 
@@ -774,7 +945,7 @@ impl AccountAuthenticator {
     /// Create a single-signature ed25519 authenticator
     pub fn ed25519(public_key: Ed25519PublicKey, signature: Ed25519Signature) -> Self {
         Self::Ed25519 {
-            public_key,
+            public_key: Box::new(public_key),
             signature,
         }
     }
@@ -792,7 +963,9 @@ impl AccountAuthenticator {
 
     /// Create a single-signature authenticator
     pub fn single_key(authenticator: SingleKeyAuthenticator) -> Self {
-        Self::SingleKey { authenticator }
+        Self::SingleKey {
+            authenticator: Box::new(authenticator),
+        }
     }
 
     /// Create a multi-signature authenticator
@@ -807,13 +980,13 @@ impl AccountAuthenticator {
         abstract_signature: Vec<u8>,
     ) -> Self {
         Self::Abstract {
-            authenticator: AbstractAuthenticator::new(
+            authenticator: Box::new(AbstractAuthenticator::new(
                 function_info,
                 AbstractAuthenticationData::V1 {
                     signing_message_digest,
                     abstract_signature,
                 },
-            ),
+            )),
         }
     }
 
@@ -825,14 +998,14 @@ impl AccountAuthenticator {
         abstract_public_key: Vec<u8>,
     ) -> Self {
         Self::Abstract {
-            authenticator: AbstractAuthenticator::new(
+            authenticator: Box::new(AbstractAuthenticator::new(
                 function_info,
                 AbstractAuthenticationData::DerivableV1 {
                     signing_message_digest,
                     abstract_signature,
                     abstract_public_key,
                 },
-            ),
+            )),
         }
     }
 
@@ -965,6 +1138,29 @@ impl AccountAuthenticator {
             Self::MultiKey { authenticator } => authenticator.signatures.len(),
             Self::NoAccountAuthenticator => 0,
             Self::Abstract { .. } => 0,
+        }
+    }
+
+    /// Returns every `AnySignature` carried by this account authenticator, without cloning them.
+    pub fn any_signatures(&self) -> Vec<&AnySignature> {
+        match self {
+            Self::SingleKey { authenticator } => vec![authenticator.signature()],
+            Self::MultiKey { authenticator } => authenticator.signatures.iter().collect(),
+            Self::Ed25519 { .. }
+            | Self::MultiEd25519 { .. }
+            | Self::NoAccountAuthenticator
+            | Self::Abstract { .. } => vec![],
+        }
+    }
+
+    /// Returns an estimate of the memory this authenticator holds behind a `Box`, i.e. the part
+    /// that `size_of::<Self>()` does not account for.
+    pub fn get_estimated_memory_footprint_in_bytes(&self) -> usize {
+        match self {
+            Self::Ed25519 { .. } => size_of::<Ed25519PublicKey>(),
+            Self::SingleKey { .. } => size_of::<SingleKeyAuthenticator>(),
+            Self::Abstract { .. } => size_of::<AbstractAuthenticator>(),
+            Self::MultiEd25519 { .. } | Self::MultiKey { .. } | Self::NoAccountAuthenticator => 0,
         }
     }
 
@@ -2232,10 +2428,7 @@ mod tests {
             signature: fee_payer1_sig.clone(),
         };
 
-        let sender_auth = AccountAuthenticator::Ed25519 {
-            public_key: sender_pub,
-            signature: sender_sig,
-        };
+        let sender_auth = AccountAuthenticator::ed25519(sender_pub, sender_sig);
         let second_sender0_auth = AccountAuthenticator::single_key(second_sender0_sk_auth.clone());
         let second_sender1_auth = AccountAuthenticator::single_key(second_sender1_sk_auth.clone());
         let fee_payer_multi_key_auth = AccountAuthenticator::multi_key(
@@ -2675,5 +2868,220 @@ mod tests {
         );
 
         signed_txn.verify_signature().unwrap();
+    }
+
+    fn no_auth_signers(n: usize) -> Vec<AccountAuthenticator> {
+        vec![AccountAuthenticator::NoAccountAuthenticator; n]
+    }
+
+    fn addresses(n: usize) -> Vec<AccountAddress> {
+        vec![AccountAddress::ONE; n]
+    }
+
+    #[test]
+    fn test_secondary_signers_roundtrip() {
+        for n in [0, 1, 5, MAX_NUM_OF_SECONDARY_SIGNERS] {
+            let authenticators = [
+                TransactionAuthenticator::multi_agent(
+                    AccountAuthenticator::NoAccountAuthenticator,
+                    addresses(n),
+                    no_auth_signers(n),
+                ),
+                TransactionAuthenticator::fee_payer(
+                    AccountAuthenticator::NoAccountAuthenticator,
+                    addresses(n),
+                    no_auth_signers(n),
+                    AccountAddress::TWO,
+                    AccountAuthenticator::NoAccountAuthenticator,
+                ),
+            ];
+            for authenticator in authenticators {
+                let bytes = bcs::to_bytes(&authenticator).unwrap();
+                assert_eq!(
+                    bcs::from_bytes::<TransactionAuthenticator>(&bytes).unwrap(),
+                    authenticator
+                );
+                let json = serde_json::to_string(&authenticator).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<TransactionAuthenticator>(&json).unwrap(),
+                    authenticator
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_too_many_secondary_signers_fails_to_deserialize() {
+        let n = MAX_NUM_OF_SECONDARY_SIGNERS + 1;
+        let authenticators = [
+            TransactionAuthenticator::multi_agent(
+                AccountAuthenticator::NoAccountAuthenticator,
+                addresses(n),
+                no_auth_signers(n),
+            ),
+            TransactionAuthenticator::fee_payer(
+                AccountAuthenticator::NoAccountAuthenticator,
+                addresses(n),
+                no_auth_signers(n),
+                AccountAddress::TWO,
+                AccountAuthenticator::NoAccountAuthenticator,
+            ),
+        ];
+        for authenticator in authenticators {
+            let bytes = bcs::to_bytes(&authenticator).unwrap();
+            let err = bcs::from_bytes::<TransactionAuthenticator>(&bytes).unwrap_err();
+            assert!(
+                err.to_string().contains("too many secondary signers"),
+                "unexpected error: {}",
+                err
+            );
+            let json = serde_json::to_string(&authenticator).unwrap();
+            assert!(serde_json::from_str::<TransactionAuthenticator>(&json).is_err());
+        }
+    }
+
+    /// If this fails after adding or changing a variant, box its payload.
+    #[test]
+    fn test_account_authenticator_stays_small() {
+        assert!(
+            std::mem::size_of::<AccountAuthenticator>() <= 96,
+            "AccountAuthenticator is {} bytes",
+            std::mem::size_of::<AccountAuthenticator>()
+        );
+    }
+
+    /// A few megabytes of one-byte secondary signers used to decode into gigabytes of heap.
+    #[test]
+    fn test_huge_secondary_signers_vector_is_rejected_before_decoding() {
+        let num_signers: u32 = 8_000_000;
+        let no_auth = bcs::to_bytes(&AccountAuthenticator::NoAccountAuthenticator).unwrap();
+        assert_eq!(no_auth.len(), 1);
+
+        // MultiAgent { sender, secondary_signer_addresses: [], secondary_signers: [..] }
+        let mut bytes = bcs::to_bytes(&TransactionAuthenticator::multi_agent(
+            AccountAuthenticator::NoAccountAuthenticator,
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(bytes.pop(), Some(0), "expected an empty signers vector");
+        bytes.extend(bcs::to_bytes(&vec![(); num_signers as usize]).unwrap());
+        // No elements follow: the length alone must be enough to reject it.
+        let err = bcs::from_bytes::<TransactionAuthenticator>(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("too many secondary signers"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Same with the elements present.
+        bytes.extend(std::iter::repeat_n(no_auth[0], num_signers as usize));
+        assert!(bcs::from_bytes::<TransactionAuthenticator>(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_verify_counts_secondary_signatures() {
+        let sender = Ed25519PrivateKey::generate(&mut rand::thread_rng());
+        let raw_txn = crate::test_helpers::transaction_test_helpers::get_test_signed_transaction(
+            AccountAddress::ONE,
+            0,
+            &sender,
+            sender.public_key(),
+            None,
+            0,
+            0,
+            None,
+        )
+        .into_raw_transaction();
+        let signer =
+            AccountAuthenticator::ed25519(sender.public_key(), sender.sign(&raw_txn).unwrap());
+        let authenticator = TransactionAuthenticator::multi_agent(
+            signer.clone(),
+            addresses(MAX_NUM_OF_SIGS),
+            vec![signer; MAX_NUM_OF_SIGS],
+        );
+        let err = authenticator.verify(&raw_txn).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AuthenticationError>(),
+            Some(&AuthenticationError::MaxSignaturesExceeded)
+        );
+    }
+
+    /// An authenticator built in memory skips the decode-time check, so `verify` has to reject
+    /// what other nodes would refuse to decode.
+    #[test]
+    fn test_verify_rejects_too_many_secondary_signers() {
+        let sender = Ed25519PrivateKey::generate(&mut rand::thread_rng());
+        let raw_txn = crate::test_helpers::transaction_test_helpers::get_test_signed_transaction(
+            AccountAddress::ONE,
+            0,
+            &sender,
+            sender.public_key(),
+            None,
+            0,
+            0,
+            None,
+        )
+        .into_raw_transaction();
+        let signer =
+            AccountAuthenticator::ed25519(sender.public_key(), sender.sign(&raw_txn).unwrap());
+        let n = MAX_NUM_OF_SECONDARY_SIGNERS + 1;
+        let authenticators = [
+            TransactionAuthenticator::multi_agent(signer.clone(), addresses(n), no_auth_signers(n)),
+            TransactionAuthenticator::fee_payer(
+                signer.clone(),
+                addresses(n),
+                no_auth_signers(n),
+                AccountAddress::ONE,
+                signer,
+            ),
+        ];
+        for authenticator in authenticators {
+            let err = authenticator.verify(&raw_txn).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<AuthenticationError>(),
+                Some(&AuthenticationError::MaxSecondarySignersExceeded)
+            );
+            assert!(bcs::from_bytes::<TransactionAuthenticator>(
+                &bcs::to_bytes(&authenticator).unwrap()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn test_estimated_memory_footprint_counts_boxed_payloads() {
+        let private_key = Ed25519PrivateKey::generate(&mut rand::thread_rng());
+        let signature = private_key.sign_arbitrary_message(b"message");
+        let ed25519 = AccountAuthenticator::ed25519(private_key.public_key(), signature.clone());
+        let single_key = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+            AnyPublicKey::ed25519(private_key.public_key()),
+            AnySignature::ed25519(signature),
+        ));
+        assert_eq!(
+            ed25519.get_estimated_memory_footprint_in_bytes(),
+            std::mem::size_of::<Ed25519PublicKey>()
+        );
+        assert_eq!(
+            single_key.get_estimated_memory_footprint_in_bytes(),
+            std::mem::size_of::<SingleKeyAuthenticator>()
+        );
+        assert_eq!(
+            AccountAuthenticator::NoAccountAuthenticator.get_estimated_memory_footprint_in_bytes(),
+            0
+        );
+
+        let authenticator = TransactionAuthenticator::fee_payer(
+            single_key.clone(),
+            addresses(2),
+            vec![single_key.clone(), ed25519.clone()],
+            AccountAddress::ONE,
+            ed25519,
+        );
+        assert_eq!(
+            authenticator.get_estimated_memory_footprint_in_bytes(),
+            2 * std::mem::size_of::<SingleKeyAuthenticator>()
+                + 2 * std::mem::size_of::<Ed25519PublicKey>()
+        );
     }
 }

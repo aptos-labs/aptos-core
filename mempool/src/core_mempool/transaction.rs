@@ -78,8 +78,17 @@ impl MempoolTransaction {
             .authenticator_ref()
             .number_of_public_keys()
             .saturating_mul(PUBLIC_KEY_ESTIMATED_BYTES);
+        // Boxed authenticator payloads are not part of `TXN_FIXED_ESTIMATED_BYTES`.
+        let boxed_authenticator_bytes = self
+            .txn
+            .authenticator_ref()
+            .get_estimated_memory_footprint_in_bytes();
 
-        txn_bytes + public_key_bytes + TXN_FIXED_ESTIMATED_BYTES + TXN_INDEX_ESTIMATED_BYTES
+        txn_bytes
+            + public_key_bytes
+            + boxed_authenticator_bytes
+            + TXN_FIXED_ESTIMATED_BYTES
+            + TXN_INDEX_ESTIMATED_BYTES
     }
 }
 
@@ -175,7 +184,10 @@ mod test {
         account_address::AccountAddress,
         chain_id::ChainId,
         transaction::{
-            authenticator::{AccountAuthenticator, TransactionAuthenticator},
+            authenticator::{
+                AccountAuthenticator, AnyPublicKey, AnySignature, SingleKeyAuthenticator,
+                TransactionAuthenticator,
+            },
             RawTransaction, ReplayProtector, Script, SignedTransaction, TransactionExecutable,
         },
     };
@@ -200,6 +212,37 @@ mod test {
             PUBLIC_KEY_ESTIMATED_BYTES,
             public_key_size,
         );
+    }
+
+    #[test]
+    fn test_estimated_bytes_accounts_for_boxed_authenticator_payloads() {
+        let txn = create_test_transaction(ReplayProtector::SequenceNumber(0), vec![0x1]);
+        let baseline = create_test_mempool_transaction(txn.clone()).get_estimated_bytes();
+
+        // The same transaction with the key and signature behind a `Box`
+        let private_key = Ed25519PrivateKey::generate_for_testing();
+        let raw_txn = txn.into_raw_transaction();
+        let signature = private_key.sign(&raw_txn).unwrap();
+        let authenticator = TransactionAuthenticator::single_sender(
+            AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+                AnyPublicKey::ed25519(private_key.public_key()),
+                AnySignature::ed25519(signature),
+            )),
+        );
+        let boxed_bytes = authenticator.get_estimated_memory_footprint_in_bytes();
+        assert_eq!(boxed_bytes, size_of::<SingleKeyAuthenticator>());
+
+        let boxed_txn = SignedTransaction::new_signed_transaction(raw_txn, authenticator);
+        let estimate = create_test_mempool_transaction(boxed_txn.clone()).get_estimated_bytes();
+        assert_eq!(
+            estimate,
+            boxed_txn.txn_bytes_len()
+                + PUBLIC_KEY_ESTIMATED_BYTES
+                + boxed_bytes
+                + TXN_FIXED_ESTIMATED_BYTES
+                + TXN_INDEX_ESTIMATED_BYTES
+        );
+        assert!(estimate > baseline);
     }
 
     #[test]
