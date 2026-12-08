@@ -18,7 +18,9 @@ mod tests {
             AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey,
             SingleKeyAuthenticator, TransactionAuthenticator,
         },
-        webauthn::{AssertionSignature, PartialAuthenticatorAssertionResponse},
+        webauthn::{
+            AssertionSignature, PartialAuthenticatorAssertionResponse, MAX_WEBAUTHN_SIGNATURE_BYTES,
+        },
         RawTransaction, SignedTransaction,
     };
     use passkey_types::{
@@ -75,11 +77,59 @@ mod tests {
             signature: partial_authenticator_assertion_response,
         };
         let authenticator = SingleKeyAuthenticator::new(public_key, signature);
-        let account_authenticator = AccountAuthenticator::SingleKey { authenticator };
+        let account_authenticator = AccountAuthenticator::single_key(authenticator);
         let txn_authenticator = TransactionAuthenticator::SingleSender {
             sender: account_authenticator,
         };
         SignedTransaction::new_signed_transaction(raw_txn.clone(), txn_authenticator)
+    }
+
+    /// Verifying a WebAuthn signature parses its client data as JSON, so BCS submissions get
+    /// the same signature size limit as JSON ones before the transaction is verified.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_oversized_webauthn_signature_is_rejected() {
+        let mut context =
+            new_test_context_with_orderless_flags(current_function_name!(), false, false);
+        let account = context.gen_account();
+        let raw_txn = context
+            .create_user_account(&account)
+            .await
+            .into_raw_transaction();
+
+        let mut rng: StdRng = SeedableRng::from_seed([0; 32]);
+        let private_key: Secp256r1EcdsaPrivateKey = aptos_crypto::Uniform::generate(&mut rng);
+        let mut collected_client_data = get_collected_client_data(&raw_txn);
+        collected_client_data.origin = "a".repeat(MAX_WEBAUTHN_SIGNATURE_BYTES);
+        let signed_txn = sign_webauthn_transaction(
+            &raw_txn,
+            collected_client_data,
+            AUTHENTICATOR_DATA,
+            &private_key,
+        );
+
+        let body = bcs::to_bytes(&signed_txn).unwrap();
+        for path in ["/transactions", "/transactions/simulate"] {
+            let resp = context
+                .expect_status_code(400)
+                .post_bcs_txn(path, &body)
+                .await;
+            let message = resp["message"].as_str().unwrap();
+            assert!(
+                message.contains("The WebAuthn signature length is greater than the maximum"),
+                "unexpected error: {}",
+                message
+            );
+        }
+
+        let batch = bcs::to_bytes(&vec![signed_txn]).unwrap();
+        let resp = context
+            .expect_status_code(400)
+            .post_bcs_txn("/transactions/batch", &batch)
+            .await;
+        assert!(resp["message"]
+            .as_str()
+            .unwrap()
+            .contains("The WebAuthn signature length is greater than the maximum"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

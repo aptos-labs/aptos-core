@@ -27,10 +27,7 @@ use rand::{rngs::OsRng, thread_rng, Rng};
 
 /// Creates and returns an account authenticator with the given public key
 pub fn create_account_authenticator(public_key: Ed25519PublicKey) -> AccountAuthenticator {
-    AccountAuthenticator::Ed25519 {
-        public_key,
-        signature: Ed25519Signature::dummy_signature(),
-    }
+    AccountAuthenticator::ed25519(public_key, Ed25519Signature::dummy_signature())
 }
 
 /// Creates and returns a list of transactions (3 encrypted and 5 plaintext)
