@@ -21,7 +21,8 @@ use aptos_types::{
     account_address::AccountAddress,
     network_address::{NetworkAddress, Protocol},
     on_chain_config::{
-        OnChainConfigPayload, OnChainConfigProvider, ValidatorPqNetworkSet, ValidatorSet,
+        FeatureFlag, Features, OnChainConfigPayload, OnChainConfigProvider, ValidatorPqNetworkSet,
+        ValidatorSet,
     },
 };
 use futures::Stream;
@@ -112,15 +113,35 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
             .set(mismatch);
     }
 
-    fn extract_updates(&mut self, payload: OnChainConfigPayload<P>) -> PeerSet {
+    fn extract_updates(
+        &mut self,
+        payload: OnChainConfigPayload<P>,
+    ) -> Result<PeerSet, DiscoveryError> {
         let _process_timer = EVENT_PROCESSING_LOOP_BUSY_DURATION_S.start_timer();
 
         let node_set: ValidatorSet = payload
             .get()
             .expect("failed to get ValidatorSet from payload");
 
-        // Optional: before PQ_NETWORK_CONFIG is enabled/initialized, gracefully treat as empty.
-        let pq_set: Option<ValidatorPqNetworkSet> = payload.get().ok();
+        // Load optional ValidatorPqNetworkSet. Only treat absence as None when PQ_NETWORK_CONFIG
+        // is disabled and the failure is not a BCS deserialization error; propagate all other
+        // errors so DiscoveryChangeListener preserves previously learned peer PQ keys.
+        let pq_set: Option<ValidatorPqNetworkSet> = match payload.get::<ValidatorPqNetworkSet>() {
+            Ok(pq_set) => Some(pq_set),
+            Err(err) => {
+                let pq_enabled = payload
+                    .get::<Features>()
+                    .is_ok_and(|f| f.is_enabled(FeatureFlag::PQ_NETWORK_CONFIG));
+                let is_deserialize_err = err.to_string().contains("Failed to deserialize");
+                if pq_enabled || is_deserialize_err {
+                    return Err(DiscoveryError::Parsing(format!(
+                        "failed to load ValidatorPqNetworkSet: {}",
+                        err
+                    )));
+                }
+                None
+            },
+        };
 
         let peer_set = extract_validator_set_updates_with_pq(
             self.network_context,
@@ -141,7 +162,7 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
             peer_set.len() as u64,
         );
 
-        peer_set
+        Ok(peer_set)
     }
 }
 
@@ -153,7 +174,7 @@ impl<P: OnChainConfigProvider> Stream for ValidatorSetStream<P> {
             .poll_next(cx)
             .map(|maybe_notification| {
                 maybe_notification
-                    .map(|notification| Ok(self.extract_updates(notification.on_chain_configs)))
+                    .map(|notification| self.extract_updates(notification.on_chain_configs))
             })
     }
 }
@@ -756,5 +777,115 @@ mod tests {
         // Matched on-chain key -> 0
         stream.find_pq_key_mismatches(Some(&[local_pq].into_iter().collect()));
         assert_eq!(read_metric(), 0);
+    }
+
+    #[test]
+    fn test_extract_updates_preserves_keys_on_pq_fetch_or_decode_error() {
+        use aptos_crypto::ml_kem::{PqNoiseSuite, PqPrivateKey};
+        use aptos_types::on_chain_config::{
+            OnChainConfig, OnChainPqNetworkPublicKey, ValidatorPqInfo, ValidatorPqNetworkConfig,
+        };
+
+        let (validator_peer_id, validator_set) = build_test_validator_set([21u8; 32], 1000, 2000);
+        let mut rng = StdRng::from_seed([22u8; 32]);
+        let val_pq =
+            PqPrivateKey::generate(PqNoiseSuite::X25519MlKem768AesGcmSha256, &mut rng).public_key();
+        let pq_set = ValidatorPqNetworkSet {
+            active_validators: vec![ValidatorPqInfo {
+                addr: validator_peer_id,
+                config: ValidatorPqNetworkConfig {
+                    validator_pq_keys: vec![OnChainPqNetworkPublicKey {
+                        suite_id: val_pq.suite().as_u16(),
+                        public_key: val_pq.as_bytes().to_vec(),
+                    }],
+                    fullnode_pq_keys: vec![],
+                },
+            }],
+            pending_inactive: vec![],
+            pending_active: vec![],
+        };
+
+        let network_context =
+            NetworkContext::new(RoleType::Validator, NetworkId::Validator, validator_peer_id);
+        let (_tx, rx) = aptos_channel::new(QueueStyle::LIFO, 1, None);
+        let listener = ReconfigNotificationListener::<InMemoryOnChainConfig> {
+            notification_receiver: rx,
+        };
+        let mut stream = ValidatorSetStream::new_with_pq(
+            network_context,
+            test_pubkey([21u8; 32]),
+            vec![val_pq.clone()],
+            listener,
+            NodeType::Validator,
+            BaseConfig::default(),
+        );
+
+        let val_set_bytes = bcs::to_bytes(&validator_set).unwrap();
+
+        // 1. Pre-PQ chain (Features disabled, ValidatorPqNetworkSet absent) -> Ok with empty pq_keys.
+        let mut map = HashMap::new();
+        map.insert(ValidatorSet::CONFIG_ID, val_set_bytes.clone());
+        map.insert(
+            Features::CONFIG_ID,
+            bcs::to_bytes(&Features::default()).unwrap(),
+        );
+        let peer_set = stream
+            .extract_updates(OnChainConfigPayload::new(
+                1,
+                InMemoryOnChainConfig::new(map),
+            ))
+            .unwrap();
+        assert!(peer_set[&validator_peer_id].pq_keys.is_empty());
+
+        // 2. PQ_NETWORK_CONFIG enabled + ValidatorPqNetworkSet present -> Ok with PQ keys.
+        let mut enabled_features = Features::default();
+        enabled_features.enable(FeatureFlag::PQ_NETWORK_CONFIG);
+        let mut map = HashMap::new();
+        map.insert(ValidatorSet::CONFIG_ID, val_set_bytes.clone());
+        map.insert(
+            Features::CONFIG_ID,
+            bcs::to_bytes(&enabled_features).unwrap(),
+        );
+        map.insert(
+            ValidatorPqNetworkSet::CONFIG_ID,
+            bcs::to_bytes(&pq_set).unwrap(),
+        );
+        let peer_set = stream
+            .extract_updates(OnChainConfigPayload::new(
+                2,
+                InMemoryOnChainConfig::new(map),
+            ))
+            .unwrap();
+        assert_eq!(
+            peer_set[&validator_peer_id].pq_keys,
+            [val_pq].into_iter().collect()
+        );
+
+        // 3. PQ_NETWORK_CONFIG enabled + ValidatorPqNetworkSet missing/fetch failure -> Err (never clears keys).
+        let mut map = HashMap::new();
+        map.insert(ValidatorSet::CONFIG_ID, val_set_bytes.clone());
+        map.insert(
+            Features::CONFIG_ID,
+            bcs::to_bytes(&enabled_features).unwrap(),
+        );
+        assert!(matches!(
+            stream.extract_updates(OnChainConfigPayload::new(
+                3,
+                InMemoryOnChainConfig::new(map)
+            )),
+            Err(DiscoveryError::Parsing(_))
+        ));
+
+        // 4. Corrupt BCS bytes in ValidatorPqNetworkSet -> Err even if Features is disabled/absent.
+        let mut map = HashMap::new();
+        map.insert(ValidatorSet::CONFIG_ID, val_set_bytes);
+        map.insert(ValidatorPqNetworkSet::CONFIG_ID, vec![0xFF, 0xFF, 0xFF]);
+        assert!(matches!(
+            stream.extract_updates(OnChainConfigPayload::new(
+                4,
+                InMemoryOnChainConfig::new(map)
+            )),
+            Err(DiscoveryError::Parsing(_))
+        ));
     }
 }
