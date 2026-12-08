@@ -1,5 +1,6 @@
 module aptos_framework::genesis {
     use std::error;
+    use std::features;
     use std::fixed_point32;
     use std::vector;
 
@@ -112,7 +113,6 @@ module aptos_framework::genesis {
         version::initialize(&aptos_framework_account, initial_version);
         stake::initialize(&aptos_framework_account);
         stake::initialize_pending_transaction_fee(&aptos_framework_account);
-        pq_network_config::initialize_if_needed(&aptos_framework_account);
         timestamp::set_time_has_started(&aptos_framework_account);
         staking_config::initialize(
             &aptos_framework_account,
@@ -416,14 +416,13 @@ module aptos_framework::genesis {
         );
         stake::join_validator_set_internal(operator, pool_address);
     }
-
     /// The last step of genesis.
     fun set_genesis_end(aptos_framework: &signer) {
+        if (features::is_pq_network_config_enabled()) {
+            pq_network_config::initialize_if_needed(aptos_framework);
+        };
         chain_status::set_genesis_end(aptos_framework);
     }
-
-    #[verify_only]
-    use std::features;
 
     #[verify_only]
     fun initialize_for_verification(

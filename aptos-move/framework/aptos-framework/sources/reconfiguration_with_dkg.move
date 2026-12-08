@@ -115,7 +115,9 @@ module aptos_framework::reconfiguration_with_dkg {
         chunky_dkg_config::on_new_epoch(framework);
         epoch_timeout_config::on_new_epoch(framework);
         decryption::on_new_epoch(framework, reconfiguration::current_epoch() + 1);
-        pq_network_config::initialize_if_needed(framework);
+        if (features::is_pq_network_config_enabled()) {
+            pq_network_config::initialize_if_needed(framework);
+        };
         reconfiguration::reconfigure();
     }
 
