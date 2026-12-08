@@ -891,8 +891,12 @@ spec aptos_framework::stake {
     }
 
     spec remove_validators {
+        // Partial: an abort inside the loop is not ruled out by its invariants.
         pragma aborts_if_is_partial;
         requires chain_status::is_operating();
+        aborts_if reconfiguration_state::spec_is_in_progress();
+        aborts_if !system_addresses::is_aptos_framework_address(signer::address_of(aptos_framework));
+        aborts_if !exists<ValidatorSet>(@aptos_framework);
         let validator_set = global<ValidatorSet>(@aptos_framework);
         let post post_validator_set = global<ValidatorSet>(@aptos_framework);
         let active_validators = validator_set.active_validators;
