@@ -123,8 +123,9 @@ impl HotStateUpdates {
     }
 }
 
-/// A write to the cold state. There is one per value write, with no squashing: a key written
-/// several times in a block has several, and each later one supersedes the previous write.
+/// A write to the cold state. There is one per value write, and one per eviction of a slot that
+/// cold is behind on. There is no squashing: a key written several times in a block has several,
+/// and each later one supersedes the previous write.
 #[derive(Clone, Debug)]
 pub struct ColdWrite {
     pub version: Version,
@@ -140,8 +141,8 @@ pub struct ColdWrite {
 
 #[derive(Clone, Debug)]
 pub struct ColdStateUpdates {
-    /// Per shard, the writes of each block in the chunk, in order. Within a block, writes are in
-    /// `(version, key_hash)` order.
+    /// Per shard, the writes of each block in the chunk, in order. Within a block, value writes are
+    /// in `(version, key_hash)` order, followed by the writes of the evictions at the block end.
     pub shards: [Vec<Vec<ColdWrite>>; NUM_STATE_SHARDS],
 }
 
@@ -172,7 +173,7 @@ impl ColdStateUpdates {
         }
     }
 
-    /// The writes to put in the cold KV, per shard in `(block, version, key_hash)` order.
+    /// The writes to put in the cold KV, per shard, block by block in the order of `shards`.
     ///
     /// With `squash_per_block`, only the last write to each key in each block is kept. It takes
     /// over the `superseded_version` of the first write to the key in the block, since the writes
