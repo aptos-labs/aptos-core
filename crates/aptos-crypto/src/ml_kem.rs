@@ -161,17 +161,8 @@ enum ExpandedDecapsKey {
 impl Drop for ExpandedDecapsKey {
     fn drop(&mut self) {
         match self {
-            ExpandedDecapsKey::MlKem768(sk) => {
-                // Overwrite the heap-allocated key with a zeroed key via volatile write.
-                let mut zero = mlkem768::MlKem768PrivateKey::from([0u8; 2400]);
-                std::mem::swap(sk.as_mut(), &mut zero);
-                std::hint::black_box(&zero);
-            },
-            ExpandedDecapsKey::MlKem1024(sk) => {
-                let mut zero = mlkem1024::MlKem1024PrivateKey::from([0u8; 3168]);
-                std::mem::swap(sk.as_mut(), &mut zero);
-                std::hint::black_box(&zero);
-            },
+            ExpandedDecapsKey::MlKem768(sk) => sk[0..].zeroize(),
+            ExpandedDecapsKey::MlKem1024(sk) => sk[0..].zeroize(),
         }
     }
 }
