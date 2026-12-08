@@ -612,10 +612,8 @@ mod test {
         let private_key = Ed25519PrivateKey::generate_for_testing();
         let public_key = private_key.public_key();
         let signature = private_key.sign(&raw_transaction).unwrap();
-        let account_authenticator = AccountAuthenticator::Ed25519 {
-            public_key: public_key.clone(),
-            signature: signature.clone(),
-        };
+        let account_authenticator =
+            AccountAuthenticator::ed25519(public_key.clone(), signature.clone());
 
         // Verify that the authenticator doesn't match the target address
         verify_matches_account_auth_address(&account_authenticator, &target_address, false);
@@ -777,10 +775,10 @@ mod test {
         );
 
         // Create an Ed25519 account authenticator (using the private key)
-        let account_authenticator = AccountAuthenticator::Ed25519 {
-            public_key: private_key_1.public_key(),
-            signature: private_key_1.sign(&create_raw_transaction()).unwrap(),
-        };
+        let account_authenticator = AccountAuthenticator::ed25519(
+            private_key_1.public_key(),
+            private_key_1.sign(&create_raw_transaction()).unwrap(),
+        );
 
         // Verify that the authenticator matches the expected public key
         verify_matches_account_auth_public_key(
@@ -826,16 +824,14 @@ mod test {
         );
 
         // Create a SingleKey account authenticator
-        let account_authenticator = AccountAuthenticator::SingleKey {
-            authenticator: SingleKeyAuthenticator::new(
-                AnyPublicKey::Ed25519 {
-                    public_key: private_key_1.public_key(),
-                },
-                AnySignature::Ed25519 {
-                    signature: private_key_1.sign(&create_raw_transaction()).unwrap(),
-                },
-            ),
-        };
+        let account_authenticator = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+            AnyPublicKey::Ed25519 {
+                public_key: private_key_1.public_key(),
+            },
+            AnySignature::Ed25519 {
+                signature: private_key_1.sign(&create_raw_transaction()).unwrap(),
+            },
+        ));
 
         // Verify that the authenticator matches the expected public key
         verify_matches_account_auth_public_key(
@@ -908,15 +904,12 @@ mod test {
         // Create a multi-agent transaction authenticator
         let signed_transaction = SignedTransaction::new_multi_agent(
             raw_transaction.clone(),
-            AccountAuthenticator::Ed25519 {
-                public_key: private_key_1.public_key(),
-                signature: signature.clone(),
-            },
+            AccountAuthenticator::ed25519(private_key_1.public_key(), signature.clone()),
             vec![],
-            vec![AccountAuthenticator::Ed25519 {
-                public_key: private_key_2.public_key(),
-                signature: signature.clone(),
-            }],
+            vec![AccountAuthenticator::ed25519(
+                private_key_2.public_key(),
+                signature.clone(),
+            )],
         );
 
         // Verify that the authenticator matches the expected public key
