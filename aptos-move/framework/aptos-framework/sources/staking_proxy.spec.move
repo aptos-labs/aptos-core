@@ -51,6 +51,12 @@ spec aptos_framework::staking_proxy {
         pragma aborts_if_is_partial;
     }
 
+    /// Deprecated: always aborts.
+    spec grant_permission(_master: &signer, _permissioned_signer: &signer) {
+        pragma aborts_if_is_partial = false;
+        aborts_if true;
+    }
+
     /// The owner's staking contract with `old_operator` is switched away from it and the owner's stake pool gets
     /// `new_operator`.
     spec set_operator(owner: &signer, old_operator: address, new_operator: address) {

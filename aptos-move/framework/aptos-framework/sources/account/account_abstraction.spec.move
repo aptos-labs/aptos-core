@@ -3,6 +3,12 @@ spec aptos_framework::account_abstraction {
         pragma verify = false;
     }
 
+    /// The value of `using_dispatchable_authenticator(addr)`.
+    spec fun spec_using_dispatchable_authenticator(addr: address): bool {
+        exists<DispatchableAuthenticator>(
+            object::spec_create_user_derived_object_address(addr, @aptos_fungible_asset)
+        )
+    }
 
     spec fun spec_dispatchable_authenticate(
         account: signer,

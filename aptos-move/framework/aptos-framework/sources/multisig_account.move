@@ -1296,6 +1296,11 @@ module aptos_framework::multisig_account {
             invariant MultisigAccount[multisig_account].next_sequence_number
                 == old(MultisigAccount[multisig_account].next_sequence_number);
             invariant MultisigAccount[multisig_account].metadata == old(MultisigAccount[multisig_account].metadata);
+            invariant starting_sequence_number <= sequence_number;
+            invariant sequence_number == starting_sequence_number || sequence_number <= final_sequence_number + 1;
+            invariant sequence_number > starting_sequence_number ==>
+                old(MultisigAccount[multisig_account].last_executed_sequence_number) < starting_sequence_number
+                    && sequence_number <= old(MultisigAccount[multisig_account].next_sequence_number);
         }
     }
 

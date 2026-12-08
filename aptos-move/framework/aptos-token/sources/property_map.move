@@ -75,6 +75,13 @@ module aptos_token::property_map {
                 key,
                 PropertyValue { value: values[i], type: types[i] }
             );
+        } spec {
+            invariant i <= length;
+            invariant !spec_has_long_key(keys, i);
+            invariant !spec_has_duplicate_key(keys, i);
+            invariant forall k in 0..i: simple_map::spec_contains_key(properties.map, keys[k]);
+            invariant forall j in i..length: simple_map::spec_contains_key(properties.map, keys[j])
+                ==> (exists k in 0..i: keys[k] == keys[j]);
         };
         properties
     }
@@ -95,6 +102,14 @@ module aptos_token::property_map {
             let val = values[i];
             assert!(key.length() <= MAX_PROPERTY_NAME_LENGTH, error::invalid_argument(EPROPERTY_MAP_NAME_TOO_LONG));
             properties.add(key, val);
+        } spec {
+            invariant i <= length;
+            invariant !spec_has_long_key(keys, i);
+            invariant !spec_has_duplicate_key(keys, i);
+            invariant simple_map::spec_len(properties.map) == i;
+            invariant forall k in 0..i: simple_map::spec_contains_key(properties.map, keys[k]);
+            invariant forall j in i..length: simple_map::spec_contains_key(properties.map, keys[j])
+                ==> (exists k in 0..i: keys[k] == keys[j]);
         };
         properties
     }

@@ -157,6 +157,20 @@ spec aptos_framework::jwks {
         }
     }
 
+    /// `get_jwk_id` does not abort on `jwk`.
+    spec fun spec_jwk_id_decodable(jwk: JWK): bool {
+        let name = jwk.variant.type_name.bytes;
+        (name == b"0x1::jwks::RSA_JWK" && aptos_std::from_bcs::deserializable<RSA_JWK>(jwk.variant.data))
+            || (name == b"0x1::jwks::UnsupportedJWK"
+                && aptos_std::from_bcs::deserializable<UnsupportedJWK>(jwk.variant.data))
+    }
+
+    /// The ids of `jwks[0..i]` all decode and compare less than `id`.
+    spec fun spec_jwk_ids_below(jwks: vector<JWK>, id: vector<u8>, i: u64): bool {
+        forall j in 0..i: spec_jwk_id_decodable(jwks[j])
+            && aptos_std::comparator::spec_u8_vector_greater(id, spec_jwk_id(jwks[j]))
+    }
+
     spec apply_patch(jwks: &mut AllProvidersJWKs, patch: Patch) {
     }
 
@@ -244,8 +258,10 @@ spec aptos_framework::jwks {
     spec upsert_jwk(set: &mut ProviderJWKs, jwk: JWK): Option<JWK> {
         use std::option;
         use std::vector;
-        // Aborts are not specified: the search loop has no invariant bounding the index.
-        pragma aborts_if_is_partial;
+        aborts_if len(set.jwks) > 0 && !spec_jwk_id_decodable(jwk);
+        // The scan reaches an entry whose id cannot be decoded.
+        aborts_if exists i in 0..len(set.jwks):
+            !spec_jwk_id_decodable(set.jwks[i]) && spec_jwk_ids_below(set.jwks, spec_jwk_id(jwk), i);
         ensures set.issuer == old(set).issuer;
         ensures set.version == old(set).version;
         ensures option::is_none(result) ==> len(set.jwks) == len(old(set).jwks) + 1;
