@@ -240,6 +240,11 @@ spec aptos_framework::fungible_asset {
         ensures global<FungibleStore>(addr).balance == 0;
         ensures global<FungibleStore>(addr).frozen == false;
         ensures result.inner == addr;
+        // Only the resources at the store's address are written.
+        modifies global<FungibleStore>(addr);
+        modifies global<ConcurrentFungibleBalance>(addr);
+        modifies global<object::ObjectCore>(addr);
+        modifies global<object::Untransferable>(addr);
     }
 
     spec remove_store(delete_ref: &DeleteRef) {
@@ -461,6 +466,11 @@ spec aptos_framework::fungible_asset {
     spec unchecked_withdraw(store_addr: address, amount: u64): FungibleAsset {
         pragma opaque;
         include UncheckedWithdraw;
+    }
+
+    spec mint_internal(metadata: Object<Metadata>, amount: u64): FungibleAsset {
+        modifies global<Supply>(metadata.inner);
+        modifies global<ConcurrentSupply>(metadata.inner);
     }
 
     spec increase_supply<T: key>(metadata: &Object<T>, amount: u64) {
