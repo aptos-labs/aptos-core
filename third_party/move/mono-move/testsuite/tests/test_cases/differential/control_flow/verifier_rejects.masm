@@ -1,0 +1,15 @@
+// Checks that both VMs reject a move from an uninitialized local.
+// The second call checks that MonoMove reports the same error on its own.
+
+// RUN: publish
+module 0x66::verifier_rejects
+fun f(): u64
+    local x: u64
+    move_loc x
+    ret
+
+// RUN: execute 0x66::verifier_rejects::f
+// CHECK-SUBSTR: MOVELOC_UNAVAILABLE_ERROR
+
+// RUN: execute 0x66::verifier_rejects::f
+// CHECK-V2-SUBSTR: MOVELOC_UNAVAILABLE_ERROR

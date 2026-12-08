@@ -79,7 +79,14 @@ fn run_to_failure_without(
         function_name,
         NativeExtensions::new(),
         None,
-        |runner| runner.run(&[], |call, index| call.arg(&args[index]), |_| Ok(())),
+        |runner| {
+            runner.run(
+                &[],
+                args.len(),
+                |call, index| call.arg(&args[index]),
+                |_| Ok(()),
+            )
+        },
     )
     .expect("the entry function loads");
 

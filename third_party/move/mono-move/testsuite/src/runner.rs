@@ -5,8 +5,8 @@
 //! normalized output for comparison.
 
 use crate::{
-    compile::{compile, compile_move_path, compile_move_stdlib, SourceKind},
-    engine::RunResult,
+    compile::{compile, compile_move_path, compile_move_stdlib, function_def_index, SourceKind},
+    engine::{PlacementError, RunResult},
     extensions::{
         seed_extensions, test_user_transaction_context, TEST_CHAIN_ID, TEST_SCRIPT_HASH,
         TEST_SESSION_COUNTER, TEST_STATE_BYTES, TEST_STATE_ITEMS, TEST_TXN_HASH,
@@ -15,10 +15,10 @@ use crate::{
     parser::{Check, PrintSection, Step},
     print_sections,
     resource_provider::{features_blob, storage_resource_provider},
-    transactional_session::resource_changes,
+    transactional_session::{decode_signer, resource_changes},
     InMemoryModuleProvider,
 };
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, ensure};
 use aptos_framework_natives::{
     cryptography::{algebra::AlgebraContext, ristretto255_point::NativeRistrettoPointContext},
     event::NativeEventContext,
@@ -38,22 +38,30 @@ use aptos_types::{
 };
 use aptos_vm::natives::aptos_natives;
 use aptos_vm_types::resolver::StateStorageView;
-use mono_move_core::{native::NativeExtensions, BytecodeOffset, VMInternalError};
-use mono_move_global_context::{ExecutionGuard, GlobalContext};
+use mono_move_core::{
+    native::NativeExtensions, types::InternedType, BytecodeOffset, VMInternalError, VMResult,
+};
+use mono_move_global_context::{struct_info_at, ExecutionGuard, GlobalContext};
 use mono_move_loader::LoaderError;
 use mono_move_natives::EventStore;
 use mono_move_output::{
     to_contract_events_from_store,
     v1_error::{self, V1Equivalent, V1ErrorInfo},
+    v1_return_bcs,
 };
-use move_binary_format::{errors::Location, file_format::FunctionDefinitionIndex, CompiledModule};
+use move_binary_format::{
+    access::ModuleAccess,
+    errors::{Location, VMError},
+    file_format::{FunctionDefinitionIndex, SignatureToken, StructHandleIndex},
+    CompiledModule,
+};
 use move_core_types::{
     account_address::AccountAddress,
     effects::{ChangeSet, Op},
     identifier::IdentStr,
     int256::{I256, U256},
-    language_storage::{ModuleId, TypeTag},
-    value::MoveValue,
+    language_storage::{ModuleId, StructTag, TypeTag},
+    value::{serialize_values, MoveValue},
     vm_status::{AbortLocation, StatusCode},
 };
 use move_vm_runtime::{
@@ -63,11 +71,11 @@ use move_vm_runtime::{
     native_extensions::NativeContextExtensions,
     native_functions::NativeFunctionTable,
     AsUnsyncModuleStorage, InstantiatedFunctionLoader, LazyLoader, LegacyLoaderConfig,
-    RuntimeEnvironment, WithRuntimeEnvironment,
+    RuntimeEnvironment,
 };
 use move_vm_test_utils::InMemoryStorage;
-use move_vm_types::{gas::UnmeteredGasMeter, loaded_data::runtime_types::Type};
-use std::{fmt, path::Path, sync::OnceLock};
+use move_vm_types::gas::UnmeteredGasMeter;
+use std::{collections::BTreeMap, fmt, path::Path, sync::OnceLock};
 
 /// Execution output from a VM as a normalized display string.
 pub(crate) struct Output {
@@ -84,7 +92,7 @@ pub(crate) enum ParityOutcome {
     Unmappable,
     /// The step ended in a Move abort, which carries no VM error to state.
     Aborted,
-    /// The step did not fail.
+    /// The VM raised no error.
     NoFailure,
 }
 
@@ -100,6 +108,14 @@ impl Output {
         Self {
             display,
             parity: ParityOutcome::Aborted,
+        }
+    }
+
+    /// Displays a harness diagnostic. Error parity requires an error from the VM.
+    fn unrendered(message: String) -> Self {
+        Self {
+            display: format!("error: {}", message),
+            parity: ParityOutcome::NoFailure,
         }
     }
 }
@@ -347,26 +363,24 @@ fn render_contract_events<'a>(events: impl IntoIterator<Item = &'a ContractEvent
         .collect()
 }
 
-/// Serializes and renders the events recorded in mono-move's [`EventStore`], in
-/// emission order, for cross-VM comparison. `layouts` (the guard's published
-/// layouts) resolves the event types.
+/// Renders MonoMove events in emission order for cross-VM comparison.
+/// Returns the first error converting an [`EventStore`] entry to a [`ContractEvent`].
 ///
 /// # Safety
 ///
-/// Every allocation reachable through the event data must remain live, and
-/// `layouts` must be the matching execution guard. No GC may run during
-/// serialization.
+/// `layouts` must be the execution guard whose layouts describe the events'
+/// interned types. Every allocation reachable from the event data must stay
+/// live, and no GC may run during serialization.
 pub unsafe fn finalize_events_v2(
     extensions: &NativeExtensions,
     layouts: &ExecutionGuard<'_>,
-) -> Vec<String> {
+) -> VMResult<Vec<String>> {
     let store = extensions
         .get::<EventStore>()
         .expect("event store installed");
     // SAFETY: forwarded from this function's contract.
-    let events = unsafe { to_contract_events_from_store(&store, layouts) }
-        .expect("events materialize into ContractEvents");
-    render_contract_events(&events)
+    let events = unsafe { to_contract_events_from_store(&store, layouts) }?;
+    Ok(render_contract_events(&events))
 }
 
 /// Run all steps in a differential test, checking both VMs produce matching
@@ -374,12 +388,13 @@ pub unsafe fn finalize_events_v2(
 /// rendered snapshot is verified against (or written to with `UPBL=1`) a
 /// `.exp` baseline alongside `test_path`.
 pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow::Result<()> {
-    let ctx = GlobalContext::with_num_execution_workers(1);
-    let guard = ctx.try_execution_context(0).unwrap();
+    let mut ctx = GlobalContext::with_num_execution_workers(1);
 
     let runtime_env = RuntimeEnvironment::new(v1_native_table());
     let mut storage = InMemoryStorage::new_with_runtime_environment(runtime_env);
     let mut module_provider = InMemoryModuleProvider::new();
+    // Argument parsing and return formatting use the latest published signature.
+    let mut published = BTreeMap::new();
     let mut snapshot = String::new();
 
     // Publish the Move stdlib into both VMs so tests can call real stdlib
@@ -406,15 +421,16 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                     module
                         .serialize(&mut blob)
                         .map_err(|err| anyhow!("Failed to serialize module: {}", err))?;
-                    // Directly insert into in-memory storage rather than going
-                    // through the full publishing workflow (compatibility checks,
-                    // etc.) — sufficient for differential testing.
+                    // Direct insertion lets a test republish a module with a
+                    // different function signature without an upgrade check.
                     storage.add_module_bytes(module.self_addr(), module.self_name(), blob.into());
 
                     // V2 path: stage the bytes; the loader builds executables
                     // lazily on first dispatch.
                     module_provider.add_module(module);
                 }
+                // Discard cached MonoMove code so later calls see republished modules.
+                ctx.maintenance_context().reset_arena_pool();
 
                 if !print.is_empty() {
                     if matches!(kind, SourceKind::Masm) && print.contains(&PrintSection::Bytecode) {
@@ -423,22 +439,26 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                              the bytecode is the input"
                         );
                     }
+                    let guard = ctx
+                        .try_execution_context(0)
+                        .expect("the previous step dropped its execution guard");
                     snapshot.push_str(&print_sections::render(&guard, &modules, &print)?);
                 }
+                published.extend(modules.into_iter().map(|module| (module.self_id(), module)));
             },
             Step::Execute {
                 address,
                 module_name,
                 function_name,
+                type_args,
                 args,
                 heap_size,
                 commit,
                 checks,
             } => {
-                // Run only the VM(s) a step actually checks (via `CHECK-V1` /
-                // `CHECK-V2`). This lets a step assert just one side — needed for
-                // natives one VM cannot run (e.g. `aggregator_v2`, which the
-                // V1 harness installs no extension for and would panic on).
+                // Run only the VMs the checks require. A V2-only step can call
+                // natives such as `aggregator_v2`, whose extension is absent
+                // from the V1 harness.
                 // `CHECK-GC-COUNT` inspects the V2 collector, so it also needs V2.
                 // `CHECK-ERROR-PARITY` compares the two, so it needs both.
                 let needs_v1 = checks
@@ -448,47 +468,51 @@ pub fn run_test(steps: Vec<Step>, kind: SourceKind, test_path: &Path) -> anyhow:
                     .iter()
                     .any(|c| matches!(c, Check::V2(..) | Check::GcCount(..) | Check::ErrorParity));
 
-                let v1 = needs_v1.then(|| {
-                    execute_function_v1(
-                        &storage,
-                        &address,
-                        &module_name,
-                        &function_name,
-                        &args,
-                        commit,
-                    )
-                });
+                let call = typed_entry_call(
+                    &published,
+                    &ModuleId::new(address, module_name.clone()),
+                    &function_name,
+                    &type_args,
+                    &args,
+                )?;
 
-                let v2 = needs_v2.then(|| {
-                    // V2 needs the arg/return kinds. Reuse V1's if it ran,
-                    // otherwise load the function (without running it) to size them.
-                    let (param_kinds, return_kinds) = match &v1 {
-                        Some(v1) => (v1.param_kinds.clone(), v1.return_kinds.clone()),
-                        None => load_signature_v1(&storage, &address, &module_name, &function_name),
-                    };
-                    assert_eq!(
-                        param_kinds.len(),
-                        args.len(),
-                        "function requires a different number of arguments"
-                    );
-                    execute_function_v2(
-                        &guard,
-                        &module_provider,
-                        &storage,
-                        &address,
-                        &module_name,
-                        &function_name,
-                        &args,
-                        &param_kinds,
-                        &return_kinds,
-                        heap_size,
-                        commit,
-                    )
-                });
+                let v1 = needs_v1
+                    .then(|| {
+                        execute_function_v1(
+                            &storage,
+                            &address,
+                            &module_name,
+                            &function_name,
+                            &type_args,
+                            call.as_ref(),
+                            commit,
+                        )
+                    })
+                    .transpose()?;
+
+                let v2 = needs_v2
+                    .then(|| {
+                        let guard = ctx
+                            .try_execution_context(0)
+                            .expect("the previous step dropped its execution guard");
+                        execute_function_v2(
+                            &guard,
+                            &module_provider,
+                            &storage,
+                            &address,
+                            &module_name,
+                            &function_name,
+                            &type_args,
+                            call.as_ref(),
+                            heap_size,
+                            commit,
+                        )
+                    })
+                    .transpose()?;
 
                 let (v2_output, v2_changes, v2_gc_count) = match v2 {
                     Some(v2) => (v2.output, v2.changes, v2.gc_count),
-                    None => (Output::success(String::new()), None, 0),
+                    None => (Output::success(String::new()), None, None),
                 };
                 // V1 is the reference: when it ran, its writes are the ones
                 // kept, even if it made none (e.g. it aborted).
@@ -556,79 +580,265 @@ fn test_utils_modules() -> &'static [CompiledModule] {
     })
 }
 
-/// Output of V1 execution, plus the parameter and return types so V2 can
-/// place args and read its result region with matching widths.
-struct V1Output {
-    output: Output,
-    /// The writes to commit: present when the step commits and succeeded.
-    changes: Option<ChangeSet>,
-    param_kinds: Vec<PrimitiveKind>,
-    return_kinds: Vec<PrimitiveKind>,
+/// Arguments and return types for one instantiation of a published function.
+struct TypedCall {
+    args: Vec<MoveValue>,
+    /// Checked only after a successful call so tests can observe aborts and VM errors
+    /// from functions with unsupported return types.
+    return_kinds: Result<Vec<ReturnKind>, String>,
 }
 
-/// Maps a function's parameter and return types to [`PrimitiveKind`]s. Panics on
-/// any non-primitive type — the harness only supports primitive args/returns.
-fn primitive_kinds(
-    param_tys: &[Type],
-    return_tys: &[Type],
-    env: &RuntimeEnvironment,
-) -> (Vec<PrimitiveKind>, Vec<PrimitiveKind>) {
-    let param_kinds = param_tys
-        .iter()
-        .map(|ty| {
-            PrimitiveKind::from_type(ty).expect("Only primitive argument types are supported")
-        })
-        .collect::<Vec<_>>();
-    let return_kinds = return_tys
-        .iter()
-        .map(|ty| PrimitiveKind::from_return_type(ty, env))
-        .collect::<Vec<_>>();
-    (param_kinds, return_kinds)
-}
-
-/// Loads a function via the V1 VM and returns its parameter and return
-/// kinds, without executing it. Used to size the V2 arg/return regions when the V1
-/// VM is skipped for a step (no `CHECK-V1`/shared checks).
-fn load_signature_v1(
-    storage: &InMemoryStorage,
-    address: &AccountAddress,
-    module_name: &IdentStr,
+/// Parses arguments using the function's instantiated signature. A published
+/// module shadows the entire prelude module of the same ID. A missing module
+/// or function fails the test before either VM loads it.
+///
+/// A type argument count mismatch returns `Ok(None)` without inspecting
+/// `args`, so each selected VM can report its own load error. The harness
+/// skips execution on that path.
+///
+/// With the expected type argument count, an unsupported parameter type,
+/// wrong value count, or invalid literal fails the test before loading.
+fn typed_entry_call(
+    published: &BTreeMap<ModuleId, CompiledModule>,
+    module_id: &ModuleId,
     function_name: &IdentStr,
-) -> (Vec<PrimitiveKind>, Vec<PrimitiveKind>) {
-    let mut gas_meter = UnmeteredGasMeter;
-    let traversal_storage = TraversalStorage::new();
-    let mut traversal_context = TraversalContext::new(&traversal_storage);
-    let module_storage = storage.as_unsync_module_storage();
-    let loader = LazyLoader::new(&module_storage);
+    type_args: &[TypeTag],
+    args: &[String],
+) -> anyhow::Result<Option<TypedCall>> {
+    let function = format!("{}::{}", render_module_location(module_id), function_name);
+    let module = published
+        .get(module_id)
+        .or_else(|| {
+            prelude_modules().find(|module| {
+                module.self_addr() == module_id.address() && module.self_name() == module_id.name()
+            })
+        })
+        .ok_or_else(|| anyhow!("`{}` names an unpublished module", function))?;
+    let def_index = function_def_index(module, function_name.as_str())
+        .ok_or_else(|| anyhow!("`{}` names a function its module does not define", function))?;
+    let handle = module.function_handle_at(module.function_def_at(def_index).function);
+    if type_args.len() != handle.type_parameters.len() {
+        return Ok(None);
+    }
+    let param_kinds = signature_kinds(
+        &module.signature_at(handle.parameters).0,
+        |token| parameter_type_tag(module, token, type_args),
+        PrimitiveKind::from_type_tag,
+    )
+    .map_err(|type_name| {
+        anyhow!(
+            "`{}` takes an argument of unsupported type {}",
+            function,
+            type_name
+        )
+    })?;
+    ensure!(
+        param_kinds.len() == args.len(),
+        "`{}` takes {} arguments, but the step passes {}",
+        function,
+        param_kinds.len(),
+        args.len()
+    );
+    let arg_values = param_kinds
+        .iter()
+        .zip(args)
+        .enumerate()
+        .map(|(index, (kind, literal))| {
+            kind.to_move_value(literal).map_err(|err| {
+                anyhow!(
+                    "`{}` argument {} of {}, `{}`, does not parse as {:?}: {:#}",
+                    function,
+                    index.saturating_add(1),
+                    args.len(),
+                    literal,
+                    kind,
+                    err
+                )
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let return_kinds = signature_kinds(
+        &module.signature_at(handle.return_).0,
+        |token| instantiated_type_tag(module, token, type_args),
+        ReturnKind::from_type_tag,
+    )
+    .map_err(|type_name| {
+        format!(
+            "`{}` returns a value of unsupported type {}",
+            function, type_name
+        )
+    });
+    Ok(Some(TypedCall {
+        args: arg_values,
+        return_kinds,
+    }))
+}
 
-    let function = match loader.load_instantiated_function(
-        &LegacyLoaderConfig::unmetered(),
-        &mut gas_meter,
-        &mut traversal_context,
-        &ModuleId::new(*address, module_name.to_owned()),
-        function_name,
-        &[],
-    ) {
-        Ok(function) => function,
-        Err(err) => panic!("Failed to load function: {}", err),
+/// Classifies parameter or return types in declaration order, reporting the first unsupported type.
+fn signature_kinds<Kind>(
+    tokens: &[SignatureToken],
+    type_tag_of: impl Fn(&SignatureToken) -> Option<TypeTag>,
+    kind_of: impl Fn(&TypeTag) -> Option<Kind>,
+) -> Result<Vec<Kind>, String> {
+    tokens
+        .iter()
+        .map(|token| {
+            let tag = type_tag_of(token);
+            tag.as_ref().and_then(&kind_of).ok_or_else(|| match tag {
+                Some(tag) => tag.to_canonical_string(),
+                None => format!("{:?}", token),
+            })
+        })
+        .collect()
+}
+
+/// Resolves a parameter's type for argument parsing. After type substitution,
+/// both `&signer` and `signer` take a signer value.
+fn parameter_type_tag(
+    module: &CompiledModule,
+    token: &SignatureToken,
+    type_args: &[TypeTag],
+) -> Option<TypeTag> {
+    if let SignatureToken::Reference(inner) = token {
+        return instantiated_type_tag(module, inner, type_args)
+            .filter(|tag| *tag == TypeTag::Signer);
+    }
+    instantiated_type_tag(module, token, type_args)
+}
+
+/// Substitutes `type_args` into `token` to form a type tag. Returns [`None`] if
+/// the token contains a reference, a function type, or an unbound type parameter.
+fn instantiated_type_tag(
+    module: &CompiledModule,
+    token: &SignatureToken,
+    type_args: &[TypeTag],
+) -> Option<TypeTag> {
+    let struct_tag = |handle: StructHandleIndex, struct_type_args: Vec<TypeTag>| {
+        let (address, module_name, struct_name) = struct_info_at(module, handle);
+        TypeTag::Struct(Box::new(StructTag {
+            address: *address,
+            module: module_name.to_owned(),
+            name: struct_name.to_owned(),
+            type_args: struct_type_args,
+        }))
     };
+    Some(match token {
+        SignatureToken::Bool => TypeTag::Bool,
+        SignatureToken::U8 => TypeTag::U8,
+        SignatureToken::U16 => TypeTag::U16,
+        SignatureToken::U32 => TypeTag::U32,
+        SignatureToken::U64 => TypeTag::U64,
+        SignatureToken::U128 => TypeTag::U128,
+        SignatureToken::U256 => TypeTag::U256,
+        SignatureToken::I8 => TypeTag::I8,
+        SignatureToken::I16 => TypeTag::I16,
+        SignatureToken::I32 => TypeTag::I32,
+        SignatureToken::I64 => TypeTag::I64,
+        SignatureToken::I128 => TypeTag::I128,
+        SignatureToken::I256 => TypeTag::I256,
+        SignatureToken::Address => TypeTag::Address,
+        SignatureToken::Signer => TypeTag::Signer,
+        SignatureToken::Vector(element) => {
+            TypeTag::Vector(Box::new(instantiated_type_tag(module, element, type_args)?))
+        },
+        SignatureToken::Struct(handle) => struct_tag(*handle, vec![]),
+        SignatureToken::StructInstantiation(handle, tokens) => struct_tag(
+            *handle,
+            tokens
+                .iter()
+                .map(|token| instantiated_type_tag(module, token, type_args))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        SignatureToken::TypeParameter(index) => type_args.get(usize::from(*index))?.clone(),
+        SignatureToken::Reference(_)
+        | SignatureToken::MutableReference(_)
+        | SignatureToken::Function(..) => return None,
+    })
+}
 
-    primitive_kinds(
-        function.param_tys(),
-        function.return_tys(),
-        module_storage.runtime_environment(),
+fn loaded_despite_type_arg_count() -> Output {
+    Output::unrendered(
+        "the function loaded although the step's type argument count differs from its type \
+         parameter count"
+            .to_string(),
     )
 }
 
-/// Execute a function via the V1 VM and returns normalized output.
+/// Renders BCS return values in signature order. A decode error occupies only
+/// that value's slot and includes its hex bytes, expected kind, and error.
+/// Only a return count mismatch yields `Err`.
+fn render_return_values(kinds: &[ReturnKind], values: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    if kinds.len() != values.len() {
+        return Err(format!(
+            "the function returned {} values, but its signature declares {}",
+            values.len(),
+            kinds.len()
+        ));
+    }
+    Ok(kinds
+        .iter()
+        .zip(values)
+        .map(|(kind, bytes)| {
+            kind.render_bcs(bytes).unwrap_or_else(|err| {
+                format!(
+                    "<{} does not decode as {}: {:#}>",
+                    render_bytes(bytes),
+                    kind,
+                    err
+                )
+            })
+        })
+        .collect())
+}
+
+/// Preserves return order and converts top-level signers to the V1 encoding
+/// that the shared return decoder expects. Other values keep their original bytes.
+fn v1_encoded_returns(values: Vec<(InternedType, Vec<u8>)>) -> Result<Vec<Vec<u8>>, String> {
+    let count = values.len();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, (ty, bytes))| {
+            let len = bytes.len();
+            v1_return_bcs(ty, bytes).map_err(|err| {
+                format!(
+                    "return value {} of {} ({} bytes) does not convert to V1's encoding: {}",
+                    index.saturating_add(1),
+                    count,
+                    len,
+                    err
+                )
+            })
+        })
+        .collect()
+}
+
+struct V1Output {
+    output: Output,
+    /// Resource writes collected after a successful V1 call with `--commit`.
+    changes: Option<ChangeSet>,
+}
+
+impl V1Output {
+    fn without_changes(output: Output) -> Self {
+        Self {
+            output,
+            changes: None,
+        }
+    }
+}
+
+/// Runs the function on V1. An unsupported return type fails the test only
+/// after a successful call.
 fn execute_function_v1(
     storage: &InMemoryStorage,
     address: &AccountAddress,
     module_name: &IdentStr,
     function_name: &IdentStr,
-    args: &[String],
+    type_args: &[TypeTag],
+    call: Option<&TypedCall>,
     commit: bool,
-) -> V1Output {
+) -> anyhow::Result<V1Output> {
     let mut gas_meter = UnmeteredGasMeter;
 
     let traversal_storage = TraversalStorage::new();
@@ -636,36 +846,6 @@ fn execute_function_v1(
 
     let module_storage = storage.as_unsync_module_storage();
     let loader = LazyLoader::new(&module_storage);
-
-    let function = match loader.load_instantiated_function(
-        &LegacyLoaderConfig::unmetered(),
-        &mut gas_meter,
-        &mut traversal_context,
-        &ModuleId::new(*address, module_name.to_owned()),
-        function_name,
-        // TODO(completeness): support type arguments.
-        &[],
-    ) {
-        Ok(function) => function,
-        Err(err) => {
-            // For testing purposes, loading function should always succeed.
-            panic!("Failed to load function: {}", err)
-        },
-    };
-
-    if function.param_tys().len() != args.len() {
-        panic!("Function requires a different number of arguments");
-    }
-    let (param_kinds, return_kinds) = primitive_kinds(
-        function.param_tys(),
-        function.return_tys(),
-        module_storage.runtime_environment(),
-    );
-    let serialized_args = param_kinds
-        .iter()
-        .zip(args.iter())
-        .map(|(kind, arg)| kind.to_move_value(arg).simple_serialize().unwrap())
-        .collect::<Vec<_>>();
 
     // Seed the native extensions with the same fixed inputs as the mono-move
     // side, so extension-backed natives produce matching output.
@@ -690,67 +870,87 @@ fn execute_function_v1(
     extensions.add(randomness);
 
     let mut data_cache = TransactionDataCache::empty();
-    let result = MoveVM::execute_loaded_function(
+    // Report load errors as VM output so the step's checks can match them.
+    let function = match loader.load_instantiated_function(
+        &LegacyLoaderConfig::unmetered(),
+        &mut gas_meter,
+        &mut traversal_context,
+        &ModuleId::new(*address, module_name.to_owned()),
+        function_name,
+        type_args,
+    ) {
+        Ok(function) => function,
+        Err(err) => return Ok(V1Output::without_changes(v1_failure_output(&err))),
+    };
+    let Some(call) = call else {
+        return Ok(V1Output::without_changes(loaded_despite_type_arg_count()));
+    };
+    let result = match MoveVM::execute_loaded_function(
         function,
-        serialized_args,
+        serialize_values(&call.args),
         &mut MoveVmDataCacheAdapter::new(&mut data_cache, storage, &loader),
         &mut gas_meter,
         &mut traversal_context,
         &mut extensions,
         &loader,
-    );
-    let mut changes = None;
-    let output = match result {
-        Ok(result) => {
-            let vals = result
-                .return_values
-                .iter()
-                .zip(return_kinds.iter())
-                .map(|((bytes, _layout), kind)| kind.render_bcs(bytes))
-                .collect::<Vec<_>>();
-            let events = finalize_events_v1(&extensions);
-            if commit {
-                let writes = data_cache
-                    .into_effects(&module_storage)
-                    .map_err(|err| err.to_string());
-                let (display, change_set) = render_with_writes(&vals, &events, writes);
-                changes = change_set;
-                Output::success(display)
-            } else {
-                Output::success(render_execution_output(&vals, &events, None))
-            }
-        },
-        Err(err) if err.major_status() == StatusCode::ABORTED => {
-            let code = err.sub_status().unwrap();
-            Output::aborted(render_abort(
-                code,
-                err.message().map(String::as_str),
-                &render_error_location(err.location()),
-            ))
-        },
-        // V1 is the reference, so its own failure is the expected value.
-        Err(err) => Output {
-            display: format!("error: {}", err),
-            parity: ParityOutcome::Comparable(V1Failure {
-                failure: render_v1_failure(
-                    err.major_status(),
-                    err.sub_status(),
-                    err.message().map(String::as_str),
-                ),
-                location: Some(render_v1_location(
-                    err.location(),
-                    // The V1 interpreter records only the failing instruction's offset, so
-                    // `offsets` is empty or a single entry. So using `last()`.
-                    err.offsets().last().copied(),
-                )),
-            }),
-        },
+    ) {
+        Ok(result) => result,
+        Err(err) => return Ok(V1Output::without_changes(v1_failure_output(&err))),
     };
-    V1Output {
-        output,
+    let return_kinds = match &call.return_kinds {
+        Ok(return_kinds) => return_kinds,
+        Err(message) => bail!("{}, so the harness cannot render what V1 returned", message),
+    };
+    let return_values = result
+        .return_values
+        .into_iter()
+        .map(|(bytes, _layout)| bytes)
+        .collect::<Vec<_>>();
+    let vals = match render_return_values(return_kinds, &return_values) {
+        Ok(vals) => vals,
+        Err(message) => return Ok(V1Output::without_changes(Output::unrendered(message))),
+    };
+    let events = finalize_events_v1(&extensions);
+    let (display, changes) = if commit {
+        let writes = data_cache
+            .into_effects(&module_storage)
+            .map_err(|err| err.to_string());
+        render_with_writes(&vals, &events, writes)
+    } else {
+        (render_execution_output(&vals, &events, None), None)
+    };
+    Ok(V1Output {
+        output: Output::success(display),
         changes,
-        param_kinds,
-        return_kinds,
+    })
+}
+
+/// Formats Move aborts for text checks and supplies the expected V1 error
+/// for `CHECK-ERROR-PARITY` on other failures.
+fn v1_failure_output(err: &VMError) -> Output {
+    if err.major_status() == StatusCode::ABORTED
+        && let Some(code) = err.sub_status()
+    {
+        return Output::aborted(render_abort(
+            code,
+            err.message().map(String::as_str),
+            &render_error_location(err.location()),
+        ));
+    }
+    Output {
+        display: format!("error: {}", err),
+        parity: ParityOutcome::Comparable(V1Failure {
+            failure: render_v1_failure(
+                err.major_status(),
+                err.sub_status(),
+                err.message().map(String::as_str),
+            ),
+            location: Some(render_v1_location(
+                err.location(),
+                // Interpreter errors identify the faulting instruction when available.
+                err.offsets().last().copied(),
+            )),
+        }),
     }
 }
 
@@ -759,11 +959,12 @@ struct V2Output {
     output: Output,
     /// The writes to commit: present when the step commits and succeeded.
     changes: Option<ChangeSet>,
-    /// Number of garbage collections that ran (for `CHECK-GC-COUNT`).
-    gc_count: usize,
+    /// Absent if MonoMove failed to load or prepare the call.
+    gc_count: Option<usize>,
 }
 
-/// Executes a function via MonoMove VM over `storage`.
+/// Runs the function on MonoMove. An unsupported return type fails the test
+/// only after the VM produces the return values and events.
 fn execute_function_v2(
     guard: &ExecutionGuard<'_>,
     module_provider: &InMemoryModuleProvider,
@@ -771,119 +972,142 @@ fn execute_function_v2(
     address: &AccountAddress,
     module_name: &IdentStr,
     function_name: &IdentStr,
-    args: &[String],
-    arg_kinds: &[PrimitiveKind],
-    return_kinds: &[PrimitiveKind],
+    type_args: &[TypeTag],
+    call: Option<&TypedCall>,
     heap_size: Option<usize>,
     commit: bool,
-) -> V2Output {
+) -> anyhow::Result<V2Output> {
     // For differential tests, treat transaction as a user transaction.
     let extensions = seed_extensions(true);
     let resource_provider = storage_resource_provider(guard, storage);
 
     // Run through the shared pipeline engine. Argument placement and result
     // reading mirror mono-move's frame slot layout.
-    let mut gc_count = 0;
-    let mut changes = None;
-    let outcome = crate::engine::mono_runner(
+    let mut runner = match crate::engine::mono_runner(
         guard,
         module_provider,
         &resource_provider,
         *address,
         module_name,
         function_name,
+        type_args,
         extensions,
         heap_size,
-    )
-    .map(|mut runner| {
-        // Split the directive's arguments in order: signers back the
-        // entry's signer parameters, the rest are placed as typed values.
-        let mut signers = Vec::new();
-        let mut values = Vec::new();
-        for (arg, kind) in args.iter().zip(arg_kinds.iter()) {
-            match kind.to_move_value(arg) {
-                MoveValue::Signer(addr) => signers.push(addr),
-                value => values.push(value),
-            }
-        }
-        let result = runner.run(
-            &signers,
-            |call, index| call.arg(&values[index]),
-            |call| {
-                let vals = call
-                    .bcs_serialize_return_values()?
-                    .iter()
-                    .zip(return_kinds)
-                    .map(|((_, bytes), kind)| kind.render_bcs(bytes))
-                    .collect::<Vec<_>>();
-                // SAFETY: the heap (and every pointer the events embed) is
-                // live while the interpreter is.
-                let events = unsafe { finalize_events_v2(call.interpreter().extensions(), guard) };
-                Ok((vals, events))
-            },
-        );
-        gc_count = runner.gc_count();
-        match result {
-            RunResult::Success((vals, events)) if commit => {
-                // Writes that left a resource unchanged are dropped when
-                // the session ends, so they are rendered from its effects.
-                let writes = runner
-                    .finish()
-                    .map_err(|err| err.to_string())
-                    .and_then(|effects| {
-                        resource_changes(guard, &effects).map_err(|err| err.to_string())
-                    });
-                let (display, change_set) = render_with_writes(&vals, &events, writes);
-                changes = change_set;
-                RunResult::Success(display)
-            },
-            RunResult::Success((vals, events)) => {
-                RunResult::Success(render_execution_output(&vals, &events, None))
-            },
-            RunResult::Aborted {
-                code,
-                message,
-                location,
-            } => RunResult::Aborted {
-                code,
-                message,
-                location,
-            },
-            RunResult::Error(err) => RunResult::Error(err),
-        }
-    });
-
-    let output = match outcome {
+    ) {
+        Ok(runner) => runner,
         // Setup failure (loading, lowering). `{:#}` renders the whole chain;
         // the typed VM error, when there is one, is the source.
-        Err(err) => Output {
-            display: format!("error: {:#}", err),
-            parity: err
-                .downcast_ref::<VMInternalError>()
-                .map_or(ParityOutcome::Unmappable, describe_v2_error_as_v1),
+        Err(err) => {
+            return Ok(V2Output {
+                output: Output {
+                    display: format!("error: {:#}", err),
+                    parity: err
+                        .downcast_ref::<VMInternalError>()
+                        .map_or(ParityOutcome::Unmappable, describe_v2_error_as_v1),
+                },
+                changes: None,
+                gc_count: None,
+            })
         },
-        Ok(RunResult::Error(err)) => Output {
-            display: format!("error: {}", err),
-            parity: describe_v2_error_as_v1(&err),
+    };
+    let Some(call) = call else {
+        return Ok(V2Output {
+            output: loaded_despite_type_arg_count(),
+            changes: None,
+            gc_count: None,
+        });
+    };
+
+    // The runner takes signers separately and consumes each group in parameter order.
+    let mut signers = Vec::new();
+    let mut values = Vec::new();
+    for arg in &call.args {
+        if let MoveValue::Signer(addr) = arg {
+            signers.push(*addr);
+        } else {
+            values.push(arg);
+        }
+    }
+    let result = runner.run(
+        &signers,
+        values.len(),
+        |builder, index| {
+            let value = values
+                .get(index)
+                .ok_or_else(|| VMInternalError::new(PlacementError::MissingArgument))?;
+            builder.arg(*value)
         },
-        Ok(RunResult::Aborted {
+        |completed| {
+            // The result owns the bytes, and `guard` keeps the interned types
+            // alive for conversion after this callback returns.
+            let return_values = completed.bcs_serialize_return_values()?;
+            // SAFETY: the completed call keeps the event data and all reachable
+            // allocations live. `guard` supplies each event type's layout, and
+            // no GC runs during serialization.
+            let events =
+                unsafe { finalize_events_v2(completed.interpreter().extensions(), guard) }?;
+            Ok((return_values, events))
+        },
+    );
+    let gc_count = runner.gc_count();
+
+    let (output, changes) = match result {
+        RunResult::Success((return_values, events)) => {
+            let return_kinds = match &call.return_kinds {
+                Ok(return_kinds) => return_kinds,
+                Err(message) => {
+                    bail!("{}, so the harness cannot render what V2 returned", message)
+                },
+            };
+            match v1_encoded_returns(return_values)
+                .and_then(|encoded| render_return_values(return_kinds, &encoded))
+            {
+                Err(message) => (Output::unrendered(message), None),
+                Ok(vals) if commit => {
+                    // Finishing the session filters out writes that left a resource unchanged.
+                    let writes =
+                        runner
+                            .finish()
+                            .map_err(|err| err.to_string())
+                            .and_then(|effects| {
+                                resource_changes(guard, &effects).map_err(|err| err.to_string())
+                            });
+                    let (display, changes) = render_with_writes(&vals, &events, writes);
+                    (Output::success(display), changes)
+                },
+                Ok(vals) => (
+                    Output::success(render_execution_output(&vals, &events, None)),
+                    None,
+                ),
+            }
+        },
+        RunResult::Aborted {
             code,
             message,
             location,
-        }) => {
+        } => {
             let location = match &location {
                 AbortLocation::Module(module_id) => render_module_location(module_id),
                 AbortLocation::Script => "script".to_string(),
             };
-            Output::aborted(render_abort(code, message.as_deref(), &location))
+            (
+                Output::aborted(render_abort(code, message.as_deref(), &location)),
+                None,
+            )
         },
-        Ok(RunResult::Success(display)) => Output::success(display),
+        RunResult::Error(err) => (
+            Output {
+                display: format!("error: {}", err),
+                parity: describe_v2_error_as_v1(&err),
+            },
+            None,
+        ),
     };
-    V2Output {
+    Ok(V2Output {
         output,
         changes,
         gc_count,
-    }
+    })
 }
 
 /// Renders an abort outcome. Both VMs go through this so the abort location
@@ -904,9 +1128,7 @@ pub(crate) fn render_module_location(module_id: &ModuleId) -> String {
     )
 }
 
-/// Value kinds supported by differential tests. Strings and vectors are
-/// return-only. Both VMs report return values as BCS, so one renderer serves
-/// both.
+/// Scalar types supported in both arguments and return values.
 #[derive(Copy, Clone, Debug)]
 enum PrimitiveKind {
     Bool,
@@ -924,135 +1146,140 @@ enum PrimitiveKind {
     I256,
     Address,
     Signer,
-    /// A `String` return value (return-only). Rendered as a UTF-8 string.
-    Utf8String,
-    /// A `vector<u8>` return value (return-only). Rendered as a `0x…` hex dump
-    /// of its bytes.
-    ByteVector,
-    /// A `vector<u64>` return value (return-only). Rendered as a decimal list
-    /// `[a, b, …]`.
-    U64Vector,
 }
 
 impl PrimitiveKind {
-    fn from_type(ty: &Type) -> Option<Self> {
-        Some(match ty {
-            Type::Bool => PrimitiveKind::Bool,
-            Type::U8 => PrimitiveKind::U8,
-            Type::U16 => PrimitiveKind::U16,
-            Type::U32 => PrimitiveKind::U32,
-            Type::U64 => PrimitiveKind::U64,
-            Type::U128 => PrimitiveKind::U128,
-            Type::U256 => PrimitiveKind::U256,
-            Type::I8 => PrimitiveKind::I8,
-            Type::I16 => PrimitiveKind::I16,
-            Type::I32 => PrimitiveKind::I32,
-            Type::I64 => PrimitiveKind::I64,
-            Type::I128 => PrimitiveKind::I128,
-            Type::I256 => PrimitiveKind::I256,
-            Type::Address => PrimitiveKind::Address,
-            Type::Signer => PrimitiveKind::Signer,
-            _ => return None,
+    /// Returns [`None`] for a type that is not a scalar.
+    fn from_type_tag(tag: &TypeTag) -> Option<Self> {
+        Some(match tag {
+            TypeTag::Bool => PrimitiveKind::Bool,
+            TypeTag::U8 => PrimitiveKind::U8,
+            TypeTag::U16 => PrimitiveKind::U16,
+            TypeTag::U32 => PrimitiveKind::U32,
+            TypeTag::U64 => PrimitiveKind::U64,
+            TypeTag::U128 => PrimitiveKind::U128,
+            TypeTag::U256 => PrimitiveKind::U256,
+            TypeTag::I8 => PrimitiveKind::I8,
+            TypeTag::I16 => PrimitiveKind::I16,
+            TypeTag::I32 => PrimitiveKind::I32,
+            TypeTag::I64 => PrimitiveKind::I64,
+            TypeTag::I128 => PrimitiveKind::I128,
+            TypeTag::I256 => PrimitiveKind::I256,
+            TypeTag::Address => PrimitiveKind::Address,
+            TypeTag::Signer => PrimitiveKind::Signer,
+            TypeTag::Vector(_) | TypeTag::Struct(_) | TypeTag::Function(_) => return None,
         })
     }
 
-    /// Like [`Self::from_type`] but also recognizes a `0x1::string::String`
-    /// return as [`PrimitiveKind::Utf8String`]. Used for return values, which
-    /// (unlike arguments) may be a `String`.
-    fn from_return_type(ty: &Type, env: &RuntimeEnvironment) -> Self {
-        if let Some(kind) = Self::from_type(ty) {
-            return kind;
-        }
-        // `vector<u8>` renders as a hex byte dump (distinct from `String`);
-        // `vector<u64>` as a decimal list.
-        if let Type::Vector(elem) = ty {
-            match elem.ty() {
-                Type::U8 => return PrimitiveKind::ByteVector,
-                Type::U64 => return PrimitiveKind::U64Vector,
-                _ => {},
-            }
-        }
-        if let Ok(TypeTag::Struct(s)) = env.ty_to_ty_tag(ty)
-            && s.address == AccountAddress::ONE
-            && s.module.as_str() == "string"
-            && s.name.as_str() == "String"
-        {
-            return PrimitiveKind::Utf8String;
-        }
-        panic!("Only primitive, vector<u8>, vector<u64>, and String return types are supported");
-    }
-
-    fn to_move_value(self, s: &str) -> MoveValue {
-        match self {
-            PrimitiveKind::Bool => MoveValue::Bool(parse_bool_arg(s)),
-            PrimitiveKind::U8 => MoveValue::U8(s.parse().expect("invalid u8 literal")),
-            PrimitiveKind::U16 => MoveValue::U16(s.parse().expect("invalid u16 literal")),
-            PrimitiveKind::U32 => MoveValue::U32(s.parse().expect("invalid u32 literal")),
-            PrimitiveKind::U64 => MoveValue::U64(s.parse().expect("invalid u64 literal")),
-            PrimitiveKind::U128 => MoveValue::U128(s.parse().expect("invalid u128 literal")),
-            PrimitiveKind::U256 => MoveValue::U256(s.parse().expect("invalid u256 literal")),
-            PrimitiveKind::I8 => MoveValue::I8(s.parse().expect("invalid i8 literal")),
-            PrimitiveKind::I16 => MoveValue::I16(s.parse().expect("invalid i16 literal")),
-            PrimitiveKind::I32 => MoveValue::I32(s.parse().expect("invalid i32 literal")),
-            PrimitiveKind::I64 => MoveValue::I64(s.parse().expect("invalid i64 literal")),
-            PrimitiveKind::I128 => MoveValue::I128(s.parse().expect("invalid i128 literal")),
-            PrimitiveKind::I256 => MoveValue::I256(s.parse().expect("invalid i256 literal")),
+    fn to_move_value(self, literal: &str) -> anyhow::Result<MoveValue> {
+        Ok(match self {
+            PrimitiveKind::Bool => MoveValue::Bool(literal.parse()?),
+            PrimitiveKind::U8 => MoveValue::U8(literal.parse()?),
+            PrimitiveKind::U16 => MoveValue::U16(literal.parse()?),
+            PrimitiveKind::U32 => MoveValue::U32(literal.parse()?),
+            PrimitiveKind::U64 => MoveValue::U64(literal.parse()?),
+            PrimitiveKind::U128 => MoveValue::U128(literal.parse()?),
+            PrimitiveKind::U256 => MoveValue::U256(literal.parse()?),
+            PrimitiveKind::I8 => MoveValue::I8(literal.parse()?),
+            PrimitiveKind::I16 => MoveValue::I16(literal.parse()?),
+            PrimitiveKind::I32 => MoveValue::I32(literal.parse()?),
+            PrimitiveKind::I64 => MoveValue::I64(literal.parse()?),
+            PrimitiveKind::I128 => MoveValue::I128(literal.parse()?),
+            PrimitiveKind::I256 => MoveValue::I256(literal.parse()?),
             PrimitiveKind::Address => {
-                let addr = AccountAddress::from_hex_literal(s).expect("invalid address literal");
-                MoveValue::Address(addr)
+                MoveValue::Address(AccountAddress::from_hex_literal(literal)?)
             },
-            PrimitiveKind::Signer => {
-                let addr = AccountAddress::from_hex_literal(s).expect("invalid signer literal");
-                MoveValue::Signer(addr)
-            },
-            PrimitiveKind::Utf8String | PrimitiveKind::ByteVector | PrimitiveKind::U64Vector => {
-                unreachable!("String / vector are return-only kinds")
-            },
-        }
+            PrimitiveKind::Signer => MoveValue::Signer(AccountAddress::from_hex_literal(literal)?),
+        })
     }
 
-    /// Renders the BCS bytes of a returned value for cross-VM comparison:
-    /// scalars in decimal, addresses in hex, vectors as lists or hex dumps.
-    fn render_bcs(self, bytes: &[u8]) -> String {
-        match self {
-            PrimitiveKind::Bool => (bytes[0] != 0).to_string(),
-            PrimitiveKind::U8 => bytes[0].to_string(),
-            PrimitiveKind::U16 => u16::from_le_bytes(bytes[..2].try_into().unwrap()).to_string(),
-            PrimitiveKind::U32 => u32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
-            PrimitiveKind::U64 => u64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
-            PrimitiveKind::U128 => u128::from_le_bytes(bytes[..16].try_into().unwrap()).to_string(),
-            PrimitiveKind::U256 => U256::from_le_bytes(bytes[..32].try_into().unwrap()).to_string(),
-            PrimitiveKind::I8 => (bytes[0] as i8).to_string(),
-            PrimitiveKind::I16 => i16::from_le_bytes(bytes[..2].try_into().unwrap()).to_string(),
-            PrimitiveKind::I32 => i32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
-            PrimitiveKind::I64 => i64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
-            PrimitiveKind::I128 => i128::from_le_bytes(bytes[..16].try_into().unwrap()).to_string(),
-            PrimitiveKind::I256 => I256::from_le_bytes(bytes[..32].try_into().unwrap()).to_string(),
-            // V1 prefixes the signer address with a variant tag; MonoVM emits
-            // the bare address, so the final 32 bytes match in both encodings.
-            PrimitiveKind::Address | PrimitiveKind::Signer => {
-                let arr: [u8; AccountAddress::LENGTH] = bytes
-                    [bytes.len() - AccountAddress::LENGTH..]
-                    .try_into()
-                    .unwrap();
-                AccountAddress::new(arr).to_hex_literal()
-            },
-            PrimitiveKind::Utf8String => {
-                render_utf8(&bcs::from_bytes::<Vec<u8>>(bytes).expect("BCS vector<u8>"))
-            },
-            PrimitiveKind::ByteVector => {
-                render_bytes(&bcs::from_bytes::<Vec<u8>>(bytes).expect("BCS vector<u8>"))
-            },
-            PrimitiveKind::U64Vector => {
-                render_u64_list(&bcs::from_bytes::<Vec<u64>>(bytes).expect("BCS vector<u64>"))
-            },
-        }
+    /// Decodes exactly one BCS value. Integers display in decimal, addresses
+    /// and signers in hex. Signer bytes must use V1's master signer encoding.
+    fn render_bcs(self, bytes: &[u8]) -> anyhow::Result<String> {
+        Ok(match self {
+            PrimitiveKind::Bool => bcs::from_bytes::<bool>(bytes)?.to_string(),
+            PrimitiveKind::U8 => bcs::from_bytes::<u8>(bytes)?.to_string(),
+            PrimitiveKind::U16 => bcs::from_bytes::<u16>(bytes)?.to_string(),
+            PrimitiveKind::U32 => bcs::from_bytes::<u32>(bytes)?.to_string(),
+            PrimitiveKind::U64 => bcs::from_bytes::<u64>(bytes)?.to_string(),
+            PrimitiveKind::U128 => bcs::from_bytes::<u128>(bytes)?.to_string(),
+            PrimitiveKind::U256 => bcs::from_bytes::<U256>(bytes)?.to_string(),
+            PrimitiveKind::I8 => bcs::from_bytes::<i8>(bytes)?.to_string(),
+            PrimitiveKind::I16 => bcs::from_bytes::<i16>(bytes)?.to_string(),
+            PrimitiveKind::I32 => bcs::from_bytes::<i32>(bytes)?.to_string(),
+            PrimitiveKind::I64 => bcs::from_bytes::<i64>(bytes)?.to_string(),
+            PrimitiveKind::I128 => bcs::from_bytes::<i128>(bytes)?.to_string(),
+            PrimitiveKind::I256 => bcs::from_bytes::<I256>(bytes)?.to_string(),
+            PrimitiveKind::Address => bcs::from_bytes::<AccountAddress>(bytes)?.to_hex_literal(),
+            PrimitiveKind::Signer => decode_signer(bytes)
+                .ok_or_else(|| anyhow!("not a signer in V1's encoding"))?
+                .to_hex_literal(),
+        })
     }
 }
 
-/// Renders raw UTF-8 bytes as a quoted string for cross-VM comparison.
-fn render_utf8(bytes: &[u8]) -> String {
-    format!("{:?}", String::from_utf8_lossy(bytes))
+/// The declared return type determines how both VMs' BCS output is displayed.
+#[derive(Copy, Clone, Debug)]
+enum ReturnKind {
+    Primitive(PrimitiveKind),
+    /// `0x1::string::String` displays as quoted UTF-8.
+    Utf8String,
+    /// `vector<u8>` displays as `0x` followed by hex bytes.
+    ByteVector,
+    /// `vector<u64>` displays as a list of decimal integers.
+    U64Vector,
+}
+
+impl ReturnKind {
+    /// Returns [`None`] for types the harness does not render.
+    fn from_type_tag(tag: &TypeTag) -> Option<Self> {
+        match tag {
+            TypeTag::Vector(element) if **element == TypeTag::U8 => Some(ReturnKind::ByteVector),
+            TypeTag::Vector(element) if **element == TypeTag::U64 => Some(ReturnKind::U64Vector),
+            TypeTag::Struct(struct_tag) if struct_tag.is_std_string(&AccountAddress::ONE) => {
+                Some(ReturnKind::Utf8String)
+            },
+            TypeTag::Bool
+            | TypeTag::U8
+            | TypeTag::U16
+            | TypeTag::U32
+            | TypeTag::U64
+            | TypeTag::U128
+            | TypeTag::U256
+            | TypeTag::I8
+            | TypeTag::I16
+            | TypeTag::I32
+            | TypeTag::I64
+            | TypeTag::I128
+            | TypeTag::I256
+            | TypeTag::Address
+            | TypeTag::Signer
+            | TypeTag::Vector(_)
+            | TypeTag::Struct(_)
+            | TypeTag::Function(_) => PrimitiveKind::from_type_tag(tag).map(ReturnKind::Primitive),
+        }
+    }
+
+    /// Renders exactly one BCS value of the declared type for comparison.
+    fn render_bcs(self, bytes: &[u8]) -> anyhow::Result<String> {
+        Ok(match self {
+            ReturnKind::Primitive(kind) => kind.render_bcs(bytes)?,
+            ReturnKind::Utf8String => format!("{:?}", bcs::from_bytes::<String>(bytes)?),
+            ReturnKind::ByteVector => render_bytes(&bcs::from_bytes::<Vec<u8>>(bytes)?),
+            ReturnKind::U64Vector => render_u64_list(&bcs::from_bytes::<Vec<u64>>(bytes)?),
+        })
+    }
+}
+
+impl fmt::Display for ReturnKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReturnKind::Primitive(kind) => write!(formatter, "{:?}", kind),
+            ReturnKind::Utf8String | ReturnKind::ByteVector | ReturnKind::U64Vector => {
+                write!(formatter, "{:?}", self)
+            },
+        }
+    }
 }
 
 /// Renders a `vector<u64>` as a decimal list `[a, b, …]` for cross-VM comparison.
@@ -1072,13 +1299,184 @@ fn render_bytes(bytes: &[u8]) -> String {
     s
 }
 
-/// Parse a boolean argument literal. Only `true`/`false` are accepted; the
-/// integer kinds parse decimal, so a clear error guards against passing a
-/// bool as `0`/`1`.
-fn parse_bool_arg(s: &str) -> bool {
-    match s {
-        "true" => true,
-        "false" => false,
-        other => panic!("bool args must be `true` or `false`, got {:?}", other),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    /// Publishes `functions` in `0x42::args` and returns the error from running `steps`.
+    fn test_error(functions: &str, steps: &str) -> String {
+        let source = format!(
+            "// RUN: publish\nmodule 0x42::args {{\n{}\n}}\n{}\n",
+            functions, steps
+        );
+        let steps = parse(&source).expect("test source parses");
+        let err = run_test(steps, SourceKind::Move, Path::new("inline.move"))
+            .expect_err("the test fails");
+        format!("{:#}", err)
+    }
+
+    fn assert_starts_with(message: &str, expected_prefix: &str) {
+        assert!(message.starts_with(expected_prefix), "{}", message);
+    }
+
+    fn assert_harness_error(execute_line: &str, expected_prefix: &str) {
+        let functions = "
+            public fun add(lhs: u8, rhs: u8): u8 { lhs + rhs }
+            public fun negate(flag: bool): bool { !flag }
+            public fun pay(_account: signer, amount: u64): u64 { amount }
+        ";
+        let steps = format!("{}\n// CHECK: results: 0", execute_line);
+        assert_starts_with(&test_error(functions, &steps), expected_prefix);
+    }
+
+    #[test]
+    fn out_of_range_integer_literal_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::args::add --args 7, 300",
+            "`0x42::args::add` argument 2 of 2, `300`, does not parse as U8: ",
+        );
+    }
+
+    #[test]
+    fn integer_literal_for_bool_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::args::negate --args 1",
+            "`0x42::args::negate` argument 1 of 1, `1`, does not parse as Bool: ",
+        );
+    }
+
+    #[test]
+    fn malformed_signer_literal_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::args::pay --args alice, 5",
+            "`0x42::args::pay` argument 1 of 2, `alice`, does not parse as Signer: ",
+        );
+    }
+
+    #[test]
+    fn byte_vector_parameter_fails_the_test() {
+        let functions = "public fun size(bytes: vector<u8>): u64 { std::vector::length(&bytes) }";
+        // The unsupported parameter type takes precedence over the argument count.
+        for args in ["1", "1, 2"] {
+            let steps = format!(
+                "// RUN: execute 0x42::args::size --args {}\n// CHECK: results: 1",
+                args
+            );
+            assert_starts_with(
+                &test_error(functions, &steps),
+                "`0x42::args::size` takes an argument of unsupported type vector<u8>",
+            );
+        }
+    }
+
+    #[test]
+    fn string_parameter_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                "public fun len(text: std::string::String): u64 { std::string::length(&text) }",
+                "// RUN: execute 0x42::args::len --args abc\n// CHECK: results: 3",
+            ),
+            "`0x42::args::len` takes an argument of unsupported type 0x1::string::String",
+        );
+    }
+
+    #[test]
+    fn byte_vector_type_argument_for_parameter_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                "public fun id<T>(value: T): T { value }",
+                "// RUN: execute 0x42::args::id --type-args vector<u8> --args 1\n\
+                 // CHECK: results: 1",
+            ),
+            "`0x42::args::id` takes an argument of unsupported type vector<u8>",
+        );
+    }
+
+    #[test]
+    fn mutable_signer_reference_parameter_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                "public fun probe(_account: &mut signer): u64 { 1 }",
+                "// RUN: execute 0x42::args::probe --args 0x7\n// CHECK: results: 1",
+            ),
+            "`0x42::args::probe` takes an argument of unsupported type MutableReference(Signer)",
+        );
+    }
+
+    #[test]
+    fn returned_signer_reference_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                "public fun same(account: &signer): &signer { account }",
+                "// RUN: execute 0x42::args::same --args 0x7\n// CHECK: results: 0x7",
+            ),
+            "`0x42::args::same` returns a value of unsupported type Reference(Signer)",
+        );
+    }
+
+    #[test]
+    fn wrong_argument_count_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::args::add --args 1",
+            "`0x42::args::add` takes 2 arguments, but the step passes 1",
+        );
+    }
+
+    #[test]
+    fn unpublished_module_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::missing::add --args 1, 2",
+            "`0x42::missing::add` names an unpublished module",
+        );
+    }
+
+    #[test]
+    fn undefined_function_fails_the_test() {
+        assert_harness_error(
+            "// RUN: execute 0x42::args::subtract --args 2, 1",
+            "`0x42::args::subtract` names a function its module does not define",
+        );
+    }
+
+    const BOXED: &str = "struct Box has drop { value: u64 }\n\
+                         public fun boxed(): Box { Box { value: 1 } }";
+
+    #[test]
+    fn returned_struct_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                BOXED,
+                "// RUN: execute 0x42::args::boxed\n// CHECK: results: 1",
+            ),
+            "`0x42::args::boxed` returns a value of unsupported type 0x42::args::Box, so the \
+             harness cannot render what V1 returned",
+        );
+    }
+
+    #[test]
+    fn returned_struct_on_v2_only_step_fails_the_test() {
+        assert_starts_with(
+            &test_error(
+                BOXED,
+                "// RUN: execute 0x42::args::boxed\n// CHECK-V2: results: 1",
+            ),
+            "`0x42::args::boxed` returns a value of unsupported type 0x42::args::Box, so the \
+             harness cannot render what V2 returned",
+        );
+    }
+
+    #[test]
+    fn gc_count_of_call_rejected_at_load_fails_the_test() {
+        let message = test_error(
+            "public fun pick<T>(value: u64): u64 { value }",
+            "// RUN: execute 0x42::args::pick --args 7\n// CHECK-GC-COUNT: 0",
+        );
+        assert_starts_with(&message, "CHECK-GC-COUNT:");
+        assert!(
+            message.contains("takes 1 type arguments, got 0"),
+            "{}",
+            message
+        );
     }
 }
