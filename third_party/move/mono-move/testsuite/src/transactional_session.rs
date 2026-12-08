@@ -490,7 +490,7 @@ fn encode_signer(address: AccountAddress) -> Vec<u8> {
 
 /// The address of a signer in V1's wire encoding, or `None` for any other
 /// bytes.
-fn decode_signer(blob: &[u8]) -> Option<AccountAddress> {
+pub(crate) fn decode_signer(blob: &[u8]) -> Option<AccountAddress> {
     let value =
         MoveStruct::simple_deserialize(blob, &MoveStructLayout::signer_serialization_layout())
             .ok()?;

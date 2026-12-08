@@ -6,38 +6,69 @@
 //! # Directive semantics
 //!
 //! Directives are embedded as inline comments (`// DIRECTIVE: ...`).
-//! A test file is a sequence of **publish** and **execute** steps processed
-//! in order. Each step may have **check** directives attached.
+//! A test file has at least one **publish** or **execute** step. Steps run in
+//! file order. Each execute step requires at least one **check** directive.
 //!
 //! ## `// RUN: publish [--print(<sections>)]`
 //!
-//! All non-directive lines following this marker (until the next `// RUN:`
-//! directive or EOF) are collected verbatim as Move source text, compiled
-//! into one or more modules, and published into the test storage for both
-//! VMs. Multiple publish blocks accumulate modules across the test.
+//! The module source extends to the next `// RUN:` or end of file. A check
+//! directive in this block is a parse error. Both VMs use the most recently
+//! published version of each module.
 //!
-//! The optional `--print(<csv>)` modifier requests that an `.exp` snapshot
-//! be produced alongside the test file. Recognized sections:
+//! The Move compiler verifies its output during publish. An assembled
+//! `.masm` module is verified when a VM loads it, or during publish if the
+//! test requests a supported print section.
 //!
-//! - `bytecode`  — Move bytecode disassembly (rejected for `.masm` inputs,
-//!                 since the bytecode *is* the input).
-//! - `stackless` — stackless execution IR.
-//! - `micro-ops` — lowered micro-ops.
+//! The optional `--print(<csv>)` selects sections for the test's `.exp` snapshot.
+//!
+//! - `bytecode` disassembles Move bytecode. The harness rejects this section
+//!   for `.masm` inputs, which already contain assembly.
+//! - `stackless` shows the stackless execution IR.
+//! - `micro-ops` shows the lowered micro-ops.
+//! - `frame-layout` lists heap-pointer offsets and the `zero_frame` flag for
+//!   each lowered function.
 //!
 //! Sections are emitted in the order above regardless of the order written
 //! in `--print(...)`. Unknown tokens or an empty section list cause the
 //! test to fail at parse time.
 //!
-//! ## `// RUN: execute <addr>::<module>::<func> [--args <v1>, <v2>, ...] [--heap-size <n>] [--commit]`
+//! ## `// RUN: execute <addr>::<module>::<func> [--type-args <t1>, <t2>, ...] [--args <v1>, <v2>, ...] [--heap-size <n>] [--commit]`
 //!
-//! Invokes `<func>` in the given module on both VMs. Arguments are
-//! comma-separated decimal literals, parsed according to the function's
-//! parameter types (all integer types `u8..u256` / `i8..i256` are
-//! supported). The execution produces a result string of the form
-//! `results: v1, v2` on success, or `error: <message>` on failure (e.g.,
-//! abort).
+//! Runs `<func>` on each VM selected by the checks.
 //!
-//! `--heap-size <n>` sets the MonoMove heap to `n` bytes (default otherwise).
+//! `--type-args` takes a nonempty, comma-separated list of Move types such as
+//! `u64`, `vector<u8>`, or `0x1::string::String`. A struct's module address
+//! must be hexadecimal with a `0x` prefix. Malformed types and empty list
+//! elements are parse errors.
+//!
+//! A bare `--args` supplies no values. Empty elements and trailing commas are
+//! parse errors. When the type argument count matches, the instantiated
+//! signature determines the number and types of values. Use `true` or `false`
+//! for `bool`, decimal literals for integers, and a `0x`-prefixed hex address
+//! for `address`, `signer`, or `&signer`. Unsupported parameter types, invalid
+//! literals, and the wrong number of values fail the test before either VM runs.
+//!
+//! With too few or too many type arguments, the harness checks only the syntax
+//! of the `--args` list. Each selected VM attempts to load the function so the
+//! test can check the loader error. The function body never runs in this case.
+//!
+//! Return values appear in declaration order as `results: <value>, <value>, ...`.
+//! Move aborts appear as `aborted: ...`.
+//! The harness can display `bool`, integers, `address`, `signer`, `vector<u8>`,
+//! `vector<u64>`, and `0x1::string::String`. It rejects other return types
+//! only after the VM produces its return values and events.
+//!
+//! VM errors during loading, execution, or collection of return values and
+//! events appear as `error: <message>`. The harness uses the same format if a
+//! VM accepts the wrong number of type arguments or returns the wrong number
+//! of values, or if a MonoMove signer's return bytes cannot be converted to
+//! V1's encoding. These harness diagnostics fail `CHECK-ERROR-PARITY`.
+//!
+//! If a value fails to decode as its declared return type, its slot displays
+//! `<0x… does not decode as <kind>: <reason>>`. The harness still renders the
+//! other results and events and processes writes for `--commit`.
+//!
+//! `--heap-size <n>` sets the MonoMove heap size in bytes, from 1 byte to 1 GiB.
 //! A small heap forces garbage collection under allocation pressure. The V1
 //! VM has no heap-size knob and ignores it.
 //!
@@ -49,19 +80,18 @@
 //! are then committed to the storage both VMs read in later steps: V1's when
 //! V1 ran, MonoMove's otherwise. Without it, the step's writes are discarded.
 //!
-//! Modifiers may appear in any order.
+//! Modifiers may appear in any order, each at most once.
 //!
 //! ## `// CHECK-GC-COUNT: <n>`
 //!
-//! Must follow an execute directive. Asserts the MonoMove VM ran exactly `n`
-//! garbage collections during that step. V2-only — the V1 VM has no GC.
-//! Pair with `--heap-size` to drive collections deterministically.
+//! Checks that MonoMove ran exactly `n` garbage collections during the step.
+//! Use `--heap-size` to control when collections occur. A call rejected
+//! during loading or argument placement has no count, even for a check of zero.
 //!
 //! ## `// CHECK: <literal>`
 //!
-//! Must immediately follow an execute directive. The literal string is
-//! compared **exactly** (after trimming) against the normalized output of
-//! **both** VMs. Use this when V1 and V2 should agree.
+//! Checks the preceding execute step. Both VMs' outputs must match the trimmed
+//! literal exactly after trailing whitespace is removed from the output.
 //!
 //! ## `// CHECK-V1: <literal>` / `// CHECK-V2: <literal>`
 //!
@@ -78,29 +108,34 @@
 //!
 //! ## `// CHECK-ERROR-PARITY`
 //!
-//! Must follow an execute directive, and takes no argument. Both VMs must fail
-//! with a VM error, and MonoMove's failure, mapped into V1 terms, must match the
-//! status code, sub-status, message, and error location (module or script, plus
-//! the faulting function and bytecode offset) the V1 VM reported. The expected value
-//! comes from V1 at run time rather than a literal in the test.
+//! Takes no argument. Both VMs must raise an error. V1 supplies the expected
+//! status code, sub-status, and message for comparison with MonoMove's mapped
+//! error. Except for MonoMove loader errors, the location must also match,
+//! including the function index and bytecode offset when present.
 //!
-//! Move aborts are not covered: they carry no VM error to map, and both VMs
-//! already render them identically, so `CHECK:` compares them directly.
+//! The check fails if MonoMove cannot map its error to V1 or lacks a required
+//! location. Use `CHECK:` for Move aborts, which both VMs render directly.
 //!
-//! This is the only directive that reads the mapped description instead of
-//! MonoMove's native error text, so it exercises the mapping. It fails
-//! if the error has no V1 equivalent, if the mapping cannot reproduce V1's
-//! message or sub-status, or if MonoMove never located the failure.
-//!
-//! Multiple check directives may follow a single execute step; each is
-//! verified independently.
+//! Each check on an execute step is independent. Empty text patterns are parse
+//! errors. A trimmed line matching `^//[/!]*\s*CHECK` (case-sensitive) must
+//! be a recognized check directive. For example, `/// CHECK:` is a parse error.
+//! A trimmed line matching `^//[/!]*\s*RUN` starts a directive unless an
+//! alphanumeric character or `_` immediately follows `RUN`. The directive must
+//! use `// RUN: publish` or `// RUN: execute`. Both `//RUN:` and `// RUN execute`
+//! are parse errors. `// RUNTIME` is an ordinary comment.
 //!
 //! # Future extensions
 //!
 //! - Regex matching for CHECK patterns.
 
-use anyhow::{anyhow, bail};
-use move_core_types::{account_address::AccountAddress, identifier::Identifier};
+use anyhow::{anyhow, bail, ensure};
+use move_command_line_common::{
+    parser::{Parser, Token},
+    types::TypeToken,
+};
+use move_core_types::{
+    account_address::AccountAddress, identifier::Identifier, language_storage::TypeTag,
+};
 
 /// How an expected pattern is matched against actual VM output.
 #[derive(Debug, Copy, Clone)]
@@ -155,6 +190,8 @@ pub enum Step {
         address: AccountAddress,
         module_name: Identifier,
         function_name: Identifier,
+        /// Empty when the step omits `--type-args`.
+        type_args: Vec<TypeTag>,
         args: Vec<String>,
         /// MonoMove heap size in bytes (`--heap-size`). `None` uses the
         /// default. A small heap forces GC under allocation pressure. Has no
@@ -170,8 +207,6 @@ pub enum Step {
 /// Parse a `.move` test file into a sequence of steps.
 pub fn parse(content: &str) -> anyhow::Result<Vec<Step>> {
     let mut steps = vec![];
-    let mut sources = vec![];
-    let mut publish_print: Option<Vec<PrintSection>> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -179,16 +214,11 @@ pub fn parse(content: &str) -> anyhow::Result<Vec<Step>> {
         if let Some(directive) = line.strip_prefix("// RUN:") {
             let directive = directive.trim();
 
-            if let Some(print) = publish_print.take() {
-                steps.push(Step::Publish {
-                    sources: sources.join("\n"),
-                    print,
-                });
-                sources.clear();
-            }
-
             if let Some(rest) = directive.strip_prefix("publish") {
-                publish_print = Some(parse_publish_modifiers(rest.trim())?);
+                steps.push(Step::Publish {
+                    sources: String::new(),
+                    print: parse_publish_modifiers(rest.trim())?,
+                });
             } else if let Some(rest) = directive.strip_prefix("execute") {
                 let rest = rest.trim();
                 let step = parse_execute_step(rest)
@@ -198,34 +228,26 @@ pub fn parse(content: &str) -> anyhow::Result<Vec<Step>> {
                 bail!("Unknown RUN directive: {}", directive);
             }
         } else if let Some(pattern) = line.strip_prefix("// CHECK-V1-SUBSTR:") {
-            attach_check(
-                &mut steps,
-                Check::V1(pattern.trim().to_string(), MatchKind::Substring),
-            )?;
+            let pattern = check_pattern("CHECK-V1-SUBSTR", pattern)?;
+            attach_check(&mut steps, Check::V1(pattern, MatchKind::Substring))?;
         } else if let Some(pattern) = line.strip_prefix("// CHECK-V2-SUBSTR:") {
-            attach_check(
-                &mut steps,
-                Check::V2(pattern.trim().to_string(), MatchKind::Substring),
-            )?;
+            let pattern = check_pattern("CHECK-V2-SUBSTR", pattern)?;
+            attach_check(&mut steps, Check::V2(pattern, MatchKind::Substring))?;
         } else if let Some(pattern) = line.strip_prefix("// CHECK-SUBSTR:") {
-            let pattern = pattern.trim().to_string();
+            let pattern = check_pattern("CHECK-SUBSTR", pattern)?;
             attach_check(&mut steps, Check::V1(pattern.clone(), MatchKind::Substring))?;
             attach_check(&mut steps, Check::V2(pattern, MatchKind::Substring))?;
         } else if let Some(pattern) = line.strip_prefix("// CHECK-V1:") {
-            attach_check(
-                &mut steps,
-                Check::V1(pattern.trim().to_string(), MatchKind::Exact),
-            )?;
+            let pattern = check_pattern("CHECK-V1", pattern)?;
+            attach_check(&mut steps, Check::V1(pattern, MatchKind::Exact))?;
         } else if let Some(pattern) = line.strip_prefix("// CHECK-V2:") {
-            attach_check(
-                &mut steps,
-                Check::V2(pattern.trim().to_string(), MatchKind::Exact),
-            )?;
+            let pattern = check_pattern("CHECK-V2", pattern)?;
+            attach_check(&mut steps, Check::V2(pattern, MatchKind::Exact))?;
         } else if let Some(pattern) = line.strip_prefix("// CHECK:") {
-            let pattern = pattern.trim().to_string();
+            let pattern = check_pattern("CHECK", pattern)?;
             attach_check(&mut steps, Check::V1(pattern.clone(), MatchKind::Exact))?;
             attach_check(&mut steps, Check::V2(pattern, MatchKind::Exact))?;
-        } else if line.trim_end() == "// CHECK-ERROR-PARITY" {
+        } else if line == "// CHECK-ERROR-PARITY" {
             attach_check(&mut steps, Check::ErrorParity)?;
         } else if let Some(count) = line.strip_prefix("// CHECK-GC-COUNT:") {
             let count = count.trim();
@@ -233,16 +255,34 @@ pub fn parse(content: &str) -> anyhow::Result<Vec<Step>> {
                 .parse::<usize>()
                 .map_err(|err| anyhow!("invalid CHECK-GC-COUNT {:?}: {}", count, err))?;
             attach_check(&mut steps, Check::GcCount(count))?;
-        } else if publish_print.is_some() {
-            sources.push(raw_line);
+        } else if is_check_like(line) {
+            bail!("Unknown CHECK directive: {}", line);
+        } else if is_run_like(line) {
+            bail!("Malformed RUN directive: {}", line);
+        } else if let Some(Step::Publish { sources, .. }) = steps.last_mut() {
+            sources.push_str(raw_line);
+            sources.push('\n');
         }
     }
 
-    if let Some(print) = publish_print.take() {
-        steps.push(Step::Publish {
-            sources: sources.join("\n"),
-            print,
-        });
+    ensure!(!steps.is_empty(), "The test has no // RUN: step");
+    for step in &steps {
+        match step {
+            Step::Execute {
+                address,
+                module_name,
+                function_name,
+                checks,
+                ..
+            } => ensure!(
+                !checks.is_empty(),
+                "Execute step `{}::{}::{}` has no CHECK directive",
+                address.to_hex_literal(),
+                module_name,
+                function_name
+            ),
+            Step::Publish { .. } => {},
+        }
     }
 
     Ok(steps)
@@ -279,6 +319,10 @@ fn parse_publish_modifiers(rest: &str) -> anyhow::Result<Vec<PrintSection>> {
     Ok(sections)
 }
 
+/// Caps the memory a test can request for its heap. A collection needs a
+/// second region of the same size.
+const MAX_HEAP_SIZE: usize = 1 << 30;
+
 /// Parses execution step.
 fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
     // The function id comes first; `--flag` modifiers follow in any order.
@@ -287,6 +331,7 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
         None => (line.trim(), ""),
     };
 
+    let mut type_args = vec![];
     let mut args = vec![];
     let mut heap_size = None;
     let mut commit = false;
@@ -295,25 +340,42 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
     // as a whole token so a typo like `--heap-size9` is rejected rather than
     // silently parsed as `--heap-size 9`.
     if let Some(rest) = modifiers.strip_prefix("--") {
-        for group in rest.split(" --").map(str::trim).filter(|g| !g.is_empty()) {
+        let mut seen_flags = vec![];
+        for group in rest.split(" --").map(str::trim) {
             let (flag, value) = match group.split_once(char::is_whitespace) {
                 Some((flag, value)) => (flag, value.trim()),
                 None => (group, ""),
             };
+            if seen_flags.contains(&flag) {
+                bail!("Duplicate execute modifier: --{}", flag);
+            }
+            seen_flags.push(flag);
             match flag {
+                "type-args" => {
+                    type_args = parse_type_args(value)
+                        .map_err(|err| anyhow!("invalid --type-args {:?}: {:#}", value, err))?;
+                },
                 "args" => {
-                    args = value
-                        .split(',')
-                        .map(|arg| arg.trim().to_string())
-                        .filter(|arg| !arg.is_empty())
-                        .collect();
+                    if !value.is_empty() {
+                        args = value.split(',').map(|arg| arg.trim().to_string()).collect();
+                        ensure!(
+                            args.iter().all(|arg| !arg.is_empty()),
+                            "Empty element in --args {:?}",
+                            value
+                        );
+                    }
                 },
                 "heap-size" => {
-                    heap_size = Some(
-                        value
-                            .parse::<usize>()
-                            .map_err(|err| anyhow!("invalid --heap-size {:?}: {}", value, err))?,
+                    let size = value
+                        .parse::<usize>()
+                        .map_err(|err| anyhow!("invalid --heap-size {:?}: {}", value, err))?;
+                    ensure!(
+                        (1..=MAX_HEAP_SIZE).contains(&size),
+                        "--heap-size must be from 1 to {} bytes, got {}",
+                        MAX_HEAP_SIZE,
+                        size
                     );
+                    heap_size = Some(size);
                 },
                 "commit" => {
                     if !value.is_empty() {
@@ -342,11 +404,82 @@ fn parse_execute_step(line: &str) -> anyhow::Result<Step> {
         address,
         module_name,
         function_name,
+        type_args,
         args,
         heap_size,
         commit,
         checks: vec![],
     })
+}
+
+/// Bounds parser recursion while allowing tests to exceed V1's type depth limit.
+const MAX_TYPE_ARG_NESTING: usize = 64;
+
+/// Parses a comma-separated list of Move types. Struct addresses must use the `0x` prefix.
+fn parse_type_args(list: &str) -> anyhow::Result<Vec<TypeTag>> {
+    let tokens = TypeToken::tokenize(list)?
+        .into_iter()
+        .filter(|(token, _)| !token.is_whitespace())
+        .collect::<Vec<_>>();
+    // The type parser recurses once per level, so bound the depth first.
+    let mut depth: usize = 0;
+    for (token, text) in &tokens {
+        match token {
+            TypeToken::Lt => {
+                depth = depth.saturating_add(1);
+                ensure!(
+                    depth <= MAX_TYPE_ARG_NESTING,
+                    "types nest more than {} levels deep",
+                    MAX_TYPE_ARG_NESTING
+                );
+            },
+            TypeToken::Gt => depth = depth.saturating_sub(1),
+            // Require the same hex prefix as address literals in `--args`.
+            TypeToken::AddressIdent => ensure!(
+                text.starts_with("0x"),
+                "address {} must be a 0x-prefixed hex number",
+                text
+            ),
+            TypeToken::Whitespace | TypeToken::Ident | TypeToken::ColonColon | TypeToken::Comma => {
+            },
+        }
+    }
+    let mut parser = Parser::new(tokens);
+    let mut type_args = vec![];
+    loop {
+        type_args.push(parser.parse_type()?.into_type_tag(&|_| None)?);
+        if parser.peek_tok().is_none() {
+            return Ok(type_args);
+        }
+        parser.advance(TypeToken::Comma)?;
+    }
+}
+
+/// Strips the line comment prefix, any additional `/` or `!` markers, and
+/// leading whitespace from the body.
+fn comment_body(line: &str) -> Option<&str> {
+    line.strip_prefix("//")
+        .map(|rest| rest.trim_start_matches(['/', '!']).trim_start())
+}
+
+/// Recognizes the `CHECK` prefix even in doc comments or with missing or extra whitespace.
+fn is_check_like(line: &str) -> bool {
+    comment_body(line).is_some_and(|body| body.starts_with("CHECK"))
+}
+
+/// Matches `RUN` at the start of a comment body unless the next character is
+/// alphanumeric or `_`.
+fn is_run_like(line: &str) -> bool {
+    comment_body(line)
+        .and_then(|body| body.strip_prefix("RUN"))
+        .is_some_and(|rest| !rest.starts_with(|next: char| next.is_alphanumeric() || next == '_'))
+}
+
+/// An empty substring would match every output, so text checks require a nonempty pattern.
+fn check_pattern(directive: &str, pattern: &str) -> anyhow::Result<String> {
+    let pattern = pattern.trim();
+    ensure!(!pattern.is_empty(), "{} has an empty pattern", directive);
+    Ok(pattern.to_string())
 }
 
 /// Attach a check to the last execution step.
@@ -356,6 +489,315 @@ fn attach_check(steps: &mut [Step], check: Check) -> anyhow::Result<()> {
             checks.push(check);
             Ok(())
         },
-        _ => bail!("CHECK directive must follow // RUN: execute"),
+        Some(Step::Publish { .. }) => {
+            bail!("CHECK directive inside a publish block: it must follow // RUN: execute")
+        },
+        None => bail!("CHECK directive must follow // RUN: execute"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn execute_parse_error(execute_line: &str) -> String {
+        let err = parse(execute_line).expect_err("the execute directive is rejected");
+        format!("{:#}", err)
+    }
+
+    fn parse_error(content: &str) -> String {
+        let err = parse(content).expect_err("the test source is rejected");
+        format!("{:#}", err)
+    }
+
+    #[test]
+    fn empty_middle_element_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::args::add --args 7,,8"),
+            "Failed to parse execute step: Empty element in --args \"7,,8\""
+        );
+    }
+
+    #[test]
+    fn trailing_comma_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::args::add --args 7,"),
+            "Failed to parse execute step: Empty element in --args \"7,\""
+        );
+    }
+
+    #[test]
+    fn repeated_execute_modifier_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::args::add --args 1 --args 7, 8"),
+            "Failed to parse execute step: Duplicate execute modifier: --args"
+        );
+    }
+
+    #[test]
+    fn repeated_unknown_execute_modifier_fails_as_unknown() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::args::add --heapsize 9 --heapsize 9"),
+            "Failed to parse execute step: Unknown execute modifier: --heapsize"
+        );
+    }
+
+    #[test]
+    fn type_args_parse_to_type_tags() {
+        let steps = parse(
+            "// RUN: execute 0x42::m::f --type-args u64, i64, 0x1::string::String, \
+             vector<0x42::m::Pair<u8, bool>>\n// CHECK: results:\n",
+        )
+        .expect("the test source parses");
+        let [Step::Execute { type_args, .. }] = steps.as_slice() else {
+            panic!("the source has one execute step: {:?}", steps);
+        };
+        let type_args = type_args
+            .iter()
+            .map(TypeTag::to_canonical_string)
+            .collect::<Vec<_>>();
+        assert_eq!(type_args, [
+            "u64",
+            "i64",
+            "0x1::string::String",
+            "vector<0x42::m::Pair<u8, bool>>"
+        ]);
+    }
+
+    #[test]
+    fn trailing_comma_in_type_args_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --type-args u64,"),
+            "Failed to parse execute step: invalid --type-args \"u64,\": unexpected end of tokens"
+        );
+    }
+
+    #[test]
+    fn empty_middle_type_arg_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --type-args u64,,u8"),
+            "Failed to parse execute step: invalid --type-args \"u64,,u8\": unexpected token ,, \
+             expected type"
+        );
+    }
+
+    #[test]
+    fn bare_type_args_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --type-args"),
+            "Failed to parse execute step: invalid --type-args \"\": unexpected end of tokens"
+        );
+    }
+
+    #[test]
+    fn unknown_type_arg_fails_to_parse() {
+        let message = execute_parse_error("// RUN: execute 0x42::m::f --type-args nope");
+        assert!(
+            message.starts_with("Failed to parse execute step: invalid --type-args \"nope\": "),
+            "{}",
+            message
+        );
+    }
+
+    #[test]
+    fn type_arg_address_without_hex_prefix_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --type-args 42::m::Marker"),
+            "Failed to parse execute step: invalid --type-args \"42::m::Marker\": address 42 \
+             must be a 0x-prefixed hex number"
+        );
+    }
+
+    #[test]
+    fn repeated_type_args_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --type-args u64 --type-args u8"),
+            "Failed to parse execute step: Duplicate execute modifier: --type-args"
+        );
+    }
+
+    #[test]
+    fn zero_heap_size_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --heap-size 0"),
+            "Failed to parse execute step: --heap-size must be from 1 to 1073741824 bytes, got 0"
+        );
+    }
+
+    #[test]
+    fn oversized_heap_size_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::m::f --heap-size 1073741825"),
+            "Failed to parse execute step: --heap-size must be from 1 to 1073741824 bytes, got \
+             1073741825"
+        );
+    }
+
+    #[test]
+    fn unknown_check_directive_fails_to_parse() {
+        let execute = "// RUN: execute 0x42::m::f\n// CHECK: results:\n";
+        assert_eq!(
+            parse_error(&format!("{}// CHECK-V3: results:\n", execute)),
+            "Unknown CHECK directive: // CHECK-V3: results:"
+        );
+        assert_eq!(
+            parse_error(&format!("{}// CHECK-ERROR-PARITY results:\n", execute)),
+            "Unknown CHECK directive: // CHECK-ERROR-PARITY results:"
+        );
+        assert_eq!(
+            parse_error("// RUN: publish\nmodule 0x42::m {}\n// CHECKED\n"),
+            "Unknown CHECK directive: // CHECKED"
+        );
+    }
+
+    #[test]
+    fn misspelled_check_prefix_fails_to_parse() {
+        let execute = "// RUN: execute 0x42::m::f\n// CHECK: results:\n";
+        for check in [
+            "//CHECK: results:",
+            "///CHECK: results:",
+            "/// CHECK: results:",
+            "//! CHECK: results:",
+        ] {
+            assert_eq!(
+                parse_error(&format!("{}{}\n", execute, check)),
+                format!("Unknown CHECK directive: {}", check)
+            );
+        }
+        assert_eq!(
+            parse_error("// RUN: publish\nmodule 0x42::m {}\n//  CHECK: results:\n"),
+            "Unknown CHECK directive: //  CHECK: results:"
+        );
+    }
+
+    #[test]
+    fn misspelled_run_prefix_fails_to_parse() {
+        let execute = "// RUN: execute 0x42::m::f\n// CHECK: results:\n";
+        for run in [
+            "//RUN: execute 0x42::m::g",
+            "/// RUN: execute 0x42::m::g",
+            "//! RUN: execute 0x42::m::g",
+            "// RUN execute 0x42::m::g",
+            "// RUN",
+        ] {
+            assert_eq!(
+                parse_error(&format!("{}{}\n// CHECK: results:\n", execute, run)),
+                format!("Malformed RUN directive: {}", run)
+            );
+        }
+        assert_eq!(
+            parse_error("// RUN: publish\nmodule 0x42::m {}\n//  RUN: publish\n"),
+            "Malformed RUN directive: //  RUN: publish"
+        );
+    }
+
+    #[test]
+    fn unknown_run_subcommand_fails_to_parse() {
+        assert_eq!(
+            parse_error("// RUN: exec 0x42::m::f\n// CHECK: results:\n"),
+            "Unknown RUN directive: exec 0x42::m::f"
+        );
+    }
+
+    #[test]
+    fn source_comment_starting_with_run_parses() {
+        let source = "// RUNTIME note\n// RUN_ALL note\n// RUN2 note\nmodule 0x42::m {}\n";
+        let steps = parse(&format!("// RUN: publish\n{}", source)).expect("the test source parses");
+        let [Step::Publish { sources, .. }] = steps.as_slice() else {
+            panic!("the source has one publish step: {:?}", steps);
+        };
+        assert_eq!(sources, source);
+    }
+
+    #[test]
+    fn test_without_run_step_fails_to_parse() {
+        assert_eq!(
+            parse_error("module 0x42::m {}\n"),
+            "The test has no // RUN: step"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_type_arg_fails_to_parse() {
+        let nested = format!("{}u8{}", "vector<".repeat(65), ">".repeat(65));
+        assert_eq!(
+            execute_parse_error(&format!(
+                "// RUN: execute 0x42::m::f --type-args {}",
+                nested
+            )),
+            format!(
+                "Failed to parse execute step: invalid --type-args {:?}: types nest more than 64 \
+                 levels deep",
+                nested
+            )
+        );
+    }
+
+    #[test]
+    fn trailing_bare_modifier_marker_fails_to_parse() {
+        assert_eq!(
+            execute_parse_error("// RUN: execute 0x42::args::add --args 1 --"),
+            "Failed to parse execute step: Unknown execute modifier: --"
+        );
+    }
+
+    #[test]
+    fn empty_check_pattern_fails_to_parse() {
+        let execute = "// RUN: execute 0x42::m::f\n";
+        assert_eq!(
+            parse_error(&format!("{}// CHECK-SUBSTR:\n", execute)),
+            "CHECK-SUBSTR has an empty pattern"
+        );
+        assert_eq!(
+            parse_error(&format!("{}// CHECK:   \n", execute)),
+            "CHECK has an empty pattern"
+        );
+    }
+
+    #[test]
+    fn check_inside_publish_block_fails_to_parse() {
+        let content = "\
+// RUN: publish
+module 0x42::first { public fun f(): u64 { 1 } }
+// RUN: execute 0x42::first::f
+// CHECK: results: 1
+// RUN: publish
+module 0x42::second { public fun g(): u64 { 2 } }
+// CHECK: results: 2
+";
+        assert_eq!(
+            parse_error(content),
+            "CHECK directive inside a publish block: it must follow // RUN: execute"
+        );
+    }
+
+    #[test]
+    fn execute_without_check_at_end_of_file_fails_to_parse() {
+        let content = "\
+// RUN: publish
+module 0x42::store { public fun put() {} public fun get() {} }
+// RUN: execute 0x42::store::put --commit
+// CHECK: writes: none
+// RUN: execute 0x42::store::get
+";
+        assert_eq!(
+            parse_error(content),
+            "Execute step `0x42::store::get` has no CHECK directive"
+        );
+    }
+
+    #[test]
+    fn execute_without_check_before_another_step_fails_to_parse() {
+        let content = "\
+// RUN: publish
+module 0x42::store { public fun put() {} public fun get() {} }
+// RUN: execute 0x42::store::put --commit
+// RUN: execute 0x42::store::get
+// CHECK: results:
+";
+        assert_eq!(
+            parse_error(content),
+            "Execute step `0x42::store::put` has no CHECK directive"
+        );
     }
 }

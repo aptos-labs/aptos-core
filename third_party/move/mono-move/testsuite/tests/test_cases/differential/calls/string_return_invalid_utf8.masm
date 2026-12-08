@@ -1,0 +1,17 @@
+// Returns a `String` containing invalid UTF-8. Checks that the result shows
+// the encoded bytes and the UTF-8 decoding error.
+
+// RUN: publish
+module 0x1::string
+
+struct String has copy+drop+store
+  bytes: vector<u8>
+
+public fun invalid(): String
+    ld_u8 255
+    vec_pack <u8>, 1
+    pack String
+    ret
+
+// RUN: execute 0x1::string::invalid
+// CHECK: results: <0x01ff does not decode as Utf8String: malformed utf8>

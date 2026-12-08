@@ -1,17 +1,17 @@
 # mono-move-testsuite
 
-End-to-end differential tests for the MonoMove VM: each Move source (or assembly) input runs on both the V1 VM and MonoMove (v2), and their behavior is compared. Inputs may also pin specializer golden output (bytecode, stackless IR, micro-ops).
+End-to-end differential tests for the MonoMove VM: each Move source (or assembly) input runs on both the V1 VM and MonoMove (v2), and their behavior is compared. Inputs may also pin specializer golden output (bytecode, stackless IR, micro-ops, frame layout).
 
 ## Framework
 
-Tests use `datatest-stable` (a data-driven harness) over the cases under `tests/test_cases/differential/`. Inputs are `.move` (compiled with `move-compiler-v2`) or `.masm` (assembled with `move-asm`), selected by extension.
+`tests/differential.rs` builds one `libtest-mimic` trial per input it finds under `tests/test_cases/differential/`. Inputs are `.move` (compiled with `move-compiler-v2`) or `.masm` (assembled with `move-asm`), selected by extension.
 
 ## Directives
 
 Each input drives the pipeline with `// RUN:` lines:
 
-- `// RUN: publish [--print(<sections>)]` — destack plus per-function micro-op lowering. `--print` renders specializer golden output into the `.exp`; sections are any of `bytecode`, `stackless`, `micro-ops`. A function that cannot be lowered at publish time renders `skipped (<reason>)`.
-- `// RUN: execute <addr>::<mod>::<fn> --args ... [--heap-size <n>] [--commit]` paired with `// CHECK:` / `// CHECK-SUBSTR:` — runs the function on both the V1 VM and mono-move (v2) and checks they agree (and match the expected output). `--heap-size <n>` sizes the v2 heap in bytes to force garbage collection under allocation pressure (v1 has no such knob and ignores it). `--commit` adds a `writes:` segment (each resource write as `create`/`modify`/`delete`, or `none`) to the output and commits the writes to the storage later steps read (V1's when it ran), so a step can act on resources an earlier step left behind. Without it, the step's writes are discarded.
+- `// RUN: publish [--print(<sections>)]` — compiles the source that follows and installs its modules for both VMs (republishing replaces them). `--print` renders specializer golden output into the `.exp`; sections are any of `bytecode`, `stackless`, `micro-ops`, `frame-layout`. A function that cannot be lowered at publish time renders `skipped (<reason>)`.
+- `// RUN: execute <addr>::<mod>::<fn> [--type-args <t1>, ...] [--args <v1>, ...] [--heap-size <n>] [--commit]` paired with `// CHECK:` / `// CHECK-SUBSTR:` — runs the function on both the V1 VM and mono-move (v2) and checks they agree (and match the expected output). `--type-args` instantiates a generic function. `--args` takes literals for `bool`, integer, `address`, `signer`, and `&signer` parameters; results can be `bool`, integers, `address`, `signer`, `vector<u8>`, `vector<u64>`, or `0x1::string::String`. `--heap-size <n>` sizes the v2 heap in bytes to force garbage collection under allocation pressure (v1 has no such knob and ignores it). `--commit` adds a `writes:` segment (each resource write as `create`/`modify`/`delete`, or `none`) to the output and commits the writes to the storage later steps read (V1's when it ran), so a step can act on resources an earlier step left behind. Without it, the step's writes are discarded.
 - `// CHECK-GC-COUNT: <n>` — asserts mono-move (v2) ran exactly `n` garbage collections during the preceding `execute`. v2-only (the V1 VM has no GC); pair with `--heap-size` to drive collections deterministically.
 - `// CHECK-ERROR-PARITY` — asserts both VMs failed with a VM error and that v2's failure, mapped into v1 terms, matches the status code, sub-status, message, and error location v1 reported. Takes no argument: the expected value is v1's actual output. Move aborts are not covered (they carry no VM error to map, and `CHECK:` already compares them).
 - `// CHECK-V1: <literal>` / `// CHECK-V2: <literal>` (and the `-SUBSTR:` variants) — like `CHECK` / `CHECK-SUBSTR:`, but apply to only one VM. Use to pin a deliberate, documented divergence between V1 and v2; a step runs only the VMs its checks need.
