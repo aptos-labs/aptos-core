@@ -1,0 +1,271 @@
+=== micro-ops ===
+// module 0x42::copy_into_call_arg_gc
+
+fun consume() {
+  frame_data_size: 72
+  entry_gas: 102
+  code:
+    0: Move8 [16] <- [0] @0
+    1: SlotBorrow [24] <- &[8] @3
+    2: StoreImm8 [40] <- #2 @5
+    3: VecBorrow [48] <- &[24][[40]] (elem_size=1) @6
+    4: ReadRef [64] <- *[48] (size=1) @7
+    5: IntCast.u8->u64 [40] <- [64] @8
+    6: AddU64 [40] <- [16] + [40] @9
+    7: Move8 [0] <- [40] @10
+    8: Return @10
+}
+
+fun copy_local() {
+  frame_data_size: 40
+  entry_gas: 307
+  code:
+    0: StoreImmVec [24] <- const[0] @1
+    1: Move8 [16] <- [24] @2
+    2: Move8 [8] <- [0] @2
+    3: Move(16) [64] <- [8] @4
+    4: DeepCopyHeapPtrs [64] deep-copy ptrs at [8] @4
+    5: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @5
+    6: Move8 [32] <- [64] @5
+    7: Move(16) [64] <- [8] @7
+    8: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @7
+    9: AddU64 [32] <- [32] + [64] @8
+    10: Move8 [0] <- [32] @9
+    11: Return @9
+  safe_point_layouts:
+    0: []
+    4: [72]
+}
+
+fun id_d() {
+  frame_data_size: 16
+  entry_gas: 102
+  code:
+    0: Return @1
+}
+
+fun id_o() {
+  frame_data_size: 16
+  entry_gas: 102
+  code:
+    0: Return @1
+}
+
+fun id_oo() {
+  frame_data_size: 16
+  entry_gas: 102
+  code:
+    0: Return @1
+}
+
+fun id_p() {
+  frame_data_size: 16
+  entry_gas: 102
+  code:
+    0: Return @1
+}
+
+fun id_u() {
+  frame_data_size: 16
+  entry_gas: 102
+  code:
+    0: Return @1
+}
+
+fun local_field() {
+  frame_data_size: 64
+  entry_gas: 323
+  code:
+    0: StoreImm8 [32] <- #1 @0
+    1: StoreImmVec [40] <- const[0] @2
+    2: Move8 [56] <- [40] @3
+    3: Move8 [48] <- [0] @3
+    4: Move(16) [16] <- [48] @4
+    5: Move8 [8] <- [32] @4
+    6: Move(16) [88] <- [16] @6
+    7: DeepCopyHeapPtrs [88] deep-copy ptrs at [8] @6
+    8: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @9
+    9: Move8 [32] <- [8] @10
+    10: AddU64 [32] <- [88] + [32] @13
+    11: Move8 [0] <- [32] @14
+    12: Return @14
+  safe_point_layouts:
+    1: []
+    7: [96]
+}
+
+fun local_field_chain() {
+  frame_data_size: 104
+  entry_gas: 425
+  code:
+    0: StoreImm8 [40] <- #2 @0
+    1: StoreImm8 [48] <- #1 @1
+    2: StoreImmVec [56] <- const[0] @3
+    3: Move8 [72] <- [56] @4
+    4: Move8 [64] <- [0] @4
+    5: Move(16) [88] <- [64] @5
+    6: Move8 [80] <- [48] @5
+    7: Move(24) [16] <- [80] @6
+    8: Move8 [8] <- [40] @6
+    9: Move(16) [128] <- [24] @11
+    10: DeepCopyHeapPtrs [128] deep-copy ptrs at [8] @11
+    11: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @12
+    12: Move8 [40] <- [8] @13
+    13: AddU64 [40] <- [128] + [40] @16
+    14: Move8 [0] <- [40] @17
+    15: Return @17
+  safe_point_layouts:
+    2: []
+    10: [136]
+}
+
+fun read_ref() {
+  frame_data_size: 32
+  entry_gas: 278
+  code:
+    0: StoreImmVec [24] <- const[0] @1
+    1: Move8 [16] <- [24] @2
+    2: Move8 [8] <- [0] @2
+    3: SlotBorrow [56] <- &[8] @4
+    4: CallByNameExempt 0x42::copy_into_call_arg_gc::id_p @5
+    5: ReadRef [56] <- *[56] (size=16) @6
+    6: DeepCopyHeapPtrs [56] deep-copy ptrs at [8] @6
+    7: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @7
+    8: Move8 [0] <- [56] @8
+    9: Return @8
+  safe_point_layouts:
+    0: []
+    6: [64]
+}
+
+fun read_ref_second_arg() {
+  frame_data_size: 48
+  entry_gas: 328
+  code:
+    0: StoreImmVec [40] <- const[0] @1
+    1: Move8 [32] <- [40] @2
+    2: Move8 [24] <- [0] @2
+    3: SlotBorrow [72] <- &[24] @5
+    4: CallByNameExempt 0x42::copy_into_call_arg_gc::id_p @6
+    5: ReadRef [88] <- *[72] (size=16) @7
+    6: DeepCopyHeapPtrs [88] deep-copy ptrs at [8] @7
+    7: Move(16) [72] <- [8] @8
+    8: CallByNameExempt 0x42::copy_into_call_arg_gc::take_wide @8
+    9: Move8 [0] <- [72] @9
+    10: Return @9
+  safe_point_layouts:
+    0: []
+    6: [96]
+}
+
+fun ref_field() {
+  frame_data_size: 64
+  entry_gas: 354
+  code:
+    0: StoreImm8 [32] <- #1 @0
+    1: StoreImmVec [40] <- const[0] @2
+    2: Move8 [56] <- [40] @3
+    3: Move8 [48] <- [0] @3
+    4: Move(16) [16] <- [48] @4
+    5: Move8 [8] <- [32] @4
+    6: SlotBorrow [88] <- &[8] @6
+    7: CallByNameExempt 0x42::copy_into_call_arg_gc::id_o @7
+    8: ReadRefOffset [88] <- *([88]+8) (size=16) @8
+    9: DeepCopyHeapPtrs [88] deep-copy ptrs at [8] @8
+    10: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @10
+    11: Move8 [0] <- [88] @11
+    12: Return @11
+  safe_point_layouts:
+    1: []
+    9: [96]
+}
+
+fun ref_field_chain() {
+  frame_data_size: 104
+  entry_gas: 456
+  code:
+    0: StoreImm8 [40] <- #2 @0
+    1: StoreImm8 [48] <- #1 @1
+    2: StoreImmVec [56] <- const[0] @3
+    3: Move8 [72] <- [56] @4
+    4: Move8 [64] <- [0] @4
+    5: Move(16) [88] <- [64] @5
+    6: Move8 [80] <- [48] @5
+    7: Move(24) [16] <- [80] @6
+    8: Move8 [8] <- [40] @6
+    9: SlotBorrow [128] <- &[8] @8
+    10: CallByNameExempt 0x42::copy_into_call_arg_gc::id_oo @9
+    11: ReadRefOffset [128] <- *([128]+16) (size=16) @12
+    12: DeepCopyHeapPtrs [128] deep-copy ptrs at [8] @12
+    13: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @13
+    14: Move8 [0] <- [128] @14
+    15: Return @14
+  safe_point_layouts:
+    2: []
+    12: [136]
+}
+
+fun take_wide() {
+  frame_data_size: 88
+  entry_gas: 112
+  code:
+    0: Move8 [32] <- [16] @0
+    1: IntCast.u128->u64 [40] <- [0] @4
+    2: AddU64 [40] <- [32] + [40] @5
+    3: SlotBorrow [48] <- &[24] @6
+    4: StoreImm8 [32] <- #2 @8
+    5: VecBorrow [64] <- &[48][[32]] (elem_size=1) @9
+    6: ReadRef [80] <- *[64] (size=1) @10
+    7: IntCast.u8->u64 [32] <- [80] @11
+    8: AddU64 [32] <- [40] + [32] @12
+    9: Move8 [0] <- [32] @13
+    10: Return @13
+}
+
+fun variant_field() {
+  frame_data_size: 56
+  entry_gas: 319
+  code:
+    0: StoreImmVec [16] <- const[0] @1
+    1: Move8 [32] <- [16] @2
+    2: Move8 [24] <- [0] @2
+    3: StoreImm8 [40] <- #1 @3
+    4: EnumNew [8] desc=4 tag #1 @4
+    5: HeapMoveTo [8]+8 <- [24] (size=16) @4
+    6: HeapMoveTo8 [8]+24 <- [40] @4
+    7: SlotBorrow [80] <- &[8] @6
+    8: CallByNameExempt 0x42::copy_into_call_arg_gc::id_u @7
+    9: HeapReadOffset(16) [80] <- (*[80]).8 @8
+    10: DeepCopyHeapPtrs [80] deep-copy ptrs at [8] @8
+    11: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @10
+    12: Move8 [0] <- [80] @11
+    13: Return @11
+  safe_point_layouts:
+    0: []
+    4: []
+    10: [88]
+}
+
+fun variant_field_by_tag() {
+  frame_data_size: 64
+  entry_gas: 343
+  code:
+    0: StoreImm16 [16] <- #1 @0
+    1: StoreImmVec [32] <- const[0] @2
+    2: Move8 [48] <- [32] @3
+    3: Move8 [40] <- [0] @3
+    4: EnumNew [8] desc=3 tag #1 @4
+    5: HeapMoveTo [8]+8 <- [16] (size=16) @4
+    6: HeapMoveTo [8]+24 <- [40] (size=16) @4
+    7: SlotBorrow [88] <- &[8] @6
+    8: CallByNameExempt 0x42::copy_into_call_arg_gc::id_d @7
+    9: EnumReadVariantFieldByTag(16) [88] <- (*[88]) by tag [Some(16), Some(24)] @8
+    10: DeepCopyHeapPtrs [88] deep-copy ptrs at [8] @8
+    11: CallByNameExempt 0x42::copy_into_call_arg_gc::consume @10
+    12: Move8 [0] <- [88] @11
+    13: Return @11
+  safe_point_layouts:
+    1: []
+    4: []
+    10: [96]
+}
