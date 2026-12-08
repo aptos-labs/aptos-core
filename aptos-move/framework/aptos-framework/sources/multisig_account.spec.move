@@ -679,9 +679,9 @@ spec aptos_framework::multisig_account {
         metadata_values:vector<vector<u8>>,
     ) {
         use std::signer;
-        // Owner validation, metadata and account-resource aborts are not specified.
-        pragma aborts_if_is_partial;
         let multisig_address = signer::address_of(multisig_account);
+        // The account exists after creation, so rotating its key and revoking the offers cannot abort.
+        include CreateWithOwnersInternalAbortsIf;
         include CreateMultisigAccountAbortsIfAndEnsures;
         // The auth key is rotated to zero and any signer or rotation capability offer is revoked.
         let post account_resource = global<account::Account>(multisig_address);
@@ -860,14 +860,15 @@ spec aptos_framework::multisig_account {
     ) {
         use std::signer;
         use std::features;
-        // Partial: the per-transaction aborts after the first vote are not specified.
-        pragma aborts_if_is_partial;
         let pre = global<MultisigAccount>(multisig_account);
         let post post_r = global<MultisigAccount>(multisig_account);
         let voting = starting_sequence_number <= final_sequence_number;
         aborts_if !features::spec_is_enabled(features::MULTISIG_V2_ENHANCEMENT);
         aborts_if voting && !exists<MultisigAccount>(multisig_account);
         aborts_if voting && !vector::spec_contains(pre.owners, signer::address_of(owner));
+        // Every transaction in the range must exist, i.e. lie between the last executed and the next one.
+        aborts_if voting && starting_sequence_number <= pre.last_executed_sequence_number;
+        aborts_if voting && final_sequence_number >= pre.next_sequence_number;
         // Only votes change.
         ensures post_r.owners == pre.owners;
         ensures post_r.num_signatures_required == pre.num_signatures_required;
@@ -980,8 +981,27 @@ spec aptos_framework::multisig_account {
         metadata_values: vector<vector<u8>>,
     ) {
         use std::signer;
-        use std::features;
         pragma verify = true;
+        let multisig_address = signer::address_of(multisig_account);
+        include CreateWithOwnersInternalAbortsIf;
+        ensures exists<MultisigAccount>(multisig_address);
+        let post multisig = global<MultisigAccount>(multisig_address);
+        ensures multisig.owners == owners;
+        ensures multisig.num_signatures_required == num_signatures_required;
+        /// [high-level-req-9.2]
+        ensures multisig.last_executed_sequence_number == 0;
+        ensures multisig.next_sequence_number == 1;
+    }
+
+    /// The aborts of `create_with_owners_internal`.
+    spec schema CreateWithOwnersInternalAbortsIf {
+        use std::signer;
+        use std::features;
+        multisig_account: &signer;
+        owners: vector<address>;
+        num_signatures_required: u64;
+        metadata_keys: vector<String>;
+        metadata_values: vector<vector<u8>>;
         let multisig_address = signer::address_of(multisig_account);
         aborts_if !features::spec_is_enabled(features::MULTISIG_ACCOUNTS);
         aborts_if num_signatures_required == 0 || num_signatures_required > len(owners);
@@ -996,13 +1016,6 @@ spec aptos_framework::multisig_account {
         aborts_if len(metadata_keys) != len(metadata_values);
         aborts_if exists m in 0..len(metadata_keys), n in 0..len(metadata_keys):
             m < n && metadata_keys[m] == metadata_keys[n];
-        ensures exists<MultisigAccount>(multisig_address);
-        let post multisig = global<MultisigAccount>(multisig_address);
-        ensures multisig.owners == owners;
-        ensures multisig.num_signatures_required == num_signatures_required;
-        /// [high-level-req-9.2]
-        ensures multisig.last_executed_sequence_number == 0;
-        ensures multisig.next_sequence_number == 1;
     }
 
     spec update_metadata_internal(

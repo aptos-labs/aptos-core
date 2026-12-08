@@ -504,10 +504,22 @@ spec aptos_framework::staking_contract {
         recipient: address,
         coins_amount: u64,
     ) {
-        // Partial: the aborts of the share-pool updates are not specified.
+        // Partial: the aborts of the commission transfers in `update_distribution_pool` are not specified.
         pragma aborts_if_is_partial;
         let pool_address = staking_contract.pool_address;
         aborts_if !exists<stake::StakePool>(pool_address);
+        let pending_inactive = global<stake::StakePool>(pool_address).pending_inactive.value;
+        aborts_if pending_inactive + coins_amount > MAX_U64;
+        // If the pool is already valued at pending_inactive, the update is a no-op and buy-in sees the old pool.
+        let pool = staking_contract.distribution_pool;
+        let new_shares = pool_u64::spec_amount_to_shares_with_total_coins(pool, coins_amount, pool.total_coins);
+        aborts_if pool.total_coins == pending_inactive && pool.total_shares + new_shares > MAX_U64;
+        aborts_if pool.total_coins == pending_inactive && coins_amount > 0
+            && simple_map::spec_contains_key(pool.shares, recipient)
+            && simple_map::spec_get(pool.shares, recipient) + new_shares > MAX_U64;
+        aborts_if pool.total_coins == pending_inactive && coins_amount > 0
+            && !simple_map::spec_contains_key(pool.shares, recipient)
+            && new_shares > 0 && len(pool.shareholders) >= pool.shareholders_limit;
         // Only the distribution pool changes.
         ensures staking_contract.principal == old(staking_contract).principal;
         ensures staking_contract.pool_address == old(staking_contract).pool_address;
