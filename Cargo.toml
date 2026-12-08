@@ -571,7 +571,7 @@ colored = "3.1.1"
 concurrent-queue = "2.2.0"
 console-subscriber = "0.4.1"
 core_affinity = "0.8.1"
-coset = "0.3"
+coset = "0.4"
 criterion = "0.8.2"
 crossbeam = "0.8.5"
 crossbeam-channel = "0.5.17"
@@ -627,7 +627,7 @@ futures-channel = "0.3.29"
 futures-core = "0.3.29"
 futures-util = "0.3.29"
 fxhash = "0.2.1"
-gcp-bigquery-client = "0.16.8"
+gcp-bigquery-client = "0.28.0"
 generic-array = { version = "0.14.7", features = ["serde"] }
 get-size = { version = "0.1.4", features = ["derive"] }
 get_if_addrs = "0.5.3"
@@ -728,9 +728,9 @@ owo-colors = "4.4.0"
 p256 = { version = "0.13.2" }
 pairing = "0.23"
 parking_lot = "0.12.0"
-passkey-authenticator = { version = "0.2.0", features = ["testable"] }
-passkey-client = { version = "0.2.0" }
-passkey-types = { version = "0.2.0" }
+passkey-authenticator = { version = "0.5.0", features = ["testable"] }
+passkey-client = { version = "0.5.0" }
+passkey-types = { version = "0.5.0" }
 paste = "1.0.7"
 pathsearch = "0.2.0"
 pbjson = "0.5.1"
@@ -741,7 +741,7 @@ plotters = { version = "0.3.5", default-features = false }
 poem = { version = "3.1.7", features = ["anyhow", "compression", "rustls"] }
 poem-openapi = { version = "5.1.2", features = ["swagger-ui", "url"] }
 poem-openapi-derive = "5.1.1"
-pprof = { version = "0.15", features = ["flamegraph", "protobuf-codec"] }
+pprof = { version = "0.15", features = ["protobuf-codec"] }
 pretty = "0.12.5"
 pretty_assertions = "1.2.1"
 prettydiff = "0.9.0"
@@ -874,7 +874,7 @@ ureq = { version = "1.5.4", features = [
     "json",
     "native-tls",
 ], default-features = false }
-url = { version = "2.5.8", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 usdt = "0.6.0"
 uuid = { version = "1.29.0", features = ["v4", "serde"] }
 variant_count = "1.2.1"
