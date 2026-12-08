@@ -182,6 +182,7 @@ spec aptos_framework::object {
     spec create_user_derived_object(creator_address: address, derive_ref: &DeriveRef): ConstructorRef {
         let obj_addr = spec_create_user_derived_object_address(creator_address, derive_ref.self);
         aborts_if exists<ObjectCore>(obj_addr);
+        modifies global<ObjectCore>(obj_addr);
 
         ensures exists<ObjectCore>(obj_addr);
         ensures global<ObjectCore>(obj_addr) == ObjectCore {
@@ -377,6 +378,7 @@ spec aptos_framework::object {
 
     spec disable_ungated_transfer(self: &TransferRef) {
         aborts_if !exists<ObjectCore>(self.self);
+        modifies global<ObjectCore>(self.self);
         ensures global<ObjectCore>(self.self).allow_ungated_transfer == false;
     }
 
@@ -451,6 +453,8 @@ spec aptos_framework::object {
     spec set_untransferable(self: &ConstructorRef) {
         aborts_if !exists<ObjectCore>(self.self);
         aborts_if exists<Untransferable>(self.self);
+        modifies global<ObjectCore>(self.self);
+        modifies global<Untransferable>(self.self);
         ensures exists<Untransferable>(self.self);
         ensures global<ObjectCore>(self.self).allow_ungated_transfer == false;
     }
