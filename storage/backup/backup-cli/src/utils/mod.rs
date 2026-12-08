@@ -277,7 +277,7 @@ impl RestoreRunMode {
     pub fn has_native_store(&self, kind: SnapshotKind) -> bool {
         match self {
             Self::Restore { restore_handler } => match kind {
-                SnapshotKind::State => false,
+                SnapshotKind::State | SnapshotKind::HotState => false,
                 SnapshotKind::Position => restore_handler.has_position_store(),
                 SnapshotKind::Collateral => restore_handler.has_collateral_store(),
             },
@@ -293,7 +293,7 @@ impl RestoreRunMode {
     ) -> Result<StateSnapshotRestore<StateKey, StateValue>> {
         match self {
             Self::Restore { restore_handler } => match kind {
-                SnapshotKind::State => Err(not_a_native_store(kind)),
+                SnapshotKind::State | SnapshotKind::HotState => Err(not_a_native_store(kind)),
                 SnapshotKind::Position => {
                     restore_handler.get_position_restore_receiver(version, expected_root_hash)
                 },
@@ -322,7 +322,7 @@ impl RestoreRunMode {
     ) -> Result<()> {
         match self {
             Self::Restore { restore_handler } => match kind {
-                SnapshotKind::State => Err(not_a_native_store(kind)),
+                SnapshotKind::State | SnapshotKind::HotState => Err(not_a_native_store(kind)),
                 SnapshotKind::Position => {
                     restore_handler.reset_position_store(version, expected_root_hash)
                 },

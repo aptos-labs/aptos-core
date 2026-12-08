@@ -56,6 +56,10 @@ pub struct StateSnapshotBackup {
     /// `version` commits a collateral state root. Proved by the same `proof` above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collateral: Option<NativeSnapshotBackup>,
+    /// Hot state at the same version, present when the transaction info at `version` commits a
+    /// hot state root. Records are `(StateKey, HotStateValue)`. Proved by the same `proof` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_state: Option<NativeSnapshotBackup>,
 }
 
 /// A native store's section of a state snapshot backup.
@@ -74,6 +78,7 @@ pub enum SnapshotKind {
     State,
     Position,
     Collateral,
+    HotState,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +100,9 @@ impl SnapshotKind {
             (Self::Collateral, SnapshotEndpoint::ItemCount) => "collateral_state_item_count",
             (Self::Collateral, SnapshotEndpoint::Chunk) => "collateral_state_snapshot_chunk",
             (Self::Collateral, SnapshotEndpoint::RangeProof) => "collateral_state_range_proof",
+            (Self::HotState, SnapshotEndpoint::ItemCount) => "hot_state_item_count",
+            (Self::HotState, SnapshotEndpoint::Chunk) => "hot_state_snapshot_chunk",
+            (Self::HotState, SnapshotEndpoint::RangeProof) => "hot_state_range_proof",
         }
     }
 
@@ -104,6 +112,7 @@ impl SnapshotKind {
             Self::State => "state",
             Self::Position => "position",
             Self::Collateral => "collateral",
+            Self::HotState => "hot",
         }
     }
 }
