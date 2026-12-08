@@ -754,7 +754,7 @@ fn assert_cold_writes(
                     .map(|w| {
                         (
                             w.version,
-                            w.state_key.clone(),
+                            w.state_key.clone().unwrap(),
                             w.value.clone(),
                             w.superseded_version,
                         )

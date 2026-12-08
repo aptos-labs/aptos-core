@@ -1094,7 +1094,7 @@ impl StateStore {
                 writes.iter().try_for_each(|kv_write| {
                     let write = kv_write.write;
                     batch.put::<StateValueByKeyHashSchema>(
-                        &(*write.state_key.crypto_hash_ref(), write.version),
+                        &(write.key_hash, write.version),
                         &write.value,
                     )
                 })
@@ -1236,11 +1236,10 @@ impl StateStore {
 
         for kv_write in writes {
             let write = kv_write.write;
-            let key = &write.state_key;
             if write.value.is_none() {
                 // This is a tombstone, can be pruned once this `version` goes out of the pruning
                 // window.
-                Self::put_state_kv_index(batch, write.version, write.version, key);
+                Self::put_state_kv_index(batch, write.version, write.version, write.key_hash);
             }
             let old_version = match kv_write.superseded_version {
                 // The superseded row can be pruned once the pruning window hits this `version`.
@@ -1249,7 +1248,7 @@ impl StateStore {
                 // find its row.
                 None => StaleStateValueByKeyHashIndex::NO_PREV_VERSION,
             };
-            Self::put_state_kv_index(batch, write.version, old_version, key);
+            Self::put_state_kv_index(batch, write.version, old_version, write.key_hash);
         }
     }
 
@@ -1257,14 +1256,14 @@ impl StateStore {
         batch: &mut NativeBatch,
         stale_since_version: Version,
         version: Version,
-        key: &StateKey,
+        state_key_hash: HashValue,
     ) {
         batch
             .put::<StaleStateValueIndexByKeyHashSchema>(
                 &StaleStateValueByKeyHashIndex {
                     stale_since_version,
                     version,
-                    state_key_hash: key.hash(),
+                    state_key_hash,
                 },
                 &(),
             )
