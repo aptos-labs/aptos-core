@@ -7,11 +7,12 @@
 //! `to_make_hot` set. The invariants under test are: a slot only *read* in the block is promoted, a
 //! slot the block *writes* (by any transaction) is not, and the promotion set is identical under
 //! sequential and parallel execution. Targeted tests cover each kind of read the VM records (plain
-//! resources, resource-group members, table items, modules, on-chain configs) plus the `exists`
-//! behavior and discard handling, and — for each write kind enumerated by `storage_keys_written`
-//! (plain resources, resource groups, aggregator v1 materializations/deltas, in-place delayed
-//! fields, and modules) — that a written slot is excluded from promotion. On top of `to_make_hot`,
-//! the epilogue's write set also promotes the slots the epilogue itself reads.
+//! resources, resource-group members, table items, on-chain configs) plus the `exists` behavior,
+//! discard handling and a block cut short by the block gas limit, and — for each write kind
+//! enumerated by `storage_keys_written` (plain resources, resource groups, aggregator v1
+//! materializations/deltas, and in-place delayed fields) — that a written slot is excluded from
+//! promotion. Module reads are not recorded, so a module is never promoted. On top of
+//! `to_make_hot`, the epilogue's write set also promotes the slots the epilogue itself reads.
 
 use crate::{aggregator, assert_success, tests::common, MoveHarness};
 use aptos_block_executor::txn_provider::default::DefaultTxnProvider;
@@ -27,7 +28,7 @@ use aptos_types::{
     },
     chain_id::ChainId,
     move_utils::MemberId,
-    on_chain_config::{CurrentTimeMicroseconds, Features},
+    on_chain_config::{BlockGasLimitType, CurrentTimeMicroseconds, Features},
     state_store::{
         state_key::{inner::StateKeyInner, StateKey},
         table::TableHandle,
@@ -40,8 +41,7 @@ use aptos_types::{
 };
 use aptos_vm::{aptos_vm::AptosVMBlockExecutor, VMBlockExecutor};
 use move_core_types::{
-    account_address::AccountAddress, ident_str, language_storage::StructTag,
-    parser::parse_struct_tag,
+    account_address::AccountAddress, language_storage::StructTag, parser::parse_struct_tag,
 };
 use std::collections::BTreeSet;
 
@@ -60,12 +60,29 @@ fn execute_and_get_hot_state_promotions(
     BTreeSet<StateKey>,
     BTreeSet<StateKey>,
 ) {
+    execute_with_config(h, txns, concurrency_level, onchain_config())
+}
+
+/// The hot state accumulator requires `add_block_limit_outcome_onchain`; `with_features` turns on
+/// `hotness_in_epilogue` (in default features), which selects the V2 epilogue payload carrying
+/// `to_make_hot`.
+fn onchain_config() -> BlockExecutorConfigFromOnchain {
+    BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default())
+}
+
+/// As [`execute_and_get_hot_state_promotions`], with the given on-chain config.
+fn execute_with_config(
+    h: &MoveHarness,
+    txns: Vec<Transaction>,
+    concurrency_level: usize,
+    onchain_config: BlockExecutorConfigFromOnchain,
+) -> (
+    Vec<TransactionStatus>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+    BTreeSet<StateKey>,
+) {
     let local_config = BlockExecutorLocalConfig::default_with_concurrency_level(concurrency_level);
-    // The hot state accumulator requires `add_block_limit_outcome_onchain`;
-    // `with_features` turns on `hotness_in_epilogue` (in default features), which
-    // selects the V2 epilogue payload carrying `to_make_hot`.
-    let onchain_config =
-        BlockExecutorConfigFromOnchain::on_but_large_for_test().with_features(&Features::default());
     let txn_provider = DefaultTxnProvider::new_without_info(into_signature_verified_block(txns));
     let block_output = AptosVMBlockExecutor::new_with_local_config(local_config)
         .execute_block(
@@ -197,20 +214,19 @@ fn read_txn(
     )
 }
 
-/// Creates a harness with the `read_helper` package published at `0xcafe`, returning the harness
-/// and the publisher account (needed to republish the package within a block).
-fn new_harness_with_package() -> (MoveHarness, Account) {
+/// Creates a harness with the `read_helper` package published at `0xcafe`.
+fn new_harness_with_package() -> MoveHarness {
     let mut h = MoveHarness::new();
     let publisher = h.new_account_at(helper_address());
     assert_success!(h.publish_package(&publisher, &common::test_dir_path("hot_state.data/pack")));
-    (h, publisher)
+    h
 }
 
 /// As [`new_harness_with_package`], plus an `owner` account that already holds the read targets
 /// (`Plain`, `InGroup`, `TableHolder`), created in a prior applied transaction so a later block
 /// only reads them.
 fn setup() -> (MoveHarness, Account) {
-    let (mut h, _publisher) = new_harness_with_package();
+    let mut h = new_harness_with_package();
     let owner = h.new_account_with_key_pair();
     assert_success!(h.run_entry_function(&owner, helper_fn("init"), vec![], vec![]));
     (h, owner)
@@ -443,38 +459,13 @@ fn test_delayed_field_write_excludes_promotion() {
     );
 }
 
-/// Modules executed by a transaction are reads; ones not (re)published in the block are promoted.
-/// Covers both the user module served from the state view and a framework module served from the
-/// global module cache (recorded via `ReadRecordingCodeStorage`).
+/// Module reads are not recorded, so no module is promoted, whether an entry function, a script or
+/// the epilogue runs it. The data they read is promoted as usual.
 #[test]
-fn test_module_reads_are_promoted() {
+fn test_module_reads_are_not_promoted() {
     let (mut h, owner) = setup();
     let reader = h.new_account_with_key_pair();
-    let txns = vec![read_txn(&mut h, &reader, "read_only", owner.address())];
-
-    let (statuses, promoted, _written) = promotions(&h, txns);
-    assert_all_success(&statuses);
-
-    // User module, served from the state view.
-    assert!(promoted.contains(&StateKey::module(
-        &helper_address(),
-        ident_str!("read_helper")
-    )));
-    // Framework module, served from the global module cache.
-    assert!(promoted.contains(&StateKey::module(&AccountAddress::ONE, ident_str!("coin"))));
-}
-
-/// A script transaction's declared module dependencies are recorded as reads and promoted. This
-/// exercises the recording hook in `validate_and_execute_script`, which records the script's
-/// immediate dependencies directly from the loaded script rather than from the loader's
-/// verified-script-cache-gated dependency fetches — the property that keeps the promotion set
-/// independent of execution schedule. (A block test can't force the committing incarnation to hit
-/// a warm script cache, so this asserts the deps are recorded and promoted and that sequential and
-/// parallel agree, not the schedule-independence directly.)
-#[test]
-fn test_script_module_dependencies_are_promoted() {
-    let (mut h, owner) = setup();
-    let reader = h.new_account_with_key_pair();
+    let script_sender = h.new_account_with_key_pair();
 
     let package = BuiltPackage::build(
         common::test_dir_path("hot_state.data/pack"),
@@ -485,73 +476,31 @@ fn test_script_module_dependencies_are_promoted() {
         .extract_script_code()
         .pop()
         .expect("read_script must exist");
-    let script_txn = Transaction::UserTransaction(h.create_script(&reader, script, vec![], vec![
-        TransactionArgument::Address(*owner.address()),
-    ]));
-
-    let (statuses, promoted, written) = promotions(&h, vec![script_txn]);
-    assert_all_success(&statuses);
-
-    // The user module and framework module the script directly depends on are read (not written),
-    // so both must be promoted.
-    let read_helper = StateKey::module(&helper_address(), ident_str!("read_helper"));
-    let coin = StateKey::module(&AccountAddress::ONE, ident_str!("coin"));
-    assert!(
-        promoted.contains(&read_helper),
-        "the script's user module dependency must be promoted",
-    );
-    assert!(
-        promoted.contains(&coin),
-        "the script's framework module dependency must be promoted",
-    );
-    // The plain resource the script reads via the helper must also be promoted.
-    let plain = StateKey::resource(owner.address(), &helper_struct("Plain")).unwrap();
-    assert!(
-        promoted.contains(&plain),
-        "the read resource must be promoted"
-    );
-
-    for key in [read_helper, coin, plain] {
-        assert!(!written.contains(&key));
-    }
-}
-
-/// A module (re)published in the block is written, so it must be excluded from promotion even when
-/// another transaction in the same block executes (reads) it. Mirrors `test_module_reads_are_promoted`,
-/// where the same module — only read — is promoted.
-#[test]
-fn test_republished_module_not_promoted() {
-    let (mut h, publisher) = new_harness_with_package();
-    let owner = h.new_account_with_key_pair();
-    assert_success!(h.run_entry_function(&owner, helper_fn("init"), vec![], vec![]));
-    let reader = h.new_account_with_key_pair();
-
-    // One txn executes `read_helper` (recording its module as a read); a later txn republishes the
-    // package (a compatible upgrade, writing every module slot). The module is read and written in
-    // the same block.
-    let republish = h.create_publish_package(
-        &publisher,
-        &common::test_dir_path("hot_state.data/pack"),
-        None,
-        |_| {},
-    );
     let txns = vec![
-        read_txn(&mut h, &reader, "read_plain", owner.address()),
-        Transaction::UserTransaction(republish),
+        read_txn(&mut h, &reader, "read_only", owner.address()),
+        Transaction::UserTransaction(h.create_script(&script_sender, script, vec![], vec![
+            TransactionArgument::Address(*owner.address()),
+        ])),
     ];
 
-    let (statuses, promoted, written) = promotions(&h, txns);
+    let (statuses, to_make_hot, epilogue_hotness, _written) =
+        promotions_with_epilogue_hotness(&h, txns);
     assert_all_success(&statuses);
 
-    let module = StateKey::module(&helper_address(), ident_str!("read_helper"));
+    // Only the script reads it.
+    let plain = StateKey::resource(owner.address(), &helper_struct("Plain")).unwrap();
     assert!(
-        written.contains(&module),
-        "republishing must write the module slot",
+        to_make_hot.contains(&plain),
+        "the resource read by the script must be promoted",
     );
-    assert!(
-        !promoted.contains(&module),
-        "a module written in the block must not be promoted, even though another txn read it",
-    );
+    // The epilogue hotness includes `to_make_hot`.
+    for key in &epilogue_hotness {
+        assert!(
+            !matches!(key.inner(), StateKeyInner::AccessPath(path) if path.is_code()),
+            "module {:?} is promoted",
+            key,
+        );
+    }
 }
 
 /// On-chain configs read during the prologue/execution are promoted when the block does not write
@@ -679,7 +628,7 @@ fn test_discarded_txn_reads_not_promoted() {
 /// that sequential and parallel execution agree.
 #[test]
 fn test_block_promotions_cover_reads_and_exclude_writes() {
-    let (mut h, _publisher) = new_harness_with_package();
+    let mut h = new_harness_with_package();
     let alice = h.new_account_with_key_pair();
     let bob = h.new_account_with_key_pair();
     // Charlie signs nothing in the block below, so nothing writes his account resource and the
@@ -700,17 +649,6 @@ fn test_block_promotions_cover_reads_and_exclude_writes() {
 
     let (statuses, promoted, written) = promotions(&h, txns);
     assert_all_success(&statuses);
-
-    // Modules executed by the transactions are read but not written in this block, so they must be
-    // promoted (a framework module and the user-published one).
-    assert!(promoted.contains(&StateKey::module(
-        &AccountAddress::ONE,
-        ident_str!("aptos_account")
-    )));
-    assert!(promoted.contains(&StateKey::module(
-        &helper_address(),
-        ident_str!("read_helper")
-    )));
 
     // The following are read but never written in this block, so they must be promoted.
     for key in [
@@ -757,18 +695,87 @@ fn test_epilogue_reads_are_promoted() {
         promotions_with_epilogue_hotness(&h, txns);
     assert_all_success(&statuses);
 
-    // Fee distribution reads `PendingTransactionFee`, which holds a `BigOrderedMap`. With no fees to
-    // record, it doesn't write it.
-    for key in [
-        StateKey::module(&AccountAddress::ONE, ident_str!("big_ordered_map")),
-        StateKey::resource(
-            &AccountAddress::ONE,
-            &parse_struct_tag("0x1::stake::PendingTransactionFee").unwrap(),
-        )
-        .unwrap(),
-    ] {
-        assert!(!to_make_hot.contains(&key), "{:?} is in the payload", key);
-        assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
-        assert!(!written.contains(&key));
+    // Fee distribution reads `PendingTransactionFee`. With no fees to record, it doesn't write it.
+    let key = StateKey::resource(
+        &AccountAddress::ONE,
+        &parse_struct_tag("0x1::stake::PendingTransactionFee").unwrap(),
+    )
+    .unwrap();
+    assert!(!to_make_hot.contains(&key), "{:?} is in the payload", key);
+    assert!(epilogue_hotness.contains(&key), "{:?} is not promoted", key);
+    assert!(!written.contains(&key));
+}
+
+fn onchain_config_with_block_gas_limit(block_gas_limit: u64) -> BlockExecutorConfigFromOnchain {
+    let mut config = onchain_config();
+    match &mut config.block_gas_limit_type {
+        BlockGasLimitType::ComplexLimitV1 {
+            effective_block_gas_limit,
+            ..
+        } => *effective_block_gas_limit = block_gas_limit,
+        BlockGasLimitType::NoLimit | BlockGasLimitType::Limit(_) => {
+            unreachable!("the test config has a complex limit")
+        },
+    }
+    config
+}
+
+/// A block cut short by the block gas limit only promotes what the transactions before the cut
+/// read. Parallel execution also runs later transactions speculatively, and their reads must not
+/// leak into the promotions.
+#[test]
+fn test_block_cut_by_gas_limit_promotes_committed_reads_only() {
+    const NUM_TXNS: usize = 12;
+
+    let (mut h, _owner) = setup();
+    // Each transaction looks for a resource under an address no other transaction touches.
+    let targets: Vec<_> = (0..NUM_TXNS)
+        .map(|_| *h.new_account_with_key_pair().address())
+        .collect();
+    let txns: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            let sender = h.new_account_with_key_pair();
+            read_txn(&mut h, &sender, "check_exists", target)
+        })
+        .collect();
+    let num_committed = |statuses: &[TransactionStatus]| {
+        statuses[..NUM_TXNS]
+            .iter()
+            .filter(|status| !status.is_retry())
+            .count()
+    };
+
+    // Find a limit that cuts the block partway.
+    let mut block_gas_limit = 1;
+    let (statuses, sequential, sequential_hotness) = loop {
+        let (statuses, to_make_hot, hotness, _) = execute_with_config(
+            &h,
+            txns.clone(),
+            1,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        if num_committed(&statuses) >= 3 {
+            break (statuses, to_make_hot, hotness);
+        }
+        block_gas_limit *= 2;
+    };
+    assert!(num_committed(&statuses) < NUM_TXNS, "the block is not cut");
+    for (i, target) in targets.iter().enumerate() {
+        let key = StateKey::resource(target, &helper_struct("Plain")).unwrap();
+        assert_eq!(sequential.contains(&key), i < num_committed(&statuses));
+    }
+
+    // How far speculation gets past the cut varies from run to run.
+    for _ in 0..10 {
+        let (parallel_statuses, parallel, parallel_hotness, _) = execute_with_config(
+            &h,
+            txns.clone(),
+            8,
+            onchain_config_with_block_gas_limit(block_gas_limit),
+        );
+        assert_eq!(statuses, parallel_statuses);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential_hotness, parallel_hotness);
     }
 }
