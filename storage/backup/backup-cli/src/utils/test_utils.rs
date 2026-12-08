@@ -9,15 +9,31 @@ use aptos_config::{
     },
     utils::get_available_port,
 };
+use aptos_crypto::{
+    hash::{CryptoHash, ACCUMULATOR_PLACEHOLDER_HASH},
+    HashValue,
+};
 use aptos_db::{
-    db::test_helper::{arb_blocks_to_commit, arb_blocks_to_commit_with_positions},
+    db::test_helper::{
+        arb_blocks_to_commit, arb_blocks_to_commit_with_collateral,
+        arb_blocks_to_commit_with_positions,
+    },
     AptosDB,
 };
 use aptos_proptest_helpers::ValueGenerator;
+use aptos_storage_interface::DbReader;
 use aptos_temppath::TempPath;
 use aptos_types::{
-    ledger_info::LedgerInfoWithSignatures,
-    transaction::{TransactionToCommit, Version},
+    aggregate_signature::AggregateSignature,
+    block_info::BlockInfo,
+    epoch_state::EpochState,
+    ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
+    transaction::{
+        BlockEndInfo, ExecutionStatus, Transaction, TransactionAuxiliaryData, TransactionInfo,
+        TransactionToCommit, Version,
+    },
+    validator_verifier::ValidatorVerifier,
+    write_set::WriteSet,
 };
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -52,13 +68,85 @@ pub fn tmp_db_with_random_positions() -> (
     Vec<(Vec<TransactionToCommit>, LedgerInfoWithSignatures)>,
 ) {
     let tmpdir = TempPath::new();
-    let db = Arc::new(open_with_positions(tmpdir.path()));
+    let db = Arc::new(open_with_native_stores(tmpdir.path()));
     let blocks = ValueGenerator::new().generate(arb_blocks_to_commit_with_positions());
     commit_blocks(&db, &blocks);
     (tmpdir, db, blocks)
 }
 
-pub fn open_with_positions(path: &Path) -> AptosDB {
+/// Like [`tmp_db_with_random_content`], on a DB with native storage whose
+/// checkpoints commit collateral state roots.
+pub fn tmp_db_with_random_collateral() -> (
+    TempPath,
+    Arc<AptosDB>,
+    Vec<(Vec<TransactionToCommit>, LedgerInfoWithSignatures)>,
+) {
+    let tmpdir = TempPath::new();
+    let db = Arc::new(open_with_native_stores(tmpdir.path()));
+    let blocks = ValueGenerator::new().generate(arb_blocks_to_commit_with_collateral());
+    commit_blocks(&db, &blocks);
+    (tmpdir, db, blocks)
+}
+
+/// Like [`tmp_db_with_random_content`], ending with an empty epoch-ending block
+/// whose transaction info commits the hot state root.
+pub fn tmp_db_with_random_hot_state() -> (TempPath, Arc<AptosDB>) {
+    let (tmpdir, db, _blocks) = tmp_db_with_random_content();
+    end_epoch_committing_hot_root(&db);
+    (tmpdir, db)
+}
+
+/// Generated blocks don't commit hot roots, since those depend on how the DB
+/// maintains hot state. The empty block changes neither tree, so it can carry
+/// the roots the DB holds already.
+fn end_epoch_committing_hot_root(db: &AptosDB) {
+    let summary = db.get_pre_committed_ledger_summary().unwrap();
+    let version = summary.transaction_accumulator.num_leaves();
+    let txn = Transaction::block_epilogue_v0(HashValue::zero(), BlockEndInfo::new_empty());
+    let write_set = WriteSet::default();
+    let txn_info = TransactionInfo::builder_v1()
+        .transaction_hash(txn.committed_hash())
+        .state_change_hash(write_set.hash())
+        .event_root_hash(*ACCUMULATOR_PLACEHOLDER_HASH)
+        .state_checkpoint_hash(summary.state_summary.root_hash())
+        .hot_state_checkpoint_hash(summary.state_summary.hot_root_hash().unwrap())
+        .gas_used(0)
+        .status(ExecutionStatus::Success)
+        .build();
+
+    let latest_li = db.get_latest_ledger_info().unwrap();
+    let epoch = latest_li.ledger_info().next_block_epoch();
+    let ledger_info = LedgerInfoWithSignatures::new(
+        LedgerInfo::new(
+            BlockInfo::new(
+                epoch,
+                0, /* round */
+                HashValue::zero(),
+                summary
+                    .transaction_accumulator
+                    .append(&[txn_info.hash()])
+                    .root_hash(),
+                version,
+                latest_li.ledger_info().timestamp_usecs(),
+                Some(EpochState::new(epoch + 1, ValidatorVerifier::new(vec![]))),
+            ),
+            HashValue::zero(),
+        ),
+        AggregateSignature::empty(),
+    );
+    let txn_to_commit = TransactionToCommit::new(
+        txn,
+        txn_info,
+        write_set,
+        vec![], /* events */
+        true,   /* is_reconfig */
+        TransactionAuxiliaryData::default(),
+    );
+    db.save_transactions_for_test(&[txn_to_commit], version, Some(&ledger_info), true)
+        .unwrap();
+}
+
+pub fn open_with_native_stores(path: &Path) -> AptosDB {
     AptosDB::open(
         StorageDirPaths::from_path(path),
         false, /* readonly */
@@ -72,7 +160,7 @@ pub fn open_with_positions(path: &Path) -> AptosDB {
         None,
         HotStateConfig::default(),
     )
-    .expect("open with native-position storage")
+    .expect("open with native storage")
 }
 
 fn commit_blocks(db: &AptosDB, blocks: &[(Vec<TransactionToCommit>, LedgerInfoWithSignatures)]) {

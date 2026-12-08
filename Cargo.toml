@@ -816,7 +816,7 @@ shadow-rs = { version = "0.36.1", default-features = false, features = ["tzdb"] 
 shell-words = "1.1.1"
 signature = "2.1.0"
 siphasher = "1.0.4"
-slh-dsa = "=0.2.0-rc.4"
+slh-dsa = "=0.2.0"
 smallbitvec = "2.6.1"
 smallvec = "1.16.4"
 specializer = { path = "third_party/move/mono-move/specializer" }

@@ -3,7 +3,7 @@
 
 use crate::{
     backup_types::state_snapshot::manifest::{
-        PositionSnapshotBackup, SnapshotKind, StateSnapshotBackup, StateSnapshotChunk,
+        NativeSnapshotBackup, SnapshotKind, StateSnapshotBackup, StateSnapshotChunk,
     },
     metadata::Metadata,
     metrics::backup::BACKUP_TIMER,
@@ -20,7 +20,7 @@ use aptos_metrics_core::TimerHelper;
 use aptos_types::{
     ledger_info::LedgerInfoWithSignatures,
     proof::TransactionInfoWithProof,
-    state_store::{state_key::StateKey, state_value::StateValue},
+    state_store::{hot_state::HotStateValue, state_key::StateKey, state_value::StateValue},
     transaction::Version,
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -50,6 +50,7 @@ struct Chunk {
 
 struct ChunkerState<RecordStream> {
     record_stream: Option<RecordStream>,
+    kind: SnapshotKind,
     buf: BytesMut,
     chunk_first_key: HashValue,
     prev_record_len: usize,
@@ -62,12 +63,16 @@ impl<RecordStream> ChunkerState<RecordStream>
 where
     RecordStream: TryStream<Ok = Bytes, Error = anyhow::Error> + Unpin,
 {
-    async fn new(mut record_stream: RecordStream, max_chunk_size: usize) -> Result<Option<Self>> {
+    async fn new(
+        mut record_stream: RecordStream,
+        kind: SnapshotKind,
+        max_chunk_size: usize,
+    ) -> Result<Option<Self>> {
         let Some(first_record) = record_stream.try_next().await? else {
             return Ok(None);
         };
 
-        let chunk_first_key = Self::parse_key(&first_record)?;
+        let chunk_first_key = Self::parse_key(kind, &first_record)?;
         let prev_record_len = first_record.len();
 
         let mut buf = BytesMut::new();
@@ -76,6 +81,7 @@ where
 
         Ok(Some(Self {
             record_stream: Some(record_stream),
+            kind,
             buf,
             chunk_first_key,
             prev_record_len,
@@ -100,7 +106,8 @@ where
             let chunk_cut_opt = should_cut_chunk(&self.buf, &record_bytes, self.max_chunk_size)
                 .then(|| {
                     let bytes = self.buf.split().freeze();
-                    let last_key = Self::parse_key(&bytes[bytes.len() - self.prev_record_len..])?;
+                    let last_key =
+                        Self::parse_key(self.kind, &bytes[bytes.len() - self.prev_record_len..])?;
 
                     let chunk = Chunk {
                         bytes,
@@ -111,7 +118,7 @@ where
                     };
 
                     self.chunk_first_idx = self.current_idx + 1;
-                    self.chunk_first_key = Self::parse_key(&record_bytes)?;
+                    self.chunk_first_key = Self::parse_key(self.kind, &record_bytes)?;
 
                     Result::<_>::Ok(chunk)
                 })
@@ -139,6 +146,7 @@ where
     async fn last_chunk(self) -> Result<Chunk> {
         let Self {
             record_stream: state_snapshot_file,
+            kind,
             buf,
             chunk_first_key,
             prev_record_len,
@@ -153,7 +161,7 @@ where
         ensure!(!buf.is_empty(), "Last chunk can't be empty");
 
         let bytes = buf.freeze();
-        let last_key = Self::parse_key(&bytes[bytes.len() - prev_record_len..])?;
+        let last_key = Self::parse_key(kind, &bytes[bytes.len() - prev_record_len..])?;
 
         Ok(Chunk {
             bytes,
@@ -164,8 +172,13 @@ where
         })
     }
 
-    fn parse_key(record: &[u8]) -> Result<HashValue> {
-        let (key, _): (StateKey, StateValue) = bcs::from_bytes(record)?;
+    fn parse_key(kind: SnapshotKind, record: &[u8]) -> Result<HashValue> {
+        let key = match kind {
+            SnapshotKind::State | SnapshotKind::Position | SnapshotKind::Collateral => {
+                bcs::from_bytes::<(StateKey, StateValue)>(record)?.0
+            },
+            SnapshotKind::HotState => bcs::from_bytes::<(StateKey, HotStateValue)>(record)?.0,
+        };
         Ok(key.hash())
     }
 }
@@ -179,8 +192,12 @@ where
     RecordStream: TryStream<Ok = Bytes, Error = anyhow::Error> + Unpin,
 {
     /// `None` for an empty record stream.
-    async fn new(record_stream: RecordStream, max_chunk_size: usize) -> Result<Option<Self>> {
-        Ok(ChunkerState::new(record_stream, max_chunk_size)
+    async fn new(
+        record_stream: RecordStream,
+        kind: SnapshotKind,
+        max_chunk_size: usize,
+    ) -> Result<Option<Self>> {
+        Ok(ChunkerState::new(record_stream, kind, max_chunk_size)
             .await?
             .map(|state| Self { state: Some(state) }))
     }
@@ -248,18 +265,57 @@ impl StateSnapshotBackupController {
         let chunks = self
             .write_chunks(&backup_handle, SnapshotKind::State)
             .await?;
-        let positions = match txn_info.transaction_info().position_state_checkpoint_hash() {
-            Some(root_hash) => Some(PositionSnapshotBackup {
-                root_hash,
-                chunks: self
-                    .write_chunks(&backup_handle, SnapshotKind::Position)
-                    .await?,
-            }),
-            None => None,
-        };
+        let positions = self
+            .write_native_chunks(
+                &backup_handle,
+                SnapshotKind::Position,
+                txn_info.transaction_info().position_state_checkpoint_hash(),
+            )
+            .await?;
+        let collateral = self
+            .write_native_chunks(
+                &backup_handle,
+                SnapshotKind::Collateral,
+                txn_info
+                    .transaction_info()
+                    .collateral_state_checkpoint_hash(),
+            )
+            .await?;
+        let hot_state = self
+            .write_native_chunks(
+                &backup_handle,
+                SnapshotKind::HotState,
+                txn_info.transaction_info().hot_state_checkpoint_hash(),
+            )
+            .await?;
 
-        self.write_manifest(&backup_handle, proof_bytes, txn_info, chunks, positions)
-            .await
+        self.write_manifest(
+            &backup_handle,
+            proof_bytes,
+            txn_info,
+            chunks,
+            positions,
+            collateral,
+            hot_state,
+        )
+        .await
+    }
+
+    /// Backs up a native store's or the hot state's tree when the snapshot's
+    /// transaction info commits its root.
+    async fn write_native_chunks(
+        &self,
+        backup_handle: &BackupHandleRef,
+        kind: SnapshotKind,
+        committed_root: Option<HashValue>,
+    ) -> Result<Option<NativeSnapshotBackup>> {
+        let Some(root_hash) = committed_root else {
+            return Ok(None);
+        };
+        Ok(Some(NativeSnapshotBackup {
+            root_hash,
+            chunks: self.write_chunks(backup_handle, kind).await?,
+        }))
     }
 
     async fn write_chunks(
@@ -271,8 +327,8 @@ impl StateSnapshotBackupController {
             self.record_stream(kind, self.concurrent_data_requests)
                 .await?,
         );
-        let Some(chunker) = Chunker::new(record_stream, self.max_chunk_size).await? else {
-            ensure!(kind == SnapshotKind::Position, "State is empty.");
+        let Some(chunker) = Chunker::new(record_stream, kind, self.max_chunk_size).await? else {
+            ensure!(kind != SnapshotKind::State, "State is empty.");
             return Ok(vec![]);
         };
 
@@ -419,6 +475,8 @@ impl StateSnapshotBackupController {
         match kind {
             SnapshotKind::State => "",
             SnapshotKind::Position => "position-",
+            SnapshotKind::Collateral => "collateral-",
+            SnapshotKind::HotState => "hot-",
         }
     }
 
@@ -509,7 +567,9 @@ impl StateSnapshotBackupController {
         proof_bytes: Vec<u8>,
         txn_info: TransactionInfoWithProof,
         chunks: Vec<StateSnapshotChunk>,
-        positions: Option<PositionSnapshotBackup>,
+        positions: Option<NativeSnapshotBackup>,
+        collateral: Option<NativeSnapshotBackup>,
+        hot_state: Option<NativeSnapshotBackup>,
     ) -> Result<FileHandle> {
         let (proof_handle, mut proof_file) = self
             .storage
@@ -525,6 +585,8 @@ impl StateSnapshotBackupController {
             chunks,
             proof: proof_handle,
             positions,
+            collateral,
+            hot_state,
         };
 
         let (manifest_handle, mut manifest_file) = self
