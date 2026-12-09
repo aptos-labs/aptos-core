@@ -25,6 +25,7 @@ use std::{
 };
 
 const VEREX_MOVE_EXE_ENV: &str = "VEREX_MOVE_EXE";
+const VEREX_OPTIONS_ENV: &str = "VEREX_OPTIONS";
 const LAKE_EXE_ENV: &str = "LAKE";
 /// The verifier's executable within its built Lean package.
 const VEREX_MOVE_BINARY: &str = ".lake/build/bin/verex-move";
@@ -54,7 +55,9 @@ pub struct Runner {
     pub env: Vec<(String, String)>,
 }
 
-pub use move_model_exchange::roots::aptos_core_root_for_workspace;
+pub use move_model_exchange::{
+    overlay::resolve_expectation_baseline, roots::aptos_core_root_for_workspace,
+};
 
 /// The verifier's Lean package (`$VEREX_ROOT/verex-move`).
 pub fn package() -> Result<PathBuf> {
@@ -364,6 +367,9 @@ pub struct Settings {
     /// Verify every function automatically, its authored proof and `pragma
     /// verify = manual` ignored: whether a proof is still needed.
     pub ignore_proofs: bool,
+    /// Run certified verification (`verex.certify=true`), overriding any
+    /// `verex.certify` entry in `VEREX_OPTIONS`.
+    pub certified: bool,
     /// When set, pass `APTOS_CORE_ROOT` to the child `verex-move` process so it
     /// resolves overlay proofs against this `aptos-core` checkout.
     pub aptos_core_root: Option<PathBuf>,
@@ -487,6 +493,21 @@ fn apply_scope(
     }
 }
 
+/// Returns a `VEREX_OPTIONS` value with `verex.certify=true` taking precedence
+/// over any `verex.certify=...` assignment already present in `inherited`.
+fn certified_verex_options(inherited: Option<&str>) -> String {
+    let mut entries: Vec<&str> = inherited
+        .unwrap_or_default()
+        .split(',')
+        .filter(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("verex.certify=")
+        })
+        .collect();
+    entries.push("verex.certify=true");
+    entries.join(",")
+}
+
 /// Verifies `source`, a Move file or package directory of `model`, with the
 /// Verex verifier: the modules of `source` (with `filter`, those whose file
 /// name contains it) and what verifying them reads are exported in the
@@ -553,6 +574,13 @@ pub fn verify(
     }
     if settings.ignore_proofs {
         command.arg("--ignore-proofs");
+    }
+    if settings.certified {
+        let inherited = std::env::var(VEREX_OPTIONS_ENV).ok();
+        command.env(
+            VEREX_OPTIONS_ENV,
+            certified_verex_options(inherited.as_deref()),
+        );
     }
     let export_duration = now.elapsed();
     let now = Instant::now();
@@ -797,5 +825,21 @@ esac
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn certified_verex_options_overrides_inherited_certify() {
+        assert_eq!(certified_verex_options(None), "verex.certify=true");
+        assert_eq!(certified_verex_options(Some("")), "verex.certify=true");
+        assert_eq!(
+            certified_verex_options(Some("verex.certify=false")),
+            "verex.certify=true"
+        );
+        assert_eq!(
+            certified_verex_options(Some(
+                "verex.stageLog=/tmp/stage.log,verex.certify=false,verex.jobs=2"
+            )),
+            "verex.stageLog=/tmp/stage.log,verex.jobs=2,verex.certify=true"
+        );
     }
 }

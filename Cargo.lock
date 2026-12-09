@@ -13726,6 +13726,7 @@ dependencies = [
  "datatest-stable",
  "itertools 0.15.0",
  "libtest-mimic",
+ "move-command-line-common",
  "move-compiler-v2",
  "move-transactional-test-matrix",
  "move-transactional-test-runner",

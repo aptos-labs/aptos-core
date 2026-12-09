@@ -10,6 +10,7 @@ license = "Apache-2.0"
 datatest-stable = { workspace = true }
 itertools = { workspace = true }
 libtest-mimic = { workspace = true }
+move-command-line-common = { workspace = true }
 move-compiler-v2 = { workspace = true }
 move-transactional-test-matrix = { workspace = true }
 move-transactional-test-runner = { workspace = true }
