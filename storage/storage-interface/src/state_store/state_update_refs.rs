@@ -224,11 +224,11 @@ impl<'kv> StateUpdateRefs<'kv> {
                         continue;
                     }
 
-                    // A hotness op must not overwrite an earlier value write to the same key, which
-                    // already makes it hot. This is expected: the block epilogue promotes keys it
-                    // reads, even if written earlier in the block (e.g. `CurrentTimeMicroseconds`).
-                    // TODO(HotState): also double check this logic for state sync later. For now
-                    // we do not output hotness ops for state sync.
+                    // A hotness op after a value write to the same key is expected: the block
+                    // epilogue promotes keys it reads, even if written earlier in the block (e.g.
+                    // `CurrentTimeMicroseconds`), and a later block in the chunk can promote a key
+                    // that an earlier one wrote. Keep the write, as the batch is for the latest
+                    // value of each key. Hotness and evictions come from the per-version updates.
                     match dedupped.entry(k) {
                         Entry::Occupied(mut entry) => {
                             if entry.get().state_op.is_value_write_op() {

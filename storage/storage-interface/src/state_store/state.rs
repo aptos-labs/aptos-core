@@ -1656,6 +1656,43 @@ mod tests {
     }
 
     #[test]
+    fn test_make_hot_after_eviction_in_same_batch() {
+        let [a, b] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(2)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 1,
+            ..TEST_CONFIG
+        });
+        // One block per version. Writing `b` evicts `a`, which v2 promotes again. The batched
+        // updates only keep the write to `a`, and the read cache has it as nonexistent.
+        let write_sets = [
+            creations(std::slice::from_ref(&a)),
+            creations(std::slice::from_ref(&b)),
+            vec![(a.clone(), BaseStateOp::MakeHot)],
+        ];
+        let (state, hot, cold) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1, 2]);
+
+        let blocks = &hot.shards[0];
+        assert_eq!(blocks[1].evictions[&khash(&a)].eviction_version, 1);
+        // Promoted with the value written at v0.
+        let op = &blocks[2].insertions[&khash(&a)];
+        assert_eq!(op.value, HotStateValue::new(Some(val(b"v")), 2));
+        assert_eq!(op.value_version, Some(0));
+        assert_eq!(blocks[2].evictions[&khash(&b)].eviction_version, 2);
+        assert_eq!(state.num_hot_items(0), 1);
+        assert_eq!(state.latest_hot_key(0), Some(khash(&a)));
+        // The promotion doesn't write to cold.
+        assert!(cold.shards[0][2].is_empty());
+        // Usage is counted from the batched updates, so they must keep the write to `a`.
+        assert_eq!(state.usage().items(), 2);
+    }
+
+    #[test]
     fn test_cold_writes_per_block() {
         let [a, b] = (0..)
             .map(|i| key(&format!("k{i}")))
