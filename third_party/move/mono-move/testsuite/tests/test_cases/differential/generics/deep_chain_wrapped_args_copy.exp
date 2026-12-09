@@ -1,0 +1,62 @@
+=== stackless ===
+// module 0x42::deep_chain_wrapped_args_copy
+
+fun probe(r0): u64 {
+  slots: params(1), locals(2), temps(9)
+    r0: u8
+    r1: 0x42::deep_chain_wrapped_args_copy::S1<u8>
+    r2: 0x42::deep_chain_wrapped_args_copy::S1<u8>
+    r3: 0x42::deep_chain_wrapped_args_copy::Left<u8>
+    r4: u8
+    r5: 0x42::deep_chain_wrapped_args_copy::Left<u8>
+    r6: 0x42::deep_chain_wrapped_args_copy::S0<0x42::deep_chain_wrapped_args_copy::Left<u8>>
+    r7: 0x42::deep_chain_wrapped_args_copy::Right<u8>
+    r8: 0x42::deep_chain_wrapped_args_copy::Right<u8>
+    r9: 0x42::deep_chain_wrapped_args_copy::S0<0x42::deep_chain_wrapped_args_copy::Right<u8>>
+    r10: u64
+    r11: u64
+  code:
+  L0:
+    0: r3 := pack 0x42::deep_chain_wrapped_args_copy::Left<u8>, [r0] @1
+    1: r4 := ld_u8 2 @2
+    2: r5 := pack 0x42::deep_chain_wrapped_args_copy::Left<u8>, [r4] @3
+    3: r6 := pack 0x42::deep_chain_wrapped_args_copy::S0<0x42::deep_chain_wrapped_args_copy::Left<u8>>, [r3, r5] @4
+    4: r4 := ld_u8 3 @5
+    5: r7 := pack 0x42::deep_chain_wrapped_args_copy::Right<u8>, [r4] @6
+    6: r4 := ld_u8 4 @7
+    7: r8 := pack 0x42::deep_chain_wrapped_args_copy::Right<u8>, [r4] @8
+    8: r9 := pack 0x42::deep_chain_wrapped_args_copy::S0<0x42::deep_chain_wrapped_args_copy::Right<u8>>, [r7, r8] @9
+    9: r1 := pack 0x42::deep_chain_wrapped_args_copy::S1<u8>, [r6, r9] @10
+    10: r2 := copy r1 @12
+    11: r4 := ld_u8 9 @14
+    12: write_loc_field_chain S1::a.S0::a.Left::value, r2, r4 @19
+    13: r4 := read_loc_field_chain S1::a.S0::a.Left::value, r1 @24
+    14: r10 := cast_u64 r4 @25
+    15: r10 := mul r10, #100 @27
+    16: r4 := read_loc_field_chain S1::a.S0::a.Left::value, r2 @32
+    17: r11 := cast_u64 r4 @33
+    18: r11 := mul r11, #10 @35
+    19: r11 := add r10, r11 @36
+    20: r4 := read_loc_field_chain S1::b.S0::b.Right::value, r2 @41
+    21: r10 := cast_u64 r4 @42
+    22: r10 := add r11, r10 @43
+    23: ret [r10] @44
+}
+
+fun twice_scalar(r0): Top<u8> * Top<u8> {
+  slots: params(1), locals(0), temps(0)
+    r0: 0x42::deep_chain_wrapped_args_copy::Top<u8>
+  code:
+  L0:
+    0: ret [r0, r0] @2
+}
+
+fun twice_vector(r0): Top<vector<u8>> * Top<vector<u8>> {
+  slots: params(1), locals(0), temps(1)
+    r0: 0x42::deep_chain_wrapped_args_copy::Top<vector<u8>>
+    r1: 0x42::deep_chain_wrapped_args_copy::Top<vector<u8>>
+  code:
+  L0:
+    0: r1 := copy r0 @0
+    1: ret [r1, r0] @2
+}
