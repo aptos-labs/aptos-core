@@ -1,0 +1,116 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `inv_unframed::incr5` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:173:5
+    │
+173 │ ╭     spec incr5 {
+174 │ │         pragma opaque;
+175 │ │         pragma verify = false;
+176 │ │         update total = total + 1;
+177 │ │         ensures global<R>(@0x42).n == old(global<R>(@0x42).n) + 1;
+178 │ │     }
+    │ ╰─────^
+
+error: induction case of the loop invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_invariants.move:42:17
+   │
+42 │                 invariant g == 0;
+   │                 ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:36: loop_ticks_invalid
+   =         n = <redacted>
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:37: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:38: loop_ticks_invalid
+   =         i = <redacted>
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:40: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:41: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:42: loop_ticks_invalid
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:41: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:42: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:44: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:39: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:46: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:47: loop_ticks_invalid
+   =         i = <redacted>
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:39: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:41: loop_ticks_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:42: loop_ticks_invalid
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_invariants.move:82:30
+   │
+82 │     spec call_incr_invalid { ensures total == old(total); }
+   │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:81: call_incr_invalid
+   =     at tests/sources/functional/opaque_spec_var_invariants.move:82: call_incr_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:115:31
+    │
+115 │     spec call_incr2_invalid { ensures total == old(total) + 1; }
+    │                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:114: call_incr2_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:106: incr2 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:114: call_incr2_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:106: incr2 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:115: call_incr2_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:118:37
+    │
+118 │     spec call_incr2_plus3_invalid { ensures total == old(total) + 3; }
+    │                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:117: call_incr2_plus3_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:106: incr2 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:117: call_incr2_plus3_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:106: incr2 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:118: call_incr2_plus3_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:152:31
+    │
+152 │     spec call_incr4_invalid { ensures total == old(total) + 1; }
+    │                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:151: call_incr4_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:143: incr4 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:151: call_incr4_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:143: incr4 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:152: call_incr4_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:155:37
+    │
+155 │     spec call_incr4_false_invalid { ensures false; }
+    │                                     ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:154: call_incr4_false_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:143: incr4 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:154: call_incr4_false_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:143: incr4 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:155: call_incr4_false_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:184:37
+    │
+184 │     spec call_incr5_false_invalid { ensures false; }
+    │                                     ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:183: call_incr5_false_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:176: incr5 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:184: call_incr5_false_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_invariants.move:213:37
+    │
+213 │     spec call_incr3_false_invalid { ensures false; }
+    │                                     ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:212: call_incr3_false_invalid
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:205: incr3 (spec)
+    =     at tests/sources/functional/opaque_spec_var_invariants.move:213: call_incr3_false_invalid (spec)

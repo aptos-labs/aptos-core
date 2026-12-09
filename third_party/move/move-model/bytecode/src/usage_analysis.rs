@@ -38,7 +38,7 @@ pub fn get_memory_usage<'env>(target: &FunctionTarget<'env>) -> &'env UsageState
 }
 
 /// A summary of the memory accessed / modified per function, both directly and transitively.
-#[derive(AbstractDomain, Default, Clone)]
+#[derive(AbstractDomain, Default, Clone, PartialEq)]
 pub struct MemoryUsage {
     // The memory directly used in the function.
     pub direct: SetDomain<QualifiedInstId<StructId>>,
@@ -48,7 +48,7 @@ pub struct MemoryUsage {
     pub all: SetDomain<QualifiedInstId<StructId>>,
 }
 
-#[derive(AbstractDomain, Default, Clone)]
+#[derive(AbstractDomain, Default, Clone, PartialEq)]
 pub struct UsageState {
     /// The memory accessed by this function. This is the union of the three individual fields
     /// below.
@@ -81,6 +81,11 @@ pub struct UsageState {
     /// The memory read or written by the code of this function or its callees, excluding
     /// memory only mentioned by specifications.
     pub code_accessed: SetDomain<QualifiedInstId<StructId>>,
+    /// The spec variables (ghost memory) the body of this function may write: its inline
+    /// `update`s, everything its callees modify or write in their bodies, and the declared
+    /// `update`s of the natives it calls. Unlike `modified`, it excludes this function's own
+    /// declared `update`s, which a call of an opaque function applies exactly.
+    pub body_modified_spec_vars: SetDomain<QualifiedInstId<StructId>>,
     /// The memory mentioned by the assume expressions in this function.
     pub assumed: MemoryUsage,
     /// The memory mentioned by the assert expressions in this function.
@@ -216,7 +221,16 @@ impl UsageState {
 
 /// Helpers for the abstract interpretation process
 impl UsageState {
-    fn subsume_callee(&mut self, callee: &Self, inst: &[Type]) {
+    fn subsume_callee(&mut self, env: &GlobalEnv, callee: &Self, inst: &[Type]) {
+        self.body_modified_spec_vars.extend(
+            callee
+                .modified
+                .all
+                .iter()
+                .filter(|mem| env.get_struct_qid(mem.to_qualified_id()).is_ghost_memory())
+                .chain(callee.body_modified_spec_vars.iter())
+                .map(|mem| mem.instantiate_ref(inst)),
+        );
         self.add_transitive_accessed_iter(callee.accessed.get_all_inst(inst).into_iter());
         self.add_transitive_modified_iter(callee.modified.get_all_inst(inst).into_iter());
         self.add_transitive_assumed_iter(callee.assumed.get_all_inst(inst).into_iter());
@@ -236,8 +250,21 @@ impl UsageState {
     }
 }
 
+/// The spec variables (ghost memory) the `update` clauses of `spec` write.
+fn declared_spec_var_updates(env: &GlobalEnv, spec: &Spec) -> Vec<QualifiedInstId<StructId>> {
+    spec.conditions
+        .iter()
+        .filter(|cond| matches!(cond.kind, ConditionKind::Update))
+        .filter_map(|cond| cond.additional_exps.first()?.extract_ghost_mem_access(env))
+        .map(|(mem, _, _)| mem)
+        .collect()
+}
+
 struct MemoryUsageAnalysis<'a> {
     cache: SummaryCache<'a>,
+    /// The function analyzed, and the summary its own recursive calls stand for.
+    fun_id: QualifiedId<FunId>,
+    own_summary: Option<UsageState>,
 }
 
 impl DataflowAnalysis for MemoryUsageAnalysis<'_> {}
@@ -265,11 +292,30 @@ impl TransferFunctions for MemoryUsageAnalysis<'_> {
                 | OpaqueCallBegin(mid, fid, inst)
                 | OpaqueCallEnd(mid, fid, inst) => {
                     let callee_id = mid.qualified(*fid);
+                    let env = self.cache.global_env();
+                    // The function under analysis is held out of the targets: a recursive
+                    // call of it stands for its summary so far.
+                    let own_summary = self
+                        .own_summary
+                        .as_ref()
+                        .filter(|_| callee_id == self.fun_id);
                     if let Some(summary) = self
                         .cache
                         .get::<UsageState>(callee_id, &FunctionVariant::Baseline)
+                        .or(own_summary)
                     {
-                        state.subsume_callee(summary, inst);
+                        state.subsume_callee(env, summary, inst);
+                    } else {
+                        let callee = env.get_function(callee_id);
+                        if callee.no_verified_bytecode() {
+                            // A native or intrinsic has no summary; a call of it performs its
+                            // declared updates in the calling body.
+                            for mem in declared_spec_var_updates(env, &callee.get_spec()) {
+                                state
+                                    .body_modified_spec_vars
+                                    .insert(mem.instantiate_ref(inst));
+                            }
+                        }
                     }
                 },
                 MoveTo(mid, sid, inst)
@@ -330,26 +376,17 @@ impl MemoryUsageAnalysis<'_> {
                     state.add_direct_assumed_iter(used_memory.into_iter().map(|(usage, _)| usage));
                 },
             }
-            if matches!(cond.kind, Update) {
-                // Add target of spec update to modified memory
-                if let Some((mem, _, _)) =
-                    cond.additional_exps[0].extract_ghost_mem_access(self.cache.global_env())
-                {
-                    state.add_direct_modified(mem);
-                }
-            }
+        }
+        // Add target of spec update to modified memory
+        for mem in declared_spec_var_updates(self.cache.global_env(), spec) {
+            state.add_direct_modified(mem);
         }
 
         // Handle memory update of the specs in the function body
         for impl_spec in spec.on_impl.values() {
-            for cond in &impl_spec.conditions {
-                if matches!(cond.kind, Update) && !cond.additional_exps.is_empty() {
-                    if let Some((mem, _, _)) =
-                        cond.additional_exps[0].extract_ghost_mem_access(self.cache.global_env())
-                    {
-                        state.add_direct_modified(mem);
-                    }
-                }
+            for mem in declared_spec_var_updates(self.cache.global_env(), impl_spec) {
+                state.body_modified_spec_vars.insert(mem.clone());
+                state.add_direct_modified(mem);
             }
         }
     }
@@ -604,6 +641,15 @@ pub struct ClosureEffects {
 /// record what its `modifies` frame declares.
 pub fn is_encoded_from_contract(fun: &FunctionEnv) -> bool {
     fun.is_native() || (fun.is_opaque() && fun.is_pragma_false(VERIFY_PRAGMA))
+}
+
+/// Whether nothing proves `fun`'s own contract: a function without verified bytecode (native or
+/// intrinsic), or an opaque function whose verification is switched off (`pragma verify =
+/// false` on it or its module; a function merely outside the verification targets is proved
+/// elsewhere). Differs from `is_encoded_from_contract` only by also covering intrinsics, lemmas
+/// and unverified inline functions.
+pub fn has_no_own_proof(fun: &FunctionEnv) -> bool {
+    fun.no_verified_bytecode() || is_encoded_from_contract(fun)
 }
 
 /// What a call to `fun_id` at `inst` writes and accesses, as the prover encodes the call:
@@ -1118,14 +1164,60 @@ impl UsageProcessor {
         Box::new(UsageProcessor())
     }
 
+    /// Summarizes the function. A recursive call of the function itself stands for its summary
+    /// so far, starting from the one recorded in `data`; the analysis is repeated until the
+    /// summary no longer grows. Summaries only grow, over the finitely many memories the
+    /// function and its callees name, so this terminates.
     pub fn analyze(
         targets: &FunctionTargetsHolder,
         func_env: &FunctionEnv,
         data: &FunctionData,
     ) -> UsageState {
+        let fun_id = func_env.get_qualified_id();
+        let calls_itself = data.code.iter().any(|bc| {
+            matches!(
+                bc,
+                Bytecode::Call(
+                    _,
+                    _,
+                    Operation::Function(mid, fid, _)
+                        | Operation::OpaqueCallBegin(mid, fid, _)
+                        | Operation::OpaqueCallEnd(mid, fid, _),
+                    _,
+                    _
+                ) if mid.qualified(*fid) == fun_id
+            )
+        });
+        let mut own_summary = data.annotations.get::<UsageState>().cloned();
+        let mut rounds = 0;
+        loop {
+            let summary = Self::analyze_once(targets, func_env, data, own_summary.clone());
+            if !calls_itself || own_summary.as_ref() == Some(&summary) {
+                return summary;
+            }
+            rounds += 1;
+            debug_assert!(
+                rounds < 1000,
+                "usage analysis of {} does not converge",
+                func_env.get_full_name_str()
+            );
+            own_summary = Some(summary);
+        }
+    }
+
+    fn analyze_once(
+        targets: &FunctionTargetsHolder,
+        func_env: &FunctionEnv,
+        data: &FunctionData,
+        own_summary: Option<UsageState>,
+    ) -> UsageState {
         let func_target = FunctionTarget::new(func_env, data);
         let cache = SummaryCache::new(targets, func_env.module_env.env);
-        let analysis = MemoryUsageAnalysis { cache };
+        let analysis = MemoryUsageAnalysis {
+            cache,
+            fun_id: func_env.get_qualified_id(),
+            own_summary,
+        };
         let mut summary = analysis.summarize(&func_target, UsageState::default());
         analysis.compute_spec_usage(&func_env.get_spec(), &mut summary);
         analysis.compute_invoke_usage(&func_target, &mut summary);
@@ -1140,11 +1232,14 @@ impl FunctionTargetProcessor for UsageProcessor {
         targets: &mut FunctionTargetsHolder,
         func_env: &FunctionEnv,
         mut data: FunctionData,
-        _scc_opt: Option<&[FunctionEnv]>,
+        scc_opt: Option<&[FunctionEnv]>,
     ) -> FunctionData {
+        let previous = data.annotations.get::<UsageState>().cloned();
         let summary = Self::analyze(targets, func_env, &data);
-        // TODO(mengxu): re-check the code on whether recursion have an impact on the analysis here.
-        data.annotations.set(summary, true);
+        // In a cycle of mutually recursive functions, the pipeline processes the cycle again
+        // until no summary changes; a summary seen for the first time is not final.
+        let fixedpoint = scc_opt.is_none() || previous.as_ref() == Some(&summary);
+        data.annotations.set(summary, fixedpoint);
         data
     }
 

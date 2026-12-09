@@ -1,0 +1,6 @@
+Move prover returns: exiting with compilation errors
+error: function argument accesses resource `m::g` which is not declared in `modifies_of`/`reads_of` for `f`
+   ┌─ tests/sources/functional/opaque_spec_var_closure.move:28:37
+   │
+28 │     fun call_apply_invalid(): u64 { apply(|x| bump(x), 1) }
+   │                                     ^^^^^^^^^^^^^^^^^^^^^

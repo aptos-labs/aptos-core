@@ -9,7 +9,7 @@ use crate::{
     number_operation::BvInternalBoundaryProps, options::ProverOptions, verification_analysis,
 };
 use itertools::Itertools;
-use move_core_types::function::ClosureMask;
+use move_core_types::{account_address::AccountAddress, function::ClosureMask};
 use move_model::{
     ast,
     ast::{Exp, ExpData, MemoryLabel, QuantKind, RewriteResult, TempIndex, Value},
@@ -643,6 +643,9 @@ struct Instrumenter<'a> {
     mem_info: &'a BTreeSet<QualifiedInstId<StructId>>,
     /// Transitive memory effects of opaque callees in the original bytecode.
     opaque_callee_modifies: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
+    /// Spec variables the bodies of opaque callees may write, before call-site type
+    /// substitution.
+    opaque_callee_body_spec_vars: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
     /// Resource types explicitly framed by opaque callees before call-site type
     /// substitution.
     opaque_callee_framed_memory: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
@@ -711,29 +714,35 @@ impl<'a> Instrumenter<'a> {
                 _ => None,
             })
             .collect();
-        let opaque_callee_modifies = data
-            .code
-            .iter()
-            .filter_map(|bc| match bc {
-                Bytecode::Call(_, _, Operation::Function(mid, fid, _), _, _) => {
-                    let callee = fun_env.module_env.env.get_module(*mid).into_function(*fid);
-                    callee.is_opaque().then(|| {
-                        let callee_usage = &usage[&mid.qualified(*fid)];
-                        (
-                            mid.qualified(*fid),
-                            callee_usage
-                                .modified
-                                .all
-                                .iter()
-                                .chain(callee_usage.invoke_frame_other.iter())
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                },
-                _ => None,
-            })
-            .collect();
+        let mut opaque_callee_modifies = BTreeMap::new();
+        let mut opaque_callee_body_spec_vars = BTreeMap::new();
+        for bc in &data.code {
+            if let Bytecode::Call(_, _, Operation::Function(mid, fid, _), _, _) = bc {
+                let callee = fun_env.module_env.env.get_module(*mid).into_function(*fid);
+                if callee.is_opaque() {
+                    let callee_id = mid.qualified(*fid);
+                    let callee_usage = &usage[&callee_id];
+                    opaque_callee_modifies.insert(
+                        callee_id,
+                        callee_usage
+                            .modified
+                            .all
+                            .iter()
+                            .chain(callee_usage.invoke_frame_other.iter())
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                    );
+                    opaque_callee_body_spec_vars.insert(
+                        callee_id,
+                        callee_usage
+                            .body_modified_spec_vars
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                    );
+                }
+            }
+        }
         let opaque_callee_framed_memory = data
             .code
             .iter()
@@ -880,6 +889,7 @@ impl<'a> Instrumenter<'a> {
             can_abort: false,
             mem_info: &mem_info,
             opaque_callee_modifies,
+            opaque_callee_body_spec_vars,
             opaque_callee_framed_memory,
             memory_free_callees,
             opaque_closure_modifies,
@@ -1190,7 +1200,7 @@ impl<'a> Instrumenter<'a> {
                         let binding = self.builder.fun_env.get_spec();
                         let cond_opt = binding.update_map.get(&prop.node_id());
                         if cond_opt.is_some() {
-                            self.emit_updates(translated_spec, Some(prop));
+                            self.emit_updates(translated_spec, Some(prop), PropKind::Assert);
                         } else {
                             self.emit_traces(translated_spec, exp);
                             self.builder.emit(Prop(id, kind, exp.clone()));
@@ -1462,6 +1472,25 @@ impl<'a> Instrumenter<'a> {
                 .collect_vec();
             self.emit_global_havocs(unframed_memory);
 
+            // A spec variable the callee's body writes holds, after the havoc, the value the
+            // body left; the declared updates below then apply to it, as in the proof of the body.
+            // A callee without its own proof is trusted to do what its specification says.
+            let callee_unproved = usage_analysis::has_no_own_proof(&callee_env);
+            let body_spec_vars = if callee_unproved {
+                vec![]
+            } else {
+                self.opaque_callee_body_spec_vars
+                    .get(&callee_qid)
+                    .into_iter()
+                    .flatten()
+                    .map(|mem| mem.instantiate_ref(targs))
+                    .collect_vec()
+            };
+            for mem in body_spec_vars {
+                self.emit_global_havoc(mem.clone());
+                self.emit_ghost_memory_exists(&mem);
+            }
+
             // What a function-typed argument may modify: at least the frame the callee
             // declares for the parameter. A known closure footprint may replace it: it covers
             // everything the closure writes, in any module; where the frame check runs, it also
@@ -1531,7 +1560,10 @@ impl<'a> Instrumenter<'a> {
             self.emit_choice_wellformedness(&callee_spec, true);
 
             // Emit spec var updates.
-            self.emit_updates(&callee_spec, None);
+            // A callee's own proof checked the range of its updates on the state its body left,
+            // which the caller may not know; for a callee without one the call checks it.
+            let range_check = if callee_unproved { Assert } else { Assume };
+            self.emit_updates(&callee_spec, None, range_check);
 
             // Emit post conditions as assumptions.
             for (_, cond) in std::mem::take(&mut callee_spec.post) {
@@ -1804,7 +1836,7 @@ impl<'a> Instrumenter<'a> {
     /// is a local or parameter, possibly a mutable reference: the value is
     /// rebuilt via `UpdateField` and stored back — a plain assignment for an
     /// owned local, a `WriteRef` through a reference.
-    fn emit_ghost_field_update(&mut self, lhs: &Exp, rhs: &Exp) {
+    fn emit_ghost_field_update(&mut self, lhs: &Exp, rhs: &Exp, range_check: PropKind) {
         let (sel_node, mid, sid, fid, base) =
             if let ExpData::Call(id, ast::Operation::Select(mid, sid, fid), args) = lhs.as_ref() {
                 (*id, *mid, *sid, *fid, args[0].clone())
@@ -1857,7 +1889,7 @@ impl<'a> Instrumenter<'a> {
                 "ghost field update value is out of the field type's value domain",
             );
             self.builder
-                .emit_with(|id| Bytecode::Prop(id, PropKind::Assert, wf_exp));
+                .emit_with(|id| Bytecode::Prop(id, range_check, wf_exp));
             rhs_temp_exp
         } else {
             rhs.clone()
@@ -1893,7 +1925,14 @@ impl<'a> Instrumenter<'a> {
             .emit_with(|id| Bytecode::Call(id, vec![], Operation::PackRef, vec![base_idx], None));
     }
 
-    fn emit_updates(&mut self, spec: &TranslatedSpec, prop_rhs_opt: Option<Exp>) {
+    /// `range_check` is how the value domain of each updated variable or ghost field is
+    /// stated: asserted where the update is proved, assumed where a proof already checked it.
+    fn emit_updates(
+        &mut self,
+        spec: &TranslatedSpec,
+        prop_rhs_opt: Option<Exp>,
+        range_check: PropKind,
+    ) {
         for (loc, lhs, rhs) in &spec.updates {
             // Emit update of lhs, which is guaranteed to represent a ghost memory access.
             // We generate the actual byte code operations which would appear on a regular
@@ -1934,9 +1973,9 @@ impl<'a> Instrumenter<'a> {
                         fresh_rhs.as_ref(),
                         rhs,
                     );
-                    self.emit_ghost_field_update(fresh_lhs, &subst_rhs);
+                    self.emit_ghost_field_update(fresh_lhs, &subst_rhs, range_check);
                 } else {
-                    self.emit_ghost_field_update(lhs, new_rhs);
+                    self.emit_ghost_field_update(lhs, new_rhs, range_check);
                 }
                 continue;
             }
@@ -1984,7 +2023,7 @@ impl<'a> Instrumenter<'a> {
                         "spec variable update value is out of the variable type's value domain",
                     );
                     self.builder
-                        .emit_with(|id| Bytecode::Prop(id, PropKind::Assert, wf_exp));
+                        .emit_with(|id| Bytecode::Prop(id, range_check, wf_exp));
                     rhs_val_exp
                 } else {
                     new_rhs.clone()
@@ -2664,7 +2703,7 @@ impl<'a> Instrumenter<'a> {
         // function variants, as the evolution of state updates is always the same.
         let lets_emitted = if !spec.updates.is_empty() {
             self.emit_lets(spec, true, self.self_is_bv_internal);
-            self.emit_updates(spec, None);
+            self.emit_updates(spec, None, PropKind::Assert);
             true
         } else {
             false
@@ -2937,21 +2976,40 @@ impl<'a> Instrumenter<'a> {
             !env.is_wellknown_event_handle_type(&Type::Struct(mem.module_id, mem.id, vec![]))
                 && !env.get_struct_qid(mem.to_qualified_id()).is_ghost_memory()
         }) {
-            let op = Operation::HavocGlobal(mem.module_id, mem.id, mem.inst.clone());
+            self.emit_global_havoc(mem);
+        }
+    }
+
+    /// Assume the ghost memory `mem` of a spec variable exists, as at function entry: a
+    /// havoc of the memory forgets it, and an update of a missing value aborts.
+    fn emit_ghost_memory_exists(&mut self, mem: &QualifiedInstId<StructId>) {
+        let zero_addr = self.builder.mk_address_const(AccountAddress::ZERO);
+        let exists = self.builder.mk_call_with_inst(
+            &BOOL_TYPE,
+            vec![mem.to_type()],
+            ast::Operation::Exists(None),
+            vec![zero_addr],
+        );
+        self.builder
+            .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exists));
+    }
+
+    /// Havoc `mem` and assume its contents well-formed.
+    fn emit_global_havoc(&mut self, mem: QualifiedInstId<StructId>) {
+        let op = Operation::HavocGlobal(mem.module_id, mem.id, mem.inst.clone());
+        self.builder
+            .emit_with(|id| Bytecode::Call(id, vec![], op, vec![], None));
+        if let Some(exp) = self
+            .builder
+            .mk_inst_mem_quant_opt(QuantKind::Forall, &mem, &mut |val| {
+                Some(
+                    self.builder
+                        .mk_call(&BOOL_TYPE, ast::Operation::WellFormed, vec![val]),
+                )
+            })
+        {
             self.builder
-                .emit_with(|id| Bytecode::Call(id, vec![], op, vec![], None));
-            if let Some(exp) =
-                self.builder
-                    .mk_inst_mem_quant_opt(QuantKind::Forall, &mem, &mut |val| {
-                        Some(
-                            self.builder
-                                .mk_call(&BOOL_TYPE, ast::Operation::WellFormed, vec![val]),
-                        )
-                    })
-            {
-                self.builder
-                    .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exp));
-            }
+                .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exp));
         }
     }
 }
