@@ -1,0 +1,880 @@
+=== stackless ===
+// module 0x42::copy_elision_dep
+
+fun first(r0): u64 {
+  slots: params(1), locals(0), temps(1)
+    r0: &0x42::copy_elision_dep::Pair
+    r1: u64
+  code:
+  L0:
+    0: r1 := read_field Pair::a, r0 @1
+    1: ret [r1] @3
+}
+
+fun bump(r0): u64 {
+  slots: params(1), locals(0), temps(1)
+    r0: 0x42::copy_elision_dep::Pair
+    r1: u64
+  code:
+  L0:
+    0: r1 := read_loc_field Pair::a, r0 @0
+    1: r1 := add r1, #1 @4
+    2: write_loc_field Pair::a, r0, r1 @5
+    3: r1 := read_loc_field Pair::a, r0 @8
+    4: ret [r1] @11
+}
+
+fun first_item(r0): u64 {
+  slots: params(1), locals(0), temps(3)
+    r0: &0x42::copy_elision_dep::Bag
+    r1: &vector<u64>
+    r2: u64
+    r3: &u64
+  code:
+  L0:
+    0: r1 := imm_borrow_field Bag::items, r0 @1
+    1: r2 := ld_u64 0 @2
+    2: r3 := vec_imm_borrow u64, r1, r2 @3
+    3: r2 := read_ref r3 @4
+    4: ret [r2] @5
+}
+
+fun make(r0): Pair {
+  slots: params(1), locals(0), temps(2)
+    r0: u64
+    r1: u64
+    r2: 0x42::copy_elision_dep::Pair
+  code:
+  L0:
+    0: r1 := ld_u64 2 @1
+    1: r2 := pack 0x42::copy_elision_dep::Pair, [r0, r1] @2
+    2: ret [r2] @3
+}
+
+fun make_bag(r0): Bag {
+  slots: params(1), locals(0), temps(2)
+    r0: u64
+    r1: vector<u64>
+    r2: 0x42::copy_elision_dep::Bag
+  code:
+  L0:
+    0: r1 := vec_pack u64, 1, [r0] @1
+    1: r2 := pack 0x42::copy_elision_dep::Bag, [r1] @2
+    2: ret [r2] @3
+}
+
+fun set_bag(r0): u64 {
+  slots: params(1), locals(0), temps(6)
+    r0: 0x42::copy_elision_dep::Bag
+    r1: u64
+    r2: &mut vector<u64>
+    r3: u64
+    r4: &mut u64
+    r5: &vector<u64>
+    r6: &u64
+  code:
+  L0:
+    0: r1 := ld_u64 9 @0
+    1: r2 := mut_borrow_loc_field Bag::items, r0 @1
+    2: r3 := ld_u64 0 @3
+    3: r4 := vec_mut_borrow u64, r2, r3 @4
+    4: write_ref r4, r1 @5
+    5: r5 := imm_borrow_loc_field Bag::items, r0 @6
+    6: r1 := ld_u64 0 @8
+    7: r6 := vec_imm_borrow u64, r5, r1 @9
+    8: r1 := read_ref r6 @10
+    9: ret [r1] @11
+}
+=== micro-ops ===
+// module 0x42::copy_elision_dep
+
+fun first() {
+  frame_data_size: 24
+  entry_gas: 80
+  code:
+    0: ReadRefOffset [16] <- *([0]+0) (size=8) @1
+    1: Move8 [0] <- [16] @3
+    2: Return @3
+}
+
+fun bump() {
+  frame_data_size: 24
+  entry_gas: 137
+  code:
+    0: Move8 [16] <- [0] @0
+    1: AddU64Imm [16] <- [16] + #1 @4
+    2: Move8 [0] <- [16] @5
+    3: Move8 [16] <- [0] @8
+    4: Move8 [0] <- [16] @11
+    5: Return @11
+}
+
+fun first_item() {
+  frame_data_size: 56
+  entry_gas: 87
+  code:
+    0: DeriveRefOffsetImm [16] <- [0]+0 @1
+    1: StoreImm8 [32] <- #0 @2
+    2: VecBorrow [40] <- &[16][[32]] (elem_size=8) @3
+    3: ReadRef [32] <- *[40] (size=8) @4
+    4: Move8 [0] <- [32] @5
+    5: Return @5
+}
+
+fun make() {
+  frame_data_size: 32
+  entry_gas: 154
+  code:
+    0: StoreImm8 [8] <- #2 @1
+    1: Move8 [24] <- [8] @2
+    2: Move8 [16] <- [0] @2
+    3: Move(16) [0] <- [16] @3
+    4: Return @3
+}
+
+fun make_bag() {
+  frame_data_size: 24
+  entry_gas: 116
+  code:
+    0: VecPack [8] <- [[0]] (size=8, desc=0) @1
+    1: Move8 [16] <- [8] @2
+    2: Move8 [0] <- [16] @3
+    3: Return @3
+  safe_point_layouts:
+    0: []
+}
+
+fun set_bag() {
+  frame_data_size: 88
+  entry_gas: 122
+  code:
+    0: StoreImm8 [8] <- #9 @0
+    1: SlotBorrow [16] <- &[0] @1
+    2: StoreImm8 [32] <- #0 @3
+    3: VecBorrow [40] <- &[16][[32]] (elem_size=8) @4
+    4: WriteRef *[40] <- [8] (size=8) @5
+    5: SlotBorrow [56] <- &[0] @6
+    6: StoreImm8 [8] <- #0 @8
+    7: VecBorrow [72] <- &[56][[8]] (elem_size=8) @9
+    8: ReadRef [8] <- *[72] (size=8) @10
+    9: Move8 [0] <- [8] @11
+    10: Return @11
+}
+=== frame-layout ===
+// module 0x42::copy_elision_dep
+fun first: heap_ptr_offsets=[0] zero_frame=false
+fun bump: heap_ptr_offsets=[] zero_frame=false
+fun first_item: heap_ptr_offsets=[0, 16, 40] zero_frame=true
+fun make: heap_ptr_offsets=[] zero_frame=false
+fun make_bag: heap_ptr_offsets=[8, 16] zero_frame=true
+fun set_bag: heap_ptr_offsets=[0, 16, 40, 56, 72] zero_frame=true
+=== stackless ===
+// module 0x42::copy_elision_nested_type_args
+
+fun bump(r0): u64 {
+  slots: params(1), locals(0), temps(1)
+    r0: 0x42::copy_elision_nested_type_args::Outer<u64>
+    r1: u64
+  code:
+  L0:
+    0: r1 := read_loc_field_chain Outer::inner.Mid::value.Tip::value, r0 @4
+    1: r1 := add r1, #1 @6
+    2: write_loc_field_chain Outer::inner.Mid::value.Tip::value, r0, r1 @11
+    3: r1 := read_loc_field_chain Outer::inner.Mid::value.Tip::value, r0 @16
+    4: ret [r1] @17
+}
+
+fun set_bag(r0): u64 {
+  slots: params(1), locals(0), temps(0), transfer(1)
+    r0: 0x42::copy_elision_nested_type_args::Bag
+  code:
+  L0:
+    0: [x0] := unpack 0x42::copy_elision_nested_type_args::Bag, r0 @1
+    1: [x0] := call set_bag, [x0] @2
+    2: ret [x0] @3
+}
+
+fun both_stored_arg(r0): u64 {
+  slots: params(1), locals(1), temps(6), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Both<u64, vector<u64>>
+    r2: vector<u64>
+    r3: 0x42::copy_elision_nested_type_args::Mid<vector<u64>>
+    r4: u64
+    r5: &vector<u64>
+    r6: u64
+    r7: &u64
+  code:
+  L0:
+    0: r2 := vec_pack u64, 1, [r0] @2
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Mid<vector<u64>>, [r2] @3
+    2: r1 := pack 0x42::copy_elision_nested_type_args::Both<u64, vector<u64>>, [r0, r3] @4
+    3: x0 := copy r1 @6
+    4: [x0] := call_exempt set_both, [x0] @7
+    5: r4 := mul x0, #10 @9
+    6: r5 := imm_borrow_loc_field_chain Both::second.Mid::value, r1 @12
+    7: r6 := ld_u64 0 @13
+    8: r7 := vec_imm_borrow u64, r5, r6 @14
+    9: r6 := read_ref r7 @15
+    10: r6 := add r4, r6 @16
+    11: ret [r6] @17
+}
+
+fun both_stored_first_arg(r0): u64 {
+  slots: params(1), locals(1), temps(6), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Both<vector<u64>, u64>
+    r2: vector<u64>
+    r3: 0x42::copy_elision_nested_type_args::Mid<u64>
+    r4: u64
+    r5: &vector<u64>
+    r6: u64
+    r7: &u64
+  code:
+  L0:
+    0: r2 := vec_pack u64, 1, [r0] @1
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Mid<u64>, [r0] @3
+    2: r1 := pack 0x42::copy_elision_nested_type_args::Both<vector<u64>, u64>, [r2, r3] @4
+    3: x0 := copy r1 @6
+    4: [x0] := call_exempt set_both_first, [x0] @7
+    5: r4 := mul x0, #10 @9
+    6: r5 := imm_borrow_loc_field Both::first, r1 @10
+    7: r6 := ld_u64 0 @12
+    8: r7 := vec_imm_borrow u64, r5, r6 @13
+    9: r6 := read_ref r7 @14
+    10: r6 := add r4, r6 @15
+    11: ret [r6] @16
+}
+
+fun bump_tagged(r0): u64 {
+  slots: params(1), locals(0), temps(2)
+    r0: 0x42::copy_elision_nested_type_args::Tagged<vector<u64>, u64>
+    r1: u64
+    r2: u64
+  code:
+  L0:
+    0: r1 := read_loc_field_chain Tagged::inner.Mid::value.Tip::value, r0 @4
+    1: r1 := add r1, #1 @6
+    2: write_loc_field_chain Tagged::inner.Mid::value.Tip::value, r0, r1 @11
+    3: r1 := read_loc_field_chain Tagged::inner.Mid::value.Tip::value, r0 @16
+    4: r2 := read_loc_field_chain Tagged::tag.Marker::count, r0 @20
+    5: r2 := add r1, r2 @21
+    6: ret [r2] @22
+}
+
+fun count(r0): u64 {
+  slots: params(1), locals(0), temps(1)
+    r0: 0x42::copy_elision_nested_type_args::Marker<_0>
+    r1: u64
+  code:
+  L0:
+    0: r1 := read_loc_field Marker::count, r0 @0
+    1: r1 := add r1, #1 @4
+    2: write_loc_field Marker::count, r0, r1 @5
+    3: r1 := read_loc_field Marker::count, r0 @8
+    4: ret [r1] @11
+}
+
+fun imported_arg(r0): u64 {
+  slots: params(1), locals(1), temps(1), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_dep::Pair
+    r2: u64
+  code:
+  L0:
+    0: [r1] := call make, [r0] @1
+    1: x0 := copy r1 @3
+    2: [x0] := call bump, [x0] @4
+    3: r2 := mul x0, #10 @6
+    4: x0 := imm_borrow_loc r1 @7
+    5: [x0] := call first, [x0] @8
+    6: r2 := add r2, x0 @9
+    7: ret [r2] @10
+}
+
+fun nested_imported_arg(r0): u64 {
+  slots: params(1), locals(1), temps(1), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Bag
+    r2: u64
+  code:
+  L0:
+    0: [x0] := call make_bag, [r0] @1
+    1: r1 := pack 0x42::copy_elision_nested_type_args::Bag, [x0] @2
+    2: x0 := copy r1 @4
+    3: [x0] := call_exempt set_bag, [x0] @5
+    4: r2 := mul x0, #10 @7
+    5: x0 := imm_borrow_loc_field Bag::inner, r1 @8
+    6: [x0] := call first_item, [x0] @10
+    7: r2 := add r2, x0 @11
+    8: ret [r2] @12
+}
+
+fun scalar_arg(r0): u64 {
+  slots: params(1), locals(1), temps(4), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Outer<u64>
+    r2: 0x42::copy_elision_nested_type_args::Tip<u64>
+    r3: 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<u64>>
+    r4: u64
+    r5: u64
+  code:
+  L0:
+    0: r2 := pack 0x42::copy_elision_nested_type_args::Tip<u64>, [r0] @1
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<u64>>, [r2] @2
+    2: r1 := pack 0x42::copy_elision_nested_type_args::Outer<u64>, [r3] @3
+    3: [x0] := call_exempt bump, [r1] @6
+    4: r4 := mul x0, #10 @8
+    5: r5 := read_loc_field_chain Outer::inner.Mid::value.Tip::value, r1 @13
+    6: r5 := add r4, r5 @14
+    7: ret [r5] @15
+}
+
+fun set(r0): u64 {
+  slots: params(1), locals(0), temps(6)
+    r0: 0x42::copy_elision_nested_type_args::Outer<vector<u64>>
+    r1: u64
+    r2: &mut vector<u64>
+    r3: u64
+    r4: &mut u64
+    r5: &vector<u64>
+    r6: &u64
+  code:
+  L0:
+    0: r1 := ld_u64 9 @0
+    1: r2 := mut_borrow_loc_field_chain Outer::inner.Mid::value.Tip::value, r0 @4
+    2: r3 := ld_u64 0 @5
+    3: r4 := vec_mut_borrow u64, r2, r3 @6
+    4: write_ref r4, r1 @7
+    5: r5 := imm_borrow_loc_field_chain Outer::inner.Mid::value.Tip::value, r0 @11
+    6: r1 := ld_u64 0 @12
+    7: r6 := vec_imm_borrow u64, r5, r1 @13
+    8: r1 := read_ref r6 @14
+    9: ret [r1] @15
+}
+
+fun set_both(r0): u64 {
+  slots: params(1), locals(0), temps(6)
+    r0: 0x42::copy_elision_nested_type_args::Both<u64, vector<u64>>
+    r1: u64
+    r2: &mut vector<u64>
+    r3: u64
+    r4: &mut u64
+    r5: &vector<u64>
+    r6: &u64
+  code:
+  L0:
+    0: r1 := ld_u64 9 @0
+    1: r2 := mut_borrow_loc_field_chain Both::second.Mid::value, r0 @3
+    2: r3 := ld_u64 0 @4
+    3: r4 := vec_mut_borrow u64, r2, r3 @5
+    4: write_ref r4, r1 @6
+    5: r5 := imm_borrow_loc_field_chain Both::second.Mid::value, r0 @9
+    6: r1 := ld_u64 0 @10
+    7: r6 := vec_imm_borrow u64, r5, r1 @11
+    8: r1 := read_ref r6 @12
+    9: ret [r1] @13
+}
+
+fun set_both_first(r0): u64 {
+  slots: params(1), locals(0), temps(6)
+    r0: 0x42::copy_elision_nested_type_args::Both<vector<u64>, u64>
+    r1: u64
+    r2: &mut vector<u64>
+    r3: u64
+    r4: &mut u64
+    r5: &vector<u64>
+    r6: &u64
+  code:
+  L0:
+    0: r1 := ld_u64 9 @0
+    1: r2 := mut_borrow_loc_field Both::first, r0 @1
+    2: r3 := ld_u64 0 @3
+    3: r4 := vec_mut_borrow u64, r2, r3 @4
+    4: write_ref r4, r1 @5
+    5: r5 := imm_borrow_loc_field Both::first, r0 @6
+    6: r1 := ld_u64 0 @8
+    7: r6 := vec_imm_borrow u64, r5, r1 @9
+    8: r1 := read_ref r6 @10
+    9: ret [r1] @11
+}
+
+fun set_tagged(r0): u64 {
+  slots: params(1), locals(0), temps(6)
+    r0: 0x42::copy_elision_nested_type_args::Tagged<u64, vector<u64>>
+    r1: u64
+    r2: &mut vector<u64>
+    r3: u64
+    r4: &mut u64
+    r5: &vector<u64>
+    r6: &u64
+  code:
+  L0:
+    0: r1 := ld_u64 9 @0
+    1: r2 := mut_borrow_loc_field_chain Tagged::inner.Mid::value.Tip::value, r0 @4
+    2: r3 := ld_u64 0 @5
+    3: r4 := vec_mut_borrow u64, r2, r3 @6
+    4: write_ref r4, r1 @7
+    5: r5 := imm_borrow_loc_field_chain Tagged::inner.Mid::value.Tip::value, r0 @11
+    6: r1 := ld_u64 0 @12
+    7: r6 := vec_imm_borrow u64, r5, r1 @13
+    8: r1 := read_ref r6 @14
+    9: ret [r1] @15
+}
+
+fun stored_vector_arg(r0): u64 {
+  slots: params(1), locals(1), temps(8), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Tagged<u64, vector<u64>>
+    r2: u64
+    r3: 0x42::copy_elision_nested_type_args::Marker<0x42::copy_elision_nested_type_args::Tip<u64>>
+    r4: vector<u64>
+    r5: 0x42::copy_elision_nested_type_args::Tip<vector<u64>>
+    r6: 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>
+    r7: &vector<u64>
+    r8: u64
+    r9: &u64
+  code:
+  L0:
+    0: r2 := ld_u64 100 @0
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Marker<0x42::copy_elision_nested_type_args::Tip<u64>>, [r2] @1
+    2: r4 := vec_pack u64, 1, [r0] @3
+    3: r5 := pack 0x42::copy_elision_nested_type_args::Tip<vector<u64>>, [r4] @4
+    4: r6 := pack 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>, [r5] @5
+    5: r1 := pack 0x42::copy_elision_nested_type_args::Tagged<u64, vector<u64>>, [r3, r6] @6
+    6: x0 := copy r1 @8
+    7: [x0] := call_exempt set_tagged, [x0] @9
+    8: r2 := mul x0, #10 @11
+    9: r7 := imm_borrow_loc_field_chain Tagged::inner.Mid::value.Tip::value, r1 @15
+    10: r8 := ld_u64 0 @16
+    11: r9 := vec_imm_borrow u64, r7, r8 @17
+    12: r8 := read_ref r9 @18
+    13: r8 := add r2, r8 @19
+    14: ret [r8] @20
+}
+
+fun twice(r0): Outer<_0> * Outer<_0> {
+  slots: params(1), locals(0), temps(1)
+    r0: 0x42::copy_elision_nested_type_args::Outer<_0>
+    r1: 0x42::copy_elision_nested_type_args::Outer<_0>
+  code:
+  L0:
+    0: r1 := copy r0 @0
+    1: ret [r1, r0] @2
+}
+
+fun type_param_arg(r0): u64 {
+  slots: params(1), locals(1), temps(7), transfer(2)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Outer<vector<u64>>
+    r2: vector<u64>
+    r3: 0x42::copy_elision_nested_type_args::Tip<vector<u64>>
+    r4: 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>
+    r5: u64
+    r6: &vector<u64>
+    r7: u64
+    r8: &u64
+  code:
+  L0:
+    0: r2 := vec_pack u64, 1, [r0] @1
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Tip<vector<u64>>, [r2] @2
+    2: r4 := pack 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>, [r3] @3
+    3: x0 := pack 0x42::copy_elision_nested_type_args::Outer<vector<u64>>, [r4] @4
+    4: [x0, r1] := call_exempt twice<vector<u64>>, [x0] @5
+    5: [x0] := call_exempt set, [x0] @7
+    6: r5 := mul x0, #10 @9
+    7: r6 := imm_borrow_loc_field_chain Outer::inner.Mid::value.Tip::value, r1 @13
+    8: r7 := ld_u64 0 @14
+    9: r8 := vec_imm_borrow u64, r6, r7 @15
+    10: r7 := read_ref r8 @16
+    11: r7 := add r5, r7 @17
+    12: ret [r7] @18
+}
+
+fun unstored_type_param_arg(r0): u64 {
+  slots: params(1), locals(1), temps(2), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Marker<_0>
+    r2: u64
+    r3: u64
+  code:
+  L0:
+    0: r1 := pack 0x42::copy_elision_nested_type_args::Marker<_0>, [r0] @1
+    1: [x0] := call_exempt count<_0>, [r1] @4
+    2: r2 := mul x0, #10 @6
+    3: r3 := read_loc_field Marker::count, r1 @7
+    4: r3 := add r2, r3 @10
+    5: ret [r3] @11
+}
+
+fun unstored_type_param_arg_u8(r0): u64 {
+  slots: params(1), locals(0), temps(0), transfer(1)
+    r0: u64
+  code:
+  L0:
+    0: [x0] := call_exempt unstored_type_param_arg<u8>, [r0] @1
+    1: ret [x0] @2
+}
+
+fun unstored_vector_arg(r0): u64 {
+  slots: params(1), locals(1), temps(5), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Tagged<vector<u64>, u64>
+    r2: u64
+    r3: 0x42::copy_elision_nested_type_args::Marker<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>
+    r4: 0x42::copy_elision_nested_type_args::Tip<u64>
+    r5: 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<u64>>
+    r6: u64
+  code:
+  L0:
+    0: r2 := ld_u64 100 @0
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Marker<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>, [r2] @1
+    2: r4 := pack 0x42::copy_elision_nested_type_args::Tip<u64>, [r0] @3
+    3: r5 := pack 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<u64>>, [r4] @4
+    4: r1 := pack 0x42::copy_elision_nested_type_args::Tagged<vector<u64>, u64>, [r3, r5] @5
+    5: [x0] := call_exempt bump_tagged, [r1] @8
+    6: r2 := mul x0, #10 @10
+    7: r6 := read_loc_field_chain Tagged::inner.Mid::value.Tip::value, r1 @15
+    8: r6 := add r2, r6 @16
+    9: ret [r6] @17
+}
+
+fun vector_arg(r0): u64 {
+  slots: params(1), locals(1), temps(7), transfer(1)
+    r0: u64
+    r1: 0x42::copy_elision_nested_type_args::Outer<vector<u64>>
+    r2: vector<u64>
+    r3: 0x42::copy_elision_nested_type_args::Tip<vector<u64>>
+    r4: 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>
+    r5: u64
+    r6: &vector<u64>
+    r7: u64
+    r8: &u64
+  code:
+  L0:
+    0: r2 := vec_pack u64, 1, [r0] @1
+    1: r3 := pack 0x42::copy_elision_nested_type_args::Tip<vector<u64>>, [r2] @2
+    2: r4 := pack 0x42::copy_elision_nested_type_args::Mid<0x42::copy_elision_nested_type_args::Tip<vector<u64>>>, [r3] @3
+    3: r1 := pack 0x42::copy_elision_nested_type_args::Outer<vector<u64>>, [r4] @4
+    4: x0 := copy r1 @6
+    5: [x0] := call_exempt set, [x0] @7
+    6: r5 := mul x0, #10 @9
+    7: r6 := imm_borrow_loc_field_chain Outer::inner.Mid::value.Tip::value, r1 @13
+    8: r7 := ld_u64 0 @14
+    9: r8 := vec_imm_borrow u64, r6, r7 @15
+    10: r7 := read_ref r8 @16
+    11: r7 := add r5, r7 @17
+    12: ret [r7] @18
+}
+=== micro-ops ===
+// module 0x42::copy_elision_nested_type_args
+
+fun bump() {
+  frame_data_size: 16
+  entry_gas: 149
+  code:
+    0: Move8 [8] <- [0] @4
+    1: AddU64Imm [8] <- [8] + #1 @6
+    2: Move8 [0] <- [8] @11
+    3: Move8 [8] <- [0] @16
+    4: Move8 [0] <- [8] @17
+    5: Return @17
+}
+
+fun set_bag(): skipped (not all types are concrete)
+
+fun both_stored_arg() {
+  frame_data_size: 88
+  entry_gas: 321
+  code:
+    0: VecPack [24] <- [[0]] (size=8, desc=0) @2
+    1: Move8 [32] <- [24] @3
+    2: Move8 [16] <- [32] @4
+    3: Move8 [8] <- [0] @4
+    4: Move(16) [112] <- [8] @6
+    5: DeepCopyHeapPtrs [112] deep-copy ptrs at [8] @6
+    6: CallByNameExempt 0x42::copy_elision_nested_type_args::set_both @7
+    7: MulU64Imm [40] <- [112] * #10 @9
+    8: SlotBorrow [48] <- &[16] @12
+    9: StoreImm8 [64] <- #0 @13
+    10: VecBorrow [72] <- &[48][[64]] (elem_size=8) @14
+    11: ReadRef [64] <- *[72] (size=8) @15
+    12: AddU64 [64] <- [40] + [64] @16
+    13: Move8 [0] <- [64] @17
+    14: Return @17
+  safe_point_layouts:
+    0: []
+    5: []
+}
+
+fun both_stored_first_arg() {
+  frame_data_size: 88
+  entry_gas: 319
+  code:
+    0: VecPack [24] <- [[0]] (size=8, desc=0) @1
+    1: Move8 [32] <- [0] @3
+    2: Move8 [16] <- [32] @4
+    3: Move8 [8] <- [24] @4
+    4: Move(16) [112] <- [8] @6
+    5: DeepCopyHeapPtrs [112] deep-copy ptrs at [0] @6
+    6: CallByNameExempt 0x42::copy_elision_nested_type_args::set_both_first @7
+    7: MulU64Imm [40] <- [112] * #10 @9
+    8: SlotBorrow [48] <- &[8] @10
+    9: StoreImm8 [64] <- #0 @12
+    10: VecBorrow [72] <- &[48][[64]] (elem_size=8) @13
+    11: ReadRef [64] <- *[72] (size=8) @14
+    12: AddU64 [64] <- [40] + [64] @15
+    13: Move8 [0] <- [64] @16
+    14: Return @16
+  safe_point_layouts:
+    0: []
+    5: []
+}
+
+fun bump_tagged() {
+  frame_data_size: 32
+  entry_gas: 182
+  code:
+    0: Move8 [16] <- [8] @4
+    1: AddU64Imm [16] <- [16] + #1 @6
+    2: Move8 [8] <- [16] @11
+    3: Move8 [16] <- [8] @16
+    4: Move8 [24] <- [0] @20
+    5: AddU64 [24] <- [16] + [24] @21
+    6: Move8 [0] <- [24] @22
+    7: Return @22
+}
+
+fun count(): skipped (generic function not instantiated)
+
+fun imported_arg() {
+  frame_data_size: 32
+  entry_gas: 322
+  code:
+    0: Move8 [56] <- [0] @1
+    1: CallByName 0x42::copy_elision_dep::make @1
+    2: Move(16) [8] <- [56] @1
+    3: Move(16) [56] <- [8] @3
+    4: CallByName 0x42::copy_elision_dep::bump @4
+    5: MulU64Imm [24] <- [56] * #10 @6
+    6: SlotBorrow [56] <- &[8] @7
+    7: CallByName 0x42::copy_elision_dep::first @8
+    8: AddU64 [24] <- [24] + [56] @9
+    9: Move8 [0] <- [24] @10
+    10: Return @10
+}
+
+fun nested_imported_arg(): skipped (not all types are concrete)
+
+fun scalar_arg() {
+  frame_data_size: 48
+  entry_gas: 208
+  code:
+    0: Move8 [16] <- [0] @1
+    1: Move8 [24] <- [16] @2
+    2: Move8 [8] <- [24] @3
+    3: Move8 [72] <- [8] @6
+    4: CallByNameExempt 0x42::copy_elision_nested_type_args::bump @6
+    5: MulU64Imm [32] <- [72] * #10 @8
+    6: Move8 [40] <- [8] @13
+    7: AddU64 [40] <- [32] + [40] @14
+    8: Move8 [0] <- [40] @15
+    9: Return @15
+}
+
+fun set() {
+  frame_data_size: 88
+  entry_gas: 130
+  code:
+    0: StoreImm8 [8] <- #9 @0
+    1: SlotBorrow [16] <- &[0] @4
+    2: StoreImm8 [32] <- #0 @5
+    3: VecBorrow [40] <- &[16][[32]] (elem_size=8) @6
+    4: WriteRef *[40] <- [8] (size=8) @7
+    5: SlotBorrow [56] <- &[0] @11
+    6: StoreImm8 [8] <- #0 @12
+    7: VecBorrow [72] <- &[56][[8]] (elem_size=8) @13
+    8: ReadRef [8] <- *[72] (size=8) @14
+    9: Move8 [0] <- [8] @15
+    10: Return @15
+}
+
+fun set_both() {
+  frame_data_size: 96
+  entry_gas: 126
+  code:
+    0: StoreImm8 [16] <- #9 @0
+    1: SlotBorrow [24] <- &[8] @3
+    2: StoreImm8 [40] <- #0 @4
+    3: VecBorrow [48] <- &[24][[40]] (elem_size=8) @5
+    4: WriteRef *[48] <- [16] (size=8) @6
+    5: SlotBorrow [64] <- &[8] @9
+    6: StoreImm8 [16] <- #0 @10
+    7: VecBorrow [80] <- &[64][[16]] (elem_size=8) @11
+    8: ReadRef [16] <- *[80] (size=8) @12
+    9: Move8 [0] <- [16] @13
+    10: Return @13
+}
+
+fun set_both_first() {
+  frame_data_size: 96
+  entry_gas: 122
+  code:
+    0: StoreImm8 [16] <- #9 @0
+    1: SlotBorrow [24] <- &[0] @1
+    2: StoreImm8 [40] <- #0 @3
+    3: VecBorrow [48] <- &[24][[40]] (elem_size=8) @4
+    4: WriteRef *[48] <- [16] (size=8) @5
+    5: SlotBorrow [64] <- &[0] @6
+    6: StoreImm8 [16] <- #0 @8
+    7: VecBorrow [80] <- &[64][[16]] (elem_size=8) @9
+    8: ReadRef [16] <- *[80] (size=8) @10
+    9: Move8 [0] <- [16] @11
+    10: Return @11
+}
+
+fun set_tagged() {
+  frame_data_size: 96
+  entry_gas: 130
+  code:
+    0: StoreImm8 [16] <- #9 @0
+    1: SlotBorrow [24] <- &[8] @4
+    2: StoreImm8 [40] <- #0 @5
+    3: VecBorrow [48] <- &[24][[40]] (elem_size=8) @6
+    4: WriteRef *[48] <- [16] (size=8) @7
+    5: SlotBorrow [64] <- &[8] @11
+    6: StoreImm8 [16] <- #0 @12
+    7: VecBorrow [80] <- &[64][[16]] (elem_size=8) @13
+    8: ReadRef [16] <- *[80] (size=8) @14
+    9: Move8 [0] <- [16] @15
+    10: Return @15
+}
+
+fun stored_vector_arg() {
+  frame_data_size: 104
+  entry_gas: 377
+  code:
+    0: StoreImm8 [24] <- #100 @0
+    1: Move8 [32] <- [24] @1
+    2: VecPack [40] <- [[0]] (size=8, desc=0) @3
+    3: Move8 [48] <- [40] @4
+    4: Move8 [56] <- [48] @5
+    5: Move8 [16] <- [56] @6
+    6: Move8 [8] <- [32] @6
+    7: Move(16) [128] <- [8] @8
+    8: DeepCopyHeapPtrs [128] deep-copy ptrs at [8] @8
+    9: CallByNameExempt 0x42::copy_elision_nested_type_args::set_tagged @9
+    10: MulU64Imm [24] <- [128] * #10 @11
+    11: SlotBorrow [64] <- &[16] @15
+    12: StoreImm8 [80] <- #0 @16
+    13: VecBorrow [88] <- &[64][[80]] (elem_size=8) @17
+    14: ReadRef [80] <- *[88] (size=8) @18
+    15: AddU64 [80] <- [24] + [80] @19
+    16: Move8 [0] <- [80] @20
+    17: Return @20
+  safe_point_layouts:
+    2: []
+    8: []
+}
+
+fun twice(): skipped (generic function not instantiated)
+
+fun type_param_arg() {
+  frame_data_size: 88
+  entry_gas: 313
+  code:
+    0: VecPack [16] <- [[0]] (size=8, desc=0) @1
+    1: Move8 [24] <- [16] @2
+    2: Move8 [32] <- [24] @3
+    3: Move8 [112] <- [32] @4
+    4: CallByNameExempt 0x42::copy_elision_nested_type_args::twice<vector<u64>> @5
+    5: Move8 [8] <- [120] @5
+    6: CallByNameExempt 0x42::copy_elision_nested_type_args::set @7
+    7: MulU64Imm [40] <- [112] * #10 @9
+    8: SlotBorrow [48] <- &[8] @13
+    9: StoreImm8 [64] <- #0 @14
+    10: VecBorrow [72] <- &[48][[64]] (elem_size=8) @15
+    11: ReadRef [64] <- *[72] (size=8) @16
+    12: AddU64 [64] <- [40] + [64] @17
+    13: Move8 [0] <- [64] @18
+    14: Return @18
+  safe_point_layouts:
+    0: []
+}
+
+fun unstored_type_param_arg(): skipped (generic function not instantiated)
+
+fun unstored_type_param_arg_u8() {
+  frame_data_size: 8
+  entry_gas: 90
+  code:
+    0: Move8 [32] <- [0] @1
+    1: CallByNameExempt 0x42::copy_elision_nested_type_args::unstored_type_param_arg<u8> @1
+    2: Move8 [0] <- [32] @2
+    3: Return @2
+}
+
+fun unstored_vector_arg() {
+  frame_data_size: 64
+  entry_gas: 284
+  code:
+    0: StoreImm8 [24] <- #100 @0
+    1: Move8 [32] <- [24] @1
+    2: Move8 [40] <- [0] @3
+    3: Move8 [48] <- [40] @4
+    4: Move8 [16] <- [48] @5
+    5: Move8 [8] <- [32] @5
+    6: Move(16) [88] <- [8] @8
+    7: CallByNameExempt 0x42::copy_elision_nested_type_args::bump_tagged @8
+    8: MulU64Imm [24] <- [88] * #10 @10
+    9: Move8 [56] <- [16] @15
+    10: AddU64 [56] <- [24] + [56] @16
+    11: Move8 [0] <- [56] @17
+    12: Return @17
+}
+
+fun vector_arg() {
+  frame_data_size: 88
+  entry_gas: 277
+  code:
+    0: VecPack [16] <- [[0]] (size=8, desc=0) @1
+    1: Move8 [24] <- [16] @2
+    2: Move8 [32] <- [24] @3
+    3: Move8 [8] <- [32] @4
+    4: Move8 [112] <- [8] @6
+    5: DeepCopyHeapPtrs [112] deep-copy ptrs at [0] @6
+    6: CallByNameExempt 0x42::copy_elision_nested_type_args::set @7
+    7: MulU64Imm [40] <- [112] * #10 @9
+    8: SlotBorrow [48] <- &[8] @13
+    9: StoreImm8 [64] <- #0 @14
+    10: VecBorrow [72] <- &[48][[64]] (elem_size=8) @15
+    11: ReadRef [64] <- *[72] (size=8) @16
+    12: AddU64 [64] <- [40] + [64] @17
+    13: Move8 [0] <- [64] @18
+    14: Return @18
+  safe_point_layouts:
+    0: []
+    5: []
+}
+=== frame-layout ===
+// module 0x42::copy_elision_nested_type_args
+fun bump: heap_ptr_offsets=[] zero_frame=false
+fun set_bag: skipped (not all types are concrete)
+fun both_stored_arg: heap_ptr_offsets=[16, 24, 32, 48, 72] zero_frame=true
+fun both_stored_first_arg: heap_ptr_offsets=[8, 24, 48, 72] zero_frame=true
+fun bump_tagged: heap_ptr_offsets=[] zero_frame=false
+fun count: skipped (generic function not instantiated)
+fun imported_arg: heap_ptr_offsets=[] zero_frame=false
+fun nested_imported_arg: skipped (not all types are concrete)
+fun scalar_arg: heap_ptr_offsets=[] zero_frame=false
+fun set: heap_ptr_offsets=[0, 16, 40, 56, 72] zero_frame=true
+fun set_both: heap_ptr_offsets=[8, 24, 48, 64, 80] zero_frame=true
+fun set_both_first: heap_ptr_offsets=[0, 24, 48, 64, 80] zero_frame=true
+fun set_tagged: heap_ptr_offsets=[8, 24, 48, 64, 80] zero_frame=true
+fun stored_vector_arg: heap_ptr_offsets=[16, 40, 48, 56, 64, 88] zero_frame=true
+fun twice: skipped (generic function not instantiated)
+fun type_param_arg: heap_ptr_offsets=[8, 16, 24, 32, 48, 72] zero_frame=true
+fun unstored_type_param_arg: skipped (generic function not instantiated)
+fun unstored_type_param_arg_u8: heap_ptr_offsets=[] zero_frame=false
+fun unstored_vector_arg: heap_ptr_offsets=[] zero_frame=false
+fun vector_arg: heap_ptr_offsets=[8, 16, 24, 32, 48, 72] zero_frame=true

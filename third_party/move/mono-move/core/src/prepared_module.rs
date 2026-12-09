@@ -16,13 +16,14 @@ use move_binary_format::{
         ConstantPoolIndex, FieldDefinition, FieldHandleIndex, FunctionAttribute,
         FunctionDefinitionIndex, FunctionHandleIndex, FunctionInstantiationIndex, IdentifierIndex,
         ModuleHandleIndex, SignatureIndex, SignatureToken, StructDefinitionIndex,
-        StructFieldInformation, StructHandle, StructHandleIndex, TableIndex,
+        StructFieldInformation, StructHandle, StructHandleIndex, TableIndex, TypeParameterIndex,
         VariantFieldHandleIndex, VariantIndex, Visibility,
     },
     CompiledModule,
 };
 use move_core_types::language_storage::{FunctionParamOrReturnTag, StructTag, TypeTag};
 use shared_dsa::UnorderedMap;
+use smallvec::{smallvec, SmallVec};
 use std::ops::Deref;
 use thiserror::Error;
 
@@ -81,6 +82,10 @@ pub struct PreparedModule {
     ///
     /// Indexed by [`StructDefinitionIndex`].
     fields: Vec<NominalFields>,
+    /// Bitwise-copy summary of every struct or enum definition.
+    ///
+    /// Indexed by [`StructDefinitionIndex`].
+    bitwise_copy: Vec<BitwiseCopy>,
     /// Interned constant types from compiled module.
     ///
     /// Indexed by [`ConstantPoolIndex`].
@@ -333,104 +338,25 @@ impl PreparedModule {
     /// references: a copied reference must alias the same target, so copying
     /// the fat pointer bytes is correct.
     ///
-    /// Conservatively `false` whenever this cannot be established from this
-    /// module alone: type parameters, imported nominals, and type arguments
-    /// that are not directly substitutable.
-    ///
-    /// The last case makes the `false` answer an over-approximation. Given
-    ///
-    /// ```move
-    /// struct C<V> has copy { z: V }
-    /// struct B<U> has copy { y: U }
-    /// struct A<T> has copy { x: B<C<T>> }
-    /// ```
-    ///
-    /// `is_bitwise_copy_type(A<u64>)` returns `false`: `B`'s type argument
-    /// `C<T>` is a nominal rather than a bare type parameter, so `T` is never
-    /// bound to `u64` and answers `false` once `C`'s field is reached.
+    /// Only type arguments that contribute to stored fields affect the result,
+    /// even across nested local structs. If the check reaches an imported struct
+    /// or enum, or a type parameter of the enclosing function, it returns a
+    /// conservative `false` regardless of module load order. Otherwise the result
+    /// is exact at any nesting depth.
     ///
     /// Inherits safety contract of [`view_type`].
-    /// TODO(metering, perf): the uncached recursion revisits shared subtypes,
-    /// so an all-bitwise struct DAG is traversed exponentially at module load,
-    /// and every caller repeats the walk. Fix: return `false` for non-closed
-    /// types, substitute field types via the interner, and iterate instead of
-    /// recursing, caching the `InternedType -> bool` answer in the global
-    /// context beside the other type-keyed caches. Substitution makes every
-    /// key closed and hence module-independent (a free [`Type::TypeParam`] is
-    /// not a valid key: equal indices at different scopes intern to the same
-    /// pointer). Answering from the global context also gives the imported
-    /// nominal arm below the cross-module field types it lacks today, and
-    /// removes the over-approximation above.
+    ///
+    /// TODO(perf): Cache results on first use in each function, keyed by value ID
+    /// during slot allocation and by home slot during copy propagation and
+    /// identity-copy removal.
     pub fn is_bitwise_copy_type(&self, ty: InternedType) -> bool {
-        self.is_bitwise_copy_type_in_ty_env(ty, &[])
-    }
-
-    /// `ty_env` binds [`Type::TypeParam`] nodes to the enclosing nominal's type
-    /// arguments, and is empty at top level. A binding may itself contain type
-    /// parameters; those are looked up in an empty `ty_env`, so they answer
-    /// `false` instead of binding to the wrong parameter.
-    fn is_bitwise_copy_type_in_ty_env(&self, ty: InternedType, ty_env: &[InternedType]) -> bool {
-        match view_type(ty) {
-            Type::Bool
-            | Type::U8
-            | Type::U16
-            | Type::U32
-            | Type::U64
-            | Type::U128
-            | Type::U256
-            | Type::I8
-            | Type::I16
-            | Type::I32
-            | Type::I64
-            | Type::I128
-            | Type::I256
-            | Type::Address
-            | Type::Signer
-            | Type::ImmutRef { .. }
-            | Type::MutRef { .. } => true,
-
-            // Owned heap pointers.
-            Type::Vector { .. } | Type::Function { .. } => false,
-
-            Type::TypeParam { idx } => ty_env
-                .get(*idx as usize)
-                .is_some_and(|arg| self.is_bitwise_copy_type_in_ty_env(*arg, &[])),
-
-            Type::Nominal {
-                module_id,
-                name,
-                ty_args,
-            } => {
-                if *module_id != self.id {
-                    // An imported module's field types are not reachable from
-                    // here; see the TODO(metering, perf) on
-                    // [`Self::is_bitwise_copy_type`].
-                    return false;
-                }
-                let Some(NominalFields::Struct(fields)) = self.interned_fields(*name) else {
-                    // Enums are heap-boxed regardless of payload.
-                    return false;
-                };
-                // Resolve type arguments that are directly a type parameter of
-                // the current environment; anything deeper stays unresolved and
-                // fails conservatively inside the recursion (a precision loss
-                // removed by the substitution rewrite in the
-                // TODO(metering, perf) on [`Self::is_bitwise_copy_type`]).
-                let args: Vec<InternedType> = view_type_list(*ty_args)
-                    .iter()
-                    .map(|arg| {
-                        if let Type::TypeParam { idx } = view_type(*arg) {
-                            ty_env.get(*idx as usize).copied().unwrap_or(*arg)
-                        } else {
-                            *arg
-                        }
-                    })
-                    .collect();
-                fields
-                    .iter()
-                    .all(|field| self.is_bitwise_copy_type_in_ty_env(field.ty, &args))
-            },
-        }
+        is_bitwise_copy(
+            ty,
+            self.id,
+            &self.nominal_definitions,
+            &self.bitwise_copy,
+            |_| false,
+        )
     }
 
     /// Returns interned type corresponding to the compiled module's struct
@@ -588,6 +514,8 @@ impl PreparedModule {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        let bitwise_copy = bitwise_copy_summaries(id, &module, &nominal_definitions, &fields);
+
         let constant_types = module
             .constant_pool()
             .iter()
@@ -627,6 +555,7 @@ impl PreparedModule {
             nominal_handles,
             nominal_definitions,
             fields,
+            bitwise_copy,
             constant_types,
             interned_identifiers,
             module_ids,
@@ -634,6 +563,272 @@ impl PreparedModule {
             function_instantiation_signatures,
         })
     }
+}
+
+/// Summarizes [`PreparedModule::is_bitwise_copy_type`] for all instantiations
+/// of one local struct or enum. In the examples, `Mid<T>` and `Leaf<T>` each
+/// store one field of type `T`.
+///
+/// ```move
+/// struct Point { x: u64, y: u64 }               // Always
+/// struct Marker<phantom T> { count: u64 }       // Always
+/// struct Pair<T> { a: T, b: T }                 // DependsOn([0])
+/// struct Outer<T> { inner: Mid<Leaf<T>> }       // DependsOn([0])
+/// struct Bytes { data: vector<u8> }             // Never
+/// struct Wrapper { pair: other::Pair }          // Never
+/// ```
+enum BitwiseCopy {
+    /// `true` for every instantiation.
+    Always,
+    /// `false` for every instantiation.
+    Never,
+    /// `true` exactly when every type argument at the listed indices passes
+    /// the bitwise-copy check. The list is nonempty.
+    DependsOn(Box<[TypeParameterIndex]>),
+}
+
+/// Computes summaries in dependency order. The result is indexed by [`StructDefinitionIndex`].
+fn bitwise_copy_summaries(
+    module_id: InternedModuleId,
+    module: &CompiledModule,
+    definitions: &UnorderedMap<InternedIdentifier, StructDefinitionIndex>,
+    fields: &[NominalFields],
+) -> Vec<BitwiseCopy> {
+    let mut summaries: Vec<BitwiseCopy> = fields.iter().map(|_| BitwiseCopy::Never).collect();
+    let mut visits = vec![Visit::New; fields.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut field_types: Vec<InternedType> = Vec::new();
+    let mut stored_params: Vec<bool> = Vec::new();
+
+    for root in 0..fields.len() {
+        stack.push(root);
+        while let Some(def_idx) = stack.pop() {
+            match visits[def_idx] {
+                Visit::New => {
+                    visits[def_idx] = Visit::Open;
+                    // Revisit this definition after its dependencies have summaries.
+                    stack.push(def_idx);
+                    push_local_dependencies(
+                        &fields[def_idx],
+                        module_id,
+                        definitions,
+                        &visits,
+                        &mut field_types,
+                        &mut stack,
+                    );
+                },
+                Visit::Open => {
+                    let handle =
+                        module.struct_handle_at(module.struct_defs()[def_idx].struct_handle);
+                    summaries[def_idx] = definition_summary(
+                        &fields[def_idx],
+                        handle.type_parameters.len(),
+                        module_id,
+                        definitions,
+                        &summaries,
+                        &mut stored_params,
+                    );
+                    visits[def_idx] = Visit::Done;
+                },
+                Visit::Done => {},
+            }
+        }
+    }
+    summaries
+}
+
+/// Depth-first traversal state of a local definition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    New,
+    /// On the current dependency path.
+    Open,
+    Done,
+}
+
+/// Pushes unvisited local definitions whose summaries a field may need.
+/// A field of type `Outer<Inner<T>>` can depend on both `Outer` and `Inner`.
+fn push_local_dependencies(
+    nominal: &NominalFields,
+    module_id: InternedModuleId,
+    definitions: &UnorderedMap<InternedIdentifier, StructDefinitionIndex>,
+    visits: &[Visit],
+    field_types: &mut Vec<InternedType>,
+    stack: &mut Vec<usize>,
+) {
+    let decls = match nominal {
+        NominalFields::Enum(_) => return,
+        NominalFields::Struct(decls) => decls,
+    };
+    field_types.extend(decls.iter().map(|decl| decl.ty));
+    while let Some(ty) = field_types.pop() {
+        match view_type(ty) {
+            Type::Bool
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::U256
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::I256
+            | Type::Address
+            | Type::Signer
+            | Type::ImmutRef { .. }
+            | Type::MutRef { .. }
+            | Type::Vector { .. }
+            | Type::Function { .. }
+            | Type::TypeParam { .. } => {},
+            Type::Nominal {
+                module_id: owner,
+                name,
+                ty_args,
+            } => {
+                if *owner != module_id {
+                    continue;
+                }
+                if let Some(dependency) = definitions.get(name) {
+                    let dependency = dependency.0 as usize;
+                    // The verifier rejects cycles, so a dependency cannot be open here.
+                    // With debug assertions disabled, an open dependency still has its
+                    // initial `Never` summary.
+                    debug_assert!(
+                        visits[dependency] != Visit::Open,
+                        "recursive struct definition"
+                    );
+                    if visits[dependency] == Visit::New {
+                        stack.push(dependency);
+                    }
+                }
+                field_types.extend_from_slice(view_type_list(*ty_args));
+            },
+        }
+    }
+}
+
+/// Summarizes one definition using the completed summaries of its field dependencies.
+fn definition_summary(
+    nominal: &NominalFields,
+    type_param_count: usize,
+    module_id: InternedModuleId,
+    definitions: &UnorderedMap<InternedIdentifier, StructDefinitionIndex>,
+    summaries: &[BitwiseCopy],
+    stored_params: &mut Vec<bool>,
+) -> BitwiseCopy {
+    let decls = match nominal {
+        // Every enum value owns a heap allocation, regardless of its variant.
+        NominalFields::Enum(_) => return BitwiseCopy::Never,
+        NominalFields::Struct(decls) => decls,
+    };
+    // Assume each type parameter reached is bitwise-copy and record its index.
+    // If all fields pass, those indices are the conditions on an instantiation.
+    stored_params.clear();
+    stored_params.resize(type_param_count, false);
+    let fields_pass = decls.iter().all(|decl| {
+        is_bitwise_copy(
+            decl.ty,
+            module_id,
+            definitions,
+            summaries,
+            |param| match stored_params.get_mut(param as usize) {
+                Some(stored) => {
+                    *stored = true;
+                    true
+                },
+                None => false,
+            },
+        )
+    });
+    if !fields_pass {
+        return BitwiseCopy::Never;
+    }
+    let params: Box<[TypeParameterIndex]> = stored_params
+        .iter()
+        .enumerate()
+        .filter(|(_, stored)| **stored)
+        .map(|(param, _)| param as TypeParameterIndex)
+        .collect();
+    if params.is_empty() {
+        BitwiseCopy::Always
+    } else {
+        BitwiseCopy::DependsOn(params)
+    }
+}
+
+/// Applies local summaries to check only the type arguments that affect the
+/// result. The callback supplies the answer for each type parameter reached.
+fn is_bitwise_copy(
+    ty: InternedType,
+    module_id: InternedModuleId,
+    definitions: &UnorderedMap<InternedIdentifier, StructDefinitionIndex>,
+    bitwise_copy: &[BitwiseCopy],
+    mut type_param_is_bitwise_copy: impl FnMut(TypeParameterIndex) -> bool,
+) -> bool {
+    let mut pending: SmallVec<[InternedType; 8]> = smallvec![ty];
+    while let Some(ty) = pending.pop() {
+        match view_type(ty) {
+            Type::Bool
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::U128
+            | Type::U256
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::I256
+            | Type::Address
+            | Type::Signer
+            | Type::ImmutRef { .. }
+            | Type::MutRef { .. } => {},
+
+            // Copying the pointer alone would share storage owned by the value.
+            Type::Vector { .. } | Type::Function { .. } => return false,
+
+            Type::TypeParam { idx } => {
+                if !type_param_is_bitwise_copy(*idx) {
+                    return false;
+                }
+            },
+
+            Type::Nominal {
+                module_id: owner,
+                name,
+                ty_args,
+            } => {
+                // TODO(perf): Use the defining module's summary for imported structs.
+                // The loader must supply it before this module computes its own
+                // summaries so the result stays independent of load order.
+                if *owner != module_id {
+                    return false;
+                }
+                let Some(def_idx) = definitions.get(name) else {
+                    return false;
+                };
+                match &bitwise_copy[def_idx.0 as usize] {
+                    BitwiseCopy::Always => {},
+                    BitwiseCopy::Never => return false,
+                    BitwiseCopy::DependsOn(params) => {
+                        let args = view_type_list(*ty_args);
+                        for param in params.iter() {
+                            let Some(arg) = args.get(*param as usize) else {
+                                return false;
+                            };
+                            pending.push(*arg);
+                        }
+                    },
+                }
+            },
+        }
+    }
+    true
 }
 
 /// Recursively interns `token` into the global type arena. Composite leaves
