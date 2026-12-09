@@ -37,9 +37,6 @@ verex proofs where
 verify square_of_sum by lean =>
   verex_obligations
   all_goals (first | verex_decide | (verex_prepare; all_goals try verex_decide))
-  case aborts_if_1_3 =>
-    have := Int.mul_nonneg ‹0 ≤ a.val + b.val› ‹0 ≤ a.val + b.val›
-    omega
   case ensures_1 =>
     rw [Int.add_mul, Int.mul_add, Int.mul_add, Int.mul_comm b.val a.val, Int.mul_assoc]
     omega
