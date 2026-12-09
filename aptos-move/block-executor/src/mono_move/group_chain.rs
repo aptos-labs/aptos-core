@@ -16,13 +16,10 @@ use aptos_mvhashmap::{
     types::{MVDataError, MVDataOutput, TxnIndex, Version},
     versioned_data::VersionedData,
 };
-use aptos_types::{
-    error::{code_invariant_error, PanicError},
-    write_set::WriteOp,
-};
+use aptos_types::error::{code_invariant_error, PanicError};
 use bytes::Bytes;
+use mono_move_aptos_transaction_executor::GroupView;
 use std::{
-    collections::BTreeMap,
     fmt::Debug,
     hash::Hash,
     sync::{
@@ -30,80 +27,6 @@ use std::{
         Arc, OnceLock,
     },
 };
-
-/// A group's members, keyed by the BCS encoding of their tags. Byte order on
-/// the keys is the order BCS writes map entries in, so encoding is a
-/// concatenation.
-#[derive(Clone, Default)]
-pub(crate) struct GroupView(BTreeMap<Bytes, Bytes>);
-
-impl GroupView {
-    /// The view of `members`, each a tag's BCS encoding and the member's bytes.
-    pub(crate) fn new(members: impl IntoIterator<Item = (Bytes, Bytes)>) -> Self {
-        Self(members.into_iter().collect())
-    }
-
-    /// The bytes of the member whose tag encodes to `tag`.
-    pub(crate) fn get(&self, tag: &[u8]) -> Option<&Bytes> {
-        self.0.get(tag)
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Each member's tag encoding and bytes, in key order.
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Bytes, &Bytes)> {
-        self.0.iter()
-    }
-
-    /// This view with `changes` applied, each a member's tag encoding and its
-    /// new bytes, or [`None`] if it was deleted.
-    fn with_changes(&self, changes: impl IntoIterator<Item = (Bytes, Option<Bytes>)>) -> Self {
-        let mut members = self.0.clone();
-        for (tag, bytes) in changes {
-            match bytes {
-                Some(bytes) => members.insert(tag, bytes),
-                None => members.remove(&tag),
-            };
-        }
-        Self(members)
-    }
-
-    /// The write for the group's slot: creation, modification or deletion by
-    /// whether the group existed before and has members now.
-    //
-    // TODO(correctness): ops carry no `StateValueMetadata` (slot deposits,
-    // refunds, creation time); the legacy VM's `WriteOpConverter` fills these.
-    pub(crate) fn write_op(&self, existed: bool) -> Result<WriteOp, PanicError> {
-        Ok(match (existed, self.is_empty()) {
-            (false, false) => WriteOp::legacy_creation(self.encode()),
-            (true, false) => WriteOp::legacy_modification(self.encode()),
-            (true, true) => WriteOp::legacy_deletion(),
-            (false, true) => return Err(code_invariant_error("An empty group emitted a write")),
-        })
-    }
-
-    /// BCS-encodes the group: the member count, then each entry's tag and
-    /// length-prefixed bytes in key order.
-    pub(crate) fn encode(&self) -> Bytes {
-        let len = uleb128_len(self.0.len())
-            + self
-                .0
-                .iter()
-                .map(|(tag, bytes)| tag.len() + uleb128_len(bytes.len()) + bytes.len())
-                .sum::<usize>();
-        let mut out = Vec::with_capacity(len);
-        write_uleb128(&mut out, self.0.len());
-        for (tag, bytes) in &self.0 {
-            out.extend_from_slice(tag);
-            write_uleb128(&mut out, bytes.len());
-            out.extend_from_slice(bytes);
-        }
-        Bytes::from(out)
-    }
-}
 
 /// Whether a metadata entry's view of its group is available.
 #[derive(Clone)]
@@ -214,6 +137,50 @@ impl<K> GroupMetadata<K> {
     }
 }
 
+/// Runs the group part of the post-commit of `txn_idx`, which wrote `metadata`
+/// at the group's slot. Returns the group's view just before `txn_idx` and the
+/// view after its changes, building the views of the committed entries in
+/// between that are not built yet.
+///
+/// `member_change` gives what a committed transaction wrote to a member: the
+/// member's key in the view, and its new bytes or [`None`] if it was deleted.
+///
+/// Only called in post-commit, when every entry below `txn_idx` is committed.
+pub(crate) fn post_commit_group_views<K: Hash + Clone + Debug + Eq + Send + Sync>(
+    data: &VersionedData<K, MonoValue<K>>,
+    group_key: &K,
+    txn_idx: TxnIndex,
+    metadata: &GroupMetadata<K>,
+    member_change: impl Fn(&K, TxnIndex) -> Result<(Bytes, Option<Bytes>), PanicError>,
+) -> Result<(Arc<GroupView>, Arc<GroupView>), PanicError> {
+    let (mut prev, unbuilt) = unbuilt_metadata_before(data, group_key, txn_idx)?;
+    for (writer_idx, unbuilt) in unbuilt {
+        prev = build_committed_view(&unbuilt, &prev, writer_idx, &member_change)?;
+    }
+    let view = build_committed_view(metadata, &prev, txn_idx, &member_change)?;
+    finish_group_post_commit(data, group_key, txn_idx, metadata)?;
+    Ok((prev, view))
+}
+
+/// The view of `metadata`, which committed transaction `writer_idx` wrote,
+/// built on top of `prev` unless it is built already.
+fn build_committed_view<K>(
+    metadata: &GroupMetadata<K>,
+    prev: &GroupView,
+    writer_idx: TxnIndex,
+    member_change: impl Fn(&K, TxnIndex) -> Result<(Bytes, Option<Bytes>), PanicError>,
+) -> Result<Arc<GroupView>, PanicError> {
+    if let Some(view) = metadata.current() {
+        return Ok(view);
+    }
+    let changes = metadata
+        .changes()
+        .iter()
+        .map(|key| member_change(key, writer_idx))
+        .collect::<Result<Vec<_>, PanicError>>()?;
+    Ok(metadata.build_view(prev, changes))
+}
+
 /// The latest built view of the group before `txn_idx`, and the metadata
 /// entries between it and `txn_idx` whose views are not built yet, lowest
 /// first, each with the index of the transaction that wrote it.
@@ -221,7 +188,7 @@ impl<K> GroupMetadata<K> {
 /// Only called in post-commit by a transaction that wrote the group, when
 /// every entry below `txn_idx` is committed.
 #[allow(clippy::type_complexity)]
-pub(crate) fn unbuilt_metadata_before<K: Hash + Clone + Debug + Eq + Send + Sync>(
+fn unbuilt_metadata_before<K: Hash + Clone + Debug + Eq + Send + Sync>(
     data: &VersionedData<K, MonoValue<K>>,
     group_key: &K,
     txn_idx: TxnIndex,
@@ -274,7 +241,7 @@ pub(crate) fn unbuilt_metadata_before<K: Hash + Clone + Debug + Eq + Send + Sync
 /// Records that the post-commit of `txn_idx`, which wrote `metadata` at the
 /// group's slot, finished: it no longer reads its own view, nor the view of
 /// the entry just below it.
-pub(crate) fn finish_group_post_commit<K: Hash + Clone + Debug + Eq + Send + Sync>(
+fn finish_group_post_commit<K: Hash + Clone + Debug + Eq + Send + Sync>(
     data: &VersionedData<K, MonoValue<K>>,
     group_key: &K,
     txn_idx: TxnIndex,
@@ -330,23 +297,6 @@ pub(crate) fn committed_value<K: Hash + Clone + Debug + Eq + Send + Sync>(
     }
 }
 
-fn uleb128_len(mut value: usize) -> usize {
-    let mut len = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-    len
-}
-
-fn write_uleb128(out: &mut Vec<u8>, mut value: usize) {
-    while value >= 0x80 {
-        out.push((value as u8 & 0x7F) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,18 +314,11 @@ mod tests {
         txn_idx: TxnIndex,
         metadata: &GroupMetadata<u32>,
     ) -> Arc<GroupView> {
-        let build = |metadata: &GroupMetadata<u32>, prev: &GroupView, idx: TxnIndex| {
-            metadata
-                .current()
-                .unwrap_or_else(|| metadata.build_view(prev, [(tag(idx), Some(tag(idx)))]))
-        };
-        let (mut prev, unbuilt) = unbuilt_metadata_before(data, &0, txn_idx).unwrap();
-        for (writer_idx, unbuilt) in unbuilt {
-            prev = build(&unbuilt, &prev, writer_idx);
-        }
-        let view = build(metadata, &prev, txn_idx);
-        finish_group_post_commit(data, &0, txn_idx, metadata).unwrap();
-        view
+        post_commit_group_views(data, &0, txn_idx, metadata, |_, idx| {
+            Ok((tag(idx), Some(tag(idx))))
+        })
+        .unwrap()
+        .1
     }
 
     #[test]
@@ -420,22 +363,5 @@ mod tests {
             third_view.encode(),
             GroupView::new([1, 3, 5].map(|idx| (tag(idx), tag(idx)))).encode()
         );
-    }
-
-    #[test]
-    fn encode_matches_bcs() {
-        // Keys whose byte order differs from their numeric order, and a value
-        // long enough to need a two-byte length.
-        let members = BTreeMap::from([
-            (1u32, Bytes::from(vec![7; 200])),
-            (256, Bytes::from(vec![1, 2])),
-            (2, Bytes::new()),
-        ]);
-        let view = GroupView::new(
-            members
-                .iter()
-                .map(|(tag, bytes)| (Bytes::from(bcs::to_bytes(tag).unwrap()), bytes.clone())),
-        );
-        assert_eq!(view.encode(), bcs::to_bytes(&members).unwrap());
     }
 }

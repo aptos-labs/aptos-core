@@ -36,12 +36,11 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use aptos_vm_types::resolver::ResourceGroupSize;
 use bytes::Bytes;
-use group_chain::{
-    committed_value, finish_group_post_commit, unbuilt_metadata_before, GroupMetadata, GroupView,
-};
+use group_chain::{committed_value, post_commit_group_views, GroupMetadata};
 use mono_move_aptos_state_view_providers::StateViewModuleProvider;
 use mono_move_aptos_transaction_executor::{
-    production_natives, AptosTransactionExecutor, DiscardReason, NoInterrupts, TxnOutcome,
+    production_natives, AptosTransactionExecutor, DiscardReason, InterruptSource, NoInterrupts,
+    TxnOutcome,
 };
 use mono_move_core::{
     nominal_tag,
@@ -85,21 +84,26 @@ pub enum MonoValue<K = InMemoryStorageKey> {
     /// writes/deletions under their keys.
     //
     // TODO(completeness): add state value metadata and size here.
+    // TODO(completeness): store the write op kind for group metadata.
     GroupMetadata {
         group: Arc<GroupMetadata<K>>,
     },
 }
 
-// SAFETY: The value stores the pointer to the immutable value in a frozen,
-// never-mutated arena. The ref-counted pointer to arena is always carried along
-// so it is safe to dereference this pointer and share between threads.
+// SAFETY: The pointed-to value is never moved or written after it is
+// published, and the pin carried along keeps its allocation alive. A pin holder
+// cannot reach the arena through it, so it is safe to dereference this pointer
+// and share it between threads.
 unsafe impl<K: Send + Sync> Send for MonoValue<K> {}
 unsafe impl<K: Send + Sync> Sync for MonoValue<K> {}
 
 impl<K> MonoValue<K> {
     /// Serves the value a map holds at a slot as a read at `version`.
     /// Sequential execution does not speculate, so it passes [`None`].
-    fn as_storage_read(&self, version: Version) -> Result<StorageRead, ResourceProviderError> {
+    pub(crate) fn as_storage_read(
+        &self,
+        version: Version,
+    ) -> Result<StorageRead, ResourceProviderError> {
         Ok(match self {
             MonoValue::Write { ptr, pin, .. } => StorageRead::ExternalHeap {
                 ptr: *ptr,
@@ -121,6 +125,9 @@ impl<K: Clone + Send + Sync> SpeculativeValue for MonoValue<K> {
     fn eq_value(&self, _other: &Self) -> bool {
         // False here only forces re-validation, so safe to use.
         // TODO(perf): carry layouts so that structs can be validated as a single memcmp?
+        //   `validate_data_reads` compares versions only, so it has to compare
+        //   values too, or a read BlockSTMv2 kept on equal values fails final
+        //   validation in post-commit.
         false
     }
 
@@ -344,13 +351,7 @@ impl std::fmt::Debug for MonoTxnOutput {
 
 impl MonoTxnOutput {
     fn executed(outcome: Arc<TxnOutcome>, skips_rest: bool) -> Self {
-        let mut output = MonoTxnOutput::Executed {
-            outcome,
-            skips_rest,
-            group_metadata: vec![],
-        };
-        let written_groups = output
-            .effects()
+        let group_metadata = outcome_effects(&outcome)
             .into_iter()
             .flat_map(|effects| effects.read_write_set().written_groups_unordered())
             .map(|(group_key, members)| {
@@ -358,28 +359,18 @@ impl MonoTxnOutput {
                 (group_key.clone(), Arc::new(metadata))
             })
             .collect();
-        match &mut output {
-            MonoTxnOutput::Executed { group_metadata, .. } => *group_metadata = written_groups,
-            MonoTxnOutput::SkippedToRetry => {},
+        MonoTxnOutput::Executed {
+            outcome,
+            skips_rest,
+            group_metadata,
         }
-        output
     }
 
     /// The frozen effects of a committed, executed transaction, or `None` for a
     /// discard, an empty-effects commit, or a skip (all write nothing).
     fn effects(&self) -> Option<&SessionEffects> {
         match self {
-            MonoTxnOutput::Executed { outcome, .. } => match outcome.as_ref() {
-                TxnOutcome::Executed { effects, .. } => Some(effects),
-                TxnOutcome::Discarded { .. } => None,
-                TxnOutcome::ExecutedNoEffects(_) => None,
-                // TODO(correctness): Revisit this arm: unexpected system txn errors
-                //   should be handled at execution time!
-                TxnOutcome::UnexpectedSystemTransactionFailure(_) => None,
-                TxnOutcome::Panic(_) => None,
-                // Never stored: `execute` reports it as a speculative failure.
-                TxnOutcome::Interrupted => None,
-            },
+            MonoTxnOutput::Executed { outcome, .. } => outcome_effects(outcome),
             MonoTxnOutput::SkippedToRetry => None,
         }
     }
@@ -552,6 +543,22 @@ fn member_tag(member_ty: InternedType) -> Result<Bytes, PanicError> {
     tag_bytes(&tag)
 }
 
+/// The frozen effects of an executed transaction, or `None` for an outcome
+/// that writes nothing.
+fn outcome_effects(outcome: &TxnOutcome) -> Option<&SessionEffects> {
+    match outcome {
+        TxnOutcome::Executed { effects, .. } => Some(effects),
+        TxnOutcome::Discarded { .. } => None,
+        TxnOutcome::ExecutedNoEffects(_) => None,
+        // TODO(correctness): Revisit this arm: unexpected system txn errors
+        //   should be handled at execution time!
+        TxnOutcome::UnexpectedSystemTransactionFailure(_) => None,
+        TxnOutcome::Panic(_) => None,
+        // Never stored: `execute` reports it as a speculative failure.
+        TxnOutcome::Interrupted => None,
+    }
+}
+
 /// The BCS encoding of a member's struct tag, which keys it in a view.
 fn tag_bytes(tag: &StructTag) -> Result<Bytes, PanicError> {
     bcs::to_bytes(tag)
@@ -585,41 +592,6 @@ fn member_change(
         },
     };
     Ok((tag, bytes))
-}
-
-/// The view of `metadata`, which committed transaction `writer_idx` wrote,
-/// built on top of `prev` unless it is built already.
-fn build_committed_view(
-    guard: &ExecutionGuard<'_>,
-    data: &VersionedData<InMemoryStorageKey, MonoValue>,
-    metadata: &GroupMetadata<InMemoryStorageKey>,
-    prev: &GroupView,
-    writer_idx: TxnIndex,
-) -> Result<Arc<GroupView>, PanicError> {
-    if let Some(view) = metadata.current() {
-        return Ok(view);
-    }
-    let changes = metadata
-        .changes()
-        .iter()
-        .map(|key| member_change(guard, key, &committed_value(data, key, writer_idx)?))
-        .collect::<Result<Vec<_>, PanicError>>()?;
-    Ok(metadata.build_view(prev, changes))
-}
-
-/// The group's view just before `txn_idx`. Builds the views of the committed
-/// metadata entries below it that are not built yet.
-fn view_before(
-    guard: &ExecutionGuard<'_>,
-    data: &VersionedData<InMemoryStorageKey, MonoValue>,
-    group_key: &InMemoryStorageKey,
-    txn_idx: TxnIndex,
-) -> Result<Arc<GroupView>, PanicError> {
-    let (mut view, unbuilt) = unbuilt_metadata_before(data, group_key, txn_idx)?;
-    for (writer_idx, metadata) in unbuilt {
-        view = build_committed_view(guard, data, &metadata, &view, writer_idx)?;
-    }
-    Ok(view)
 }
 
 /// A per-worker MonoMove executor.
@@ -657,6 +629,7 @@ impl MonoTransactionExecutor {
         guard: &'g ExecutionGuard<'g>,
         base_view: &S,
         data_provider: &P,
+        interrupts: &dyn InterruptSource,
         txn: &SignatureVerifiedTransaction,
         auxiliary_info: &AuxiliaryInfo,
     ) -> Result<(TxnOutcome, bool), PanicError> {
@@ -687,9 +660,7 @@ impl MonoTransactionExecutor {
             natives,
             &module_provider,
             data_provider,
-            // TODO(correctness): poll the scheduler so that parallel runs stop
-            //   when their incarnation is aborted.
-            &NoInterrupts,
+            interrupts,
             &self.environment,
             usage,
         )
@@ -753,8 +724,14 @@ impl SingleTransactionExecutor for MonoTransactionExecutor {
                     unsync_map,
                     &self.arena,
                 );
-                let (outcome, skips_rest) =
-                    self.run(&guard, shared.base_view, &provider, txn, auxiliary_info)?;
+                let (outcome, skips_rest) = self.run(
+                    &guard,
+                    shared.base_view,
+                    &provider,
+                    &NoInterrupts,
+                    txn,
+                    auxiliary_info,
+                )?;
                 (outcome, skips_rest, None, Some(unsync_map))
             },
             ViewMode::Parallel {
@@ -772,7 +749,14 @@ impl SingleTransactionExecutor for MonoTransactionExecutor {
                     incarnation,
                     &self.arena,
                 );
-                let result = self.run(&guard, shared.base_view, &provider, txn, auxiliary_info);
+                let result = self.run(
+                    &guard,
+                    shared.base_view,
+                    &provider,
+                    &provider,
+                    txn,
+                    auxiliary_info,
+                );
                 if provider.speculative_failure() {
                     // A read could not be served, so whatever the VM produced
                     // from it must not commit. This is checked before the run's
@@ -905,16 +889,18 @@ impl SingleTransactionExecutor for MonoTransactionExecutor {
                 },
                 ViewMode::Parallel { versioned_map, .. } => {
                     let data = versioned_map.data();
-                    let prev = view_before(&guard, data, group_key, txn_idx)?;
-                    let view = build_committed_view(&guard, data, metadata, &prev, txn_idx)?;
-                    finish_group_post_commit(data, group_key, txn_idx, metadata)?;
-                    (prev, view)
+                    post_commit_group_views(data, group_key, txn_idx, metadata, |key, idx| {
+                        member_change(&guard, key, &committed_value(data, key, idx)?)
+                    })?
                 },
             };
             let state_key = group_key
                 .as_state_key()
                 .map_err(|e| code_invariant_error(format!("Failed to build a state key: {e:#}")))?;
-            group_writes.push((state_key, view.write_op(!prev.is_empty())?));
+            let write_op = view
+                .write_op(!prev.is_empty())
+                .map_err(|e| code_invariant_error(format!("Failed to build a group write: {e}")))?;
+            group_writes.push((state_key, write_op));
         }
         partial
             .with_group_writes(group_writes)

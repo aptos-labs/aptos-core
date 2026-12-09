@@ -6,10 +6,7 @@
 //! parallel execution. Both are created once per transaction.
 
 use crate::{
-    mono_move::{
-        group_chain::{GroupMetadata, GroupView},
-        member_tag, tag_bytes, MonoValue,
-    },
+    mono_move::{group_chain::GroupMetadata, member_tag, tag_bytes, MonoValue},
     scheduler_wrapper::SchedulerWrapper,
     view::wait_for_dependency,
 };
@@ -23,12 +20,13 @@ use aptos_types::{
     write_set::WriteOpKind,
 };
 use bytes::Bytes;
-use mono_move_aptos_transaction_executor::decode_group_members;
+use mono_move_aptos_transaction_executor::{decode_group_members, GroupView};
 use mono_move_core::{
     storage::resource_provider::{
         InMemoryStorageKey, ResourceProvider, ResourceProviderError, StorageRead, Version,
     },
     types::InternedType,
+    InterruptSource,
 };
 use mono_move_global_context::ExecutionGuard;
 use mono_move_runtime::SegmentedArena;
@@ -267,9 +265,11 @@ impl<'a, K: Hash + Clone + Eq + Debug + Send + Sync> ParallelReader<'a, K> {
         self.speculative_failure.get()
     }
 
-    fn abort(&self, msg: impl ToString) -> ResourceProviderError {
-        self.speculative_failure.set(true);
-        ResourceProviderError::SpeculativeAbort(msg.to_string())
+    /// Whether the scheduler asks this incarnation to stop, because it was
+    /// aborted or the block halted.
+    pub(crate) fn interrupt_requested(&self) -> bool {
+        self.scheduler
+            .interrupt_requested(self.txn_idx, self.incarnation)
     }
 
     /// Blocks until `dep_idx` resolves, failing the read if the block halted
@@ -277,7 +277,12 @@ impl<'a, K: Hash + Clone + Eq + Debug + Send + Sync> ParallelReader<'a, K> {
     fn wait(&self, dep_idx: TxnIndex) -> Result<(), ResourceProviderError> {
         match wait_for_dependency(&self.scheduler, self.txn_idx, dep_idx) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(self.abort("Block execution was halted")),
+            Ok(false) => {
+                // The transaction is doomed, so it stops like any other
+                // interrupted run.
+                self.speculative_failure.set(true);
+                Err(ResourceProviderError::Interrupted)
+            },
             Err(e) => Err(invariant_violation(format!(
                 "Failed to wait for a dependency: {e:?}"
             ))),
@@ -433,5 +438,11 @@ impl<S: TStateView<Key = StateKey>> ResourceProvider for BlockSTMParallelProvide
                 })
             },
         }
+    }
+}
+
+impl<S> InterruptSource for BlockSTMParallelProvider<'_, '_, S> {
+    fn interrupt_requested(&self) -> bool {
+        self.reader.interrupt_requested()
     }
 }

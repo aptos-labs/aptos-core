@@ -151,17 +151,10 @@ pub enum ResourceProviderError {
     #[error("resource provider invariant violation: {0}")]
     InvariantViolation(String),
     /// The read was stopped by an interrupt, e.g. while loading the code of
-    /// the value's type.
+    /// the value's type, or because the parallel execution the transaction
+    /// runs under halted while the read waited on a dependency.
     #[error("execution interrupted")]
     Interrupted,
-    /// The read cannot be served because the parallel execution this
-    /// transaction runs under has been halted or the value it depends on is
-    /// still unresolved. The transaction's outcome must be thrown away, not
-    /// committed.
-    //
-    // TODO(cleanup): replace with Interrupted variant when killswitch lands.
-    #[error("resource provider speculative abort: {0}")]
-    SpeculativeAbort(String),
     /// A VM operation the provider ran on the read's behalf failed, such as
     /// deserializing a stored value.
     #[error("resource provider VM error: {0}")]
@@ -173,9 +166,9 @@ impl IntoExecutionError for ResourceProviderError {
         match self {
             // A stored value the provider cannot serve is an invariant
             // violation, whatever the VM operation failed with.
-            ResourceProviderError::InvariantViolation(_)
-            | ResourceProviderError::SpeculativeAbort(_)
-            | ResourceProviderError::VMInternal(_) => ExecutionErrorKind::InvariantViolation,
+            ResourceProviderError::InvariantViolation(_) | ResourceProviderError::VMInternal(_) => {
+                ExecutionErrorKind::InvariantViolation
+            },
             ResourceProviderError::Interrupted => ExecutionErrorKind::Interrupted,
         }
     }

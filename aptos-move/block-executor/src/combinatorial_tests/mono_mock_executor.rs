@@ -21,10 +21,7 @@ use crate::{
     errors::ResourceGroupSerializationError,
     executor_utilities::Materializer,
     mono_move::{
-        group_chain::{
-            committed_value, finish_group_post_commit, unbuilt_metadata_before, GroupMetadata,
-            GroupView,
-        },
+        group_chain::{committed_value, post_commit_group_views, GroupMetadata},
         version_matches, MonoValue, ParallelReader,
     },
     single_transaction_executor::{SharedViewArgs, SingleTransactionExecutor, ViewMode},
@@ -34,6 +31,7 @@ use crate::{
 use aptos_aggregator::delayed_change::DelayedChange;
 use aptos_mvhashmap::{
     types::{Incarnation, MVDataError, MVDataOutput, TxnIndex},
+    unsync_map::UnsyncMap,
     versioned_data::VersionedData,
     versioned_delayed_fields::TVersionedDelayedFieldView,
     versioned_group_data::VersionedGroupData,
@@ -53,6 +51,7 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use aptos_vm_types::{resolver::ResourceGroupSize, resource_group_adapter::group_size_as_sum};
 use bytes::Bytes;
+use mono_move_aptos_transaction_executor::GroupView;
 use mono_move_core::storage::resource_provider::{
     ReadPin, ResourceProviderError, StorageRead, Version,
 };
@@ -155,13 +154,13 @@ fn tag_bytes(tag: u32) -> Bytes {
     bcs::to_bytes(&tag).expect("A u32 always serializes").into()
 }
 
-/// What committed transaction `writer_idx` wrote to the group member at `key`:
-/// the member's key in the view, and its new bytes or [`None`] if it was
-/// deleted.
+type MockUnsyncMap = UnsyncMap<MockKey, (), MonoValue<MockKey>, DelayedFieldID>;
+
+/// What a transaction wrote to the group member at `key`: the member's key in
+/// the view, and its new bytes or [`None`] if it was deleted.
 fn member_change(
-    data: &VersionedData<MockKey, MonoValue<MockKey>>,
     key: &MockKey,
-    writer_idx: TxnIndex,
+    value: MonoValue<MockKey>,
 ) -> Result<(Bytes, Option<Bytes>), PanicError> {
     let tag = match key {
         MockKey::GroupMember(_, tag) => tag_bytes(*tag),
@@ -169,7 +168,7 @@ fn member_change(
             return Err(code_invariant_error("A group metadata names a resource"))
         },
     };
-    let bytes = match committed_value(data, key, writer_idx)? {
+    let bytes = match value {
         // SAFETY: the value holds the pin for the allocation it points into.
         MonoValue::Write { ptr, .. } => Some(unsafe { blob_bytes(ptr) }.into()),
         MonoValue::Deletion => None,
@@ -178,25 +177,6 @@ fn member_change(
         },
     };
     Ok((tag, bytes))
-}
-
-/// The view of `metadata`, which committed transaction `writer_idx` wrote,
-/// built on top of `prev` unless it is built already.
-fn build_committed_view(
-    data: &VersionedData<MockKey, MonoValue<MockKey>>,
-    metadata: &GroupMetadata<MockKey>,
-    prev: &GroupView,
-    writer_idx: TxnIndex,
-) -> Result<Arc<GroupView>, PanicError> {
-    if let Some(view) = metadata.current() {
-        return Ok(view);
-    }
-    let changes = metadata
-        .changes()
-        .iter()
-        .map(|key| member_change(data, key, writer_idx))
-        .collect::<Result<Vec<_>, PanicError>>()?;
-    Ok(metadata.build_view(prev, changes))
 }
 
 /// One transaction's writes to a group.
@@ -351,12 +331,13 @@ impl TxnOutput for MonoMockOutput {
 /// spec. The real VM keeps them in its read-write set instead.
 pub(crate) struct MockReads {
     reads: HashMap<MockKey, Version>,
-    incarnation: Incarnation,
+    /// [`None`] in sequential execution.
+    incarnation: Option<Incarnation>,
     speculative_failure: bool,
 }
 
 impl MockReads {
-    fn new(incarnation: Incarnation) -> Self {
+    fn new(incarnation: Option<Incarnation>) -> Self {
         Self {
             reads: HashMap::new(),
             incarnation,
@@ -427,7 +408,7 @@ impl TxnInput for MockReads {
     }
 
     fn incarnation(&self) -> Option<Incarnation> {
-        Some(self.incarnation)
+        self.incarnation
     }
 
     fn is_incorrect_use(&self) -> bool {
@@ -439,10 +420,17 @@ impl TxnInput for MockReads {
     }
 }
 
+/// Where a session reads from: the multi-version map in parallel execution,
+/// the unsync map in sequential execution.
+enum MockReader<'a> {
+    Parallel(&'a ParallelReader<'a, MockKey>),
+    Sequential(&'a MockUnsyncMap),
+}
+
 /// Replays one incarnation, caching reads the way a VM caches them so that a key
 /// read twice observes one value and pins one version.
 struct MockSession<'a, S> {
-    reader: &'a ParallelReader<'a, MockKey>,
+    reader: MockReader<'a>,
     /// Pre-block state.
     base_view: &'a S,
     reads: MockReads,
@@ -450,11 +438,7 @@ struct MockSession<'a, S> {
 }
 
 impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
-    fn new(
-        reader: &'a ParallelReader<'a, MockKey>,
-        base_view: &'a S,
-        incarnation: Incarnation,
-    ) -> Self {
+    fn new(reader: MockReader<'a>, base_view: &'a S, incarnation: Option<Incarnation>) -> Self {
         Self {
             reader,
             base_view,
@@ -472,19 +456,34 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
             .map_err(|e| ResourceProviderError::InvariantViolation(format!("{e:?}")))
     }
 
+    fn get_pre_block_resource(
+        &self,
+        key: &KeyType<[u8; 32]>,
+    ) -> Result<MonoValue<MockKey>, ResourceProviderError> {
+        Ok(match self.get_pre_block_value(key)? {
+            Some(value) => mock_value(value.bytes(), WriteOpKind::Modification),
+            None => MonoValue::Deletion,
+        })
+    }
+
     fn read_resource(
         &mut self,
         key: &KeyType<[u8; 32]>,
     ) -> Result<Option<Vec<u8>>, ResourceProviderError> {
-        self.read(&MockKey::Resource(*key), |session| {
-            session
-                .reader
-                .read_or_initialize(&MockKey::Resource(*key), || {
-                    Ok(match session.get_pre_block_value(key)? {
-                        Some(value) => mock_value(value.bytes(), WriteOpKind::Modification),
-                        None => MonoValue::Deletion,
-                    })
-                })
+        let mock_key = MockKey::Resource(*key);
+        self.read(&mock_key, |session| match session.reader {
+            MockReader::Parallel(reader) => {
+                reader.read_or_initialize(&mock_key, || session.get_pre_block_resource(key))
+            },
+            MockReader::Sequential(unsync_map) => {
+                if let Some(value) = unsync_map.fetch_data(&mock_key) {
+                    return value.as_storage_read(None);
+                }
+                let value = session.get_pre_block_resource(key)?;
+                let read = value.as_storage_read(None)?;
+                unsync_map.set_base_value(mock_key, value);
+                Ok(read)
+            },
         })
     }
 
@@ -494,18 +493,49 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
         tag: u32,
     ) -> Result<Option<Vec<u8>>, ResourceProviderError> {
         let key = MockKey::GroupMember(*group_key, tag);
-        self.read(&key, |session| {
-            session.reader.read_or_initialize(&key, || {
-                let group = session
-                    .reader
-                    .get_or_initialize_pre_block_group(&MockKey::Resource(*group_key), || {
-                        session.get_pre_block_group(group_key)
-                    })?;
-                Ok(match group.get(&tag_bytes(tag)) {
-                    Some(blob) => mock_value(blob, WriteOpKind::Modification),
-                    None => MonoValue::Deletion,
-                })
-            })
+        let group_slot = MockKey::Resource(*group_key);
+        let member = |group: &GroupView| match group.get(&tag_bytes(tag)) {
+            Some(blob) => mock_value(blob, WriteOpKind::Modification),
+            None => MonoValue::Deletion,
+        };
+        self.read(&key, |session| match session.reader {
+            MockReader::Parallel(reader) => reader.read_or_initialize(&key, || {
+                let group = reader.get_or_initialize_pre_block_group(&group_slot, || {
+                    session.get_pre_block_group(group_key)
+                })?;
+                Ok(member(&group))
+            }),
+            MockReader::Sequential(unsync_map) => {
+                if let Some(value) = unsync_map.fetch_data(&key) {
+                    return value.as_storage_read(None);
+                }
+                let metadata = match unsync_map.fetch_data(&group_slot) {
+                    Some(MonoValue::GroupMetadata { group }) => group,
+                    Some(MonoValue::Write { .. } | MonoValue::Deletion) => {
+                        return Err(ResourceProviderError::InvariantViolation(
+                            "A group slot holds a value that is not group metadata".to_string(),
+                        ))
+                    },
+                    None => {
+                        let metadata = Arc::new(GroupMetadata::from_storage(
+                            session.get_pre_block_group(group_key)?,
+                        ));
+                        unsync_map.set_base_value(group_slot, MonoValue::GroupMetadata {
+                            group: metadata.clone(),
+                        });
+                        metadata
+                    },
+                };
+                let view = metadata.current().ok_or_else(|| {
+                    ResourceProviderError::InvariantViolation(
+                        "The group slot's metadata has no view".to_string(),
+                    )
+                })?;
+                let value = member(&view);
+                let read = value.as_storage_read(None)?;
+                unsync_map.set_base_value(key, value);
+                Ok(read)
+            },
         })
     }
 
@@ -661,12 +691,6 @@ impl MonoMockExecutor {
         mode: ViewMode<'_, MockReads>,
         txn_idx: TxnIndex,
     ) -> Result<MockOutput<KeyType<[u8; 32]>, MockEvent>, PanicError> {
-        let ViewMode::Parallel { versioned_map, .. } = mode else {
-            return Err(code_invariant_error(
-                "The MonoMove mock executor only runs in parallel",
-            ));
-        };
-
         let mut output = MockOutput::empty_success_output();
         output.read_results = txn.read_results;
         output.total_gas = txn.gas;
@@ -684,19 +708,39 @@ impl MonoMockExecutor {
                 members,
                 group_metadata,
             } = group_write;
-            let data = versioned_map.data();
-            let (mut prev, unbuilt) =
-                unbuilt_metadata_before(data, &MockKey::Resource(*group_key), txn_idx)?;
-            for (writer_idx, unbuilt_metadata) in unbuilt {
-                prev = build_committed_view(data, &unbuilt_metadata, &prev, writer_idx)?;
-            }
-            let view = build_committed_view(data, group_metadata, &prev, txn_idx)?;
-            finish_group_post_commit(
-                data,
-                &MockKey::Resource(*group_key),
-                txn_idx,
-                group_metadata,
-            )?;
+            let view = match &mode {
+                ViewMode::Sequential { unsync_map, .. } => {
+                    let prev = group_metadata.before().ok_or_else(|| {
+                        code_invariant_error("Sequential group metadata has no previous view")
+                    })?;
+                    // This transaction's writes are applied, and no later one
+                    // has run yet.
+                    let changes = group_metadata
+                        .changes()
+                        .iter()
+                        .map(|key| {
+                            let value = unsync_map.fetch_data(key).ok_or_else(|| {
+                                code_invariant_error(format!(
+                                    "No write at {key:?} in sequential execution"
+                                ))
+                            })?;
+                            member_change(key, value)
+                        })
+                        .collect::<Result<Vec<_>, PanicError>>()?;
+                    group_metadata.build_view(prev, changes)
+                },
+                ViewMode::Parallel { versioned_map, .. } => {
+                    let data = versioned_map.data();
+                    post_commit_group_views(
+                        data,
+                        &MockKey::Resource(*group_key),
+                        txn_idx,
+                        group_metadata,
+                        |key, idx| member_change(key, committed_value(data, key, idx)?),
+                    )?
+                    .1
+                },
+            };
             let assembled = view
                 .iter()
                 .map(|(tag, bytes)| {
@@ -780,18 +824,10 @@ impl SingleTransactionExecutor for MonoMockExecutor {
         _auxiliary_info: &Self::AuxiliaryInfo,
         txn_idx: TxnIndex,
     ) -> Result<(ExecutionStatus<Self::Output>, Self::Input), PanicError> {
-        let ViewMode::Parallel {
-            versioned_map,
-            scheduler,
-            incarnation,
-            ..
-        } = mode
-        else {
-            return Err(code_invariant_error(
-                "The MonoMove mock executor only runs in parallel",
-            ));
+        let incarnation = match &mode {
+            ViewMode::Sequential { .. } => None,
+            ViewMode::Parallel { incarnation, .. } => Some(*incarnation),
         };
-
         let behavior = match txn {
             MockTransaction::Write {
                 incarnation_counter,
@@ -832,26 +868,61 @@ impl SingleTransactionExecutor for MonoMockExecutor {
             },
         };
 
-        let reader = ParallelReader::new(versioned_map, scheduler, txn_idx, incarnation);
-        let mut session = MockSession::new(&reader, shared.base_view, incarnation);
-        let executed = session.run(behavior);
-
-        if reader.speculative_failure() {
-            // A read could not be served, so whatever came out of it must not
-            // commit.
-            return Ok((
-                ExecutionStatus::SpeculativeFailure,
-                MockReads::new(incarnation),
-            ));
-        }
-        let executed = executed.map_err(|e| code_invariant_error(format!("{e}")))?;
+        let (executed, reads) = match mode {
+            ViewMode::Sequential { unsync_map, .. } => {
+                let mut session =
+                    MockSession::new(MockReader::Sequential(unsync_map), shared.base_view, None);
+                let executed = session
+                    .run(behavior)
+                    .map_err(|e| code_invariant_error(format!("{e}")))?;
+                // The previous metadata at each group's slot is replaced before
+                // this transaction is materialized, so its view is kept here.
+                for (group_key, group_write) in &executed.group_writes {
+                    let prev = match unsync_map.fetch_data(&MockKey::Resource(*group_key)) {
+                        Some(MonoValue::GroupMetadata { group }) => group.current(),
+                        Some(MonoValue::Write { .. } | MonoValue::Deletion) | None => None,
+                    }
+                    .ok_or_else(|| {
+                        code_invariant_error(format!(
+                            "Group {group_key:?} was written before it was read"
+                        ))
+                    })?;
+                    group_write.group_metadata.set_before(prev)?;
+                }
+                (executed, session.reads)
+            },
+            ViewMode::Parallel {
+                versioned_map,
+                scheduler,
+                incarnation,
+                ..
+            } => {
+                let reader = ParallelReader::new(versioned_map, scheduler, txn_idx, incarnation);
+                let mut session = MockSession::new(
+                    MockReader::Parallel(&reader),
+                    shared.base_view,
+                    Some(incarnation),
+                );
+                let executed = session.run(behavior);
+                if reader.speculative_failure() {
+                    // A read could not be served, so whatever came out of it
+                    // must not commit.
+                    return Ok((
+                        ExecutionStatus::SpeculativeFailure,
+                        MockReads::new(Some(incarnation)),
+                    ));
+                }
+                let executed = executed.map_err(|e| code_invariant_error(format!("{e}")))?;
+                (executed, session.reads)
+            },
+        };
 
         Ok((
             ExecutionStatus::Executed {
                 output: MonoMockOutput::Executed(Box::new(executed)),
                 skips_rest: false,
             },
-            session.reads,
+            reads,
         ))
     }
 
