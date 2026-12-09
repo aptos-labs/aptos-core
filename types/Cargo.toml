@@ -29,7 +29,7 @@ fuzzing = [
 # EXPERIMENT ONLY. Validators sign consensus messages with ML-DSA-65 instead of BLS12-381.
 # The ML-DSA keys are derived from public data, so a network built with this feature has
 # no security. Use it only to measure performance.
-pq-consensus = ["dep:libcrux-ml-dsa", "pq-consensus-any"]
+pq-consensus = ["pq-consensus-any"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with FN-DSA-512 (Falcon-512) instead of ML-DSA-65.
 pq-consensus-falcon = ["pq-consensus-any"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with SLH-DSA-SHA2-128s instead of ML-DSA-65.
@@ -74,7 +74,7 @@ hashbrown = { workspace = true }
 hex = { workspace = true }
 itertools = { workspace = true }
 jsonwebtoken = { workspace = true }
-libcrux-ml-dsa = { workspace = true, optional = true }
+libcrux-ml-dsa = { workspace = true }
 lru = { workspace = true }
 move-binary-format = { workspace = true }
 move-core-types = { workspace = true }

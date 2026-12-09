@@ -175,6 +175,17 @@ static TRANSACTION_MIX_PER_PHASE: Lazy<Vec<Vec<(TransactionType, usize)>>> = Laz
 /// The emitter creates FN-DSA-512 accounts and sends Falcon-signed coin transfers.
 #[tokio::test]
 async fn test_fn_dsa_512_txn_emitter() {
+    coin_transfers_with_account_type(AccountType::FnDsa512).await;
+}
+
+/// The emitter creates ML-DSA-65 accounts and sends ML-DSA-signed coin transfers.
+#[tokio::test]
+async fn test_ml_dsa_65_txn_emitter() {
+    coin_transfers_with_account_type(AccountType::MlDsa65).await;
+}
+
+/// Sends coin transfers for 30 s from new accounts of `account_type` on 4 validators.
+async fn coin_transfers_with_account_type(account_type: AccountType) {
     let mut swarm = new_local_swarm_with_aptos(4).await;
     let all_validators = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
     let emit_job_request = create_emit_job_request(
@@ -185,7 +196,7 @@ async fn test_fn_dsa_512_txn_emitter() {
             TransactionTypeArg::CoinTransfer.materialize_default(),
             1,
         )]],
-        AccountType::FnDsa512,
+        account_type,
     )
     .await
     .unwrap();

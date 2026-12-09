@@ -655,6 +655,17 @@ impl RawTransaction {
         ))
     }
 
+    /// Signs the raw transaction with an ML-DSA-65 key (experiment only).
+    pub fn sign_ml_dsa_65(
+        self,
+        private_key: &crate::ml_dsa::MlDsa65PrivateKey,
+    ) -> Result<SignatureCheckedTransaction> {
+        let signature = private_key.sign(&self)?;
+        Ok(SignatureCheckedTransaction(
+            SignedTransaction::new_ml_dsa_65(self, private_key.public_key().clone(), signature),
+        ))
+    }
+
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn multi_sign_for_testing(
         self,
@@ -1483,6 +1494,18 @@ impl SignedTransaction {
         let authenticator = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
             AnyPublicKey::fn_dsa_512(public_key),
             AnySignature::fn_dsa_512(signature),
+        ));
+        Self::new_single_sender(raw_txn, authenticator)
+    }
+
+    pub fn new_ml_dsa_65(
+        raw_txn: RawTransaction,
+        public_key: crate::ml_dsa::MlDsa65PublicKey,
+        signature: crate::ml_dsa::MlDsa65Signature,
+    ) -> SignedTransaction {
+        let authenticator = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+            AnyPublicKey::ml_dsa_65(public_key),
+            AnySignature::ml_dsa_65(signature),
         ));
         Self::new_single_sender(raw_txn, authenticator)
     }

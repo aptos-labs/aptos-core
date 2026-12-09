@@ -27,6 +27,7 @@ use aptos_types::{
     function_info::FunctionInfo,
     jwks::{jwk::JWK, ProviderJWKs, QuorumCertifiedUpdate},
     keyless,
+    ml_dsa::{MlDsa65PublicKey, MlDsa65Signature},
     transaction::{
         authenticator::{
             AbstractAuthenticator, AccountAuthenticator, AnyPublicKey, AnySignature, MultiKey,
@@ -1833,6 +1834,7 @@ pub enum Signature {
     Keyless(Keyless),
     SlhDsa_Sha2_128s(SlhDsa_Sha2_128s),
     FnDsa512(FnDsa512),
+    MlDsa65(MlDsa65),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
@@ -1891,6 +1893,18 @@ impl FnDsa512 {
         Self { value }
     }
 }
+
+/// ML-DSA-65 key or signature bytes. EXPERIMENT ONLY.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
+pub struct MlDsa65 {
+    pub value: HexEncodedBytes,
+}
+
+impl MlDsa65 {
+    pub fn new(value: HexEncodedBytes) -> Self {
+        Self { value }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WebAuthn {
     pub value: HexEncodedBytes,
@@ -1937,6 +1951,7 @@ impl TryFrom<&Signature> for AnySignature {
                 AnySignature::slh_dsa_sha2_128s(s.value.inner().try_into()?)
             },
             Signature::FnDsa512(s) => AnySignature::fn_dsa_512(s.value.inner().try_into()?),
+            Signature::MlDsa65(s) => AnySignature::ml_dsa_65(s.value.inner().try_into()?),
             Signature::WebAuthn(s) => AnySignature::webauthn(s.value.inner().try_into()?),
             Signature::Keyless(s) => AnySignature::keyless(s.value.inner().try_into()?),
         })
@@ -1957,6 +1972,9 @@ impl From<&AnySignature> for Signature {
             ),
             AnySignature::FnDsa512 { signature } => {
                 Signature::FnDsa512(FnDsa512::new(signature.to_bytes().into()))
+            },
+            AnySignature::MlDsa65 { signature } => {
+                Signature::MlDsa65(MlDsa65::new(signature.to_bytes().into()))
             },
             AnySignature::WebAuthn { signature } => {
                 Signature::WebAuthn(WebAuthn::new(signature.to_bytes().to_vec().into()))
@@ -1980,6 +1998,7 @@ pub enum PublicKey {
     FederatedKeyless(FederatedKeyless),
     SlhDsa_Sha2_128s(SlhDsa_Sha2_128s),
     FnDsa512(FnDsa512),
+    MlDsa65(MlDsa65),
 }
 
 impl TryFrom<&PublicKey> for AnyPublicKey {
@@ -1998,6 +2017,7 @@ impl TryFrom<&PublicKey> for AnyPublicKey {
                 AnyPublicKey::slh_dsa_sha2_128s(p.value.inner().try_into()?)
             },
             PublicKey::FnDsa512(p) => AnyPublicKey::fn_dsa_512(p.value.inner().try_into()?),
+            PublicKey::MlDsa65(p) => AnyPublicKey::ml_dsa_65(p.value.inner().try_into()?),
             PublicKey::Keyless(p) => AnyPublicKey::keyless(p.value.inner().try_into()?),
             PublicKey::FederatedKeyless(p) => {
                 AnyPublicKey::federated_keyless(p.value.inner().try_into()?)
@@ -2023,6 +2043,9 @@ impl From<&AnyPublicKey> for PublicKey {
             ),
             AnyPublicKey::FnDsa512 { public_key } => {
                 PublicKey::FnDsa512(FnDsa512::new(public_key.to_bytes().into()))
+            },
+            AnyPublicKey::MlDsa65 { public_key } => {
+                PublicKey::MlDsa65(MlDsa65::new(public_key.to_bytes().into()))
             },
             AnyPublicKey::Keyless { public_key } => {
                 PublicKey::Keyless(Keyless::new(public_key.to_bytes().into()))
@@ -2068,6 +2091,14 @@ impl VerifyInput for SingleKeySignature {
                     || s.value.inner().len() != FnDsa512Signature::LENGTH
                 {
                     bail!("FnDsa512 public key or signature has an invalid number of bytes")
+                }
+                Ok(())
+            },
+            (PublicKey::MlDsa65(p), Signature::MlDsa65(s)) => {
+                if p.value.inner().len() != MlDsa65PublicKey::LENGTH
+                    || s.value.inner().len() != MlDsa65Signature::LENGTH
+                {
+                    bail!("MlDsa65 public key or signature has an invalid number of bytes")
                 }
                 Ok(())
             },
@@ -2138,6 +2169,13 @@ impl TryFrom<&SingleKeySignature> for AccountAuthenticator {
                         )?;
                     AnyPublicKey::fn_dsa_512(key)
                 },
+                PublicKey::MlDsa65(ref p) => {
+                    let key =
+                        p.value.inner().try_into().context(
+                            "Failed to parse given public_key bytes as MlDsa65PublicKey",
+                        )?;
+                    AnyPublicKey::ml_dsa_65(key)
+                },
                 PublicKey::Keyless(ref p) => {
                     let key = p.value.inner().try_into().context(
                         "Failed to parse given public_key bytes as AnyPublicKey::Keyless",
@@ -2181,6 +2219,14 @@ impl TryFrom<&SingleKeySignature> for AccountAuthenticator {
                     .try_into()
                     .context("Failed to parse given signature bytes as FnDsa512Signature")?;
                 AnySignature::fn_dsa_512(signature)
+            },
+            Signature::MlDsa65(ref s) => {
+                let signature = s
+                    .value
+                    .inner()
+                    .try_into()
+                    .context("Failed to parse given signature bytes as MlDsa65Signature")?;
+                AnySignature::ml_dsa_65(signature)
             },
             Signature::WebAuthn(ref s) => {
                 let signature = s
@@ -2293,6 +2339,12 @@ impl TryFrom<&MultiKeySignature> for AccountAuthenticator {
                         )?;
                         AnyPublicKey::fn_dsa_512(key)
                     },
+                    PublicKey::MlDsa65(p) => {
+                        let key = p.value.inner().try_into().context(
+                            "Failed to parse given public_key bytes as MlDsa65PublicKey",
+                        )?;
+                        AnyPublicKey::ml_dsa_65(key)
+                    },
                     PublicKey::Keyless(p) => {
                         let key = p.value.inner().try_into().context(
                             "Failed to parse given public_key bytes as AnyPublicKey::Keyless",
@@ -2338,6 +2390,14 @@ impl TryFrom<&MultiKeySignature> for AccountAuthenticator {
                             .try_into()
                             .context("Failed to parse given signature as FnDsa512Signature")?;
                         AnySignature::fn_dsa_512(signature)
+                    },
+                    Signature::MlDsa65(s) => {
+                        let signature = s
+                            .value
+                            .inner()
+                            .try_into()
+                            .context("Failed to parse given signature as MlDsa65Signature")?;
+                        AnySignature::ml_dsa_65(signature)
                     },
                     Signature::WebAuthn(s) => {
                         let paar = s.value.inner().try_into().context(

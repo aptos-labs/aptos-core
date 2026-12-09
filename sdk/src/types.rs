@@ -65,6 +65,8 @@ enum LocalAccountAuthenticator {
     DerivableAbstraction(DomainAbstractedAccount), // TODO: Add support for keyless authentication
     /// FN-DSA-512 (Falcon-512) single-key account. EXPERIMENT ONLY.
     FnDsa512(std::sync::Arc<aptos_types::fn_dsa::FnDsa512PrivateKey>),
+    /// ML-DSA-65 single-key account. EXPERIMENT ONLY.
+    MlDsa65(std::sync::Arc<aptos_types::ml_dsa::MlDsa65PrivateKey>),
     /// SLH-DSA-SHA2-128s single-key account.
     SlhDsa(std::sync::Arc<SlhDsaKey>),
 }
@@ -92,6 +94,10 @@ impl LocalAccountAuthenticator {
             LocalAccountAuthenticator::DerivableAbstraction(..) => unreachable!(),
             LocalAccountAuthenticator::FnDsa512(key) => txn
                 .sign_fn_dsa_512(key)
+                .expect("Signing a txn can't fail")
+                .into_inner(),
+            LocalAccountAuthenticator::MlDsa65(key) => txn
+                .sign_ml_dsa_65(key)
                 .expect("Signing a txn can't fail")
                 .into_inner(),
             LocalAccountAuthenticator::SlhDsa(key) => txn
@@ -192,6 +198,20 @@ impl LocalAccount {
         Self {
             address: fn_dsa_512_authentication_key(&key).account_address(),
             auth: LocalAccountAuthenticator::FnDsa512(key),
+            sequence_number: AtomicU64::new(sequence_number),
+        }
+    }
+
+    /// An account that signs transactions with ML-DSA-65 (experiment only). Its address is
+    /// the single-key authentication key of the public key.
+    pub fn new_ml_dsa_65(
+        key: aptos_types::ml_dsa::MlDsa65PrivateKey,
+        sequence_number: u64,
+    ) -> Self {
+        let key = Arc::new(key);
+        Self {
+            address: ml_dsa_65_authentication_key(&key).account_address(),
+            auth: LocalAccountAuthenticator::MlDsa65(key),
             sequence_number: AtomicU64::new(sequence_number),
         }
     }
@@ -514,6 +534,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::MlDsa65(_) => todo!(),
             LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
@@ -526,6 +547,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::MlDsa65(_) => todo!(),
             LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
@@ -542,6 +564,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(key) => fn_dsa_512_authentication_key(key),
+            LocalAccountAuthenticator::MlDsa65(key) => ml_dsa_65_authentication_key(key),
             LocalAccountAuthenticator::SlhDsa(key) => key.authentication_key(),
         }
     }
@@ -557,6 +580,7 @@ impl LocalAccount {
             },
             LocalAccountAuthenticator::Abstraction(..) => None,
             LocalAccountAuthenticator::FnDsa512(key) => Some(fn_dsa_512_authentication_key(key)),
+            LocalAccountAuthenticator::MlDsa65(key) => Some(ml_dsa_65_authentication_key(key)),
             LocalAccountAuthenticator::SlhDsa(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::DerivableAbstraction(account) => {
                 Some(AuthenticationKey::domain_abstraction_address(
@@ -573,6 +597,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::MlDsa65(_) => todo!(),
             LocalAccountAuthenticator::SlhDsa(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
                 Auth::Abstraction(aa.function_info.clone(), aa.sign_func.clone())
@@ -621,6 +646,7 @@ impl LocalAccount {
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
             LocalAccountAuthenticator::FnDsa512(_) => todo!(),
+            LocalAccountAuthenticator::MlDsa65(_) => todo!(),
             LocalAccountAuthenticator::SlhDsa(_) => todo!(),
         }
     }
@@ -1309,6 +1335,10 @@ fn fn_dsa_512_authentication_key(
     key: &aptos_types::fn_dsa::FnDsa512PrivateKey,
 ) -> AuthenticationKey {
     AuthenticationKey::any_key(AnyPublicKey::fn_dsa_512(key.public_key().clone()))
+}
+
+fn ml_dsa_65_authentication_key(key: &aptos_types::ml_dsa::MlDsa65PrivateKey) -> AuthenticationKey {
+    AuthenticationKey::any_key(AnyPublicKey::ml_dsa_65(key.public_key().clone()))
 }
 
 #[cfg(test)]

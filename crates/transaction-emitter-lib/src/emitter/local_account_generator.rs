@@ -10,6 +10,7 @@ use aptos_types::{
     fn_dsa::FnDsa512PrivateKey,
     keyless,
     keyless::{Claims, OpenIdSig, Pepper, ZeroKnowledgeSig},
+    ml_dsa::MlDsa65PrivateKey,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -107,15 +108,25 @@ impl LocalAccountGenerator for PrivateKeyAccountGenerator {
 }
 
 pub fn create_fn_dsa_512_account_generator() -> Box<dyn LocalAccountGenerator> {
-    Box::new(FnDsa512AccountGenerator)
+    Box::new(SeededKeyAccountGenerator {
+        new_account: |seed| LocalAccount::new_fn_dsa_512(FnDsa512PrivateKey::from_seed(seed), 0),
+    })
 }
 
-/// Generates single-key accounts that sign with FN-DSA-512 (experiment only). The minter
-/// creates each account by transferring coins to its address.
-pub struct FnDsa512AccountGenerator;
+pub fn create_ml_dsa_65_account_generator() -> Box<dyn LocalAccountGenerator> {
+    Box::new(SeededKeyAccountGenerator {
+        new_account: |seed| LocalAccount::new_ml_dsa_65(MlDsa65PrivateKey::from_seed(seed), 0),
+    })
+}
+
+/// Generates single-key accounts with post-quantum keys from random seeds (experiment only).
+/// The minter creates each account by transferring coins to its address.
+pub struct SeededKeyAccountGenerator {
+    new_account: fn(&[u8; 32]) -> LocalAccount,
+}
 
 #[async_trait]
-impl LocalAccountGenerator for FnDsa512AccountGenerator {
+impl LocalAccountGenerator for SeededKeyAccountGenerator {
     async fn gen_local_accounts(
         &self,
         txn_executor: &dyn ReliableTransactionSubmitter,
@@ -124,18 +135,10 @@ impl LocalAccountGenerator for FnDsa512AccountGenerator {
     ) -> anyhow::Result<Vec<LocalAccount>> {
         let seeds: Vec<[u8; 32]> = (0..num_accounts).map(|_| rng.r#gen()).collect();
         // Key generation takes milliseconds per key, so it runs off the async runtime.
-        let keys = tokio::task::spawn_blocking(move || {
-            seeds
-                .iter()
-                .map(FnDsa512PrivateKey::from_seed)
-                .collect::<Vec<_>>()
-        })
-        .await?;
-
-        let mut accounts: Vec<LocalAccount> = keys
-            .into_iter()
-            .map(|key| LocalAccount::new_fn_dsa_512(key, 0))
-            .collect();
+        let new_account = self.new_account;
+        let mut accounts: Vec<LocalAccount> =
+            tokio::task::spawn_blocking(move || seeds.iter().map(new_account).collect::<Vec<_>>())
+                .await?;
         let result_futures = accounts
             .iter()
             .map(|account| txn_executor.query_sequence_number(account.address()))

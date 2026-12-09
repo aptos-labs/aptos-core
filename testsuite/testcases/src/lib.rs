@@ -20,6 +20,7 @@ pub mod public_fullnode_performance;
 pub mod quorum_store_onchain_enable_test;
 pub mod reconfiguration_test;
 pub mod remote_emitters_test;
+pub mod skewed_load_test;
 pub mod state_sync_performance;
 pub mod three_region_simulation_test;
 pub mod transaction_tracing_test;
@@ -215,6 +216,49 @@ pub enum LoadDestination {
     // Send to PFNs if any exist, otherwise AllFullnodes, otherwise AllValidators
     PfnsOtherwiseFullnodesOtherwiseValidators,
     Peers(Vec<PeerId>),
+    /// Sends `top_share_pct` percent of the load to the first `num_top` validators by index,
+    /// and the rest to the other validators. On mainnet, a few validators get most user
+    /// transactions, so they author most quorum store batches.
+    SkewedValidators {
+        num_top: usize,
+        top_share_pct: usize,
+    },
+}
+
+/// Repeats each top client so that the top clients get about `top_share_pct` percent of the
+/// emitter workers. The emitter gives worker `i` the client at `i % clients.len()`, so the
+/// list interleaves the clients (smooth weighted round robin): every prefix keeps the shares.
+fn skewed_clients<T: Clone>(clients: Vec<T>, num_top: usize, top_share_pct: usize) -> Vec<T> {
+    let num_others = clients.len().saturating_sub(num_top);
+    if num_top == 0 || num_others == 0 || top_share_pct == 0 {
+        return clients;
+    }
+    if top_share_pct >= 100 {
+        return clients.into_iter().take(num_top).collect();
+    }
+    let top_weight = ((top_share_pct * num_others) as f64
+        / ((100 - top_share_pct) * num_top) as f64)
+        .round()
+        .max(1.0) as i64;
+    let weights: Vec<i64> = (0..clients.len())
+        .map(|i| if i < num_top { top_weight } else { 1 })
+        .collect();
+    let total: i64 = weights.iter().sum();
+    let mut current = vec![0i64; clients.len()];
+    let mut ordered = Vec::with_capacity(total as usize);
+    for _ in 0..total {
+        for (current, weight) in current.iter_mut().zip(&weights) {
+            *current += weight;
+        }
+        let (best, _) = current
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, current)| (**current, std::cmp::Reverse(*index)))
+            .expect("clients are not empty");
+        current[best] -= total;
+        ordered.push(clients[best].clone());
+    }
+    ordered
 }
 
 impl LoadDestination {
@@ -258,6 +302,10 @@ impl LoadDestination {
                 .read()
                 .await
                 .get_clients_for_peers(&peers, client_timeout),
+            LoadDestination::SkewedValidators {
+                num_top,
+                top_share_pct,
+            } => skewed_clients(all_validator_clients, num_top, top_share_pct),
             LoadDestination::PfnsOtherwiseFullnodesOtherwiseValidators => {
                 // Get the PFN clients
                 let pfn_clients = swarm
@@ -760,4 +808,42 @@ pub(crate) fn generate_onchain_config_blob(data: &[u8]) -> String {
     }
     write!(buf, "]").unwrap();
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skewed_clients;
+
+    fn top_share(list: &[usize], num_top: usize) -> f64 {
+        list.iter().filter(|index| **index < num_top).count() as f64 / list.len() as f64
+    }
+
+    #[test]
+    fn skewed_clients_keep_shares_in_every_prefix() {
+        let clients: Vec<usize> = (0..50).collect();
+        let list = skewed_clients(clients, 2, 73);
+        // 73 * 48 / (27 * 2) rounds to 65, so 2 * 65 + 48 = 178 entries.
+        assert_eq!(list.len(), 178);
+        assert!((top_share(&list, 2) - 0.73).abs() < 0.01);
+        // Every other validator gets at least one entry.
+        for index in 0..50 {
+            assert!(list.contains(&index));
+        }
+        // 1,300 emitter workers (200 TPS) cover the list about 7.3 times.
+        let workers: Vec<usize> = (0..1300).map(|i| list[i % list.len()]).collect();
+        assert!((top_share(&workers, 2) - 0.73).abs() < 0.01);
+        // A prefix shorter than the list keeps the shares too.
+        assert!((top_share(&list[..60], 2) - 0.73).abs() < 0.05);
+    }
+
+    #[test]
+    fn skewed_clients_edge_cases() {
+        let clients: Vec<usize> = (0..5).collect();
+        assert_eq!(skewed_clients(clients.clone(), 0, 73), clients);
+        assert_eq!(skewed_clients(clients.clone(), 5, 73), clients);
+        assert_eq!(skewed_clients(clients.clone(), 2, 0), clients);
+        assert_eq!(skewed_clients(clients.clone(), 2, 100), vec![0, 1]);
+        // A small share still gives each top client one entry.
+        assert_eq!(skewed_clients(clients, 2, 1).len(), 5);
+    }
 }

@@ -20,6 +20,7 @@ pub mod error;
 pub mod event;
 pub mod executable;
 pub mod fee_statement;
+#[macro_use]
 pub mod fn_dsa;
 pub mod function_info;
 pub mod governance;
@@ -27,6 +28,7 @@ pub mod indexer;
 pub mod jwks;
 pub mod ledger_info;
 pub mod mempool_status;
+pub mod ml_dsa;
 pub mod move_any;
 pub mod move_fixed_point;
 pub mod move_utils;

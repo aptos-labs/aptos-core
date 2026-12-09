@@ -111,6 +111,11 @@ AnyPublicKey:
         STRUCT:
           - public_key:
               TYPENAME: FnDsa512PublicKey
+    7:
+      MlDsa65:
+        STRUCT:
+          - public_key:
+              TYPENAME: MlDsa65PublicKey
 AnySignature:
   ENUM:
     0:
@@ -143,6 +148,11 @@ AnySignature:
         STRUCT:
           - signature:
               TYPENAME: FnDsa512Signature
+    6:
+      MlDsa65:
+        STRUCT:
+          - signature:
+              TYPENAME: MlDsa65Signature
 AssertionSignature:
   ENUM:
     0:
@@ -597,6 +607,10 @@ KeylessSignature:
         TYPENAME: EphemeralPublicKey
     - ephemeral_signature:
         TYPENAME: EphemeralSignature
+MlDsa65PublicKey:
+  NEWTYPESTRUCT: BYTES
+MlDsa65Signature:
+  NEWTYPESTRUCT: BYTES
 ModuleId:
   STRUCT:
     - address:

@@ -9,6 +9,7 @@ use crate::{
         EphemeralCertificate, FederatedKeylessPublicKey, KeylessPublicKey, KeylessSignature,
         TransactionAndProof,
     },
+    ml_dsa::{MlDsa65PublicKey, MlDsa65Signature},
     transaction::{
         webauthn::PartialAuthenticatorAssertionResponse, RawTransaction, RawTransactionWithData,
     },
@@ -1394,6 +1395,9 @@ pub enum AnySignature {
     FnDsa512 {
         signature: FnDsa512Signature,
     },
+    MlDsa65 {
+        signature: MlDsa65Signature,
+    },
 }
 
 impl AnySignature {
@@ -1419,6 +1423,10 @@ impl AnySignature {
         Self::FnDsa512 { signature }
     }
 
+    pub fn ml_dsa_65(signature: MlDsa65Signature) -> Self {
+        Self::MlDsa65 { signature }
+    }
+
     pub fn keyless(signature: KeylessSignature) -> Self {
         Self::Keyless { signature }
     }
@@ -1431,6 +1439,7 @@ impl AnySignature {
             Self::WebAuthn { .. } => "WebAuthn",
             Self::Keyless { .. } => "Keyless",
             Self::FnDsa512 { .. } => "FnDsa512",
+            Self::MlDsa65 { .. } => "MlDsa65",
         }
     }
 
@@ -1452,6 +1461,9 @@ impl AnySignature {
             ) => signature.verify(message, public_key),
             (Self::WebAuthn { signature }, _) => signature.verify(message, public_key),
             (Self::FnDsa512 { signature }, AnyPublicKey::FnDsa512 { public_key }) => {
+                signature.verify(message, public_key)
+            },
+            (Self::MlDsa65 { signature }, AnyPublicKey::MlDsa65 { public_key }) => {
                 signature.verify(message, public_key)
             },
             (Self::Keyless { signature }, AnyPublicKey::Keyless { public_key: _ }) => {
@@ -1532,6 +1544,9 @@ pub enum AnyPublicKey {
     FnDsa512 {
         public_key: FnDsa512PublicKey,
     },
+    MlDsa65 {
+        public_key: MlDsa65PublicKey,
+    },
 }
 
 impl AnyPublicKey {
@@ -1563,13 +1578,18 @@ impl AnyPublicKey {
         Self::FnDsa512 { public_key }
     }
 
+    pub fn ml_dsa_65(public_key: MlDsa65PublicKey) -> Self {
+        Self::MlDsa65 { public_key }
+    }
+
     pub fn supports_encrypted_txn(&self) -> bool {
         match self {
             Self::Ed25519 { .. }
             | Self::Secp256k1Ecdsa { .. }
             | Self::Secp256r1Ecdsa { .. }
             | Self::SlhDsa_Sha2_128s { .. }
-            | Self::FnDsa512 { .. } => true,
+            | Self::FnDsa512 { .. }
+            | Self::MlDsa65 { .. } => true,
             Self::Keyless { .. } | Self::FederatedKeyless { .. } => false,
         }
     }

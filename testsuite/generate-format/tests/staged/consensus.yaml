@@ -117,6 +117,11 @@ AnyPublicKey:
         STRUCT:
           - public_key:
               TYPENAME: FnDsa512PublicKey
+    7:
+      MlDsa65:
+        STRUCT:
+          - public_key:
+              TYPENAME: MlDsa65PublicKey
 AnySignature:
   ENUM:
     0:
@@ -149,6 +154,11 @@ AnySignature:
         STRUCT:
           - signature:
               TYPENAME: FnDsa512Signature
+    6:
+      MlDsa65:
+        STRUCT:
+          - signature:
+              TYPENAME: MlDsa65Signature
 AssertionSignature:
   ENUM:
     0:
@@ -653,6 +663,14 @@ ConsensusMsg:
       SyncInfoRequest:
         NEWTYPE:
           TYPENAME: SyncInfoRequest
+    29:
+      PqCheckpointVoteMsg:
+        NEWTYPE:
+          TYPENAME: PqCheckpointVote
+    30:
+      SlimRoundTimeoutMsg:
+        NEWTYPE:
+          TYPENAME: SlimRoundTimeoutMsg
 ContractEvent:
   ENUM:
     0:
@@ -977,6 +995,10 @@ LedgerInfoWithV0:
         TYPENAME: LedgerInfo
     - signatures:
         TYPENAME: AggregateSignature
+MlDsa65PublicKey:
+  NEWTYPESTRUCT: BYTES
+MlDsa65Signature:
+  NEWTYPESTRUCT: BYTES
 ModuleId:
   STRUCT:
     - address:
@@ -1143,6 +1165,14 @@ Pepper:
     TUPLEARRAY:
       CONTENT: U8
       SIZE: 31
+PqCheckpointVote:
+  STRUCT:
+    - author:
+        TYPENAME: AccountAddress
+    - ledger_info:
+        TYPENAME: LedgerInfo
+    - signature:
+        TYPENAME: SlhDsaSha2_128sConsensusSignature
 ProofOfStore:
   STRUCT:
     - info:
@@ -1176,7 +1206,11 @@ ProposalMsg:
     - proposal:
         TYPENAME: Block
     - sync_info:
-        TYPENAME: SyncInfo
+        OPTION:
+          TYPENAME: SyncInfo
+    - timeout_cert:
+        OPTION:
+          TYPENAME: TwoChainTimeoutCertificate
 ProviderJWKs:
   STRUCT:
     - issuer: BYTES
@@ -1311,6 +1345,8 @@ SingleKeyAuthenticator:
         TYPENAME: AnyPublicKey
     - signature:
         TYPENAME: AnySignature
+SlhDsaSha2_128sConsensusSignature:
+  NEWTYPESTRUCT: BYTES
 SlhDsa_Sha2_128s_PrivateKey:
   NEWTYPESTRUCT: BYTES
 SlhDsa_Sha2_128s_PublicKey:
@@ -1321,6 +1357,19 @@ SlimOrderVoteMsg:
   STRUCT:
     - order_vote:
         TYPENAME: OrderVote
+SlimRoundTimeoutMsg:
+  STRUCT:
+    - epoch: U64
+    - round: U64
+    - hqc_round: U64
+    - hqc_block_id:
+        TYPENAME: HashValue
+    - author:
+        TYPENAME: AccountAddress
+    - reason:
+        TYPENAME: RoundTimeoutReason
+    - signature:
+        TYPENAME: Signature
 SlimVoteMsg:
   STRUCT:
     - vote:

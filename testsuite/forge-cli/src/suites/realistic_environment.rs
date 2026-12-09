@@ -29,6 +29,7 @@ use aptos_testcases::{
     multi_region_network_test::MultiRegionNetworkEmulationTest,
     performance_test::PerformanceBenchmark,
     remote_emitters_test::RemoteEmittersTest,
+    skewed_load_test::SkewedLoadTest,
     two_traffics_test::TwoTrafficsTest,
     CompositeNetworkTest,
 };
@@ -759,9 +760,13 @@ const CONST_LOAD_MIN_BLOCK_TXNS: u64 = 100;
 struct ConstLoadTestParams {
     num_validators: usize,
     /// The total rate of user transactions, from the Forge runner and the emitter pods.
-    tps: usize,
+    /// `None` is max load.
+    tps: Option<usize>,
     account_type: AccountType,
     num_pods: usize,
+    /// `(num_top, top_share_pct)`: the first `num_top` validators get `top_share_pct` percent
+    /// of the transactions, as on mainnet. `None` spreads them over all validators.
+    skew: Option<(usize, usize)>,
     slim_vote_msgs: bool,
     slim_opt_proposal_msgs: bool,
     /// Slim regular proposals, slim round timeouts, quorum store proofs with f+1 signers,
@@ -781,7 +786,8 @@ struct ConstLoadTestParams {
 impl ConstLoadTestParams {
     /// Parses
     /// `realistic_env_const_load_<validators>_validators_<tps>_tps_<key>_txns_<pods>_pods`.
-    /// `<key>` is `ed25519`, `falcon`, or `slh_dsa`. Only `slh_dsa` can have emitter pods.
+    /// `<tps>` is a number, or `max` for max load. `<key>` is `ed25519`, `falcon`, `ml_dsa`,
+    /// or `slh_dsa`. Only `slh_dsa` at a constant rate can have emitter pods.
     ///
     /// Optional suffixes, in this order, turn on the changes that lower the network traffic:
     /// `_slim` (slim votes), `_slim_proposals` (slim optimistic proposals),
@@ -791,8 +797,21 @@ impl ConstLoadTestParams {
     /// `_max_<n>_proofs` (limit on the quorum store proofs in a block),
     /// `_block_<n>_txns` (limit on the transactions in a proposed block), and
     /// `_round_timeout_<ms>ms` (initial round timeout).
+    /// The last suffix, `_skew_<n>_validators_<pct>pct`, sends `<pct>` percent of the
+    /// transactions to the first `<n>` validators, as on mainnet. It needs 0 pods.
     fn parse(test_name: &str) -> Option<Self> {
         let rest = test_name.strip_prefix("realistic_env_const_load_")?;
+        let (rest, skew) = match rest.rsplit_once("_skew_") {
+            Some((rest, skew)) => {
+                let (num_top, top_share_pct) =
+                    skew.strip_suffix("pct")?.split_once("_validators_")?;
+                (
+                    rest,
+                    Some((num_top.parse().ok()?, top_share_pct.parse().ok()?)),
+                )
+            },
+            None => (rest, None),
+        };
         let (rest, round_initial_timeout_ms) = match rest.rsplit_once("_round_timeout_") {
             Some((rest, timeout)) => {
                 let timeout_ms: u64 = timeout.strip_suffix("ms")?.parse().ok()?;
@@ -844,14 +863,20 @@ impl ConstLoadTestParams {
         let account_type = match key {
             "ed25519" => AccountType::Local,
             "falcon" => AccountType::FnDsa512,
+            "ml_dsa" => AccountType::MlDsa65,
             "slh_dsa" => AccountType::SlhDsa,
             _ => return None,
         };
+        let tps = match tps {
+            "max" => None,
+            tps => Some(tps.parse().ok()?),
+        };
         let params = Self {
             num_validators: num_validators.parse().ok()?,
-            tps: tps.parse().ok()?,
+            tps,
             account_type,
             num_pods,
+            skew,
             slim_vote_msgs,
             slim_opt_proposal_msgs,
             all_slim,
@@ -860,13 +885,27 @@ impl ConstLoadTestParams {
             max_block_txns,
             round_initial_timeout_ms,
         };
+        let valid_skew = match skew {
+            None => true,
+            Some((num_top, top_share_pct)) => {
+                num_pods == 0
+                    && num_top > 0
+                    && num_top < params.num_validators
+                    && top_share_pct > 0
+                    && top_share_pct < 100
+            },
+        };
         let valid = params.num_validators > 0
-            && if num_pods == 0 {
-                params.tps > 0
-            } else {
+            && valid_skew
+            && match (params.tps, num_pods) {
+                (None, 0) => true,
+                (None, _) => false,
+                (Some(tps), 0) => tps > 0,
                 // The pods need a rate of at least 1 TPS each.
-                matches!(account_type, AccountType::SlhDsa)
-                    && params.tps >= CONST_LOAD_RUNNER_TPS + num_pods
+                (Some(tps), _) => {
+                    matches!(account_type, AccountType::SlhDsa)
+                        && tps >= CONST_LOAD_RUNNER_TPS + num_pods
+                },
             };
         valid.then_some(params)
     }
@@ -879,12 +918,16 @@ impl ConstLoadTestParams {
 /// The genesis is the one of the 50-validator max load tests. Without emitter pods, the
 /// Forge runner sends all transactions. With emitter pods, the Forge runner sends
 /// `CONST_LOAD_RUNNER_TPS` and the pods share the rest.
+///
+/// At max load, the Forge runner also sends 100 TPS at a higher gas price, as in
+/// `realistic_env_max_load_50_validators_test`. Its latency is the headline latency.
 fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams) -> ForgeConfig {
     let ConstLoadTestParams {
         num_validators,
         tps,
         account_type,
         num_pods,
+        skew,
         slim_vote_msgs,
         slim_opt_proposal_msgs,
         all_slim,
@@ -897,7 +940,10 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
     // tens of milliseconds.
     let txn_expiration_time_secs = match account_type {
         AccountType::SlhDsa => 120,
-        AccountType::Local | AccountType::Keyless | AccountType::FnDsa512 => 30,
+        AccountType::Local
+        | AccountType::Keyless
+        | AccountType::FnDsa512
+        | AccountType::MlDsa65 => 30,
     };
     let const_traffic = |tps: usize| {
         EmitJobRequest::default()
@@ -907,12 +953,43 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
             .txn_expiration_time_secs(txn_expiration_time_secs)
     };
 
-    let (test, runner_tps) = if num_pods == 0 {
-        (
-            wrap_with_realistic_env(num_validators, PerformanceBenchmark),
-            tps,
-        )
+    let (test, emit_job, criteria_tps) = if num_pods == 0 {
+        let (inner_traffic, emit_job, criteria_tps) = match tps {
+            Some(tps) => (None, const_traffic(tps), tps / 2),
+            None => (
+                Some((
+                    EmitJobRequest::default()
+                        .mode(EmitJobMode::MaxLoad {
+                            mempool_backlog: 19000,
+                        })
+                        .init_gas_price_multiplier(20)
+                        .account_type(account_type)
+                        .txn_expiration_time_secs(txn_expiration_time_secs),
+                    SuccessCriteria::new(100),
+                )),
+                const_traffic(100).gas_price(5 * aptos_global_constants::GAS_UNIT_PRICE),
+                50,
+            ),
+        };
+        let test = match (skew, inner_traffic) {
+            (Some((num_top, top_share_pct)), inner_traffic) => {
+                wrap_with_realistic_env(num_validators, SkewedLoadTest {
+                    num_top,
+                    top_share_pct,
+                    inner_traffic,
+                })
+            },
+            (None, None) => wrap_with_realistic_env(num_validators, PerformanceBenchmark),
+            (None, Some((inner_traffic, inner_success_criteria))) => {
+                wrap_with_realistic_env(num_validators, TwoTrafficsTest {
+                    inner_traffic,
+                    inner_success_criteria,
+                })
+            },
+        };
+        (test, emit_job, criteria_tps)
     } else {
+        let tps = tps.expect("the parser allows emitter pods only at a constant rate");
         let test = RemoteEmittersTest::new(
             num_pods,
             REMOTE_EMITTER_CPU,
@@ -930,7 +1007,8 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         .with_target_tps_per_pod((tps - CONST_LOAD_RUNNER_TPS) / num_pods);
         (
             wrap_with_realistic_env(num_validators, test),
-            CONST_LOAD_RUNNER_TPS / 2,
+            const_traffic(CONST_LOAD_RUNNER_TPS / 2),
+            CONST_LOAD_RUNNER_TPS / 4,
         )
     };
 
@@ -955,10 +1033,10 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
                 config.consensus.round_initial_timeout_ms = round_initial_timeout_ms;
             }
         }))
-        .with_emit_job(const_traffic(runner_tps))
+        .with_emit_job(emit_job)
         .with_success_criteria(
-            // The TPS check applies to the Forge runner traffic only.
-            SuccessCriteria::new(runner_tps / 2)
+            // The TPS check applies to the emit job above only.
+            SuccessCriteria::new(criteria_tps)
                 .add_no_restarts()
                 .add_wait_for_catchup_s((duration.as_secs() / 10).max(60))
                 .add_chain_progress(StateProgressThreshold {
@@ -1612,10 +1690,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(params.num_validators, 80);
-        assert_eq!(params.tps, 200);
+        assert_eq!(params.tps, Some(200));
         assert!(matches!(params.account_type, AccountType::FnDsa512));
         assert_eq!(params.num_pods, 0);
+        assert_eq!(params.skew, None);
         assert!(!params.slim_vote_msgs);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_50_validators_max_tps_falcon_txns_0_pods_all_slim_proof_delay_1000ms_max_20_proofs_skew_2_validators_73pct",
+        )
+        .unwrap();
+        assert_eq!(params.num_validators, 50);
+        assert_eq!(params.tps, None);
+        assert_eq!(params.skew, Some((2, 73)));
+        assert!(params.all_slim);
+        assert_eq!(params.proof_broadcast_delay_ms, 1000);
+        assert_eq!(params.max_proofs_per_block, 20);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_50_validators_200_tps_ed25519_txns_0_pods_skew_2_validators_73pct",
+        )
+        .unwrap();
+        assert_eq!(params.tps, Some(200));
+        assert_eq!(params.skew, Some((2, 73)));
+        assert!(!params.all_slim);
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_50_validators_200_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_20_proofs_skew_2_validators_73pct",
+        )
+        .unwrap();
+        assert!(matches!(params.account_type, AccountType::MlDsa65));
+        assert_eq!(params.tps, Some(200));
+        assert_eq!(params.skew, Some((2, 73)));
+        assert!(params.all_slim);
 
         let params = ConstLoadTestParams::parse(
             "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim",
@@ -1667,6 +1774,19 @@ mod tests {
         assert_eq!(params.max_proofs_per_block, 20);
 
         let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_20_pods_all_slim_proof_delay_1000ms_max_20_proofs_round_timeout_2000ms",
+        )
+        .unwrap();
+        assert!(params.all_slim);
+        assert!(params.slim_vote_msgs);
+        assert!(params.slim_opt_proposal_msgs);
+        assert_eq!(params.num_pods, 20);
+        assert_eq!(params.proof_broadcast_delay_ms, 1000);
+        assert_eq!(params.max_proofs_per_block, 20);
+        assert_eq!(params.max_block_txns, None);
+        assert_eq!(params.round_initial_timeout_ms, Some(2000));
+
+        let params = ConstLoadTestParams::parse(
             "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_slim_max_10_proofs_round_timeout_1500ms",
         )
         .unwrap();
@@ -1703,14 +1823,27 @@ mod tests {
             "realistic_env_const_load_80_validators_200_tps_rsa_txns_0_pods",
             "realistic_env_const_load_0_validators_200_tps_falcon_txns_0_pods",
             "realistic_env_max_load_50_validators",
+            // Max load cannot use emitter pods.
+            "realistic_env_const_load_80_validators_max_tps_slh_dsa_txns_2_pods",
+            // The skew needs top validators, other validators, and a share between them.
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_0_validators_73pct",
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_50_validators_73pct",
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_2_validators_100pct",
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_2_validators_73",
+            "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods_skew_2_validators_73pct",
+            // The skew is the last suffix.
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_2_validators_73pct_all_slim",
         ] {
             assert!(ConstLoadTestParams::parse(bad_name).is_none(), "{bad_name}");
         }
 
-        // The whole test builds for both run shapes.
+        // The whole test builds for every run shape.
         for name in [
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods",
             "realistic_env_const_load_80_validators_200_tps_slh_dsa_txns_2_pods",
+            "realistic_env_const_load_50_validators_max_tps_falcon_txns_0_pods",
+            "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_2_validators_73pct",
+            "realistic_env_const_load_50_validators_max_tps_falcon_txns_0_pods_skew_2_validators_73pct",
         ] {
             let params = ConstLoadTestParams::parse(name).unwrap();
             realistic_env_const_load_test(Duration::from_secs(600), params);
