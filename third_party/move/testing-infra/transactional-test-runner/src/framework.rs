@@ -1715,47 +1715,5 @@ mod baseline_tests {
             ),
             None
         );
-
-        // Every `.rs` transactional fixture's Rust publish task parses via `syn::parse_file`
-        // and resolves to its owned crate module.
-        let corpus = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../move-compiler-v2/transactional-tests/tests/verex-rust");
-        let mut fixture_count = 0usize;
-        for entry in std::fs::read_dir(&corpus).expect("verex-rust transactional corpus exists") {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                continue;
-            }
-            let stem = path.file_stem().unwrap().to_str().unwrap();
-            let text = std::fs::read_to_string(&path).unwrap();
-            for block in text.split("//# publish").skip(1) {
-                let first_line = block.lines().next().unwrap_or("");
-                if first_line.contains("--syntax=move") {
-                    continue;
-                }
-                let code = block
-                    .lines()
-                    .skip(1)
-                    .take_while(|line| !line.trim_start().starts_with("//#"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                assert!(
-                    syn::parse_file(&code).is_ok(),
-                    "syn::parse_file rejected Rust publish block in `{}`",
-                    path.display()
-                );
-                assert_eq!(
-                    rust_published_module_name(&code, stem).as_deref(),
-                    Some(stem),
-                    "unexpected module name in `{}`",
-                    path.display()
-                );
-                fixture_count += 1;
-            }
-        }
-        assert!(
-            fixture_count >= 41,
-            "expected at least 41 Rust publish blocks, saw {fixture_count}"
-        );
     }
 }

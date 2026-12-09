@@ -55,7 +55,9 @@ pub struct Runner {
     pub env: Vec<(String, String)>,
 }
 
-pub use move_model_exchange::roots::aptos_core_root_for_workspace;
+pub use move_model_exchange::{
+    overlay::resolve_expectation_baseline, roots::aptos_core_root_for_workspace,
+};
 
 /// The verifier's Lean package (`$VEREX_ROOT/verex-move`).
 pub fn package() -> Result<PathBuf> {
