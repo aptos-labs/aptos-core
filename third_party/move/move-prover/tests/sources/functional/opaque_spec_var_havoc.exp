@@ -1,0 +1,249 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_havoc.move:26:30
+   │
+26 │     spec call_bump_invalid { ensures g == old(g); }
+   │                              ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:25: call_bump_invalid
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:19: bump (spec)
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:26: call_bump_invalid (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_havoc.move:40:33
+   │
+40 │     spec call_wrapper_invalid { ensures false; }
+   │                                 ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:39: call_wrapper_invalid
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:40: call_wrapper_invalid (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_havoc.move:50:29
+   │
+50 │     spec call_run_invalid { ensures g == old(g); }
+   │                             ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:49: call_run_invalid
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:50: call_run_invalid (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_havoc.move:78:39
+   │
+78 │     spec call_inline_silent_invalid { ensures g == old(g); }
+   │                                       ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:77: call_inline_silent_invalid
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:78: call_inline_silent_invalid (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_havoc.move:90:35
+   │
+90 │     spec call_two_level_invalid { ensures g == old(g); }
+   │                                   ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:89: call_two_level_invalid
+   =     at tests/sources/functional/opaque_spec_var_havoc.move:90: call_two_level_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:122:9
+    │
+122 │         ensures g == old(g) + 2;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:119: outer_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:121: outer_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:122: outer_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:129:31
+    │
+129 │     spec call_outer_invalid { ensures g == old(g); }
+    │                               ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:128: call_outer_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:129: call_outer_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:147:30
+    │
+147 │     spec call_both_invalid { ensures g == old(g) + 1; }
+    │                              ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:146: call_both_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:139: both (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:147: call_both_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:159:37
+    │
+159 │     spec call_both_silent_invalid { ensures g == old(g) + 1; }
+    │                                     ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:158: call_both_silent_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:155: both_silent (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:159: call_both_silent_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:190:36
+    │
+190 │     spec call_reset_bump_invalid { ensures g == 0; }
+    │                                    ^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:189: call_reset_bump_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:182: reset_bump (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:183: reset_bump (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:190: call_reset_bump_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:211:32
+    │
+211 │     spec call_copy_h_invalid { ensures g == old(h); }
+    │                                ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:210: call_copy_h_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:203: copy_h (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:211: call_copy_h_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:231:31
+    │
+231 │     spec call_order_invalid { ensures g == old(h) + 2; }
+    │                               ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:230: call_order_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:221: order_body (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:222: order_body (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:231: call_order_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:248:38
+    │
+248 │     spec call_order_silent_invalid { ensures g == old(h) + 2; }
+    │                                      ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:247: call_order_silent_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:239: order_silent (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:240: order_silent (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:248: call_order_silent_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:269:9
+    │
+269 │         ensures p == old(g) + 2;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:262: post_let_after_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:263: post_let_after_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:268: post_let_after_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:267: post_let_after_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:266: post_let_after_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:269: post_let_after_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:291:42
+    │
+291 │     spec call_post_let_trusted_invalid { ensures g == 5; }
+    │                                          ^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:290: call_post_let_trusted_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:283: post_let_trusted (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:282: post_let_trusted (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:291: call_post_let_trusted_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:307:44
+    │
+307 │     spec call_post_let_untouched_invalid { ensures g == 5; }
+    │                                            ^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:306: call_post_let_untouched_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:299: post_let_untouched (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:298: post_let_untouched (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:307: call_post_let_untouched_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:335:30
+    │
+335 │     spec call_mint_invalid { ensures supply<u64> == old(supply<u64>); }
+    │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:334: call_mint_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:335: call_mint_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:359:9
+    │
+359 │         ensures g == old(g) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:350: count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:357: count_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:350: count_invalid
+    =         n = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:351: count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:352: count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:353: count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:351: count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:358: count_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:359: count_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:366:31
+    │
+366 │     spec call_count_invalid { ensures g == old(g); }
+    │                               ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:365: call_count_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:366: call_count_invalid (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:388:9
+    │
+388 │         ensures g == old(g) + x;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:385: twice_invalid
+    =         x = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:385: twice_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:387: twice_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:388: twice_invalid (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:439:5
+    │
+426 │           requires g == x;
+    │           ---------------- abort happened here with code 0x0
+    ·
+439 │ ╭     spec call_capped_invalid {
+440 │ │         requires g == x;
+441 │ │         aborts_if g >= 11;
+442 │ │         ensures g == old(g) + 1;
+443 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:438: call_capped_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:440: call_capped_invalid (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:438: call_capped_invalid
+    =         x = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:426: capped (spec)
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_havoc.move:476:29
+    │
+476 │     spec call_tag_invalid { ensures result.gf == old(g); }
+    │                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:471: call_tag_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:472: call_tag_invalid
+    =         s = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:473: call_tag_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:458: tag (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:459: tag (spec)
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:473: call_tag_invalid
+    =         s = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:474: call_tag_invalid
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:471: call_tag_invalid
+    =         result = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_havoc.move:476: call_tag_invalid (spec)

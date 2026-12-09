@@ -1,0 +1,9 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_modules.move:35:29
+   │
+35 │     spec call_add_invalid { ensures 0x42::vars::total == old(0x42::vars::total); }
+   │                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_modules.move:34: call_add_invalid
+   =     at tests/sources/functional/opaque_spec_var_modules.move:35: call_add_invalid (spec)
