@@ -3759,6 +3759,13 @@ impl MemoryRange {
     pub fn labels(&self) -> impl Iterator<Item = MemoryLabel> + '_ {
         self.pre.iter().chain(self.post.iter()).copied()
     }
+
+    /// The state this range leads to from its pre-state, if that is a different state. A
+    /// range whose post label is its pre label (an evaluator under `old(..)`) is a fact over
+    /// that one saved state and defines nothing.
+    pub fn defined_label(&self) -> Option<MemoryLabel> {
+        self.post.filter(|post| self.pre != Some(*post))
+    }
 }
 
 /// A pattern, either a variable, a wildcard, a literal value, a tuple, or a struct instantiation

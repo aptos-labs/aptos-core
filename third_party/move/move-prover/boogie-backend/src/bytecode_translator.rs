@@ -7151,7 +7151,9 @@ impl FunctionTranslator<'_> {
     /// Compute label info (pre-state chain and modified types) for each state label
     /// found in spec expressions. This is used to resolve which resource types are
     /// actually modified at each label so that non-modified types can be resolved
-    /// back through the chain to the correct memory state.
+    /// back through the chain to the correct memory state. A range whose post label is its
+    /// pre label (`MemoryRange::defined_label`) defines no state: that label is a saved
+    /// snapshot and resolves as itself.
     fn compute_label_info(
         &self,
         all_exps: &[Exp],
@@ -7168,7 +7170,7 @@ impl FunctionTranslator<'_> {
                         AstOperation::SpecPublish(range)
                         | AstOperation::SpecRemove(range)
                         | AstOperation::SpecUpdate(range) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 let node_inst = env.get_node_instantiation(*node_id);
                                 let node_inst = Type::instantiate_slice(&node_inst, self.type_inst);
                                 let (mid, sid, inst) = node_inst[0].require_struct();
@@ -7182,7 +7184,7 @@ impl FunctionTranslator<'_> {
                             BehaviorKind::EnsuresOf | BehaviorKind::ResultOf,
                             range,
                         ) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 // Resolve closure to get callee's modifies
                                 let closure_info: Option<(
                                     Vec<Type>,
@@ -7238,7 +7240,7 @@ impl FunctionTranslator<'_> {
                             }
                         },
                         AstOperation::SpecFunction(mid, fid, range) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 let inst = env.get_node_instantiation(*node_id);
                                 let inst = Type::instantiate_slice(&inst, self.type_inst);
                                 let module = env.get_module(*mid);

@@ -431,7 +431,7 @@ impl SpecInstrumentationProcessor {
     }
 }
 
-/// Returns the set of labels DEFINED by a condition (all range.post labels).
+/// Returns the set of labels DEFINED by a condition (`MemoryRange::defined_label`).
 pub fn defined_state_labels(exp: &Exp) -> BTreeSet<MemoryLabel> {
     let mut labels = BTreeSet::new();
     exp.visit_pre_order(&mut |node| {
@@ -446,7 +446,7 @@ pub fn defined_state_labels(exp: &Exp) -> BTreeSet<MemoryLabel> {
                 | ast::Operation::SpecFunction(_, _, range)
                 | ast::Operation::SpecPublish(range)
                 | ast::Operation::SpecRemove(range)
-                | ast::Operation::SpecUpdate(range) => labels.extend(range.post),
+                | ast::Operation::SpecUpdate(range) => labels.extend(range.defined_label()),
                 _ => {},
             }
         }
@@ -508,7 +508,7 @@ fn state_label_defining_fragment_in_context<'env>(
                     .into_exp(),
                 ),
                 Op::SpecPublish(range) | Op::SpecRemove(range) | Op::SpecUpdate(range)
-                    if positive && range.post.is_some() =>
+                    if positive && range.defined_label().is_some() =>
                 {
                     let exists_node = bool_node();
                     env.set_node_instantiation(exists_node, env.get_node_instantiation(*id));
@@ -529,7 +529,7 @@ fn state_label_defining_fragment_in_context<'env>(
                     };
                     and(term_children(), generator.mk_implies(enabled, exp.clone()))
                 },
-                Op::Behavior(kind, range) if range.post.is_some() => {
+                Op::Behavior(kind, range) if range.defined_label().is_some() => {
                     let definition = match kind {
                         BehaviorKind::ResultOf => {
                             let node = bool_node();
@@ -592,7 +592,9 @@ fn state_label_defining_fragment_in_context<'env>(
                     and(term_children(), definition)
                 },
                 Op::SpecFunction(_, _, range)
-                    if positive && range.post.is_some() && env.get_node_type(*id) == BOOL_TYPE =>
+                    if positive
+                        && range.defined_label().is_some()
+                        && env.get_node_type(*id) == BOOL_TYPE =>
                 {
                     and(term_children(), exp.clone())
                 },

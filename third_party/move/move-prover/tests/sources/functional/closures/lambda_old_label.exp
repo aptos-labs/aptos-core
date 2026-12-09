@@ -1,0 +1,94 @@
+Move prover returns: exiting with verification errors
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/lambda_old_label.move:82:5
+   │
+80 │           run_then_abort(|x| bump_at(x), a)
+   │           --------------------------------- abort happened here with code 0x0
+81 │       }
+82 │ ╭     spec abort_never {
+83 │ │         requires exists<Counter>(a);
+84 │ │         requires Counter[a].n == 0;
+85 │ │         aborts_if false;
+86 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/lambda_old_label.move:79: abort_never
+   =     at tests/sources/functional/closures/lambda_old_label.move:83: abort_never (spec)
+   =     at tests/sources/functional/closures/lambda_old_label.move:84: abort_never (spec)
+   =     at tests/sources/functional/closures/lambda_old_label.move:79: abort_never
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/lambda_old_label.move:80: abort_never
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/lambda_old_label.move:92:5
+   │
+90 │           run_then_abort(|x| bump_at(x), a)
+   │           --------------------------------- abort happened here with code 0x0
+91 │       }
+92 │ ╭     spec abort_when_missing {
+93 │ │         aborts_if !exists<Counter>(a);
+94 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/lambda_old_label.move:89: abort_when_missing
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/lambda_old_label.move:90: abort_when_missing
+   =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_old_label.move:113:9
+    │
+113 │         ensures result == old(R[a].v);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_old_label.move:107: old_read_entry
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:108: old_read_entry
+    =     at tests/sources/functional/closures/lambda_old_label.move:109: old_read_entry
+    =     at tests/sources/functional/closures/lambda_old_label.move:107: old_read_entry
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:113: old_read_entry (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_old_label.move:123:9
+    │
+123 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_old_label.move:117: old_read_false
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:118: old_read_false
+    =     at tests/sources/functional/closures/lambda_old_label.move:119: old_read_false
+    =     at tests/sources/functional/closures/lambda_old_label.move:117: old_read_false
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:123: old_read_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_old_label.move:142:9
+    │
+142 │         ensures result == old(result_of<read_r>(a));
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_old_label.move:136: old_named_written
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:137: old_named_written
+    =     at tests/sources/functional/closures/lambda_old_label.move:138: old_named_written
+    =     at tests/sources/functional/closures/lambda_old_label.move:136: old_named_written
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:142: old_named_written (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_old_label.move:153:9
+    │
+153 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_old_label.move:146: old_named_false
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:147: old_named_false
+    =     at tests/sources/functional/closures/lambda_old_label.move:148: old_named_false
+    =     at tests/sources/functional/closures/lambda_old_label.move:146: old_named_false
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_old_label.move:152: old_named_false (spec)
+    =     at tests/sources/functional/closures/lambda_old_label.move:153: old_named_false (spec)
