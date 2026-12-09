@@ -4,28 +4,33 @@
 use crate::{
     backup_types::state_snapshot::{
         backup::{StateSnapshotBackupController, StateSnapshotBackupOpt},
-        manifest::StateSnapshotBackup,
+        manifest::{StateSnapshotBackup, StateSnapshotChunk},
         restore::{StateSnapshotRestoreController, StateSnapshotRestoreOpt},
     },
     storage::{local_fs::LocalFs, BackupStorage, FileHandle},
     utils::{
         backup_service_client::BackupServiceClient,
+        read_record_bytes::ReadRecordBytes,
+        storage_ext::BackupStorageExt,
         test_utils::{
             open_with_native_stores, start_local_backup_service, tmp_db_with_random_collateral,
-            tmp_db_with_random_content, tmp_db_with_random_positions,
+            tmp_db_with_random_content, tmp_db_with_random_hot_state, tmp_db_with_random_positions,
         },
         ConcurrentDownloadsOpt, GlobalBackupOpt, GlobalRestoreOpt, ReplayConcurrencyLevelOpt,
         RocksdbOpt, TrustedWaypointOpt,
     },
 };
+use aptos_crypto::hash::CryptoHash;
 use aptos_db::{
     native_state_reader::NativeStateReader, state_restore::StateSnapshotRestoreMode, AptosDB,
 };
+use aptos_jellyfish_merkle::{mock_tree_store::MockTreeStore, restore::JellyfishMerkleRestore};
 use aptos_storage_interface::{DbReader, StateKind};
 use aptos_temppath::TempPath;
 use aptos_types::{
     account_address::AccountAddress,
-    state_store::{state_key::StateKey, state_value::StateValue},
+    proof::SparseMerkleRangeProof,
+    state_store::{hot_state::HotStateValue, state_key::StateKey, state_value::StateValue},
     transaction::Version,
 };
 use std::{convert::TryInto, sync::Arc};
@@ -426,4 +431,86 @@ fn end_to_end_with_collateral() {
 fn verify_with_collateral() {
     let (_src_db_dir, src_db, _blocks) = tmp_db_with_random_collateral();
     backup_and_restore(src_db, None, RocksdbOpt::default());
+}
+
+async fn load_manifest(store: &Arc<dyn BackupStorage>, handle: &FileHandle) -> StateSnapshotBackup {
+    store.load_json_file(handle).await.unwrap()
+}
+
+async fn load_hot_state_chunk(
+    store: &Arc<dyn BackupStorage>,
+    chunk: &StateSnapshotChunk,
+) -> (Vec<(StateKey, HotStateValue)>, SparseMerkleRangeProof) {
+    let mut file = store.open_for_read(&chunk.blobs).await.unwrap();
+    let mut records = vec![];
+    while let Some(record_bytes) = file.read_record_bytes().await.unwrap() {
+        records.push(bcs::from_bytes(&record_bytes).unwrap());
+    }
+    (records, store.load_bcs_file(&chunk.proof).await.unwrap())
+}
+
+#[test]
+fn backup_with_hot_state() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let (manifest_handle, version) = backup(Arc::clone(&src_db), &backup_dir);
+
+    let expected: Vec<_> = src_db
+        .get_hot_state_value_chunk_iter(version, 0, usize::MAX)
+        .unwrap()
+        .collect::<aptos_storage_interface::Result<_>>()
+        .unwrap();
+    assert!(!expected.is_empty(), "generated blocks write hot state");
+    let committed_root = src_db
+        .get_transactions(version, 1, version, false)
+        .unwrap()
+        .consume_transaction_list_with_proof()
+        .proof
+        .transaction_infos
+        .pop()
+        .unwrap()
+        .hot_state_checkpoint_hash()
+        .expect("checkpoint commits a hot root");
+
+    let store: Arc<dyn BackupStorage> = Arc::new(LocalFs::new(backup_dir.path().to_path_buf()));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hot_state = rt
+        .block_on(load_manifest(&store, &manifest_handle))
+        .hot_state
+        .expect("backup carries hot state");
+    assert_eq!(hot_state.root_hash, committed_root);
+
+    // The chunks' range proofs add up to the committed root.
+    let mut tree_restore = JellyfishMerkleRestore::new_overwrite(
+        Arc::new(MockTreeStore::new(false /* allow_overwrite */)),
+        version,
+        committed_root,
+    )
+    .unwrap();
+    let mut records = vec![];
+    for chunk in &hot_state.chunks {
+        let (chunk_records, proof) = rt.block_on(load_hot_state_chunk(&store, chunk));
+        let leaves = chunk_records
+            .iter()
+            .map(|(key, value)| (key, value.hash()))
+            .collect();
+        tree_restore.add_chunk_impl(leaves, proof).unwrap();
+        records.extend(chunk_records);
+    }
+    tree_restore.finish_impl().unwrap();
+    assert_eq!(records, expected);
+}
+
+#[test]
+fn backup_without_hot_root_skips_hot_state() {
+    let (_src_db_dir, src_db, _blocks) = tmp_db_with_random_content();
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let (manifest_handle, _version) = backup(src_db, &backup_dir);
+
+    let store: Arc<dyn BackupStorage> = Arc::new(LocalFs::new(backup_dir.path().to_path_buf()));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let manifest = rt.block_on(load_manifest(&store, &manifest_handle));
+    assert!(manifest.hot_state.is_none());
 }
