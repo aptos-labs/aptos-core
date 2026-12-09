@@ -3,7 +3,7 @@
 
 //! Creates a `TransactionOutput` from a transaction's side effects.
 
-use crate::{errors::MaterializationError, providers::AptosDataProvider};
+use crate::{errors::MaterializationError, materialize::GroupView, providers::AptosDataProvider};
 use aptos_types::{
     contract_event::ContractEvent,
     state_store::state_key::StateKey,
@@ -271,13 +271,8 @@ pub(crate) fn group_writes(
 
 /// Merges a group's member ops into a single write for the group's slot.
 ///
-/// The stored blob is canonical in struct-tag order.
-///
 /// SAFETY: this function needs to guarantee that its result (both the write set
 /// and the error) are deterministic, not depending on iteration order.
-//
-// TODO(cleanup): refactor this code so that serialization is decoupled from
-// assembling the group.
 fn merge_group(
     provider: &dyn AptosDataProvider,
     group_key: &InMemoryStorageKey,
@@ -288,41 +283,21 @@ fn merge_group(
         .map_err(|e| format!("failed to read the members of group {group_key:?}: {e:#}"))?;
     let existed = old.is_some();
 
-    // Members the transaction wrote take precedence; removals are left out.
-    let mut members = old.unwrap_or_default();
-    for (tag, op) in member_ops {
-        match op {
-            Some(bytes) => {
-                members.insert(tag, bytes);
-            },
-            None => {
-                members.remove(&tag);
-            },
-        }
-    }
-    if members.is_empty() {
-        group_op(existed, None)
-    } else {
-        let blob = bcs::to_bytes(&members)
-            .map_err(|e| format!("failed to encode the members of group {group_key:?}: {e}"))?;
-        group_op(existed, Some(Bytes::from(blob)))
-    }
-}
-
-/// Builds the write op for a resource-group slot: creation/modification/
-/// deletion by whether the group existed before and has members after.
-//
-// TODO(correctness): ops carry no `StateValueMetadata` (slot deposits, refunds,
-// creation time); the legacy VM's `WriteOpConverter` fills these.
-fn group_op(existed: bool, new_bytes: Option<Bytes>) -> Result<WriteOp, String> {
-    Ok(match (existed, new_bytes) {
-        (false, Some(bytes)) => WriteOp::legacy_creation(bytes),
-        (true, Some(bytes)) => WriteOp::legacy_modification(bytes),
-        (true, None) => WriteOp::legacy_deletion(),
-        (false, None) => {
-            // Unreachable: a member deletion implies the member (and so the
-            // group) existed in storage.
-            return Err("an empty group emitted a write".to_string());
-        },
-    })
+    let tag_bytes = |tag: &StructTag| {
+        bcs::to_bytes(tag)
+            .map(Bytes::from)
+            .map_err(|e| format!("failed to encode a tag of group {group_key:?}: {e}"))
+    };
+    let members = old
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(tag, bytes)| Ok((tag_bytes(&tag)?, bytes)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let changes = member_ops
+        .into_iter()
+        .map(|(tag, op)| Ok((tag_bytes(&tag)?, op)))
+        .collect::<Result<Vec<_>, String>>()?;
+    GroupView::new(members)
+        .with_changes(changes)
+        .write_op(existed)
 }

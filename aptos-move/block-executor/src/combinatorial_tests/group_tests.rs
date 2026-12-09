@@ -105,13 +105,29 @@ pub(crate) fn run_tests_with_groups(
         num_executions_parallel,
     );
 
-    // Run sequential execution tests
+    run_sequential_tests_with_groups::<
+        LegacyTransactionExecutor<MockTask<KeyType<[u8; 32]>, MockEvent>>,
+    >(&txn_provider, data_view, num_executions_sequential);
+}
+
+/// Run sequential execution tests for a transaction provider
+pub(crate) fn run_sequential_tests_with_groups<ExecutorType>(
+    txn_provider: &DefaultTxnProvider<MockTransaction<KeyType<[u8; 32]>, MockEvent>, AuxiliaryInfo>,
+    data_view: &NonEmptyGroupDataView<KeyType<[u8; 32]>>,
+    num_executions_sequential: usize,
+) where
+    ExecutorType: SingleTransactionExecutor<
+        Txn = MockTransaction<KeyType<[u8; 32]>, MockEvent>,
+        AuxiliaryInfo = AuxiliaryInfo,
+    >,
+    ExecutorType::Output: TxnOutput<CommittedOutput = MockOutput<KeyType<[u8; 32]>, MockEvent>>,
+{
     for _ in 0..num_executions_sequential {
         let mut guard = AptosModuleCacheManagerGuard::none();
 
         let output = BlockExecutor::<
             MockTransaction<KeyType<[u8; 32]>, MockEvent>,
-            LegacyTransactionExecutor<MockTask<KeyType<[u8; 32]>, MockEvent>>,
+            ExecutorType,
             NonEmptyGroupDataView<KeyType<[u8; 32]>>,
             NoOpTransactionCommitHook<usize>,
             DefaultTxnProvider<MockTransaction<KeyType<[u8; 32]>, MockEvent>, AuxiliaryInfo>,
@@ -121,7 +137,7 @@ pub(crate) fn run_tests_with_groups(
             None,
         )
         .execute_transactions_sequential(
-            &txn_provider,
+            txn_provider,
             data_view,
             &TransactionSliceMetadata::unknown(),
             &mut guard,
@@ -199,16 +215,17 @@ fn non_empty_group_transaction_tests(
     );
 }
 
-#[test_case(50, 100, false, 15 ; "basic group test")]
-#[test_case(50, 1000, false, 10 ; "basic group test 2")]
-#[test_case(50, 1000, true, 10 ; "basic group test 2 with gas limit")]
-#[test_case(15, 1000, false, 5 ; "small universe group test")]
-#[test_case(10, 500, false, 10 ; "contended group test")]
+#[test_case(50, 100, false, 15, 5 ; "basic group test")]
+#[test_case(50, 1000, false, 10, 5 ; "basic group test 2")]
+#[test_case(50, 1000, true, 10, 5 ; "basic group test 2 with gas limit")]
+#[test_case(15, 1000, false, 5, 5 ; "small universe group test")]
+#[test_case(10, 500, false, 10, 5 ; "contended group test")]
 fn mono_non_empty_group_transaction_tests(
     universe_size: usize,
     transaction_count: usize,
     use_gas_limit: bool,
     num_executions_parallel: usize,
+    num_executions_sequential: usize,
 ) {
     let mut local_runner = TestRunner::default();
 
@@ -245,5 +262,10 @@ fn mono_non_empty_group_transaction_tests(
         &txn_provider,
         &data_view,
         num_executions_parallel,
+    );
+    run_sequential_tests_with_groups::<MonoMockExecutor>(
+        &txn_provider,
+        &data_view,
+        num_executions_sequential,
     );
 }
