@@ -907,8 +907,8 @@ impl RoundManager {
             ),
             "{}", signed_proposal
         );
-        if slim_proposal_msgs && ProposalMsg::can_be_slim(&signed_proposal) {
-            Ok(ProposalMsg::new_slim(signed_proposal))
+        if slim_proposal_msgs {
+            Ok(ProposalMsg::new_slim(signed_proposal, sync_info))
         } else {
             Ok(ProposalMsg::new(signed_proposal, sync_info))
         }
@@ -983,6 +983,7 @@ impl RoundManager {
             None => {
                 self.ensure_round_and_sync_up_to_block_qc(
                     proposal_msg.proposal(),
+                    proposal_msg.timeout_cert(),
                     proposal_msg.proposer(),
                 )
                 .await
@@ -1161,13 +1162,15 @@ impl RoundManager {
         self.sync_up(&sync_info, proposer).await
     }
 
-    /// Syncs for a regular proposal that has no `SyncInfo`. The block carries the QC of the
-    /// previous round, which is all that this node needs to enter the round of the block.
-    /// Two or more rounds behind, this node also asks the proposer for its `SyncInfo`, which
-    /// carries the ordered and commit certificates.
+    /// Syncs for a regular proposal that has no `SyncInfo`. The block carries its QC, and a
+    /// proposal after a timeout carries the timeout certificate of the previous round. That
+    /// is all that this node needs to enter the round of the block. Two or more rounds
+    /// behind, this node also asks the proposer for its `SyncInfo`, which carries the ordered
+    /// and commit certificates.
     async fn ensure_round_and_sync_up_to_block_qc(
         &mut self,
         proposal: &Block,
+        timeout_cert: Option<&TwoChainTimeoutCertificate>,
         proposer: Author,
     ) -> anyhow::Result<bool> {
         let local_sync_info = self.block_store.sync_info();
@@ -1179,7 +1182,7 @@ impl RoundManager {
             proposal.quorum_cert().clone(),
             local_sync_info.highest_ordered_cert(),
             local_sync_info.highest_commit_cert().clone(),
-            None,
+            timeout_cert.cloned(),
         );
         self.ensure_round_and_sync_up(proposal.round(), &sync_info, proposer)
             .await
@@ -1341,11 +1344,11 @@ impl RoundManager {
                 )
             };
 
-            // The first timeout message of a round is slim. A round that stays stuck sends
-            // the full message again, so a peer that cannot use the slim message catches up.
-            let first_timeout_of_round = !self.round_state.is_timeout_sent();
+            // Every repeat of a stuck round is slim too. A full message carries several
+            // certificates to every peer, which overloads the network exactly when a round
+            // is stuck. A peer that cannot use the slim message pulls the SyncInfo instead.
             self.round_state.record_round_timeout(timeout.clone());
-            if self.local_config.slim_round_timeout_msgs && first_timeout_of_round {
+            if self.local_config.slim_round_timeout_msgs {
                 counters::SLIM_VOTE_MSGS
                     .with_label_values(&["round_timeout", "sent_slim"])
                     .inc();
@@ -1353,11 +1356,6 @@ impl RoundManager {
                     .broadcast_slim_round_timeout(SlimRoundTimeoutMsg::new(&timeout))
                     .await;
             } else {
-                if self.local_config.slim_round_timeout_msgs {
-                    counters::SLIM_VOTE_MSGS
-                        .with_label_values(&["round_timeout", "sent_full"])
-                        .inc();
-                }
                 let round_timeout_msg = RoundTimeoutMsg::new(timeout, self.block_store.sync_info());
                 self.network
                     .broadcast_round_timeout(round_timeout_msg)

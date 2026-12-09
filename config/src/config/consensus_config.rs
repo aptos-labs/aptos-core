@@ -106,14 +106,14 @@ pub struct ConsensusConfig {
     /// receiver that is behind asks the proposer for it. Receivers accept both forms either
     /// way. The message format differs from the one on mainnet.
     pub slim_opt_proposal_msgs: bool,
-    /// EXPERIMENT ONLY. Broadcast regular proposals without the proposer's SyncInfo when the
-    /// block extends the QC of the previous round. A proposal after a timeout still carries
-    /// it, because the receiver needs the timeout certificate. The message format differs
-    /// from the one on mainnet.
+    /// EXPERIMENT ONLY. Broadcast regular proposals without the proposer's SyncInfo. A
+    /// proposal whose block extends the QC of the previous round carries nothing else. A
+    /// proposal after a timeout carries only the timeout certificate. The message format
+    /// differs from the one on mainnet.
     pub slim_proposal_msgs: bool,
-    /// EXPERIMENT ONLY. Broadcast the first timeout message of a round without the highest
-    /// QC and without the SyncInfo. A round that stays stuck sends the full message again.
-    /// Receivers accept both forms either way.
+    /// EXPERIMENT ONLY. Broadcast every timeout message without the highest QC and without
+    /// the SyncInfo, also when a round stays stuck. A receiver without the QC asks the
+    /// sender for its SyncInfo. Receivers accept both forms either way.
     pub slim_round_timeout_msgs: bool,
     /// EXPERIMENT ONLY. Interval of post-quantum (SLH-DSA) checkpoints of committed
     /// blocks, in milliseconds. 0 turns checkpoints off.

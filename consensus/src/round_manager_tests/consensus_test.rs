@@ -1545,9 +1545,8 @@ fn echo_round_timeout_msg() {
 }
 
 #[test]
-/// The first timeout message of a round has no QC and no SyncInfo. Receivers put the QC back
-/// from their block store and form a timeout certificate. A second timeout in the same round
-/// sends the full message.
+/// A timeout message has no QC and no SyncInfo. Receivers put the QC back from their block
+/// store and form a timeout certificate. A second timeout in the same round is slim too.
 fn slim_round_timeout_forms_timeout_certificate() {
     let runtime = consensus_runtime();
     let mut playground = NetworkPlayground::new(runtime.handle().clone());
@@ -1595,15 +1594,24 @@ fn slim_round_timeout_forms_timeout_certificate() {
         // Three timeouts of four validators form a timeout certificate.
         assert_eq!(node_0.round_manager.round_state.current_round(), 2);
 
-        // A second timeout in the same round sends the full message.
+        // A second timeout in the same round is slim too.
         let node_1 = &mut nodes[1];
         node_1
             .round_manager
             .process_local_timeout(1)
             .await
             .unwrap_err();
-        let full_timeout = node_1.next_timeout().await;
-        assert_eq!(full_timeout.timeout().round(), 1);
+        // Node 1 receives its own two timeouts and one from each of the other three nodes.
+        let mut own_timeouts = 0;
+        for _ in 0..5 {
+            let slim_timeout = node_1.next_slim_timeout().await;
+            assert_eq!(slim_timeout.round(), 1);
+            if slim_timeout.author() == node_1.signer.author() {
+                own_timeouts += 1;
+            }
+        }
+        assert_eq!(own_timeouts, 2);
+        assert!(node_1.round_timeout_queue.is_empty());
     });
 }
 
@@ -1640,6 +1648,80 @@ fn slim_proposal_has_no_sync_info() {
             .process_proposal_msg(proposal_msg)
             .await
             .unwrap();
+        let vote_msg = node.next_vote().await;
+        assert_eq!(vote_msg.vote().vote_data().proposed().id(), proposal_id);
+    });
+}
+
+#[test]
+/// A slim proposal after a timeout carries only the timeout certificate. The receiver enters
+/// the round with it and votes.
+fn slim_proposal_after_timeout_has_only_timeout_cert() {
+    let runtime = consensus_runtime();
+    let mut playground = NetworkPlayground::new(runtime.handle().clone());
+    let mut node = NodeSetup::create_nodes(
+        &mut playground,
+        runtime.handle().clone(),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .pop()
+    .expect("One node was created");
+    let genesis_qc = certificate_for_genesis();
+    let block_skip_round = Block::new_proposal(
+        Payload::empty(false),
+        2,
+        2,
+        genesis_qc.clone(),
+        &node.signer,
+        vec![(1, node.signer.author())],
+    )
+    .expect("The proposal is valid");
+    let timeout = TwoChainTimeout::new(1, 1, genesis_qc.clone());
+    let timeout_signature = timeout.sign(&node.signer).expect("Signing works");
+    let mut tc_partial = TwoChainTimeoutWithPartialSignatures::new(timeout.clone());
+    tc_partial.add(node.signer.author(), timeout, timeout_signature);
+    let tc = tc_partial
+        .aggregate_signatures(&generate_validator_verifier(&[node.signer.clone()]))
+        .expect("One signer is a quorum of one");
+
+    // Without a timeout certificate of the previous round, the full SyncInfo is needed.
+    let full = ProposalMsg::new_slim(
+        block_skip_round.clone(),
+        SyncInfo::new(
+            genesis_qc.clone(),
+            genesis_qc.into_wrapped_ledger_info(),
+            None,
+        ),
+    );
+    assert!(full.sync_info().is_some());
+
+    let proposal_msg = ProposalMsg::new_slim(
+        block_skip_round,
+        SyncInfo::new(
+            genesis_qc.clone(),
+            genesis_qc.into_wrapped_ledger_info(),
+            Some(tc),
+        ),
+    );
+    assert!(proposal_msg.sync_info().is_none());
+    assert_eq!(proposal_msg.timeout_cert().map(|tc| tc.round()), Some(1));
+    proposal_msg
+        .verify_well_formed()
+        .expect("The timeout certificate justifies round 2");
+    let proposal_id = proposal_msg.proposal().id();
+    timed_block_on(&runtime, async {
+        node.round_manager
+            .process_proposal_msg(proposal_msg)
+            .await
+            .expect("The node enters round 2");
+        assert_eq!(node.round_manager.round_state.current_round(), 2);
         let vote_msg = node.next_vote().await;
         assert_eq!(vote_msg.vote().vote_data().proposed().id(), proposal_id);
     });
