@@ -640,6 +640,11 @@ impl<'a> LoweringState<'a> {
         }
         let pointers =
             PointerMap::of_type(self.ctx.layouts, dst_ty).map_err(LoweringError::from)?;
+        // A bitwise-copy value must have no heap pointers to clone because its copy may be skipped.
+        debug_assert!(
+            pointers.is_empty() || !self.ctx.module.is_bitwise_copy_type(dst_ty),
+            "bitwise-copy type has owned heap pointers"
+        );
         if !pointers.is_empty() {
             self.emit(MicroOp::deep_copy_heap_ptrs(dst_off, pointers))?;
         }
