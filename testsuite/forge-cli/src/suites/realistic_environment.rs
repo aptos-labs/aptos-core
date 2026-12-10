@@ -785,6 +785,10 @@ struct ConstLoadTestParams {
     /// author. `None` keeps the defaults. With ML-DSA transactions at max load, the default
     /// 300 MB DB quota limits one author to about 5 MB/s of batches.
     qs_quota_multiplier: Option<usize>,
+    /// Multiplies every block byte limit: sending, receiving, and the overrides of pipeline
+    /// back pressure and chain health back-off. `None` keeps the defaults. With ML-DSA
+    /// transactions, the default 3 MiB block holds only about 530 transactions.
+    block_bytes_multiplier: Option<u64>,
 }
 
 impl ConstLoadTestParams {
@@ -800,8 +804,9 @@ impl ConstLoadTestParams {
     /// `_proof_delay_<ms>ms` (delayed broadcast of quorum store proofs),
     /// `_max_<n>_proofs` (limit on the quorum store proofs in a block),
     /// `_block_<n>_txns` (limit on the transactions in a proposed block),
-    /// `_round_timeout_<ms>ms` (initial round timeout), and
-    /// `_qs_quota_<n>x` (quorum store memory and DB quotas times `<n>`).
+    /// `_round_timeout_<ms>ms` (initial round timeout),
+    /// `_qs_quota_<n>x` (quorum store memory and DB quotas times `<n>`), and
+    /// `_block_bytes_<n>x` (every block byte limit times `<n>`).
     /// The last suffix, `_skew_<n>_validators_<pct>pct`, sends `<pct>` percent of the
     /// transactions to the first `<n>` validators, as on mainnet. It needs 0 pods.
     fn parse(test_name: &str) -> Option<Self> {
@@ -814,6 +819,16 @@ impl ConstLoadTestParams {
                     rest,
                     Some((num_top.parse().ok()?, top_share_pct.parse().ok()?)),
                 )
+            },
+            None => (rest, None),
+        };
+        let (rest, block_bytes_multiplier) = match rest.rsplit_once("_block_bytes_") {
+            Some((rest, multiplier)) => {
+                let multiplier: u64 = multiplier.strip_suffix('x')?.parse().ok()?;
+                if multiplier == 0 {
+                    return None;
+                }
+                (rest, Some(multiplier))
             },
             None => (rest, None),
         };
@@ -900,6 +915,7 @@ impl ConstLoadTestParams {
             max_block_txns,
             round_initial_timeout_ms,
             qs_quota_multiplier,
+            block_bytes_multiplier,
         };
         let valid_skew = match skew {
             None => true,
@@ -952,6 +968,7 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         max_block_txns,
         round_initial_timeout_ms,
         qs_quota_multiplier,
+        block_bytes_multiplier,
     } = params;
     // A worker signs its whole batch before it submits, and one SLH-DSA signature takes
     // tens of milliseconds.
@@ -1053,6 +1070,24 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
                 let quorum_store = &mut config.consensus.quorum_store;
                 quorum_store.memory_quota = quorum_store.memory_quota.saturating_mul(multiplier);
                 quorum_store.db_quota = quorum_store.db_quota.saturating_mul(multiplier);
+            }
+            if let Some(multiplier) = block_bytes_multiplier {
+                let consensus = &mut config.consensus;
+                consensus.max_sending_block_bytes =
+                    consensus.max_sending_block_bytes.saturating_mul(multiplier);
+                consensus.max_receiving_block_bytes = consensus
+                    .max_receiving_block_bytes
+                    .saturating_mul(multiplier);
+                for values in &mut consensus.pipeline_backpressure {
+                    values.max_sending_block_bytes_override = values
+                        .max_sending_block_bytes_override
+                        .saturating_mul(multiplier);
+                }
+                for values in &mut consensus.chain_health_backoff {
+                    values.max_sending_block_bytes_override = values
+                        .max_sending_block_bytes_override
+                        .saturating_mul(multiplier);
+                }
             }
         }))
         .with_emit_job(emit_job)
@@ -1754,6 +1789,17 @@ mod tests {
         assert_eq!(params.tps, None);
         assert_eq!(params.max_proofs_per_block, 20);
         assert_eq!(params.qs_quota_multiplier, Some(10));
+        assert_eq!(params.block_bytes_multiplier, None);
+        assert_eq!(params.skew, Some((2, 73)));
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_80_proofs_qs_quota_10x_block_bytes_4x_skew_2_validators_73pct",
+        )
+        .unwrap();
+        assert_eq!(params.max_proofs_per_block, 80);
+        assert_eq!(params.max_block_txns, None);
+        assert_eq!(params.qs_quota_multiplier, Some(10));
+        assert_eq!(params.block_bytes_multiplier, Some(4));
         assert_eq!(params.skew, Some((2, 73)));
 
         let params = ConstLoadTestParams::parse(
@@ -1858,6 +1904,9 @@ mod tests {
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_qs_quota_10x_round_timeout_1500ms",
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_qs_quota_0x",
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_qs_quota_10",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_4x_qs_quota_10x",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_0x",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_4",
             // Only SLH-DSA transactions can have emitter pods.
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_2_pods",
             // The pods get no load.
@@ -1887,6 +1936,7 @@ mod tests {
             "realistic_env_const_load_50_validators_200_tps_falcon_txns_0_pods_skew_2_validators_73pct",
             "realistic_env_const_load_50_validators_max_tps_falcon_txns_0_pods_skew_2_validators_73pct",
             "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_20_proofs_qs_quota_10x_skew_2_validators_73pct",
+            "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_80_proofs_qs_quota_10x_block_bytes_4x_skew_2_validators_73pct",
         ] {
             let params = ConstLoadTestParams::parse(name).unwrap();
             realistic_env_const_load_test(Duration::from_secs(600), params);
