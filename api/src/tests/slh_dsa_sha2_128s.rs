@@ -95,14 +95,21 @@ async fn test_multi_slh_dsa_sha2_128s(
         context.get_apt_balance(other.address()).await
     );
 
+    let committed_txn = context
+        .get(&format!(
+            "/transactions/by_hash/{}",
+            slh_dsa_txn.committed_hash().to_hex_literal()
+        ))
+        .await;
+    let gas_used: u64 = committed_txn["gas_used"].as_str().unwrap().parse().unwrap();
+    assert!(gas_used > 1_000_000, "SLH-DSA transfer used {gas_used} gas");
+
     let txns = context
         .get(&format!(
             "/transactions?start={}&limit=1",
             current_ledger_version + 2
         ))
         .await;
-    let gas_used: u64 = txns[0]["gas_used"].as_str().unwrap().parse().unwrap();
-    assert!(gas_used > 1_000_000);
     context.check_golden_output(txns[0]["signature"].clone());
 }
 
