@@ -358,7 +358,8 @@ impl InnerBuilder {
             self.broadcast_proofs,
             self.config.batch_expiry_gap_when_init_usecs,
         )
-        .with_proof_broadcast_delay(Duration::from_millis(self.config.proof_broadcast_delay_ms));
+        .with_proof_broadcast_delay(Duration::from_millis(self.config.proof_broadcast_delay_ms))
+        .with_max_proofs_per_msg(self.config.receiver_max_num_batches);
         spawn_named!(
             "proof_coordinator",
             proof_coordinator.start(

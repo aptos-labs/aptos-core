@@ -298,6 +298,17 @@ impl DelayedProofs {
     }
 }
 
+/// Splits `items` in order into chunks of at most `chunk_size` items.
+fn into_chunks<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
+    let chunk_size = chunk_size.max(1);
+    let mut chunks = Vec::with_capacity(items.len().div_ceil(chunk_size));
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        chunks.push(items.by_ref().take(chunk_size).collect());
+    }
+    chunks
+}
+
 pub(crate) struct ProofCoordinator {
     peer_id: PeerId,
     proof_timeout_ms: usize,
@@ -311,6 +322,7 @@ pub(crate) struct ProofCoordinator {
     broadcast_proofs: bool,
     batch_expiry_gap_when_init_usecs: u64,
     delayed_proofs: DelayedProofs,
+    max_proofs_per_msg: usize,
 }
 
 //PoQS builder object - gather signed digest to form PoQS
@@ -336,6 +348,7 @@ impl ProofCoordinator {
             broadcast_proofs,
             batch_expiry_gap_when_init_usecs,
             delayed_proofs: DelayedProofs::new(Duration::ZERO),
+            max_proofs_per_msg: usize::MAX,
         }
     }
 
@@ -346,26 +359,32 @@ impl ProofCoordinator {
         self
     }
 
+    /// Receivers reject a proof message with more than `receiver_max_num_batches` proofs,
+    /// and one delayed broadcast can hold more than that at high load.
+    pub fn with_max_proofs_per_msg(mut self, max_proofs_per_msg: usize) -> Self {
+        self.max_proofs_per_msg = max_proofs_per_msg;
+        self
+    }
+
     async fn broadcast_proofs(
         network_sender: &mut impl QuorumStoreSender,
         proofs: Vec<ProofOfStore<BatchInfoExt>>,
+        max_proofs_per_msg: usize,
     ) {
         let (v2_proofs, v1_proofs): (Vec<_>, Vec<_>) =
             proofs.into_iter().partition(|proof| proof.info().is_v2());
-        if !v2_proofs.is_empty() {
-            network_sender
-                .broadcast_proof_of_store_msg_v2(v2_proofs)
-                .await;
+        for chunk in into_chunks(v2_proofs, max_proofs_per_msg) {
+            network_sender.broadcast_proof_of_store_msg_v2(chunk).await;
         }
-        if !v1_proofs.is_empty() {
-            let v1_proofs = v1_proofs
-                .into_iter()
-                .map(|proof| {
-                    let (info, sig) = proof.unpack();
-                    ProofOfStore::new(info.info().clone(), sig)
-                })
-                .collect();
-            network_sender.broadcast_proof_of_store_msg(v1_proofs).await;
+        let v1_proofs = v1_proofs
+            .into_iter()
+            .map(|proof| {
+                let (info, sig) = proof.unpack();
+                ProofOfStore::new(info.info().clone(), sig)
+            })
+            .collect();
+        for chunk in into_chunks(v1_proofs, max_proofs_per_msg) {
+            network_sender.broadcast_proof_of_store_msg(chunk).await;
         }
     }
 
@@ -615,7 +634,7 @@ impl ProofCoordinator {
                                             }
                                         }
                                     } else {
-                                        Self::broadcast_proofs(&mut network_sender, proofs).await;
+                                        Self::broadcast_proofs(&mut network_sender, proofs, self.max_proofs_per_msg).await;
                                     }
                                 } else {
                                     let proofs: Vec<_> = proofs_iter.collect();
@@ -633,7 +652,7 @@ impl ProofCoordinator {
                     let due_proofs = self.delayed_proofs.take_due(Instant::now());
                     if !due_proofs.is_empty() {
                         counters::DELAYED_PROOF_COUNT.with_label_values(&["broadcast"]).inc_by(due_proofs.len() as u64);
-                        Self::broadcast_proofs(&mut network_sender, due_proofs).await;
+                        Self::broadcast_proofs(&mut network_sender, due_proofs, self.max_proofs_per_msg).await;
                     }
                 }
             }
@@ -644,7 +663,13 @@ impl ProofCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{quorum_store::types::Batch, test_utils::create_vec_signed_transactions};
+    use crate::{
+        network_interface::ConsensusMsg,
+        quorum_store::types::Batch,
+        test_utils::{
+            create_vec_signed_transactions, mock_quorum_store_sender::MockQuorumStoreSender,
+        },
+    };
     use aptos_types::{quorum_store::BatchId, validator_verifier::random_validator_verifier};
 
     fn proof_for_test(batch_id: u64) -> ProofOfStore<BatchInfoExt> {
@@ -690,6 +715,44 @@ mod tests {
         );
         assert!(delayed_proofs.proofs.is_empty());
         assert!(delayed_proofs.deadlines.is_empty());
+    }
+
+    #[test]
+    fn into_chunks_keeps_order() {
+        assert_eq!(into_chunks(vec![1, 2, 3, 4, 5], 2), vec![
+            vec![1, 2],
+            vec![3, 4],
+            vec![5]
+        ]);
+        assert_eq!(into_chunks(vec![1, 2], 20), vec![vec![1, 2]]);
+        assert!(into_chunks(Vec::<u8>::new(), 20).is_empty());
+        assert_eq!(into_chunks(vec![1, 2], 0), vec![vec![1], vec![2]]);
+    }
+
+    #[tokio::test]
+    async fn broadcast_proofs_splits_messages() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let mut sender = MockQuorumStoreSender::new(tx);
+        let proofs: Vec<_> = (1..=5).map(proof_for_test).collect();
+        let expected: Vec<_> = proofs
+            .iter()
+            .map(|proof| proof.info().info().clone())
+            .collect();
+
+        ProofCoordinator::broadcast_proofs(&mut sender, proofs, 2).await;
+
+        let mut sizes = Vec::new();
+        let mut sent = Vec::new();
+        while let Ok((msg, _)) = rx.try_recv() {
+            let ConsensusMsg::ProofOfStoreMsg(msg) = msg else {
+                panic!("expected a V1 proof message");
+            };
+            let proofs = msg.take();
+            sizes.push(proofs.len());
+            sent.extend(proofs.into_iter().map(|proof| proof.info().clone()));
+        }
+        assert_eq!(sizes, vec![2, 2, 1]);
+        assert_eq!(sent, expected);
     }
 
     /// Regression test for a DoS where a single validator could crash any batch author by
