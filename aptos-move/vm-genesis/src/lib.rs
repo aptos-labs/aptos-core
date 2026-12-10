@@ -1412,6 +1412,18 @@ pub fn test_genesis_change_set_and_validators(
     generate_test_genesis(aptos_cached_packages::head_release_bundle(), count)
 }
 
+/// Like [`test_genesis_change_set_and_validators`], starting the chain with `features`.
+pub fn test_genesis_change_set_and_validators_with_features(
+    count: Option<usize>,
+    features: Features,
+) -> (ChangeSet, Vec<TestValidator>) {
+    generate_test_genesis_impl(
+        aptos_cached_packages::head_release_bundle(),
+        count,
+        Some(features),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Validator {
     /// The Aptos account address of the validator or the admin in the case of a commissioned or
@@ -1483,6 +1495,14 @@ pub fn generate_test_genesis(
     framework: &ReleaseBundle,
     count: Option<usize>,
 ) -> (ChangeSet, Vec<TestValidator>) {
+    generate_test_genesis_impl(framework, count, None)
+}
+
+fn generate_test_genesis_impl(
+    framework: &ReleaseBundle,
+    count: Option<usize>,
+    initial_features_override: Option<Features>,
+) -> (ChangeSet, Vec<TestValidator>) {
     let test_validators = TestValidator::new_test_set(count, Some(100_000_000));
     let validators_: Vec<Validator> = test_validators.iter().map(|t| t.data.clone()).collect();
     let validators = &validators_;
@@ -1507,7 +1527,7 @@ pub fn generate_test_genesis(
             voting_power_increase_limit: 50,
             employee_vesting_start: 1663456089,
             employee_vesting_period_duration: 5 * 60, // 5 minutes
-            initial_features_override: None,
+            initial_features_override,
             randomness_config_override: None,
             chunky_dkg_config_override: None,
             jwk_consensus_config_override: None,

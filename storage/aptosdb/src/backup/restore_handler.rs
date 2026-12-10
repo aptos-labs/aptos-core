@@ -3,20 +3,22 @@
 
 use crate::{
     backup::restore_utils,
+    hot_state_restore::new_hot_state_snapshot_restore,
     ledger_db::LedgerDb,
     native_store::state_sync::new_native_snapshot_restore,
     schema::db_metadata::{DbMetadataKey, DbMetadataSchema},
     state_restore::{StateSnapshotRestore, StateSnapshotRestoreMode},
     state_store::StateStore,
+    utils::truncation_helper::get_state_kv_commit_progress,
     AptosDB,
 };
 use aptos_crypto::HashValue;
-use aptos_storage_interface::{AptosDbError, DbReader, Result};
+use aptos_storage_interface::{db_ensure as ensure, AptosDbError, DbReader, Result};
 use aptos_types::{
     contract_event::ContractEvent,
     ledger_info::LedgerInfoWithSignatures,
     proof::definition::LeafCount,
-    state_store::{state_key::StateKey, state_value::StateValue},
+    state_store::{hot_state::HotStateValue, state_key::StateKey, state_value::StateValue},
     transaction::{PersistedAuxiliaryInfo, Transaction, TransactionInfo, Version},
     write_set::WriteSet,
 };
@@ -52,6 +54,44 @@ impl RestoreHandler {
             expected_root_hash,
             true, /* async_commit */
             restore_mode,
+        )
+    }
+
+    /// A receiver for the hot state that comes with the state snapshot at `version`.
+    pub fn get_hot_state_restore_receiver(
+        &self,
+        version: Version,
+        expected_root_hash: HashValue,
+    ) -> Result<StateSnapshotRestore<StateKey, HotStateValue>> {
+        // `reset_state_store` discards a restored hot state when this is set, and reopening
+        // the DB wipes it.
+        ensure!(
+            !self.state_store.hot_state_config.delete_on_restart,
+            "Restoring a hot state snapshot requires hot_state_config.delete_on_restart = false."
+        );
+        // A tree-only restore of the state snapshot leaves the cold values at the versions
+        // they were written at.
+        new_hot_state_snapshot_restore(
+            Arc::clone(&self.state_store.hot_state_kv_db),
+            Arc::clone(&self.state_store.hot_state_merkle_db),
+            Some(Arc::clone(&self.state_store.state_kv_db)),
+            version,
+            expected_root_hash,
+        )
+    }
+
+    /// Writes an empty hot state at `version`, for a state snapshot that comes with none.
+    pub fn write_empty_hot_state(&self, version: Version) -> Result<()> {
+        // A resumed restore may have replayed past `version` already.
+        if get_state_kv_commit_progress(&self.state_store.hot_state_kv_db)?
+            .is_some_and(|progress| progress >= version)
+        {
+            return Ok(());
+        }
+        StateStore::write_empty_hot_state(
+            &self.state_store.hot_state_merkle_db,
+            &self.state_store.hot_state_kv_db,
+            version,
         )
     }
 

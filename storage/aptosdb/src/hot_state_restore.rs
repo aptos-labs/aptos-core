@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Receiver for hot state snapshots restored by fast sync, built on the generic
+//! Receiver for hot state snapshots restored by fast sync and from backups, built on the generic
 //! `StateSnapshotRestore` machinery.
 
 use crate::{
@@ -22,7 +22,7 @@ use aptos_storage_interface::{db_other_bail as bail, Result, StateSnapshotReceiv
 use aptos_types::{
     state_store::{
         hot_state::HotStateValue, state_key::StateKey, state_slot::ColdCopy,
-        state_storage_usage::StateStorageUsage,
+        state_storage_usage::StateStorageUsage, state_value::StateValue,
     },
     transaction::Version,
 };
@@ -30,6 +30,33 @@ use std::sync::Arc;
 
 struct HotStateValueWriter {
     hot_state_kv_db: Arc<StateKvDb>,
+    /// Where to look up the versions of the cold values. `None` if the cold state restore saves
+    /// them all at the snapshot version.
+    state_kv_db: Option<Arc<StateKvDb>>,
+}
+
+impl HotStateValueWriter {
+    /// Returns the version of the cold KV row holding `value`, which `state_key` has at `version`.
+    fn cold_value_version(
+        &self,
+        state_key: &StateKey,
+        value: &StateValue,
+        version: Version,
+    ) -> Result<Version> {
+        let Some(state_kv_db) = &self.state_kv_db else {
+            return Ok(version);
+        };
+        match state_kv_db.get_state_value_row_by_version(state_key, version)? {
+            Some((row_version, Some(cold_value))) if cold_value == *value => Ok(row_version),
+            row => bail!(
+                "Hot value of {:?} at version {} doesn't match the cold state, whose latest row \
+                 is at version {:?}.",
+                state_key,
+                version,
+                row.map(|(row_version, _)| row_version),
+            ),
+        }
+    }
 }
 
 impl StateValueWriter<StateKey, HotStateValue> for HotStateValueWriter {
@@ -52,13 +79,13 @@ impl StateValueWriter<StateKey, HotStateValue> for HotStateValueWriter {
                 },
             };
             let hot_since_version = hot_value.hot_since_version();
-            // The cold state restore saves every value at `version`, and they match the hot ones
-            // since every write goes to both. So the entry is in sync with cold at `version`.
+            // Cold values match the hot ones at `version` since every write goes to both, so the
+            // entry is in sync with cold.
             // TODO(HotState): mark as behind once writes to hot items can skip cold.
             let entry = match hot_value.value_opt() {
                 Some(value) => HotStateEntry::Occupied {
                     value: value.clone(),
-                    value_version: version,
+                    value_version: self.cold_value_version(state_key, value, version)?,
                     cold_copy: ColdCopy::InSync,
                 },
                 None => HotStateEntry::Vacant {
@@ -102,13 +129,34 @@ pub(crate) fn get_hot_state_snapshot_receiver(
     version: Version,
     expected_root_hash: HashValue,
 ) -> Result<Box<dyn StateSnapshotReceiver<StateKey, HotStateValue>>> {
-    let value_writer = Arc::new(HotStateValueWriter { hot_state_kv_db });
-    Ok(Box::new(StateSnapshotRestore::new(
+    Ok(Box::new(new_hot_state_snapshot_restore(
+        hot_state_kv_db,
+        hot_state_merkle_db,
+        None, /* state_kv_db */
+        version,
+        expected_root_hash,
+    )?))
+}
+
+/// Like [`get_hot_state_snapshot_receiver`]. Pass `state_kv_db` if the cold values at `version`
+/// are kept at the versions they were written at, instead of all at `version`.
+pub(crate) fn new_hot_state_snapshot_restore(
+    hot_state_kv_db: Arc<StateKvDb>,
+    hot_state_merkle_db: Arc<StateMerkleDb>,
+    state_kv_db: Option<Arc<StateKvDb>>,
+    version: Version,
+    expected_root_hash: HashValue,
+) -> Result<StateSnapshotRestore<StateKey, HotStateValue>> {
+    let value_writer = Arc::new(HotStateValueWriter {
+        hot_state_kv_db,
+        state_kv_db,
+    });
+    StateSnapshotRestore::new(
         hot_state_merkle_db,
         value_writer,
         version,
         expected_root_hash,
         false, /* async_commit */
         StateSnapshotRestoreMode::Default,
-    )?))
+    )
 }

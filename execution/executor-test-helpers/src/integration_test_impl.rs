@@ -26,14 +26,15 @@ use aptos_types::{
     block_metadata::BlockMetadata,
     chain_id::ChainId,
     ledger_info::LedgerInfo,
-    on_chain_config::{Features, OnChainConfig},
+    on_chain_config::{FeatureFlag, Features, OnChainConfig},
     state_store::{MoveResourceExt, StateView},
     test_helpers::transaction_test_helpers::{block, TEST_BLOCK_EXECUTOR_ONCHAIN_CONFIG},
     transaction::{
         signature_verified_transaction::{
             into_signature_verified_block, SignatureVerifiedTransaction,
         },
-        AuxiliaryInfo, AuxiliaryInfoTrait, EphemeralAuxiliaryInfo, PersistedAuxiliaryInfo,
+        AuxiliaryInfo, AuxiliaryInfoTrait, ChangeSet, EphemeralAuxiliaryInfo,
+        PersistedAuxiliaryInfo,
         Transaction::{self, UserTransaction},
         TransactionListWithProofV2, TransactionWithProof, Version, WriteSetPayload,
     },
@@ -41,6 +42,7 @@ use aptos_types::{
     waypoint::Waypoint,
 };
 use aptos_vm::aptos_vm::AptosVMBlockExecutor;
+use aptos_vm_genesis::TestValidator;
 use move_core_types::move_resource::MoveStructType;
 use rand::SeedableRng;
 use std::{ops::RangeInclusive, path::Path, sync::Arc};
@@ -55,9 +57,33 @@ pub fn test_execution_with_storage_impl_inner(
     force_sharding: bool,
     db_path: &Path,
 ) -> Arc<AptosDB> {
+    test_execution_with_storage_impl_with_genesis(
+        aptos_vm_genesis::test_genesis_change_set_and_validators(Some(1)),
+        force_sharding,
+        db_path,
+    )
+}
+
+/// Like [`test_execution_with_storage_impl_inner`], on a chain whose transaction infos commit
+/// hot state roots.
+pub fn test_execution_with_hot_state_roots(db_path: &Path) -> Arc<AptosDB> {
+    let mut features = Features::default();
+    features.enable(FeatureFlag::TRANSACTION_INFO_V1);
+    features.enable(FeatureFlag::HOT_STATE_ROOT_IN_TXN_INFO);
+    test_execution_with_storage_impl_with_genesis(
+        aptos_vm_genesis::test_genesis_change_set_and_validators_with_features(Some(1), features),
+        false, /* force_sharding */
+        db_path,
+    )
+}
+
+fn test_execution_with_storage_impl_with_genesis(
+    (genesis, validators): (ChangeSet, Vec<TestValidator>),
+    force_sharding: bool,
+    db_path: &Path,
+) -> Arc<AptosDB> {
     const B: u64 = 1_000_000_000;
 
-    let (genesis, validators) = aptos_vm_genesis::test_genesis_change_set_and_validators(Some(1));
     let genesis_txn = Transaction::GenesisTransaction(WriteSetPayload::Direct(genesis));
 
     let core_resources_account: LocalAccount = LocalAccount::new(

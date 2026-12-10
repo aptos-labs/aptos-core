@@ -32,7 +32,8 @@ use aptos_logger::info;
 use aptos_storage_interface::{AptosDbError, Result};
 use aptos_types::{
     state_store::{
-        state_key::StateKey, state_storage_usage::StateStorageUsage, state_value::StateValue,
+        hot_state::HotStateValue, state_key::StateKey, state_storage_usage::StateStorageUsage,
+        state_value::StateValue,
     },
     transaction::Version,
     waypoint::Waypoint,
@@ -202,11 +203,11 @@ impl TreeWriter<StateKey> for MockStore {
     }
 }
 
-impl StateValueWriter<StateKey, StateValue> for MockStore {
+impl<V> StateValueWriter<StateKey, V> for MockStore {
     fn write_kv_batch(
         &self,
         _version: Version,
-        _kv_batch: &StateValueBatch<StateKey, Option<StateValue>>,
+        _kv_batch: &StateValueBatch<StateKey, Option<V>>,
         _progress: StateSnapshotProgress,
     ) -> Result<()> {
         Ok(())
@@ -337,6 +338,35 @@ impl RestoreRunMode {
                     restore_handler.reset_collateral_store(version, expected_root_hash)
                 },
             },
+            Self::Verify => Ok(()),
+        }
+    }
+
+    pub fn get_hot_state_restore_receiver(
+        &self,
+        version: Version,
+        expected_root_hash: HashValue,
+    ) -> Result<StateSnapshotRestore<StateKey, HotStateValue>> {
+        match self {
+            Self::Restore { restore_handler } => {
+                restore_handler.get_hot_state_restore_receiver(version, expected_root_hash)
+            },
+            Self::Verify => {
+                let mock_store = Arc::new(MockStore);
+                StateSnapshotRestore::new_overwrite(
+                    Arc::clone(&mock_store),
+                    mock_store,
+                    version,
+                    expected_root_hash,
+                    StateSnapshotRestoreMode::Default,
+                )
+            },
+        }
+    }
+
+    pub fn write_empty_hot_state(&self, version: Version) -> Result<()> {
+        match self {
+            Self::Restore { restore_handler } => restore_handler.write_empty_hot_state(version),
             Self::Verify => Ok(()),
         }
     }
