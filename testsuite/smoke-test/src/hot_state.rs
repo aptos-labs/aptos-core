@@ -12,18 +12,21 @@
 //!
 //! Fast sync restores the hot state snapshot only when the target commits a hot
 //! state root, so the fast sync tests always target an epoch where both features
-//! are on. Backup/restore is intentionally excluded since hot state does not
-//! support it yet.
+//! are on. State snapshot backups carry the hot state under the same rule, and the
+//! genesis transaction info commits no roots, so the backup test restores from a
+//! snapshot of a later epoch.
 
 use crate::{
     smoke_test_environment::SwarmBuilder,
     state_sync::shorten_proposer_history,
     state_sync_utils,
+    storage::{db_backup_with_args, db_restore},
     utils::{
         create_test_accounts, execute_transactions, execute_transactions_and_wait,
-        first_validator_client, get_on_chain_resource, transfer_coins, wait_for_all_nodes,
-        MAX_CATCH_UP_WAIT_SECS,
+        first_validator_client, get_on_chain_resource, swarm_utils::insert_waypoint,
+        transfer_coins, wait_for_all_nodes, MAX_CATCH_UP_WAIT_SECS, MAX_HEALTHY_WAIT_SECS,
     },
+    workspace_builder,
 };
 use aptos::test::CliTestFramework;
 use aptos_config::config::{BootstrappingMode, ContinuousSyncingMode, NodeConfig};
@@ -649,6 +652,124 @@ async fn test_hot_state_validator_fast_sync_and_participate() {
     verify_hot_state_fast_synced(swarm.validator(fast_sync_peer_id).unwrap()).await;
 
     // Leader reputation looks at the previous epoch, which the fast synced validator
+    // lacks, so it only agrees on proposers after another epoch change.
+    execute_transactions_and_wait(
+        &mut swarm,
+        &validator_client,
+        &mut account_0,
+        &account_1,
+        true,
+    )
+    .await;
+
+    swarm.validator_mut(validator_peer_ids[3]).unwrap().stop();
+    execute_transactions(
+        &mut swarm,
+        &validator_client,
+        &mut account_0,
+        &account_1,
+        true,
+    )
+    .await;
+}
+
+/// A validator is wiped and restored from a backup, whose state snapshot carries the
+/// hot state. Both the restore and the replay-verify run on the backup replay the
+/// transactions after the snapshot, which only reproduces the committed hot state
+/// roots on top of the restored hot state. Another validator is then stopped, so the
+/// chain only makes progress if the restored validator's votes, which commit to its
+/// hot state roots, match the others.
+///
+/// The backup tools maintain the hot state with the default config, as the nodes do
+/// here.
+#[tokio::test]
+async fn test_hot_state_db_restore() {
+    workspace_builder::get_bin("aptos-debugger");
+
+    let mut swarm = SwarmBuilder::new_local(4)
+        .with_aptos()
+        .with_init_config(Arc::new(|_, config, _| persist_hot_state(config)))
+        .with_init_genesis_config(Arc::new(|genesis_config| {
+            hot_state_genesis(true)(genesis_config);
+            shorten_proposer_history(genesis_config);
+        }))
+        .build()
+        .await;
+
+    let validator_peer_ids: Vec<_> = swarm.validators().map(|v| v.peer_id()).collect();
+    let validator_client = first_validator_client(&swarm);
+    let (mut account_0, mut account_1) = create_test_accounts(&mut swarm).await;
+    // Ends at least one epoch after genesis, so the backup starts with a state snapshot
+    // that commits a hot state root.
+    execute_transactions_and_wait(
+        &mut swarm,
+        &validator_client,
+        &mut account_0,
+        &account_1,
+        true,
+    )
+    .await;
+
+    // No epoch ends during the backup, so it has only that snapshot, with transactions
+    // to replay after it. Replay-verify starts from the latest snapshot, too.
+    let version = validator_client
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .version;
+    let backup_service_port = swarm
+        .validator(validator_peer_ids[0])
+        .unwrap()
+        .config()
+        .storage
+        .backup_service_address
+        .port();
+    let (backup_path, snapshot_version) = db_backup_with_args(
+        backup_service_port,
+        1,             /* target_epoch */
+        version + 100, /* target_version */
+        50,            /* transaction_batch_size */
+        1,             /* state_snapshot_interval_epochs */
+        &[],
+        &["--start-version", &u64::MAX.to_string()],
+    );
+    assert!(
+        (1..=version).contains(&snapshot_version),
+        "Expecting a state snapshot after genesis with transactions after it, got one at \
+         version {snapshot_version}. Ledger version before the backup: {version}",
+    );
+
+    let restored_peer_id = validator_peer_ids[1];
+    swarm.validator_mut(restored_peer_id).unwrap().stop();
+    let config_path = swarm.validator(restored_peer_id).unwrap().config_path();
+    let mut config = swarm.validator(restored_peer_id).unwrap().config().clone();
+    let genesis_waypoint = config.base.waypoint.genesis_waypoint();
+    insert_waypoint(&mut config, genesis_waypoint);
+    config.save_to_path(config_path).unwrap();
+    let db_dir = config.storage.dir();
+    std::fs::remove_dir_all(&db_dir).unwrap();
+    db_restore(backup_path.path(), &db_dir, &[], None);
+
+    // The restored validator has to catch up on these, on top of the restored hot state.
+    execute_transactions(
+        &mut swarm,
+        &validator_client,
+        &mut account_1,
+        &account_0,
+        true,
+    )
+    .await;
+
+    let validator = swarm.validator_mut(restored_peer_id).unwrap();
+    validator.start().unwrap();
+    validator
+        .wait_until_healthy(Instant::now() + Duration::from_secs(MAX_HEALTHY_WAIT_SECS))
+        .await
+        .unwrap();
+    wait_for_all_nodes(&mut swarm).await;
+
+    // Leader reputation looks at the previous epoch, which the restored validator
     // lacks, so it only agrees on proposers after another epoch change.
     execute_transactions_and_wait(
         &mut swarm,
