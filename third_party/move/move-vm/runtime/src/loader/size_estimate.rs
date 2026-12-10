@@ -336,7 +336,12 @@ impl SizeEstimate {
     fn add_function_handle(&mut self, handle: &FunctionHandle) {
         match handle {
             FunctionHandle::Local(_) => (),
-            FunctionHandle::Remote { module, name } => {
+            FunctionHandle::Remote {
+                module,
+                name,
+                // The size of `function_refs` already includes the inline field offset.
+                borrow_field_mut: _,
+            } => {
                 self.add_module_id(module);
                 self.add_identifier(name);
             },

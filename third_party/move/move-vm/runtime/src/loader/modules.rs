@@ -287,10 +287,7 @@ impl Module {
                     .clone(),
                 )
             } else {
-                FunctionHandle::Remote {
-                    module: module_id,
-                    name: func_name.to_owned(),
-                }
+                FunctionHandle::new_remote(module_id, func_name.to_owned(), &func_handle.attributes)
             };
             function_refs.push(func_handle);
         }
