@@ -506,6 +506,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AptosGasMeter, StandardGasMeter};
     use aptos_gas_schedule::{InitialGasSchedule, LATEST_GAS_FEATURE_VERSION};
     use aptos_types::transaction::{RequestedMultipliers, UserTxnLimitsRequest};
     use aptos_vm_types::resolver::NoopBlockSynchronizationKillSwitch;
@@ -557,33 +558,46 @@ mod tests {
 
     #[test]
     fn slh_dsa_verification_costs_one_apt_at_100_octas_per_gas() {
+        let gas_budget = Gas::new(1_001_000);
         let params = VMGasParameters::initial();
-        let base = params.txn.slh_dsa_sha2_128s_base_cost;
-        let surcharge = params
-            .txn
-            .slh_dsa_verification_surcharge(LATEST_GAS_FEATURE_VERSION);
-        assert!(surcharge > params.txn.max_execution_gas);
+        let cost = params.txn.slh_dsa_sha2_128s_base_cost;
+        assert!(cost > params.txn.max_execution_gas);
 
-        let mut algebra = StandardGasAlgebra::new(
+        let mut meter = StandardGasMeter::new(StandardGasAlgebra::new(
             LATEST_GAS_FEATURE_VERSION,
             params,
             StorageGasParameters::latest(),
             None,
-            Gas::new(1_001_000),
+            gas_budget,
             &KILL_SWITCH,
-        );
-        let initial_balance = algebra.balance_internal();
-        algebra.charge_execution(base).unwrap();
-        algebra.charge_authentication_surcharge(surcharge).unwrap();
+        ));
+        meter.charge_slh_dsa_sha2_128s().unwrap();
 
-        let used = initial_balance
-            .checked_sub(algebra.balance_internal())
-            .unwrap();
-        let used: Gas = used.to_unit_round_up_with_params(&algebra.vm_gas_params().txn);
+        let used = gas_budget.checked_sub(meter.balance()).unwrap();
         assert_eq!(u64::from(used) * 100, 100_000_000);
-        assert_eq!(algebra.execution_gas_used(), base);
-        assert_eq!(algebra.authentication_surcharge_used(), surcharge);
-        assert!(algebra.check_consistency().is_ok());
+        assert_eq!(meter.execution_gas_used(), Gas::zero());
+        assert_eq!(meter.algebra().authentication_surcharge_used(), cost);
+        assert!(meter.algebra().check_consistency().is_ok());
+    }
+
+    #[test]
+    fn legacy_slh_dsa_verification_charges_execution_gas() {
+        let mut meter = StandardGasMeter::new(StandardGasAlgebra::new(
+            gas_feature_versions::RELEASE_V1_51,
+            VMGasParameters::initial(),
+            StorageGasParameters::latest(),
+            None,
+            Gas::new(200),
+            &KILL_SWITCH,
+        ));
+        meter.charge_slh_dsa_sha2_128s().unwrap();
+
+        assert_eq!(meter.execution_gas_used(), Gas::new(138));
+        assert_eq!(meter.balance(), Gas::new(62));
+        assert_eq!(
+            meter.algebra().authentication_surcharge_used(),
+            InternalGas::zero()
+        );
     }
 
     #[test]

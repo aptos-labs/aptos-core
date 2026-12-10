@@ -9,8 +9,8 @@
 ///
 /// Change log:
 /// - V57 (`RELEASE_V1_52`):
-///   - New `txn.slh_dsa_sha2_128s.surcharge` parameter charged against the transaction gas
-///     budget outside the execution limit
+///   - Charge `txn.slh_dsa_sha2_128s.base` against the transaction gas budget outside the
+///     execution limit and raise its default to 1,000,000 gas units
 /// - V56 (`RELEASE_V1_51`):
 ///   - New `reflect.resolve_per_byte` parameter: `reflect::resolve` charges per byte of the
 ///     module and function names, and rejects names over the identifier size limit

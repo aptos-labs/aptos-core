@@ -39,7 +39,6 @@ const TXN_COST_ENTRIES: &[&str] = &[
     "txn.dependency_per_module",
     "txn.keyless.base",
     "txn.slh_dsa_sha2_128s.base",
-    "txn.slh_dsa_sha2_128s.surcharge",
     "txn.encrypted_txn_decryption.base",
 ];
 
