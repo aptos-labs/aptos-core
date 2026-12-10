@@ -37,3 +37,4 @@ aptos-config = { workspace = true, features = ["testing"] }
 aptos-netcore = { workspace = true, features = ["fuzzing"] }
 aptos-temppath = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::protocols::wire::handshake::v1::ProtocolId;
+use crate::{noise::HandshakeSuite, protocols::wire::handshake::v1::ProtocolId};
 use aptos_config::network_id::NetworkContext;
 use aptos_metrics_core::{
     exponential_buckets, register_histogram_vec, register_int_counter_vec, register_int_gauge,
@@ -81,6 +81,47 @@ pub fn connections_rejected(
         network_context.peer_id().short_str().as_str(),
         origin.as_str(),
     ])
+}
+
+pub static APTOS_CONNECTIONS_BY_SUITE: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "aptos_connections_by_suite",
+        "Number of currently active peer connections by negotiated Noise handshake suite",
+        &["role_type", "network_id", "handshake_suite"]
+    )
+    .unwrap()
+});
+
+pub fn connections_by_suite(network_context: &NetworkContext, suite: HandshakeSuite) -> IntGauge {
+    APTOS_CONNECTIONS_BY_SUITE.with_label_values(&[
+        network_context.role().as_str(),
+        network_context.network_id().as_str(),
+        suite.as_str(),
+    ])
+}
+
+pub static APTOS_NETWORK_HANDSHAKES_COMPLETED: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "aptos_network_handshakes_completed",
+        "Number of completed Noise handshakes by negotiated cipher suite",
+        &["role_type", "network_id", "direction", "handshake_suite"]
+    )
+    .unwrap()
+});
+
+pub fn handshake_completed(
+    network_context: &NetworkContext,
+    origin: ConnectionOrigin,
+    suite: HandshakeSuite,
+) {
+    APTOS_NETWORK_HANDSHAKES_COMPLETED
+        .with_label_values(&[
+            network_context.role().as_str(),
+            network_context.network_id().as_str(),
+            origin.as_str(),
+            suite.as_str(),
+        ])
+        .inc();
 }
 
 static APTOS_PRIORITY_PEER_EVICTIONS: Lazy<IntCounterVec> = Lazy::new(|| {

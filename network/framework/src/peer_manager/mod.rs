@@ -205,6 +205,8 @@ where
     }
 
     pub fn update_connected_peers_metrics(&self) {
+        use crate::noise::HandshakeSuite;
+
         let total = self.active_peers.len();
         let inbound = self
             .active_peers
@@ -216,6 +218,26 @@ where
         counters::connections(&self.network_context, ConnectionOrigin::Inbound).set(inbound as i64);
         counters::connections(&self.network_context, ConnectionOrigin::Outbound)
             .set(outbound as i64);
+
+        let mut classical = 0i64;
+        let mut hybrid768 = 0i64;
+        let mut hybrid1024 = 0i64;
+        for (metadata, _) in self.active_peers.values() {
+            match metadata.handshake_suite {
+                HandshakeSuite::ClassicalX25519 => classical += 1,
+                HandshakeSuite::HybridX25519MlKem768 => hybrid768 += 1,
+                HandshakeSuite::HybridX25519MlKem1024 => hybrid1024 += 1,
+            }
+        }
+        counters::connections_by_suite(&self.network_context, HandshakeSuite::ClassicalX25519)
+            .set(classical);
+        counters::connections_by_suite(&self.network_context, HandshakeSuite::HybridX25519MlKem768)
+            .set(hybrid768);
+        counters::connections_by_suite(
+            &self.network_context,
+            HandshakeSuite::HybridX25519MlKem1024,
+        )
+        .set(hybrid1024);
     }
 
     fn sample_connected_peers(&self) {

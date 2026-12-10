@@ -307,6 +307,7 @@ fn test_db_indexer_data() {
         ident_str!("system_addresses"),
         ident_str!("chunky_dkg_config"),
         ident_str!("federated_keyless"),
+        ident_str!("pq_network_config"),
         ident_str!("randomness_config"),
         ident_str!("table_with_length"),
         ident_str!("aggregator_factory"),

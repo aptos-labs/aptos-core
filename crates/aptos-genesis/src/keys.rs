@@ -5,6 +5,7 @@ use aptos_config::{config::IdentityBlob, keys::ConfigKey};
 use aptos_crypto::{
     bls12381,
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
+    ml_kem::PqNoiseSuite,
     x25519, PrivateKey,
 };
 use aptos_keygen::KeyGen;
@@ -36,10 +37,21 @@ pub struct PublicIdentity {
 pub fn generate_key_objects(
     keygen: &mut KeyGen,
 ) -> anyhow::Result<(IdentityBlob, IdentityBlob, PrivateIdentity, PublicIdentity)> {
+    generate_key_objects_with_pq(keygen, None)
+}
+
+/// Generates objects used for a user in genesis, optionally populating post-quantum ML-KEM keys
+/// on the validator and VFN `IdentityBlob`s when `pq_suite` is `Some`.
+pub fn generate_key_objects_with_pq(
+    keygen: &mut KeyGen,
+    pq_suite: Option<PqNoiseSuite>,
+) -> anyhow::Result<(IdentityBlob, IdentityBlob, PrivateIdentity, PublicIdentity)> {
     let account_key = ConfigKey::new(keygen.generate_ed25519_private_key());
     let consensus_key = ConfigKey::new(keygen.generate_bls12381_private_key());
     let validator_network_key = ConfigKey::new(keygen.generate_x25519_private_key()?);
     let full_node_network_key = ConfigKey::new(keygen.generate_x25519_private_key()?);
+    let validator_pq_keys = pq_suite.map(|s| vec![keygen.generate_pq_private_key(s)]);
+    let vfn_pq_keys = pq_suite.map(|s| vec![keygen.generate_pq_private_key(s)]);
 
     let account_address = AuthenticationKey::ed25519(&account_key.public_key()).account_address();
 
@@ -49,12 +61,14 @@ pub fn generate_key_objects(
         account_private_key: Some(account_key.private_key()),
         consensus_private_key: Some(consensus_key.private_key()),
         network_private_key: validator_network_key.private_key(),
+        pq_network_private_keys: validator_pq_keys,
     };
     let vfn_blob = IdentityBlob {
         account_address: Some(account_address),
         account_private_key: None,
         consensus_private_key: None,
         network_private_key: full_node_network_key.private_key(),
+        pq_network_private_keys: vfn_pq_keys,
     };
 
     let private_identity = PrivateIdentity {
@@ -77,4 +91,35 @@ pub fn generate_key_objects(
     };
 
     Ok((validator_blob, vfn_blob, private_identity, public_identity))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_key_objects_with_pq() {
+        let mut keygen = KeyGen::from_seed([42u8; 32]);
+        let (val_blob, vfn_blob, _, _) = generate_key_objects(&mut keygen).unwrap();
+        assert!(val_blob.pq_network_private_keys.is_none());
+        assert!(vfn_blob.pq_network_private_keys.is_none());
+
+        let (val_pq_blob, vfn_pq_blob, _, _) = generate_key_objects_with_pq(
+            &mut keygen,
+            Some(PqNoiseSuite::X25519MlKem768AesGcmSha256),
+        )
+        .unwrap();
+        assert_eq!(
+            val_pq_blob.pq_network_private_keys.as_ref().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            vfn_pq_blob.pq_network_private_keys.as_ref().unwrap().len(),
+            1
+        );
+        assert_ne!(
+            val_pq_blob.pq_network_private_keys.unwrap()[0].public_key(),
+            vfn_pq_blob.pq_network_private_keys.unwrap()[0].public_key()
+        );
+    }
 }

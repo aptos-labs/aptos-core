@@ -201,6 +201,38 @@ pub fn fuzz_post_handshake(data: &[u8]) {
     });
 }
 
+/// Fuzz a same-port multiplexed classical + hybrid PQNoise server under both
+/// `PreferHybrid` and `RequireHybrid` policies. Must never panic or OOM on arbitrary input.
+pub fn fuzz_multiplexed_server(data: &[u8]) {
+    use aptos_config::config::PqHandshakePolicy;
+    use aptos_crypto::ml_kem::{PqNoiseSuite, PqPrivateKey};
+
+    let (_, (responder_private_key, _, responder_network_context)) = KEYPAIRS.clone();
+    let pq768 = PqPrivateKey::from_seed(PqNoiseSuite::X25519MlKem768AesGcmSha256, [0x11u8; 64]);
+    let pq1024 = PqPrivateKey::from_seed(PqNoiseSuite::X25519MlKem1024AesGcmSha256, [0x22u8; 64]);
+    let suites = vec![
+        PqNoiseSuite::X25519MlKem768AesGcmSha256,
+        PqNoiseSuite::X25519MlKem1024AesGcmSha256,
+    ];
+
+    for policy in [
+        PqHandshakePolicy::PreferHybrid,
+        PqHandshakePolicy::RequireHybrid,
+    ] {
+        let responder = NoiseUpgrader::new_with_pq(
+            responder_network_context,
+            responder_private_key.clone(),
+            vec![pq768.clone(), pq1024.clone()],
+            policy,
+            suites.clone(),
+            HandshakeAuthMode::server_only(&[responder_network_context.network_id()]),
+        );
+        let mut fake_socket = ReadOnlyTestSocket::new(data);
+        fake_socket.set_trailing();
+        let _ = block_on(responder.upgrade_inbound_with_commit(fake_socket));
+    }
+}
+
 //
 // Tests
 // =====
@@ -214,4 +246,44 @@ fn test_noise_fuzzers() {
     fuzz_responder(&init_msg);
     fuzz_initiator(&resp_msg);
     fuzz_post_handshake(&resp_msg);
+}
+
+#[test]
+fn test_pq_multiplexed_fuzzer_boundaries() {
+    use crate::noise::PQ_WIRE_MAGIC;
+
+    // Empty and short frames
+    fuzz_multiplexed_server(&[]);
+    fuzz_multiplexed_server(&PQ_WIRE_MAGIC);
+
+    // 64B header with u32::MAX payload_len (must reject before allocating!)
+    let mut huge_len = [0u8; 64];
+    huge_len[0..16].copy_from_slice(&PQ_WIRE_MAGIC);
+    huge_len[16..18].copy_from_slice(&1u16.to_be_bytes());
+    huge_len[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+    fuzz_multiplexed_server(&huge_len);
+
+    // Non-zero flags and reserved bytes
+    let mut bad_flags = [0u8; 64];
+    bad_flags[0..16].copy_from_slice(&PQ_WIRE_MAGIC);
+    bad_flags[16..18].copy_from_slice(&1u16.to_be_bytes());
+    bad_flags[18..20].copy_from_slice(&1u16.to_be_bytes());
+    fuzz_multiplexed_server(&bad_flags);
+
+    // Truncated ML-KEM-768 and ML-KEM-1024 payloads
+    let mut trunc768 = vec![0u8; 256];
+    trunc768[0..16].copy_from_slice(&PQ_WIRE_MAGIC);
+    trunc768[16..18].copy_from_slice(&1u16.to_be_bytes());
+    trunc768[20..24].copy_from_slice(&3592u32.to_be_bytes());
+    fuzz_multiplexed_server(&trunc768);
+
+    let mut trunc1024 = vec![0u8; 256];
+    trunc1024[0..16].copy_from_slice(&PQ_WIRE_MAGIC);
+    trunc1024[16..18].copy_from_slice(&2u16.to_be_bytes());
+    trunc1024[20..24].copy_from_slice(&4840u32.to_be_bytes());
+    fuzz_multiplexed_server(&trunc1024);
+
+    // Classical legacy init message through multiplexed server
+    let (init_msg, _) = generate_first_two_messages();
+    fuzz_multiplexed_server(&init_msg);
 }

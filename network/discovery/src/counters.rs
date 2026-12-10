@@ -35,3 +35,12 @@ pub static NETWORK_KEY_MISMATCH: Lazy<IntGaugeVec> = Lazy::new(|| {
     )
     .unwrap()
 });
+
+pub static NETWORK_PQ_KEY_MISMATCH: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "aptos_network_pq_key_mismatch",
+        "Gauge of whether the local PQ network key mismatches onchain ValidatorPqNetworkSet",
+        &["role_type", "network_id", "peer_id"]
+    )
+    .unwrap()
+});

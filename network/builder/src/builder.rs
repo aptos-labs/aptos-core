@@ -217,6 +217,12 @@ impl NetworkBuilder {
             config.inbound_rate_limit_config.clone(),
         );
 
+        network_builder.peer_manager_builder.with_pq_config(
+            config.pq_identity_keys(),
+            config.pq_handshake_policy,
+            config.pq_preferred_suites.clone(),
+        );
+
         network_builder.add_connection_monitoring(
             config.ping_interval_ms,
             config.ping_timeout_ms,
@@ -242,6 +248,22 @@ impl NetworkBuilder {
             config.num_dials_before_backoff,
             config.max_parallel_peer_latency_pings,
         );
+
+        let local_pq_suites: HashSet<_> = if config.pq_handshake_policy
+            == aptos_config::config::PqHandshakePolicy::ClassicalOnly
+        {
+            HashSet::new()
+        } else {
+            config
+                .pq_identity_keys()
+                .into_iter()
+                .map(|sk| sk.suite())
+                .filter(|s| config.pq_preferred_suites.contains(s))
+                .collect()
+        };
+        if let Some(cm_builder) = network_builder.connectivity_manager_builder.as_mut() {
+            cm_builder.with_local_pq_suites(local_pq_suites);
+        }
 
         network_builder.discovery_listeners = Some(Vec::new());
         network_builder.setup_discovery(
@@ -400,10 +422,16 @@ impl NetworkBuilder {
                         .expect("On-chain discovery is unable to subscribe to reconfigurations!");
                     let identity_key = config.identity_key();
                     let pubkey = identity_key.public_key();
-                    DiscoveryChangeListener::validator_set(
+                    let pq_pubkeys = config
+                        .pq_identity_keys()
+                        .into_iter()
+                        .map(|sk| sk.public_key())
+                        .collect();
+                    DiscoveryChangeListener::validator_set_with_pq(
                         self.network_context,
                         conn_mgr_reqs_tx.clone(),
                         pubkey,
+                        pq_pubkeys,
                         reconfig_events,
                         node_type,
                         base_config.clone(),

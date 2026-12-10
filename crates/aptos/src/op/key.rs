@@ -16,8 +16,11 @@ use crate::{
 };
 use aptos_config::config::{Peer, PeerRole};
 use aptos_crypto::{
-    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType, x25519, PrivateKey,
-    ValidCryptoMaterial,
+    bls12381, ed25519,
+    ed25519::Ed25519PrivateKey,
+    encoding_type::EncodingType,
+    ml_kem::{PqNoiseSuite, PqPrivateKey},
+    x25519, PrivateKey, ValidCryptoMaterial,
 };
 use aptos_genesis::config::HostAndPort;
 use aptos_types::account_address::{
@@ -264,6 +267,18 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for GenerateKey {
                 let private_key = keygen.generate_bls12381_private_key();
                 self.save_params.save_bls_key(&private_key, "bls12381")
             },
+            KeyType::PqNetworkMlKem768 => {
+                let private_key =
+                    keygen.generate_pq_private_key(PqNoiseSuite::X25519MlKem768AesGcmSha256);
+                self.save_params
+                    .save_key(&private_key, "pq-network-mlkem768")
+            },
+            KeyType::PqNetworkMlKem1024 => {
+                let private_key =
+                    keygen.generate_pq_private_key(PqNoiseSuite::X25519MlKem1024AesGcmSha256);
+                self.save_params
+                    .save_key(&private_key, "pq-network-mlkem1024")
+            },
         }
     }
 }
@@ -390,6 +405,18 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for ExtractPublicKey {
                         "pop",
                     )?,
                 ]
+            },
+            KeyType::PqNetworkMlKem768 | KeyType::PqNetworkMlKem1024 => {
+                let key = self
+                    .save_params
+                    .encoding_options
+                    .encoding
+                    .decode_key::<PqPrivateKey>("pq network private key", private_key_bytes)?;
+                vec![self.save_params.save_material(
+                    &key.public_key(),
+                    "pq network public key",
+                    PUBLIC_KEY_EXTENSION,
+                )?]
             },
         };
         Ok(HashMap::from_iter(files))

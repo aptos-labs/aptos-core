@@ -38,7 +38,10 @@ use aptos_config::{
     config::{AccessControlPolicy, Peer, PeerRole, PeerSet},
     network_id::NetworkContext,
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPublicKey},
+    x25519,
+};
 use aptos_infallible::RwLock;
 use aptos_logger::prelude::*;
 use aptos_netcore::transport::ConnectionOrigin;
@@ -136,6 +139,12 @@ pub struct ConnectivityManager<TBackoff> {
     num_dials_before_backoff: usize,
     /// The maximum number of addresses to ping in parallel per peer (for latency aware dialing)
     max_parallel_peer_latency_pings: usize,
+    /// Locally enabled PQ suites (empty when ClassicalOnly or no local PQ keys configured).
+    /// Used to gracefully upgrade long-lived classical connections when both peers publish PQ keys.
+    local_pq_suites: HashSet<PqNoiseSuite>,
+    /// Post-quantum public keys discovered for the local node itself (tracked separately because
+    /// `discovered_peers` / `trusted_peers` exclude `self.network_context.peer_id()`).
+    self_pq_keys: PqPublicKeys,
 }
 
 /// Different sources for peer addresses, ordered by priority (Onchain=highest,
@@ -240,6 +249,7 @@ struct DiscoveredPeer {
     role: PeerRole,
     addrs: Addresses,
     keys: PublicKeys,
+    pq_keys: PqPublicKeys,
     /// The last time the node was dialed
     last_dial_time: SystemTime,
     /// The number of times we have dialed this peer
@@ -254,6 +264,7 @@ impl DiscoveredPeer {
             role,
             addrs: Addresses::default(),
             keys: PublicKeys::default(),
+            pq_keys: PqPublicKeys::default(),
             last_dial_time: SystemTime::UNIX_EPOCH,
             dial_count: 0,
             ping_latency_secs: None,
@@ -331,7 +342,12 @@ impl DiscoveredPeer {
 
 impl From<&DiscoveredPeer> for Peer {
     fn from(peer: &DiscoveredPeer) -> Self {
-        Peer::new(peer.addrs.union(), peer.keys.union(), peer.role)
+        Peer::new_with_pq(
+            peer.addrs.union(),
+            peer.keys.union(),
+            peer.pq_keys.union(),
+            peer.role,
+        )
     }
 }
 
@@ -344,6 +360,10 @@ struct Addresses([Vec<NetworkAddress>; DiscoverySource::NUM_VARIANTS]);
 /// in priority order.
 #[derive(Clone, Default, PartialEq, Serialize)]
 struct PublicKeys([HashSet<x25519::PublicKey>; DiscoverySource::NUM_VARIANTS]);
+
+/// Sets of post-quantum `PqPublicKey`s for a single peer, bucketed by DiscoverySource.
+#[derive(Clone, Default, PartialEq, Serialize)]
+struct PqPublicKeys([HashSet<PqPublicKey>; DiscoverySource::NUM_VARIANTS]);
 
 #[derive(Debug)]
 enum DialResult {
@@ -429,11 +449,17 @@ where
             access_control_policy,
             num_dials_before_backoff,
             max_parallel_peer_latency_pings,
+            local_pq_suites: HashSet::new(),
+            self_pq_keys: PqPublicKeys::default(),
         };
-
         // Set the initial seed config addresses and public keys
         connmgr.handle_update_discovered_peers(DiscoverySource::Config, seeds);
         connmgr
+    }
+
+    /// Set the locally enabled PQ suites for automatic staggered classical -> hybrid upgrades.
+    pub fn set_local_pq_suites(&mut self, suites: HashSet<PqNoiseSuite>) {
+        self.local_pq_suites = suites;
     }
 
     /// Checks if a peer is allowed based on the access control policy
@@ -567,6 +593,50 @@ where
                         stale_peer.short_str(),
                         disconnect_error
                     );
+                }
+            }
+
+            // Phase 2 live upgrade: if our own PQ key is published on-chain for a locally enabled
+            // suite, gracefully disconnect at most ONE long-lived classical connection per tick
+            // (initiated only by the lower PeerId) so it immediately reconnects over hybrid pqIK.
+            if !self.local_pq_suites.is_empty() {
+                let local_peer_id = self.network_context.peer_id();
+                let published_self_suites: HashSet<PqNoiseSuite> = self
+                    .self_pq_keys
+                    .union()
+                    .into_iter()
+                    .map(|k| k.suite())
+                    .filter(|s| self.local_pq_suites.contains(s))
+                    .collect();
+
+                if !published_self_suites.is_empty() {
+                    let upgrade_candidate = self
+                        .connected
+                        .iter()
+                        .filter(|(peer_id, metadata)| {
+                            !metadata.handshake_suite.is_post_quantum()
+                                && local_peer_id < **peer_id
+                                && trusted_peers.get(peer_id).is_some_and(|peer| {
+                                    peer.pq_keys
+                                        .iter()
+                                        .any(|k| published_self_suites.contains(&k.suite()))
+                                })
+                        })
+                        .map(|(peer_id, _)| *peer_id)
+                        .min();
+
+                    if let Some(peer_id) = upgrade_candidate {
+                        info!(
+                            NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
+                            "{} Gracefully reconnecting classical peer {} to upgrade to hybrid PQ",
+                            self.network_context,
+                            peer_id.short_str()
+                        );
+                        let _ = self
+                            .connection_reqs_tx
+                            .disconnect_peer(peer_id, DisconnectReason::StaleConnection)
+                            .await;
+                    }
                 }
             }
         }
@@ -961,12 +1031,16 @@ where
                 if new_peer.keys.is_empty() {
                     keys_updated |= peer.keys.clear_src(src);
                 }
+                if new_peer.pq_keys.is_empty() {
+                    keys_updated |= peer.pq_keys.clear_src(src);
+                }
                 if new_peer.addresses.is_empty() {
                     peer.addrs.clear_src(src);
                 }
                 new_peer.addresses.is_empty() && new_peer.keys.is_empty()
             } else {
                 keys_updated |= peer.keys.clear_src(src);
+                keys_updated |= peer.pq_keys.clear_src(src);
                 peer.addrs.clear_src(src);
                 true
             };
@@ -980,10 +1054,19 @@ where
             self.discovered_peers.write().remove_peer_if_empty(&peer_id);
         }
 
+        // Track discovered PQ keys for the local node itself (since self is excluded from
+        // `discovered_peers` and `trusted_peers`), clearing this source if self is absent.
+        let local_peer_id = self.network_context.peer_id();
+        if let Some(self_peer) = new_discovered_peers.get(&local_peer_id) {
+            self.self_pq_keys.update(src, self_peer.pq_keys.clone());
+        } else {
+            self.self_pq_keys.clear_src(src);
+        }
+
         // Make updates to the peers accordingly
         for (peer_id, discovered_peer) in new_discovered_peers {
             // Don't include ourselves, because we don't need to dial ourselves
-            if peer_id == self.network_context.peer_id() {
+            if peer_id == local_peer_id {
                 continue;
             }
 
@@ -1005,6 +1088,20 @@ where
                     self.network_context,
                     peer_id.short_str(),
                     peer.keys
+                );
+                keys_updated = true;
+                peer_updated = true;
+            }
+
+            // Update the peer's post-quantum pubkeys
+            if peer.pq_keys.update(src, discovered_peer.pq_keys) {
+                info!(
+                    NetworkSchema::new(&self.network_context)
+                        .remote_peer(&peer_id)
+                        .discovery_source(&src),
+                    "{} PQ pubkey sets updated for peer: {}",
+                    self.network_context,
+                    peer_id.short_str(),
                 );
                 keys_updated = true;
                 peer_updated = true;
@@ -1389,6 +1486,38 @@ impl fmt::Display for PublicKeys {
 }
 
 impl fmt::Debug for PublicKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl PqPublicKeys {
+    fn update(&mut self, src: DiscoverySource, pubkeys: HashSet<PqPublicKey>) -> bool {
+        let src_idx = src.as_usize();
+        if self.0[src_idx] != pubkeys {
+            self.0[src_idx] = pubkeys;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_src(&mut self, src: DiscoverySource) -> bool {
+        self.update(src, HashSet::new())
+    }
+
+    fn union(&self) -> HashSet<PqPublicKey> {
+        self.0.iter().flatten().cloned().collect()
+    }
+}
+
+impl fmt::Display for PqPublicKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl fmt::Debug for PqPublicKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }

@@ -1,5 +1,6 @@
 module aptos_framework::genesis {
     use std::error;
+    use std::features;
     use std::fixed_point32;
     use std::vector;
 
@@ -20,6 +21,7 @@ module aptos_framework::genesis {
     use aptos_framework::gas_schedule;
     use aptos_framework::transaction_limits;
     use aptos_framework::nonce_validation;
+    use aptos_framework::pq_network_config;
     use aptos_framework::reconfiguration;
     use aptos_framework::stake;
     use aptos_framework::staking_contract;
@@ -414,14 +416,13 @@ module aptos_framework::genesis {
         );
         stake::join_validator_set_internal(operator, pool_address);
     }
-
     /// The last step of genesis.
     fun set_genesis_end(aptos_framework: &signer) {
+        if (features::is_pq_network_config_enabled()) {
+            pq_network_config::initialize_if_needed(aptos_framework);
+        };
         chain_status::set_genesis_end(aptos_framework);
     }
-
-    #[verify_only]
-    use std::features;
 
     #[verify_only]
     fun initialize_for_verification(

@@ -40,6 +40,7 @@ module aptos_framework::stake {
 
     friend aptos_framework::block;
     friend aptos_framework::genesis;
+    friend aptos_framework::pq_network_config;
     friend aptos_framework::reconfiguration;
     friend aptos_framework::reconfiguration_with_dkg;
     friend aptos_framework::transaction_fee;
@@ -1029,6 +1030,50 @@ module aptos_framework::stake {
                 new_fullnode_addresses
             }
         );
+    }
+
+    /// Verify that `operator` is the operator of `pool_address`, `ValidatorConfig` exists,
+    /// and reconfiguration is not currently in progress.
+    public(friend) fun assert_operator_and_validator_config(
+        operator: &signer,
+        pool_address: address,
+    ) acquires StakePool {
+        assert_reconfig_not_in_progress();
+        assert_stake_pool_exists(pool_address);
+        let stake_pool = borrow_global<StakePool>(pool_address);
+        assert!(
+            signer::address_of(operator) == stake_pool.operator_address,
+            error::unauthenticated(ENOT_OPERATOR)
+        );
+        assert!(
+            exists<ValidatorConfig>(pool_address),
+            error::not_found(EVALIDATOR_CONFIG)
+        );
+    }
+
+    /// Return the addresses of `(active_validators, pending_inactive, pending_active)`.
+    public(friend) fun get_validator_set_addresses(): (
+        vector<address>,
+        vector<address>,
+        vector<address>,
+    ) acquires ValidatorSet {
+        if (!exists<ValidatorSet>(@aptos_framework)) {
+            return (vector::empty(), vector::empty(), vector::empty())
+        };
+        let validator_set = borrow_global<ValidatorSet>(@aptos_framework);
+        let active = vector::empty<address>();
+        validator_set.active_validators.for_each_ref(|v| {
+            active.push_back(v.addr);
+        });
+        let pending_inactive = vector::empty<address>();
+        validator_set.pending_inactive.for_each_ref(|v| {
+            pending_inactive.push_back(v.addr);
+        });
+        let pending_active = vector::empty<address>();
+        validator_set.pending_active.for_each_ref(|v| {
+            pending_active.push_back(v.addr);
+        });
+        (active, pending_inactive, pending_active)
     }
 
     /// Similar to increase_lockup_with_cap but will use ownership capability from the signing account.

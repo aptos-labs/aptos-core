@@ -4,6 +4,7 @@
 use aptos_crypto::{
     bls12381,
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
+    ml_kem::{PqNoiseSuite, PqPrivateKey},
     x25519, CryptoMaterialError, PrivateKey, Uniform,
 };
 use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
@@ -62,6 +63,11 @@ impl KeyGen {
         let private_key = self.generate_x25519_private_key()?;
         let public_key = private_key.public_key();
         Ok((private_key, public_key))
+    }
+
+    /// Generate a post-quantum ML-KEM network private key for `suite`.
+    pub fn generate_pq_private_key(&mut self, suite: PqNoiseSuite) -> PqPrivateKey {
+        PqPrivateKey::generate(suite, &mut self.0)
     }
 
     /// Same as `generate_keypair`, but returns a tuple of (private_key, auth_key, account_addr) instead.

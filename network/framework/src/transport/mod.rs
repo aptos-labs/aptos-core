@@ -1,7 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+pub use crate::noise::HandshakeSuite;
 use crate::{
+    counters,
     logging::NetworkSchema,
     noise::{stream::NoiseStream, AntiReplayTimestamps, HandshakeAuthMode, NoiseUpgrader},
     protocols::{
@@ -10,10 +12,13 @@ use crate::{
     },
 };
 use aptos_config::{
-    config::{PeerRole, HANDSHAKE_VERSION},
+    config::{PeerRole, PqHandshakePolicy, HANDSHAKE_VERSION},
     network_id::{NetworkContext, NetworkId},
 };
-use aptos_crypto::x25519;
+use aptos_crypto::{
+    ml_kem::{PqNoiseSuite, PqPrivateKey},
+    x25519,
+};
 use aptos_id_generator::{IdGenerator, U32IdGenerator};
 use aptos_logger::prelude::*;
 // Re-exposed for aptos-network-checker
@@ -105,6 +110,8 @@ pub struct ConnectionMetadata {
     pub messaging_protocol: MessagingProtocolVersion,
     pub application_protocols: ProtocolIdSet,
     pub role: PeerRole,
+    #[serde(default)]
+    pub handshake_suite: HandshakeSuite,
 }
 
 impl ConnectionMetadata {
@@ -117,6 +124,28 @@ impl ConnectionMetadata {
         application_protocols: ProtocolIdSet,
         role: PeerRole,
     ) -> ConnectionMetadata {
+        Self::new_with_handshake_suite(
+            remote_peer_id,
+            connection_id,
+            addr,
+            origin,
+            messaging_protocol,
+            application_protocols,
+            role,
+            HandshakeSuite::ClassicalX25519,
+        )
+    }
+
+    pub fn new_with_handshake_suite(
+        remote_peer_id: PeerId,
+        connection_id: ConnectionId,
+        addr: NetworkAddress,
+        origin: ConnectionOrigin,
+        messaging_protocol: MessagingProtocolVersion,
+        application_protocols: ProtocolIdSet,
+        role: PeerRole,
+        handshake_suite: HandshakeSuite,
+    ) -> ConnectionMetadata {
         ConnectionMetadata {
             remote_peer_id,
             connection_id,
@@ -125,6 +154,7 @@ impl ConnectionMetadata {
             messaging_protocol,
             application_protocols,
             role,
+            handshake_suite,
         }
     }
 
@@ -151,6 +181,7 @@ impl ConnectionMetadata {
             addr: NetworkAddress::mock(),
             messaging_protocol: MessagingProtocolVersion::V1,
             application_protocols: ProtocolIdSet::empty(),
+            handshake_suite: HandshakeSuite::ClassicalX25519,
         }
     }
 
@@ -211,6 +242,8 @@ pub struct UpgradeContext {
     supported_protocols: Arc<BTreeMap<MessagingProtocolVersion, ProtocolIdSet>>,
     chain_id: ChainId,
     network_id: NetworkId,
+    /// Per-peer round-robin index for cycling across rotated PQ keys when a peer advertises 2 keys.
+    pq_dial_attempts: aptos_infallible::Mutex<std::collections::HashMap<PeerId, usize>>,
 }
 
 impl UpgradeContext {
@@ -227,7 +260,16 @@ impl UpgradeContext {
             supported_protocols: Arc::new(supported_protocols),
             chain_id,
             network_id,
+            pq_dial_attempts: aptos_infallible::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn next_pq_dial_attempt(&self, peer_id: PeerId) -> usize {
+        let mut map = self.pq_dial_attempts.lock();
+        let entry = map.entry(peer_id).or_insert(0);
+        let idx = *entry;
+        *entry = entry.wrapping_add(1);
+        idx
     }
 }
 
@@ -275,9 +317,12 @@ async fn upgrade_inbound<T: TSocket>(
         addr
     };
 
-    // try authenticating via noise handshake
-    let (mut socket, remote_peer_id, peer_role) =
-        ctxt.noise.upgrade_inbound(socket).await.map_err(|err| {
+    // try authenticating via noise handshake (classical or hybrid pqIK on same port)
+    let (mut socket, remote_peer_id, peer_role, pending_commit) = ctxt
+        .noise
+        .upgrade_inbound_with_commit(socket)
+        .await
+        .map_err(|err| {
             if err.should_security_log() {
                 sample!(
                     SampleRate::Duration(Duration::from_secs(15)),
@@ -294,9 +339,11 @@ async fn upgrade_inbound<T: TSocket>(
             add_pp_addr(proxy_protocol_enabled, err, &addr)
         })?;
     let remote_pubkey = socket.get_remote_static();
+    let handshake_suite = socket.handshake_suite();
     let addr = addr.append_prod_protos(remote_pubkey, HANDSHAKE_VERSION);
 
-    // exchange HandshakeMsg
+    // exchange HandshakeMsg (in hybrid pqIK, decrypting the initiator's HandshakeMsg v1 also
+    // serves as cryptographic PQ key confirmation of the initiator's static ML-KEM key)
     let handshake_msg = HandshakeMsg {
         supported_protocols: ctxt.supported_protocols.clone(),
         chain_id: ctxt.chain_id,
@@ -318,10 +365,16 @@ async fn upgrade_inbound<T: TSocket>(
             add_pp_addr(proxy_protocol_enabled, io::Error::other(err), &addr)
         })?;
 
+    // Commit deferred hybrid anti-replay timestamp only after HandshakeMsg v1 succeeded.
+    if let Some(commit) = pending_commit {
+        commit.commit();
+    }
+    counters::handshake_completed(&ctxt.noise.network_context, origin, handshake_suite);
+
     // return successful connection
     Ok(Connection {
         socket,
-        metadata: ConnectionMetadata::new(
+        metadata: ConnectionMetadata::new_with_handshake_suite(
             remote_peer_id,
             CONNECTION_ID_GENERATOR.next(),
             addr,
@@ -329,11 +382,12 @@ async fn upgrade_inbound<T: TSocket>(
             messaging_protocol,
             application_protocols,
             peer_role,
+            handshake_suite,
         ),
     })
 }
 
-/// Upgrade an outbound connection. This means we run a Noise IK handshake for
+/// Upgrade an outbound connection. This means we run a Noise IK or hybrid pqIK handshake for
 /// authentication and then negotiate common supported protocols.
 pub async fn upgrade_outbound<T: TSocket>(
     ctxt: Arc<UpgradeContext>,
@@ -345,13 +399,18 @@ pub async fn upgrade_outbound<T: TSocket>(
     let origin = ConnectionOrigin::Outbound;
     let socket = fut_socket.await?;
 
-    // noise handshake
+    // Deterministically select peer's PQ key if both sides support a common suite.
+    let dial_idx = ctxt.next_pq_dial_attempt(remote_peer_id);
+    let remote_pq_pubkey = ctxt.noise.select_outbound_pq_key(remote_peer_id, dial_idx);
+
+    // noise handshake (strict no-downgrade enforced inside upgrade_outbound_with_pq)
     let (mut socket, peer_role) = ctxt
         .noise
-        .upgrade_outbound(
+        .upgrade_outbound_with_pq(
             socket,
             remote_peer_id,
             remote_pubkey,
+            remote_pq_pubkey.as_ref(),
             AntiReplayTimestamps::now,
         )
         .await
@@ -371,8 +430,9 @@ pub async fn upgrade_outbound<T: TSocket>(
             io::Error::other(err)
         })?;
 
-    // sanity check: Noise IK should always guarantee this is true
+    // sanity check: Noise IK / pqIK should always guarantee this is true
     debug_assert_eq!(remote_pubkey, socket.get_remote_static());
+    let handshake_suite = socket.handshake_suite();
 
     // exchange HandshakeMsg
     let handshake_msg = HandshakeMsg {
@@ -393,10 +453,12 @@ pub async fn upgrade_outbound<T: TSocket>(
             io::Error::other(e)
         })?;
 
+    counters::handshake_completed(&ctxt.noise.network_context, origin, handshake_suite);
+
     // return successful connection
     Ok(Connection {
         socket,
-        metadata: ConnectionMetadata::new(
+        metadata: ConnectionMetadata::new_with_handshake_suite(
             remote_peer_id,
             CONNECTION_ID_GENERATOR.next(),
             addr,
@@ -404,6 +466,7 @@ pub async fn upgrade_outbound<T: TSocket>(
             messaging_protocol,
             application_protocols,
             peer_role,
+            handshake_suite,
         ),
     })
 }
@@ -455,6 +518,49 @@ where
 
         let upgrade_context = UpgradeContext::new(
             NoiseUpgrader::new(network_context, identity_key, auth_mode),
+            handshake_version,
+            supported_protocols,
+            chain_id,
+            network_context.network_id(),
+        );
+
+        Self {
+            base_transport,
+            ctxt: Arc::new(upgrade_context),
+            time_service,
+            identity_pubkey,
+            enable_proxy_protocol,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_pq(
+        base_transport: TTransport,
+        network_context: NetworkContext,
+        time_service: TimeService,
+        identity_key: x25519::PrivateKey,
+        pq_identity_keys: Vec<PqPrivateKey>,
+        pq_handshake_policy: PqHandshakePolicy,
+        pq_preferred_suites: Vec<PqNoiseSuite>,
+        auth_mode: HandshakeAuthMode,
+        handshake_version: u8,
+        chain_id: ChainId,
+        application_protocols: ProtocolIdSet,
+        enable_proxy_protocol: bool,
+    ) -> Self {
+        let mut supported_protocols = BTreeMap::new();
+        supported_protocols.insert(SUPPORTED_MESSAGING_PROTOCOL, application_protocols);
+
+        let identity_pubkey = identity_key.public_key();
+        let upgrade_context = UpgradeContext::new(
+            NoiseUpgrader::new_with_pq(
+                network_context,
+                identity_key,
+                pq_identity_keys,
+                pq_handshake_policy,
+                pq_preferred_suites,
+                auth_mode,
+            ),
             handshake_version,
             supported_protocols,
             chain_id,

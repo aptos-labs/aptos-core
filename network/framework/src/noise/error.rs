@@ -80,6 +80,29 @@ pub enum NoiseHandshakeError {
     #[error("noise server: client {0}: error sending server handshake response message: {1}")]
     ServerWriteFailed(ShortHexStr, io::Error),
 
+    #[error(
+        "noise server: client {0}: classical X25519 handshake rejected by RequireHybrid policy"
+    )]
+    ClassicalHandshakeRejected(ShortHexStr),
+
+    #[error("noise: unsupported or disabled PQ cipher suite id {0}")]
+    UnsupportedPqSuite(u16),
+
+    #[error("noise: invalid PQ wire header: {0}")]
+    InvalidPqHeader(String),
+
+    #[error("noise server: client {0}: PQ public key is not in trusted peer set")]
+    UnauthenticatedClientPqPubkey(ShortHexStr),
+
+    #[error("noise: missing required PQ key for peer {0}")]
+    PqKeyMissing(ShortHexStr),
+
+    #[error("noise server: client expecting different PQ responder key id")]
+    PqKeyIdMismatch,
+
+    #[error("noise: PQ handshake policy violation: {0}")]
+    PqPolicyViolation(String),
+
     #[error("unexpected error encountered: {0}")]
     UnexpectedError(String),
 }
@@ -89,7 +112,15 @@ impl NoiseHandshakeError {
     /// immediately alert an engineer if we hit one of these errors.
     pub fn should_security_log(&self) -> bool {
         use NoiseHandshakeError::*;
-        matches!(self, ServerReplayDetected(_, _))
+        matches!(
+            self,
+            ServerReplayDetected(_, _)
+                | ClassicalHandshakeRejected(_)
+                | UnsupportedPqSuite(_)
+                | InvalidPqHeader(_)
+                | UnauthenticatedClientPqPubkey(_)
+                | PqKeyIdMismatch
+        )
     }
 }
 
