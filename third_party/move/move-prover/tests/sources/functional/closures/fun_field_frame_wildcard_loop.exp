@@ -1,0 +1,42 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:78:9
+   │
+78 │         ensures Book[a].n == old(Book[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:66: f_loop_enum
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:77: f_loop_enum (spec)
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:66: f_loop_enum
+   =         a = <redacted>
+   =         k = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:67: f_loop_enum
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:68: f_loop_enum
+   =         w = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:69: f_loop_enum
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:70: f_loop_enum
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:78: f_loop_enum (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:93:9
+   │
+93 │         ensures Book[a].n == old(Book[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:81: f_loop_struct
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:92: f_loop_struct (spec)
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:81: f_loop_struct
+   =         a = <redacted>
+   =         k = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:82: f_loop_struct
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:83: f_loop_struct
+   =         w = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:84: f_loop_struct
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:85: f_loop_struct
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_wildcard_loop.move:93: f_loop_struct (spec)
