@@ -614,6 +614,7 @@ impl AptosVM {
         gas_meter: &impl AptosGasMeter,
         storage_fee_refund: u64,
     ) -> FeeStatement {
+        // Authentication surcharges are included in gas_used through the gas balance.
         let gas_used = Self::gas_used(txn_data.max_gas_amount(), gas_meter);
         FeeStatement::builder()
             .total_charge_gas_units(gas_used)
@@ -1102,6 +1103,16 @@ impl AptosVM {
         }
         if txn_data.is_slh_dsa_sha2_128s() {
             gas_meter.charge_slh_dsa_sha2_128s()?;
+            let surcharge = gas_meter
+                .vm_gas_params()
+                .txn
+                .slh_dsa_verification_surcharge(gas_meter.feature_version());
+            if !surcharge.is_zero() {
+                gas_meter
+                    .algebra_mut()
+                    .charge_authentication_surcharge(surcharge)
+                    .map_err(|err| err.finish(Location::Undefined))?;
+            }
         }
         if txn_data.is_encrypted_txn() {
             gas_meter.charge_encrypted_txn_decryption()?;

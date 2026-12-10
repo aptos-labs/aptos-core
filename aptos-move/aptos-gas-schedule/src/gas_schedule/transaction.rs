@@ -8,7 +8,7 @@ use crate::{
     gas_schedule::VMGasParameters,
     ver::gas_feature_versions::{
         RELEASE_V1_10, RELEASE_V1_11, RELEASE_V1_12, RELEASE_V1_13, RELEASE_V1_15, RELEASE_V1_26,
-        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50,
+        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50, RELEASE_V1_52,
     },
 };
 use aptos_gas_algebra::{
@@ -293,6 +293,12 @@ crate::gas_schedule::macros::define_gas_parameters!(
             138_000_000,
         ],
         [
+            slh_dsa_sha2_128s_surcharge: InternalGas,
+            { RELEASE_V1_52.. => "slh_dsa_sha2_128s.surcharge" },
+            // Together with the 138 gas base cost, this is 1 APT at 100 octas per gas unit.
+            999_862 * GAS_SCALING_FACTOR,
+        ],
+        [
             encrypted_txn_decryption_base_cost: InternalGas,
             { RELEASE_V1_45.. => "encrypted_txn_decryption.base" },
             // 120ms e2e decryption latency amortized over 32 txns * 100M internal gas/ms.
@@ -318,6 +324,20 @@ crate::gas_schedule::macros::define_gas_parameters!(
 use gas_params::*;
 
 impl TransactionGasParameters {
+    /// Total gas budget needed to cover SLH-DSA verification.
+    pub fn slh_dsa_verification_cost(&self, gas_feature_version: u64) -> InternalGas {
+        self.slh_dsa_sha2_128s_base_cost + self.slh_dsa_verification_surcharge(gas_feature_version)
+    }
+
+    /// Returns the surcharge that applies at the given gas feature version.
+    pub fn slh_dsa_verification_surcharge(&self, gas_feature_version: u64) -> InternalGas {
+        if gas_feature_version >= RELEASE_V1_52 {
+            self.slh_dsa_sha2_128s_surcharge
+        } else {
+            InternalGas::zero()
+        }
+    }
+
     // TODO(Gas): Right now we are relying on this to avoid div by zero errors when using the all-zero
     //            gas parameters. See if there's a better way we can handle this.
     pub fn scaling_factor(&self) -> GasScalingFactor {

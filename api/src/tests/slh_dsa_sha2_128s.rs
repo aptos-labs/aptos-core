@@ -101,6 +101,8 @@ async fn test_multi_slh_dsa_sha2_128s(
             current_ledger_version + 2
         ))
         .await;
+    let gas_used: u64 = txns[0]["gas_used"].as_str().unwrap().parse().unwrap();
+    assert!(gas_used > 1_000_000);
     context.check_golden_output(txns[0]["signature"].clone());
 }
 

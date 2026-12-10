@@ -8,6 +8,9 @@
 ///   - Changing how gas is calculated in any way
 ///
 /// Change log:
+/// - V57 (`RELEASE_V1_52`):
+///   - New `txn.slh_dsa_sha2_128s.surcharge` parameter charged against the transaction gas
+///     budget outside the execution limit
 /// - V56 (`RELEASE_V1_51`):
 ///   - New `reflect.resolve_per_byte` parameter: `reflect::resolve` charges per byte of the
 ///     module and function names, and rejects names over the identifier size limit
@@ -106,7 +109,7 @@
 ///       global operations.
 /// - V1
 ///   - TBA
-pub const LATEST_GAS_FEATURE_VERSION: u64 = gas_feature_versions::RELEASE_V1_51;
+pub const LATEST_GAS_FEATURE_VERSION: u64 = gas_feature_versions::RELEASE_V1_52;
 
 pub mod gas_feature_versions {
     pub const RELEASE_V1_8: u64 = 11;
@@ -159,4 +162,5 @@ pub mod gas_feature_versions {
     pub const TESTNET_RESET_OCT_2026: u64 = 54;
     pub const RELEASE_V1_50: u64 = 55;
     pub const RELEASE_V1_51: u64 = 56;
+    pub const RELEASE_V1_52: u64 = 57;
 }

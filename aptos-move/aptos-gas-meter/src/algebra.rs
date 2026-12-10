@@ -155,6 +155,7 @@ where
 
     execution: TieredGasUsage,
     io: TieredGasUsage,
+    authentication_surcharge_used: InternalGas,
 
     max_storage_fee: Fee,
     // The gas consumed by the storage operations.
@@ -268,6 +269,7 @@ where
             balance,
             execution,
             io,
+            authentication_surcharge_used: InternalGas::zero(),
             max_storage_fee,
             storage_fee_in_internal_units: 0.into(),
             storage_fee_used: 0.into(),
@@ -321,18 +323,21 @@ where
                 )
             })?;
 
-        let total_calculated =
-            self.execution.used + self.io.used + self.storage_fee_in_internal_units;
+        let total_calculated = self.execution.used
+            + self.io.used
+            + self.storage_fee_in_internal_units
+            + self.authentication_surcharge_used;
         if total != total_calculated {
             return Err(
                 PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
                     format!(
-                        "The per-category costs do not add up. {} (total) != {} = {} (exec) + {} (io) + {} (storage)",
+                        "The per-category costs do not add up. {} (total) != {} = {} (exec) + {} (io) + {} (storage) + {} (authentication surcharge)",
                         total,
                         total_calculated,
                         self.execution.used,
                         self.io.used,
                         self.storage_fee_in_internal_units,
+                        self.authentication_surcharge_used,
                     ),
                 ),
             );
@@ -376,6 +381,19 @@ where
             amount,
             StatusCode::IO_LIMIT_REACHED,
         )
+    }
+
+    fn charge_authentication_surcharge(&mut self, amount: InternalGas) -> PartialVMResult<()> {
+        let charged = amount.min(self.balance);
+        self.balance = self
+            .balance
+            .checked_sub(charged)
+            .expect("bounded by balance");
+        self.authentication_surcharge_used += charged;
+        if charged < amount {
+            return Err(PartialVMError::new(StatusCode::OUT_OF_GAS));
+        }
+        Ok(())
     }
 
     fn charge_storage_fee(
@@ -462,6 +480,10 @@ where
         self.io.used
     }
 
+    fn authentication_surcharge_used(&self) -> InternalGas {
+        self.authentication_surcharge_used
+    }
+
     fn storage_fee_used_in_gas_units(&self) -> InternalGas {
         self.storage_fee_in_internal_units
     }
@@ -530,6 +552,50 @@ mod tests {
             algebra.balance_internal(),
             (1_000_000 - execution - io).into()
         );
+        assert!(algebra.check_consistency().is_ok());
+    }
+
+    #[test]
+    fn slh_dsa_verification_costs_one_apt_at_100_octas_per_gas() {
+        let params = VMGasParameters::initial();
+        let base = params.txn.slh_dsa_sha2_128s_base_cost;
+        let surcharge = params
+            .txn
+            .slh_dsa_verification_surcharge(LATEST_GAS_FEATURE_VERSION);
+        assert!(surcharge > params.txn.max_execution_gas);
+
+        let mut algebra = StandardGasAlgebra::new(
+            LATEST_GAS_FEATURE_VERSION,
+            params,
+            StorageGasParameters::latest(),
+            None,
+            Gas::new(1_001_000),
+            &KILL_SWITCH,
+        );
+        let initial_balance = algebra.balance_internal();
+        algebra.charge_execution(base).unwrap();
+        algebra.charge_authentication_surcharge(surcharge).unwrap();
+
+        let used = initial_balance
+            .checked_sub(algebra.balance_internal())
+            .unwrap();
+        let used: Gas = used.to_unit_round_up_with_params(&algebra.vm_gas_params().txn);
+        assert_eq!(u64::from(used) * 100, 100_000_000);
+        assert_eq!(algebra.execution_gas_used(), base);
+        assert_eq!(algebra.authentication_surcharge_used(), surcharge);
+        assert!(algebra.check_consistency().is_ok());
+    }
+
+    #[test]
+    fn authentication_surcharge_respects_gas_budget() {
+        let mut algebra = new_algebra(LATEST_GAS_FEATURE_VERSION, None);
+        let budget = algebra.balance_internal();
+        let err = algebra
+            .charge_authentication_surcharge(budget + InternalGas::new(1))
+            .unwrap_err();
+        assert_eq!(err.major_status(), StatusCode::OUT_OF_GAS);
+        assert_eq!(algebra.balance_internal(), InternalGas::zero());
+        assert_eq!(algebra.authentication_surcharge_used(), budget);
         assert!(algebra.check_consistency().is_ok());
     }
 

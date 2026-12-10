@@ -183,6 +183,14 @@
                 <td>gas units</td>
                 <td>Storage reads and writes</td>
             </tr>
+            {{#if summary-authentication-surcharge}}
+            <tr>
+                <td class="category-label">Authentication Surcharge</td>
+                <td style="text-align: right">{{summary-authentication-surcharge}}</td>
+                <td>gas units</td>
+                <td>Signature verification surcharge included in the total gas charge</td>
+            </tr>
+            {{/if}}
             <tr>
                 <td class="category-label">Storage Fee</td>
                 <td style="text-align: right">{{summary-storage-fee}}</td>
@@ -222,8 +230,8 @@
         <summary>
             <h2>Cost Break-down</h2>
         </summary>
-        <p>The Aptos network charges a transaction in three parts: (1) execution, (2) IO, and (3) storage.
-            Execution and IO are measured in gas units; storage is measured in APT.</p>
+        <p>Execution, IO, and any authentication surcharge are measured in gas units.
+            Storage fees are measured in APT.</p>
 
         <details class="subsection" open>
             <summary>

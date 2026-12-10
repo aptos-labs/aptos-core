@@ -858,6 +858,7 @@ where
 
         TransactionGasLog {
             exec_io,
+            authentication_surcharge: self.base.algebra().authentication_surcharge_used(),
             storage,
             num_txns: 1,
             peak_memory_usage: self.base.peak_memory_usage(),
