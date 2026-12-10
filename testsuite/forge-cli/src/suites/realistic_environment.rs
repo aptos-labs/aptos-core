@@ -655,6 +655,38 @@ pub(crate) fn realistic_env_max_load_50_validators_test(
         )
 }
 
+/// The default on-chain execution config, with its block output limit times `multiplier`.
+fn scaled_block_output_execution_config(multiplier: u64) -> OnChainExecutionConfig {
+    let mut execution_config = OnChainExecutionConfig::default_for_genesis();
+    let block_gas_limit_type = match &mut execution_config {
+        OnChainExecutionConfig::Missing
+        | OnChainExecutionConfig::V1(_)
+        | OnChainExecutionConfig::V2(_)
+        | OnChainExecutionConfig::V3(_) => {
+            panic!("The default execution config has no block output limit")
+        },
+        OnChainExecutionConfig::V4(config) => &mut config.block_gas_limit_type,
+        OnChainExecutionConfig::V5(config) => &mut config.block_gas_limit_type,
+        OnChainExecutionConfig::V6(config) => &mut config.block_gas_limit_type,
+        OnChainExecutionConfig::V7(config) => &mut config.block_gas_limit_type,
+    };
+    match block_gas_limit_type {
+        BlockGasLimitType::ComplexLimitV1 {
+            block_output_limit: Some(block_output_limit),
+            ..
+        } => *block_output_limit = block_output_limit.saturating_mul(multiplier),
+        BlockGasLimitType::ComplexLimitV1 {
+            block_output_limit: None,
+            ..
+        }
+        | BlockGasLimitType::NoLimit
+        | BlockGasLimitType::Limit(_) => {
+            panic!("The default execution config has no block output limit")
+        },
+    }
+    execution_config
+}
+
 /// Genesis for the 50-validator max load tests: randomness, Chunky DKG, and encrypted
 /// transactions are off, so that signature schemes are the only change between builds.
 fn max_load_50_validators_genesis(helm_values: &mut serde_yaml::Value) {
@@ -789,6 +821,10 @@ struct ConstLoadTestParams {
     /// back pressure and chain health back-off. `None` keeps the defaults. With ML-DSA
     /// transactions, the default 3 MiB block holds only about 530 transactions.
     block_bytes_multiplier: Option<u64>,
+    /// Multiplies the block output limit of the on-chain execution config. `None` keeps the
+    /// default. The limit counts the transaction bytes, so with ML-DSA transactions the
+    /// default 4 MiB limit executes only about 500 transactions of a block.
+    block_output_multiplier: Option<u64>,
 }
 
 impl ConstLoadTestParams {
@@ -805,8 +841,9 @@ impl ConstLoadTestParams {
     /// `_max_<n>_proofs` (limit on the quorum store proofs in a block),
     /// `_block_<n>_txns` (limit on the transactions in a proposed block),
     /// `_round_timeout_<ms>ms` (initial round timeout),
-    /// `_qs_quota_<n>x` (quorum store memory and DB quotas times `<n>`), and
-    /// `_block_bytes_<n>x` (every block byte limit times `<n>`).
+    /// `_qs_quota_<n>x` (quorum store memory and DB quotas times `<n>`),
+    /// `_block_bytes_<n>x` (every block byte limit times `<n>`), and
+    /// `_block_output_<n>x` (on-chain block output limit times `<n>`).
     /// The last suffix, `_skew_<n>_validators_<pct>pct`, sends `<pct>` percent of the
     /// transactions to the first `<n>` validators, as on mainnet. It needs 0 pods.
     fn parse(test_name: &str) -> Option<Self> {
@@ -819,6 +856,16 @@ impl ConstLoadTestParams {
                     rest,
                     Some((num_top.parse().ok()?, top_share_pct.parse().ok()?)),
                 )
+            },
+            None => (rest, None),
+        };
+        let (rest, block_output_multiplier) = match rest.rsplit_once("_block_output_") {
+            Some((rest, multiplier)) => {
+                let multiplier: u64 = multiplier.strip_suffix('x')?.parse().ok()?;
+                if multiplier == 0 {
+                    return None;
+                }
+                (rest, Some(multiplier))
             },
             None => (rest, None),
         };
@@ -916,6 +963,7 @@ impl ConstLoadTestParams {
             round_initial_timeout_ms,
             qs_quota_multiplier,
             block_bytes_multiplier,
+            block_output_multiplier,
         };
         let valid_skew = match skew {
             None => true,
@@ -969,6 +1017,7 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
         round_initial_timeout_ms,
         qs_quota_multiplier,
         block_bytes_multiplier,
+        block_output_multiplier,
     } = params;
     // A worker signs its whole batch before it submits, and one SLH-DSA signature takes
     // tens of milliseconds.
@@ -1049,7 +1098,14 @@ fn realistic_env_const_load_test(duration: Duration, params: ConstLoadTestParams
     ForgeConfig::default()
         .with_initial_validator_count(NonZeroUsize::new(num_validators).unwrap())
         .add_network_test(test)
-        .with_genesis_helm_config_fn(Arc::new(max_load_50_validators_genesis))
+        .with_genesis_helm_config_fn(Arc::new(move |helm_values| {
+            max_load_50_validators_genesis(helm_values);
+            if let Some(multiplier) = block_output_multiplier {
+                helm_values["chain"]["on_chain_execution_config"] =
+                    serde_yaml::to_value(scaled_block_output_execution_config(multiplier))
+                        .expect("must serialize");
+            }
+        }))
         .with_validator_override_node_config_fn(Arc::new(move |config, _| {
             config.consensus.slim_vote_msgs = slim_vote_msgs;
             config.consensus.slim_opt_proposal_msgs = slim_opt_proposal_msgs;
@@ -1800,7 +1856,25 @@ mod tests {
         assert_eq!(params.max_block_txns, None);
         assert_eq!(params.qs_quota_multiplier, Some(10));
         assert_eq!(params.block_bytes_multiplier, Some(4));
+        assert_eq!(params.block_output_multiplier, None);
         assert_eq!(params.skew, Some((2, 73)));
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_80_proofs_qs_quota_10x_block_bytes_4x_block_output_4x_skew_2_validators_73pct",
+        )
+        .unwrap();
+        assert_eq!(params.max_proofs_per_block, 80);
+        assert_eq!(params.qs_quota_multiplier, Some(10));
+        assert_eq!(params.block_bytes_multiplier, Some(4));
+        assert_eq!(params.block_output_multiplier, Some(4));
+        assert_eq!(params.skew, Some((2, 73)));
+
+        let params = ConstLoadTestParams::parse(
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_output_2x",
+        )
+        .unwrap();
+        assert_eq!(params.block_bytes_multiplier, None);
+        assert_eq!(params.block_output_multiplier, Some(2));
 
         let params = ConstLoadTestParams::parse(
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_round_timeout_1500ms_qs_quota_2x",
@@ -1907,6 +1981,9 @@ mod tests {
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_4x_qs_quota_10x",
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_0x",
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_bytes_4",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_output_4x_block_bytes_4x",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_output_0x",
+            "realistic_env_const_load_80_validators_200_tps_falcon_txns_0_pods_block_output_4",
             // Only SLH-DSA transactions can have emitter pods.
             "realistic_env_const_load_80_validators_200_tps_falcon_txns_2_pods",
             // The pods get no load.
@@ -1937,9 +2014,29 @@ mod tests {
             "realistic_env_const_load_50_validators_max_tps_falcon_txns_0_pods_skew_2_validators_73pct",
             "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_20_proofs_qs_quota_10x_skew_2_validators_73pct",
             "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_80_proofs_qs_quota_10x_block_bytes_4x_skew_2_validators_73pct",
+            "realistic_env_const_load_50_validators_max_tps_ml_dsa_txns_0_pods_all_slim_proof_delay_1000ms_max_80_proofs_qs_quota_10x_block_bytes_4x_block_output_4x_skew_2_validators_73pct",
         ] {
             let params = ConstLoadTestParams::parse(name).unwrap();
             realistic_env_const_load_test(Duration::from_secs(600), params);
         }
+    }
+
+    #[test]
+    fn scales_block_output_limit() {
+        let default_limit = OnChainExecutionConfig::default_for_genesis()
+            .block_gas_limit_type()
+            .block_output_limit()
+            .expect("the default config has a block output limit");
+        let scaled_config = scaled_block_output_execution_config(4);
+        assert_eq!(
+            scaled_config.block_gas_limit_type().block_output_limit(),
+            Some(default_limit * 4)
+        );
+        assert_eq!(
+            scaled_config.block_gas_limit_type().block_gas_limit(),
+            OnChainExecutionConfig::default_for_genesis()
+                .block_gas_limit_type()
+                .block_gas_limit()
+        );
     }
 }
