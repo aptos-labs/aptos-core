@@ -1,0 +1,121 @@
+Move prover returns: exiting with verification errors
+warning: Unused value of parameter `b`. Consider removing the parameter, or prefixing with an underscore (e.g., `_b`), or binding to `_`
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:100:67
+    │
+100 │     fun decl_keeps_c_elsewhere(f: |address| has drop, a: address, b: address) {
+    │                                                                   ^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:46:9
+   │
+46 │         ensures Other[a].m == old(Other[a].m);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:40: star_keeps_other
+   =         f = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:41: star_keeps_other
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:46: star_keeps_other (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:56:9
+   │
+56 │         ensures exists<Other>(a) == old(exists<Other>(a));
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:50: star_keeps_exists
+   =         f = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:51: star_keeps_exists
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:56: star_keeps_exists (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:96:9
+   │
+96 │         ensures C[a].n == old(C[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:90: decl_keeps_c
+   =         f = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:91: decl_keeps_c
+   =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:96: decl_keeps_c (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:109:9
+    │
+109 │         ensures C[a].n == old(C[a].n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:100: decl_keeps_c_elsewhere
+    =         f = <redacted>
+    =         a = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:101: decl_keeps_c_elsewhere
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:107: decl_keeps_c_elsewhere (spec)
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:109: decl_keeps_c_elsewhere (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:120:9
+    │
+120 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:113: star_twice_keeps_other
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:114: star_twice_keeps_other
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:115: star_twice_keeps_other
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:120: star_twice_keeps_other (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:132:9
+    │
+132 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:124: star_and_decl
+    =         f = <redacted>
+    =         h = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:125: star_and_decl
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:126: star_and_decl
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:132: star_and_decl (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:153:9
+    │
+153 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:148: field_star_keeps_other
+    =         s = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:149: field_star_keeps_other
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:153: field_star_keeps_other (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:183:9
+    │
+183 │         ensures Other[a].m == 7;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:177: caller_keeps_other
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:182: caller_keeps_other (spec)
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:177: caller_keeps_other
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:178: caller_keeps_other
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:183: caller_keeps_other (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_param_frame_wildcard.move:202:9
+    │
+202 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:196: forward_keeps_other
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:197: forward_keeps_other
+    =     at tests/sources/functional/closures/fun_param_frame_wildcard.move:202: forward_keeps_other (spec)

@@ -1478,6 +1478,19 @@ impl<'a> Instrumenter<'a> {
                 if !footprint.is_some_and(|f| f.known) {
                     let frame = DeclaredFrame::of_fun_param(&callee_env, param.0, targs);
                     arg_writes.extend(frame.writes);
+                    if frame.modifies_all {
+                        // A wildcard frame and a value which is not one known closure: the
+                        // call may change any memory. All of it this function can observe
+                        // is what it accesses itself, in its code or its specification.
+                        arg_writes.extend(
+                            usage_analysis::get_memory_usage(&FunctionTarget::new(
+                                self.builder.fun_env,
+                                &self.builder.data,
+                            ))
+                            .accessed
+                            .get_all_inst(&self.builder.data.type_args),
+                        );
+                    }
                 }
             }
             self.emit_global_havocs(arg_writes);

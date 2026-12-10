@@ -12,7 +12,7 @@ use itertools::Itertools;
 use move_binary_format::file_format::TypeParameterIndex;
 use move_core_types::{ability::AbilitySet, function::ClosureMask};
 use move_model::{
-    ast::{Address, BehaviorKind, MemoryLabel, TempIndex, Value},
+    ast::{Address, BehaviorKind, FunParamAccessOf, MemoryLabel, TempIndex, Value},
     model::{
         FieldEnv, FieldId, FunId, FunctionEnv, GlobalEnv, Loc, ModuleEnv, QualifiedId,
         QualifiedInstId, SpecFunId, StructEnv, StructId, SCRIPT_MODULE_NAME,
@@ -1603,6 +1603,43 @@ pub fn boogie_behavioral_fun_result_name(
     format!("$bp_ensures_of_result{}'{}'", plural, fun_name)
 }
 
+/// The memory a declared frame of a function value ranges over, as `(accessed, written)`,
+/// instantiated with `inst`.
+///
+/// A wildcard (`modifies_of<f> *`, `reads_of<f> *`) stands for every memory type the
+/// backend translates: a call site may pass any function for such a value, so the side
+/// which relies on the frame cannot leave any memory out. This is the one place that
+/// expands a wildcard. Everything that consumes a frame goes through it, for function
+/// parameters and for struct fields alike: the memory of the value's behavioral
+/// predicates, the frame conditions at a call of the value, and the memory unions of
+/// its function type.
+pub fn declared_frame_memory(
+    env: &GlobalEnv,
+    access: &FunParamAccessOf,
+    inst: &[Type],
+) -> (
+    BTreeSet<QualifiedInstId<StructId>>,
+    BTreeSet<QualifiedInstId<StructId>>,
+) {
+    use move_prover_bytecode_pipeline::mono_analysis;
+
+    let instantiate = |mems: &BTreeSet<QualifiedInstId<StructId>>| -> BTreeSet<_> {
+        mems.iter()
+            .map(|mem| mem.clone().instantiate(inst))
+            .collect()
+    };
+    let mut accessed = instantiate(&access.used_memory);
+    let mut written = instantiate(&access.old_memory);
+    if access.frame_spec.modifies_all || access.frame_spec.reads_all {
+        let all = mono_analysis::get_info(env).all_memory_qids(env);
+        if access.frame_spec.modifies_all {
+            written.extend(all.iter().cloned());
+        }
+        accessed.extend(all);
+    }
+    (accessed, written)
+}
+
 /// Compute the union of (used_memory, old_memory) for all closure/param/field
 /// variants matching the given function type in MonoInfo.
 /// This is used by the Boogie code generator for emitting memory arguments in
@@ -1648,12 +1685,9 @@ pub fn compute_evaluator_memory_union(
             let fun_env = env.get_function(info.fun.to_qualified_id());
             for access in fun_env.get_fun_param_access_of() {
                 if access.fun_param == info.param_sym {
-                    for mem in &access.used_memory {
-                        union_used_memory.insert(mem.clone().instantiate(&info.fun.inst));
-                    }
-                    for mem in &access.old_memory {
-                        union_old_memory.insert(mem.clone().instantiate(&info.fun.inst));
-                    }
+                    let (accessed, written) = declared_frame_memory(env, access, &info.fun.inst);
+                    union_used_memory.extend(accessed);
+                    union_old_memory.extend(written);
                     break;
                 }
             }
@@ -1669,17 +1703,9 @@ pub fn compute_evaluator_memory_union(
             let struct_env = env.get_struct_qid(info.struct_id.to_qualified_id());
             for access in struct_env.get_field_access_of() {
                 if access.fun_param == info.field_sym {
-                    if access.frame_spec.modifies_all || access.frame_spec.reads_all {
-                        for qid in mono_info.all_memory_qids(env) {
-                            union_used_memory.insert(qid.clone());
-                            if access.frame_spec.modifies_all {
-                                union_old_memory.insert(qid);
-                            }
-                        }
-                    } else {
-                        union_used_memory.extend(access.used_memory.iter().cloned());
-                        union_old_memory.extend(access.old_memory.iter().cloned());
-                    }
+                    let (accessed, written) = declared_frame_memory(env, access, &[]);
+                    union_used_memory.extend(accessed);
+                    union_old_memory.extend(written);
                 }
             }
         }

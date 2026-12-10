@@ -24,8 +24,8 @@ use crate::{
         boogie_type_for_struct_field, boogie_type_param, boogie_type_suffix,
         boogie_type_suffix_for_struct, boogie_type_suffix_for_struct_variant,
         boogie_variant_field_update, boogie_well_formed_check, boogie_well_formed_expr,
-        bv_flag_for_type, compute_evaluator_memory_union, field_bv_flag_global_state,
-        normalized_inst_id, EmittedEntities, TypeIdentToken,
+        bv_flag_for_type, compute_evaluator_memory_union, declared_frame_memory,
+        field_bv_flag_global_state, normalized_inst_id, EmittedEntities, TypeIdentToken,
     },
     options::BoogieOptions,
     spec_translator::{LabelInfo, SpecTranslator},
@@ -4372,19 +4372,9 @@ impl<'env> BoogieTranslator<'env> {
             let struct_env = env.get_struct_qid(info.struct_id.to_qualified_id());
             for access in struct_env.get_field_access_of() {
                 if access.fun_param == info.field_sym {
-                    if access.frame_spec.modifies_all || access.frame_spec.reads_all {
-                        // Wildcard: include all translated memory types
-                        let mono_info = mono_analysis::get_info(env);
-                        for qid in mono_info.all_memory_qids(env) {
-                            union_used_memory.insert(qid.clone());
-                            if access.frame_spec.modifies_all {
-                                union_old_memory.insert(qid);
-                            }
-                        }
-                    } else {
-                        union_used_memory.extend(access.used_memory.iter().cloned());
-                        union_old_memory.extend(access.old_memory.iter().cloned());
-                    }
+                    let (accessed, written) = declared_frame_memory(env, access, &[]);
+                    union_used_memory.extend(accessed);
+                    union_old_memory.extend(written);
                 }
             }
         }
@@ -4406,8 +4396,9 @@ impl<'env> BoogieTranslator<'env> {
         args
     }
 
-    /// Reads pre-computed `(used_memory, old_memory)` from `access_of` for a function parameter.
-    /// Memory is computed during the spec_rewriter pass and stored on `FunParamAccessOf`.
+    /// The `(used_memory, old_memory)` of the frame declared for a function parameter
+    /// (`declared_frame_memory`), instantiated with the function's type arguments. Empty
+    /// where the parameter has no declaration.
     fn get_param_memory(
         env: &GlobalEnv,
         fun_qid: &QualifiedInstId<FunId>,
@@ -4419,18 +4410,7 @@ impl<'env> BoogieTranslator<'env> {
         let fun_env = env.get_function(fun_qid.to_qualified_id());
         for access in fun_env.get_fun_param_access_of() {
             if access.fun_param == param_sym {
-                // Instantiate with the function's type parameters
-                let used = access
-                    .used_memory
-                    .iter()
-                    .map(|m| m.clone().instantiate(&fun_qid.inst))
-                    .collect();
-                let old = access
-                    .old_memory
-                    .iter()
-                    .map(|m| m.clone().instantiate(&fun_qid.inst))
-                    .collect();
-                return (used, old);
+                return declared_frame_memory(env, access, &fun_qid.inst);
             }
         }
         (BTreeSet::new(), BTreeSet::new())
@@ -4909,53 +4889,28 @@ impl<'env> BoogieTranslator<'env> {
             let mut mem_args = vec![];
             let mut slots: Vec<MemArgSlot> = vec![];
             if let Some(decl) = access_decl {
-                if decl.frame_spec.modifies_all || decl.frame_spec.reads_all {
-                    // Wildcard: include all translated memory types
-                    let mono_info = mono_analysis::get_info(self.env);
-                    for qid in mono_info.all_memory_qids(self.env) {
-                        let mem_name = boogie_resource_memory_name(self.env, &qid, &None);
-                        let se = self.env.get_struct_qid(qid.to_qualified_id());
-                        let mem_type =
-                            format!("$Memory {}", boogie_struct_name(&se, &qid.inst, false));
-                        let old_opt = if decl.frame_spec.modifies_all {
-                            let old_name = format!("old_{}", mem_name);
-                            mem_param_decls.push(format!("{}: {}", old_name, mem_type));
-                            mem_args.push(old_name.clone());
-                            Some(old_name)
-                        } else {
-                            None
-                        };
-                        mem_param_decls.push(format!("{}: {}", mem_name, mem_type));
-                        mem_args.push(mem_name.clone());
-                        slots.push(MemArgSlot {
-                            old: old_opt,
-                            cur: mem_name,
-                        });
-                    }
-                } else {
-                    // Specific access declarations
-                    for mem in &decl.used_memory {
-                        let mem_name = boogie_resource_memory_name(self.env, mem, &None);
-                        let struct_env = self.env.get_struct_qid(mem.to_qualified_id());
-                        let mem_type = format!(
-                            "$Memory {}",
-                            boogie_struct_name(&struct_env, &mem.inst, false)
-                        );
-                        let old_opt = if decl.old_memory.contains(mem) {
-                            let old_name = format!("old_{}", mem_name);
-                            mem_param_decls.push(format!("{}: {}", old_name, mem_type));
-                            mem_args.push(old_name.clone());
-                            Some(old_name)
-                        } else {
-                            None
-                        };
-                        mem_param_decls.push(format!("{}: {}", mem_name, mem_type));
-                        mem_args.push(mem_name.clone());
-                        slots.push(MemArgSlot {
-                            old: old_opt,
-                            cur: mem_name,
-                        });
-                    }
+                let (accessed, written) = declared_frame_memory(self.env, decl, &[]);
+                for mem in &accessed {
+                    let mem_name = boogie_resource_memory_name(self.env, mem, &None);
+                    let struct_env = self.env.get_struct_qid(mem.to_qualified_id());
+                    let mem_type = format!(
+                        "$Memory {}",
+                        boogie_struct_name(&struct_env, &mem.inst, false)
+                    );
+                    let old_opt = if written.contains(mem) {
+                        let old_name = format!("old_{}", mem_name);
+                        mem_param_decls.push(format!("{}: {}", old_name, mem_type));
+                        mem_args.push(old_name.clone());
+                        Some(old_name)
+                    } else {
+                        None
+                    };
+                    mem_param_decls.push(format!("{}: {}", mem_name, mem_type));
+                    mem_args.push(mem_name.clone());
+                    slots.push(MemArgSlot {
+                        old: old_opt,
+                        cur: mem_name,
+                    });
                 }
             }
 
@@ -9949,18 +9904,7 @@ fn derive_struct_field_frame_access(
             (BTreeSet::new(), BTreeSet::new(), BTreeMap::new())
         },
         Some(decl) => {
-            let mut used_memory = decl.used_memory.clone();
-            let mut old_memory = decl.old_memory.clone();
-            // For wildcards, populate with all translated memory types
-            if decl.frame_spec.modifies_all || decl.frame_spec.reads_all {
-                let mono_info = mono_analysis::get_info(env);
-                for qid in mono_info.all_memory_qids(env) {
-                    used_memory.insert(qid.clone());
-                    if decl.frame_spec.modifies_all {
-                        old_memory.insert(qid);
-                    }
-                }
-            }
+            let (used_memory, old_memory) = declared_frame_memory(env, decl, &[]);
             let mut result = BTreeMap::new();
 
             // Wildcard: modifies_of<f> * → WritesAll for all memory
