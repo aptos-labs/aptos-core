@@ -279,6 +279,7 @@ impl RestoreRunMode {
             Self::Restore { restore_handler } => match kind {
                 SnapshotKind::State => false,
                 SnapshotKind::Position => restore_handler.has_position_store(),
+                SnapshotKind::Order => restore_handler.has_order_store(),
                 SnapshotKind::Collateral => restore_handler.has_collateral_store(),
             },
             Self::Verify => true,
@@ -296,6 +297,9 @@ impl RestoreRunMode {
                 SnapshotKind::State => Err(not_a_native_store(kind)),
                 SnapshotKind::Position => {
                     restore_handler.get_position_restore_receiver(version, expected_root_hash)
+                },
+                SnapshotKind::Order => {
+                    restore_handler.get_order_restore_receiver(version, expected_root_hash)
                 },
                 SnapshotKind::Collateral => {
                     restore_handler.get_collateral_restore_receiver(version, expected_root_hash)
@@ -325,6 +329,9 @@ impl RestoreRunMode {
                 SnapshotKind::State => Err(not_a_native_store(kind)),
                 SnapshotKind::Position => {
                     restore_handler.reset_position_store(version, expected_root_hash)
+                },
+                SnapshotKind::Order => {
+                    restore_handler.reset_order_store(version, expected_root_hash)
                 },
                 SnapshotKind::Collateral => {
                     restore_handler.reset_collateral_store(version, expected_root_hash)

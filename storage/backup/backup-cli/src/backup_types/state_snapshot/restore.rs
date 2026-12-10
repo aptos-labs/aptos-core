@@ -162,6 +162,11 @@ impl StateSnapshotRestoreController {
                 manifest.positions,
             ),
             (
+                SnapshotKind::Order,
+                txn_info.order_state_checkpoint_hash(),
+                manifest.orders,
+            ),
+            (
                 SnapshotKind::Collateral,
                 txn_info.collateral_state_checkpoint_hash(),
                 manifest.collateral,
