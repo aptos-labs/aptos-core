@@ -85,12 +85,18 @@ impl ExecutorTask for AptosExecutorTask {
                     UnorderedReadSet::new(resolver.take_recorded_reads())
                 };
                 if let SignatureVerifiedTransaction::Valid(Transaction::BlockEpilogue(_)) = txn {
-                    // The payload is computed before the epilogue runs, so it cannot cover the
-                    // epilogue's own reads. They only depend on the epilogue's execution, so
+                    // So far the output promotes `to_make_hot` from the epilogue's payload: the
+                    // keys read but not written by the transactions before it. That set is built
+                    // before the epilogue runs, so also promote the keys the epilogue itself reads
+                    // but doesn't write. They only depend on the epilogue's execution, so
                     // re-execution during state sync reproduces them.
-                    // TODO(HotState): keys written earlier in the block (e.g.
-                    // `CurrentTimeMicroseconds`) are promoted redundantly, since re-execution may
-                    // start mid-block and can't see those writes.
+                    //
+                    // Keys written earlier in the block (e.g. `CurrentTimeMicroseconds`) are
+                    // promoted redundantly. This is imperfect, but keeps things simple at little
+                    // cost: excluding them would make the write set depend on the whole block,
+                    // and chunk execution runs several blocks at once without tracking writes per
+                    // block. To storage, such a `MakeHot` is at most an early refresh of a key
+                    // that is already hot.
                     let num_added = vm_output.add_read_only_hotness(read_set.iter());
                     BLOCK_EPILOGUE_READ_ONLY_PROMOTIONS.observe(num_added as f64);
                 }
