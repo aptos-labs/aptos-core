@@ -7,7 +7,7 @@ use crate::{
         hot_state::HotStateLRU,
         hot_state_config::{ConfigCursor, EffectiveHotStateConfig, ON_CHAIN_CONFIG_KEY},
         state_delta::StateDelta,
-        state_update_refs::{BatchedStateUpdateRefs, PerVersionStateUpdateRefs, StateUpdateRefs},
+        state_update_refs::StateUpdateRefs,
         state_view::{
             cached_state_view::{
                 CachedStateView, PrimingPolicy, ShardedStateCache, StateCacheShard,
@@ -197,16 +197,20 @@ impl State {
         &self,
         persisted_hot_state: Arc<dyn HotStateView>,
         persisted: &State,
-        batched_updates: &BatchedStateUpdateRefs,
-        per_version_updates: &PerVersionStateUpdateRefs,
-        all_checkpoint_versions: &[Version],
+        updates: &StateUpdateRefs,
         state_cache: &ShardedStateCache,
     ) -> Result<(Self, HotStateUpdates, ColdStateUpdates)> {
+        let Some(batched_updates) = updates.for_last_checkpoint_batched() else {
+            return Ok((
+                self.clone(),
+                HotStateUpdates::new_empty(),
+                ColdStateUpdates::new_empty(),
+            ));
+        };
         let _timer = TIMER.timer_with(&["state__update"]);
 
         // 1. The update batch must begin at self.next_version().
         assert_eq!(self.next_version(), batched_updates.first_version);
-        assert_eq!(self.next_version(), per_version_updates.first_version);
         // 2. The cache must be at a version equal or newer than `persisted`, otherwise
         //    updates between the cached version and the persisted version are potentially
         //    missed during the usage calculation.
@@ -224,7 +228,7 @@ impl State {
         assert!(self.next_version() >= state_cache.next_version());
 
         let overlay = self.make_delta(persisted);
-        let config_changes = self.hot_state_config_changes(batched_updates, per_version_updates);
+        let config_changes = self.hot_state_config_changes(updates);
         let (
             (((shards, new_metadata), usage_delta_per_shard), hot_state_updates),
             cold_state_updates,
@@ -233,12 +237,11 @@ impl State {
             overlay.shards.as_slice(),
             self.hot_state_metadata.as_slice(),
             batched_updates.shards.as_slice(),
-            per_version_updates.shards.as_slice(),
         )
             .into_par_iter()
             .enumerate()
             .map(
-                |(shard_id, (cache, overlay, hot_metadata, batched_updates, per_version))| {
+                |(shard_id, (cache, overlay, hot_metadata, batched_updates))| {
                     let mut cursor = ConfigCursor::new(self.hot_state_config, &config_changes);
                     let mut lru = HotStateLRU::new(
                         cursor.current().max_items(shard_id),
@@ -250,16 +253,13 @@ impl State {
                         hot_metadata.num_items,
                         hot_metadata.total_value_bytes,
                     );
-                    let mut all_updates = per_version.iter();
-                    let mut updates_per_block = Vec::with_capacity(all_checkpoint_versions.len());
-                    let mut cold_writes_per_block =
-                        Vec::with_capacity(all_checkpoint_versions.len());
-                    for ckpt_version in all_checkpoint_versions {
+                    let num_blocks = updates.all_checkpoint_versions().len();
+                    let mut updates_per_block = Vec::with_capacity(num_blocks);
+                    let mut cold_writes_per_block = Vec::with_capacity(num_blocks);
+                    for (ckpt_version, block_updates) in updates.blocks(shard_id) {
                         let mut shard_updates = HotStateShardUpdates::default();
                         let mut cold_writes = Vec::new();
-                        for (key, update) in
-                            all_updates.take_while_ref(|(_k, u)| u.version <= *ckpt_version)
-                        {
+                        for (key, update) in block_updates {
                             let key_hash = *key.crypto_hash_ref();
                             if let Some(op) = Self::apply_one_update(
                                 &mut lru,
@@ -276,16 +276,16 @@ impl State {
                             }
                         }
                         // Only evict at the checkpoints.
-                        let eviction_config = cursor.for_eviction(*ckpt_version);
+                        let eviction_config = cursor.for_eviction(ckpt_version);
                         lru.set_limits(
                             eviction_config.max_items(shard_id),
                             eviction_config.max_bytes(shard_id),
                         );
-                        for (key_hash, slot) in lru.maybe_evict(*ckpt_version) {
+                        for (key_hash, slot) in lru.maybe_evict(ckpt_version) {
                             assert!(slot.is_hot());
                             shard_updates
                                 .evict(key_hash, HotEvictionOp {
-                                    eviction_version: *ckpt_version,
+                                    eviction_version: ckpt_version,
                                     superseded_version: Some(slot.expect_hot_since_version()),
                                 })
                                 .expect("LRU eviction must succeed.");
@@ -293,10 +293,6 @@ impl State {
                         updates_per_block.push(shard_updates);
                         cold_writes_per_block.push(cold_writes);
                     }
-                    assert!(
-                        all_updates.next().is_none(),
-                        "The last version must be a checkpoint."
-                    );
 
                     let (new_items, new_head, new_tail, new_num_items, new_total_value_bytes) =
                         lru.into_updates();
@@ -351,16 +347,14 @@ impl State {
     /// Changes to the on-chain hot state config in the updates, in version order.
     fn hot_state_config_changes(
         &self,
-        batched_updates: &BatchedStateUpdateRefs,
-        per_version_updates: &PerVersionStateUpdateRefs,
+        updates: &StateUpdateRefs,
     ) -> Vec<(Version, EffectiveHotStateConfig)> {
         let key = &*ON_CHAIN_CONFIG_KEY;
-        let shard_id = key.get_shard_id();
         // Avoid scanning the shard for the rare case.
-        if !batched_updates.shards[shard_id].contains_key(&key) {
+        if updates.latest_update(key).is_none() {
             return Vec::new();
         }
-        per_version_updates.shards[shard_id]
+        updates.per_version.shards[key.get_shard_id()]
             .iter()
             .filter(|(k, _update)| *k == key)
             .filter_map(|(_k, update)| {
@@ -565,23 +559,9 @@ impl LedgerState {
     ) -> Result<(LedgerState, HotStateUpdates, ColdStateUpdates)> {
         let _timer = TIMER.timer_with(&["ledger_state__update"]);
 
-        let (last_checkpoint, hot_state_updates, cold_state_updates) =
-            if let Some(batched) = updates.for_last_checkpoint_batched() {
-                self.last_checkpoint.update(
-                    persisted_hot_view,
-                    persisted_snapshot,
-                    batched,
-                    &updates.per_version,
-                    updates.all_checkpoint_versions(),
-                    reads,
-                )?
-            } else {
-                (
-                    self.last_checkpoint.clone(),
-                    HotStateUpdates::new_empty(),
-                    ColdStateUpdates::new_empty(),
-                )
-            };
+        let (last_checkpoint, hot_state_updates, cold_state_updates) = self
+            .last_checkpoint
+            .update(persisted_hot_view, persisted_snapshot, updates, reads)?;
 
         Ok((
             LedgerState::new(last_checkpoint),
