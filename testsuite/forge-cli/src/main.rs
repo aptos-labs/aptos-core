@@ -3,14 +3,17 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
-use anyhow::{bail, format_err, Context, Result};
+use anyhow::{bail, ensure, format_err, Context, Result};
 use aptos_forge::{config::ForgeConfig, Options, *};
 use aptos_logger::Level;
 use clap::{Parser, Subcommand};
 use futures::{future, FutureExt};
 use rand::{rngs::ThreadRng, seq::SliceRandom, Rng};
 use serde_json::{json, Value};
-use std::{self, num::NonZeroUsize, path::PathBuf, process, time::Duration};
+use std::{
+    self, collections::BTreeMap, num::NonZeroUsize, path::PathBuf, process, sync::Arc,
+    time::Duration,
+};
 use sugars::{boxed, hmap};
 use suites::{
     dag::get_dag_test,
@@ -273,7 +276,17 @@ fn main() -> Result<()> {
         // cmd input for test
         CliCommand::Test(ref test_cmd) => {
             // Identify the test suite to run
-            let mut test_suite = get_test_suite(suite_name, duration, test_cmd)?;
+            let (base_suite, slim) = if let Some(name) = suite_name.strip_prefix("bls_slim_") {
+                (name, Some(true))
+            } else if let Some(name) = suite_name.strip_prefix("bls_control_") {
+                (name, Some(false))
+            } else {
+                (suite_name, None)
+            };
+            let mut test_suite = get_test_suite(base_suite, duration, test_cmd)?;
+            if let Some(slim) = slim {
+                test_suite = with_bls_message_comparison(test_suite, slim);
+            }
 
             // Identify the number of validators and fullnodes to run
             // (if overriding what test has specified)
@@ -529,6 +542,73 @@ pub fn run_forge<F: Factory>(forge: Forge<F>, options: &Options) -> Result<()> {
         process::exit(51);
     } else {
         process::exit(1);
+    }
+}
+
+fn with_bls_message_comparison(mut suite: ForgeConfig, slim: bool) -> ForgeConfig {
+    let original_override = suite.validator_override_node_config_fn.take();
+    suite
+        .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
+            if let Some(override_config) = &original_override {
+                override_config(config, base_config);
+            }
+            config.consensus.slim_vote_msgs = slim;
+            config.consensus.slim_opt_proposal_msgs = slim;
+            config.consensus.slim_proposal_msgs = slim;
+            config.consensus.slim_round_timeout_msgs = slim;
+        }))
+        .add_network_test(ReportConsensusMessageBytes { slim })
+}
+
+struct ReportConsensusMessageBytes {
+    slim: bool,
+}
+
+impl Test for ReportConsensusMessageBytes {
+    fn name(&self) -> &'static str {
+        "network::consensus-message-bytes"
+    }
+}
+
+#[async_trait::async_trait]
+impl NetworkTest for ReportConsensusMessageBytes {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let validators = swarm
+            .read()
+            .await
+            .validators()
+            .map(|node| (node.name().to_owned(), node.inspection_client()))
+            .collect::<Vec<_>>();
+        let mut sent_bytes = BTreeMap::<String, i64>::new();
+        for (name, client) in validators {
+            let samples = client
+                .get_node_metric_with_name("aptos_consensus_sent_msg_bytes")
+                .await
+                .with_context(|| format!("Fetching consensus bytes for {name}"))?;
+            for (metric, value) in samples.into_iter().flatten() {
+                *sent_bytes.entry(metric).or_default() += value.to_i64()?;
+            }
+        }
+        let total_bytes: i64 = sent_bytes.values().sum();
+        let summary = format!(
+            "Consensus BCS bytes sent since swarm launch (slim={}): total={total_bytes}, by_type={sent_bytes:?}",
+            self.slim
+        );
+        println!("{summary}");
+        ctx.report_text(summary).await;
+        ensure!(
+            total_bytes > 0,
+            "No consensus message byte counters collected"
+        );
+        let sent_slim_votes = sent_bytes
+            .iter()
+            .any(|(metric, &bytes)| metric.contains("type=SlimVoteMsg") && bytes > 0);
+        ensure!(
+            sent_slim_votes == self.slim,
+            "SlimVoteMsg bytes disagreed with the configured slim mode"
+        );
+        Ok(())
     }
 }
 
