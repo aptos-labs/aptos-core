@@ -1,0 +1,62 @@
+processed 14 tasks
+task 0 lines 1-2:  publish [module 0x66::caller]
+task 1 lines 4-57:  publish [module 0x66::provider]
+task 2 lines 59-118:  publish [module 0x66::caller]
+task 3 lines 120-120:  run 0x66::caller::write_f1_read_f0
+return values: 1
+task 4 lines 122-122:  run 0x66::caller::write_f1_read_f0_generic
+return values: 1
+task 5 lines 124-124:  run 0x66::caller::pack_f1_accessor
+task 6 lines 126-126:  run 0x66::caller::pack_f1_accessor_generic
+task 7 lines 128-128:  run 0x66::caller::pack_color_accessor
+task 8 lines 130-196:  publish --skip-check-friend-linking [module 0x66::provider]
+task 9 lines 198-198:  run --verbose 0x66::caller::write_f1_read_f0
+Error: Function execution failed with VMError: {
+    message: imported function `borrow_mut$S$1` missing expected attributes,
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+    exec_state: None,
+}
+task 10 lines 200-200:  run --verbose 0x66::caller::write_f1_read_f0_generic
+Error: Function execution failed with VMError: {
+    message: imported function `borrow_mut$G$1` missing expected attributes,
+    major_status: LINKER_ERROR,
+    sub_status: None,
+    location: undefined,
+    indices: [],
+    offsets: [],
+    exec_state: None,
+}
+task 11 lines 202-202:  run --verbose 0x66::caller::pack_f1_accessor
+Error: Function execution failed with VMError: {
+    message: imported function `borrow_mut$S$1` missing expected attributes,
+    major_status: VERIFICATION_ERROR,
+    sub_status: None,
+    location: 0x66::caller,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(2), 0)],
+    exec_state: Some(ExecutionState { stack_trace: [] }),
+}
+task 12 lines 204-204:  run --verbose 0x66::caller::pack_f1_accessor_generic
+Error: Function execution failed with VMError: {
+    message: imported function `borrow_mut$G$1` missing expected attributes,
+    major_status: VERIFICATION_ERROR,
+    sub_status: None,
+    location: 0x66::caller,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(3), 0)],
+    exec_state: Some(ExecutionState { stack_trace: [] }),
+}
+task 13 lines 206-206:  run --verbose 0x66::caller::pack_color_accessor
+Error: Function execution failed with VMError: {
+    message: imported function `borrow_mut$Color$0$1` missing expected attributes,
+    major_status: VERIFICATION_ERROR,
+    sub_status: None,
+    location: 0x66::caller,
+    indices: [],
+    offsets: [(FunctionDefinitionIndex(4), 0)],
+    exec_state: Some(ExecutionState { stack_trace: [] }),
+}

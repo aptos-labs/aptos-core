@@ -75,18 +75,17 @@ impl<'a> CodeUnitVerifier<'a> {
         for (idx, function_definition) in module.function_defs().iter().enumerate() {
             let index = FunctionDefinitionIndex(idx as TableIndex);
 
-            // SECURITY: Check struct API attributes BEFORE verify_function runs.
-            // This ensures that reference_safety (which runs inside verify_function) can
-            // safely trust BorrowFieldMutable attributes, since they've been validated
-            // to accurately match the bytecode before reference_safety sees them.
-            // Only runs for VERSION_10+ modules (see guard above).
+            // SECURITY: Reference safety trusts `BorrowFieldMutable` on the function handle even
+            // when the callee is defined later in this module. Only modules at bytecode version 10
+            // or later run `check_function`, which verifies that each local mutable accessor
+            // borrows the declared field. For imports, the linker checks the attribute and offset
+            // against the definition. Lazy loading can select a different version, so
+            // `move-vm-runtime` checks the resolved callee too.
             if let Some(ctx) = &struct_api_ctx {
                 struct_api_checker::check_function(module, function_definition, ctx)
                     .map_err(|err| err.at_index(IndexKind::FunctionDefinition, index.0))?;
             }
 
-            // Now reference_safety can safely trust that BorrowFieldMutable attributes
-            // accurately describe which field is being borrowed
             let num_back_edges = Self::verify_function(
                 verifier_config,
                 index,
@@ -135,13 +134,10 @@ impl<'a> CodeUnitVerifier<'a> {
             }
         }
 
-        // INVARIANT: `struct_api_checker` is NOT called here for scripts, unlike for modules
-        // (see `verify_module_impl`). This is safe because `CompiledScript` has no mechanism
-        // to attach `FunctionAttribute`s to its main function: there is no `attributes` field
-        // on the main function's representation (it is stored as a bare `CodeUnit`, not as a
-        // `FunctionDefinition` with attributes). Therefore a script can never carry struct API
-        // attributes such as `BorrowFieldMutable`, and `reference_safety` (called inside
-        // `verify_common`) has no attributes to trust or mistrust.
+        // A script has no local function definitions for `struct_api_checker` to validate.
+        // Reference safety still trusts `BorrowFieldMutable` on imported handles. The linker
+        // checks the attribute and offset against the definition, and `move-vm-runtime` checks
+        // them again when it resolves the callee.
         meter.enter_scope("script", Scope::Function);
         let code_unit_verifier = CodeUnitVerifier {
             resolver,

@@ -1287,6 +1287,8 @@ where
                     traversal_context,
                     &module_name,
                     &func_name,
+                    // Native dispatch names the callee directly and supplies no accessor attribute.
+                    None,
                     ty_args,
                     ty_args_id,
                 )?;

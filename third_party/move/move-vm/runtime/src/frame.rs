@@ -17,7 +17,7 @@ use move_binary_format::{
     errors::{PartialVMError, PartialVMResult},
     file_format::{
         Constant, ConstantPoolIndex, FieldHandleIndex, FieldInstantiationIndex,
-        FunctionHandleIndex, FunctionInstantiationIndex, SignatureIndex,
+        FunctionHandleIndex, FunctionInstantiationIndex, MemberCount, SignatureIndex,
         StructDefInstantiationIndex, StructDefinitionIndex, StructVariantHandleIndex,
         StructVariantInstantiationIndex, VariantFieldHandleIndex, VariantFieldInstantiationIndex,
         VariantIndex,
@@ -96,16 +96,20 @@ macro_rules! build_loaded_function {
                                 function.clone(),
                             )))
                         },
-                        FunctionHandle::Remote { module, name } => self
-                            .build_loaded_function_from_name_and_ty_args(
-                                loader,
-                                gas_meter,
-                                traversal_context,
-                                module,
-                                name,
-                                verified_ty_args,
-                                ty_args_id,
-                            ),
+                        FunctionHandle::Remote {
+                            module,
+                            name,
+                            borrow_field_mut,
+                        } => self.build_loaded_function_from_name_and_ty_args(
+                            loader,
+                            gas_meter,
+                            traversal_context,
+                            module,
+                            name,
+                            *borrow_field_mut,
+                            verified_ty_args,
+                            ty_args_id,
+                        ),
                     }
                 },
                 LoadedFunctionOwner::Script(script) => {
@@ -115,16 +119,20 @@ macro_rules! build_loaded_function {
                             StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
                         )
                         .with_message("Scripts never have local functions".to_string())),
-                        FunctionHandle::Remote { module, name } => self
-                            .build_loaded_function_from_name_and_ty_args(
-                                loader,
-                                gas_meter,
-                                traversal_context,
-                                module,
-                                name,
-                                verified_ty_args,
-                                ty_args_id,
-                            ),
+                        FunctionHandle::Remote {
+                            module,
+                            name,
+                            borrow_field_mut,
+                        } => self.build_loaded_function_from_name_and_ty_args(
+                            loader,
+                            gas_meter,
+                            traversal_context,
+                            module,
+                            name,
+                            *borrow_field_mut,
+                            verified_ty_args,
+                            ty_args_id,
+                        ),
                     }
                 },
             }
@@ -598,6 +606,7 @@ impl Frame {
         traversal_context: &mut TraversalContext,
         module_id: &ModuleId,
         function_name: &IdentStr,
+        expected_borrow_field_mut: Option<MemberCount>,
         verified_ty_args: Vec<Type>,
         ty_args_id: TypeVecId,
     ) -> PartialVMResult<LoadedFunction> {
@@ -605,9 +614,11 @@ impl Frame {
             .load_function_definition(gas_meter, traversal_context, module_id, function_name)
             .map_err(|err| err.to_partial())?;
 
-        // Lazy loading resolves the callee dynamically, so re-validate the caller's type
-        // arguments against the callee actually resolved here.
+        // Lazy loading can resolve a different callee version than the linker checked. The
+        // caller's type arguments must satisfy the resolved callee's ability constraints, and
+        // the callee must declare any mutable field offset the caller expects.
         Type::verify_ty_arg_abilities(function.ty_param_abilities(), &verified_ty_args)?;
+        function.check_borrow_field_mut_expectation(expected_borrow_field_mut)?;
 
         Ok(LoadedFunction::new_with_ty_args_id(
             LoadedFunctionOwner::Module(module),

@@ -110,7 +110,9 @@ pub(crate) enum StructApiKind {
     Pack,
     /// Function mutably borrows a field of a non-private struct or enum
     /// (`FunctionAttribute::BorrowFieldMutable`).
-    /// The value is the zero-based field offset used to bypass the runtime ref-check.
+    /// The runtime reference checker skips the destructive write it normally models for a
+    /// mutable argument. Any importing handle that declares `BorrowFieldMutable` must
+    /// specify this zero-based field offset.
     BorrowFieldMut(MemberCount),
 }
 
@@ -1028,6 +1030,24 @@ impl Function {
         }
     }
 
+    /// If the caller expects a mutable field accessor, the resolved callee must declare the
+    /// same field offset. The bytecode verifier's reference-safety analysis uses that offset
+    /// to decide whether mutable borrows overlap.
+    pub(crate) fn check_borrow_field_mut_expectation(
+        &self,
+        expected_offset: Option<MemberCount>,
+    ) -> PartialVMResult<()> {
+        match expected_offset {
+            Some(offset) if self.borrow_field_mut_api_at_offset() != Some(offset) => Err(
+                PartialVMError::new(StatusCode::LINKER_ERROR).with_message(format!(
+                    "imported function `{}` missing expected attributes",
+                    self.name
+                )),
+            ),
+            Some(_) | None => Ok(()),
+        }
+    }
+
     pub fn has_module_lock(&self) -> bool {
         self.has_module_reentrancy_lock
     }
@@ -1078,5 +1098,38 @@ pub(crate) struct FunctionInstantiation {
 #[derive(Clone, Debug)]
 pub(crate) enum FunctionHandle {
     Local(Arc<Function>),
-    Remote { module: ModuleId, name: Identifier },
+    Remote {
+        module: ModuleId,
+        name: Identifier,
+        /// Field offset the bytecode verifier used to model a mutable field borrow, if any.
+        /// Only `BorrowFieldMutable` relaxes reference safety in the caller, so the loader keeps
+        /// the offset and the runtime checks it against the resolved callee at bind time.
+        borrow_field_mut: Option<MemberCount>,
+    },
+}
+
+impl FunctionHandle {
+    pub(crate) fn new_remote(
+        module: ModuleId,
+        name: Identifier,
+        attributes: &[FunctionAttribute],
+    ) -> Self {
+        // Use the first `BorrowFieldMutable` attribute to match reference safety analysis.
+        let borrow_field_mut = attributes.iter().find_map(|attribute| match attribute {
+            FunctionAttribute::BorrowFieldMutable(offset) => Some(*offset),
+            FunctionAttribute::Persistent
+            | FunctionAttribute::ModuleLock
+            | FunctionAttribute::Pack
+            | FunctionAttribute::PackVariant(_)
+            | FunctionAttribute::Unpack
+            | FunctionAttribute::UnpackVariant(_)
+            | FunctionAttribute::TestVariant(_)
+            | FunctionAttribute::BorrowFieldImmutable(_) => None,
+        });
+        Self::Remote {
+            module,
+            name,
+            borrow_field_mut,
+        }
+    }
 }

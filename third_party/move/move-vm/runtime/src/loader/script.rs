@@ -79,10 +79,11 @@ impl Script {
                 *script.address_identifier_at(module_handle.address),
                 script.identifier_at(module_handle.name).to_owned(),
             );
-            function_refs.push(FunctionHandle::Remote {
-                module: module_id,
-                name: func_name.to_owned(),
-            });
+            function_refs.push(FunctionHandle::new_remote(
+                module_id,
+                func_name.to_owned(),
+                &func_handle.attributes,
+            ));
         }
 
         // Many instantiations may use the same signature: convert and intern it once.
@@ -205,15 +206,18 @@ mod tests {
     use super::*;
     use crate::RuntimeEnvironment;
     use move_binary_format::file_format::{
-        self, empty_script_with_dependencies, FunctionHandleIndex, IdentifierIndex,
-        ModuleHandleIndex, Signature, SignatureToken,
+        self, empty_script_with_dependencies, FunctionAttribute, FunctionHandleIndex,
+        IdentifierIndex, ModuleHandleIndex, Signature, SignatureToken,
     };
     use move_core_types::{ability::AbilitySet, identifier::Identifier};
 
     #[test]
     fn instantiations_share_handles_and_type_arguments() {
         let mut compiled_script = empty_script_with_dependencies(["m"]);
-        for name in ["f", "g"] {
+        for (name, attributes) in [
+            ("f", vec![]),
+            ("g", vec![FunctionAttribute::BorrowFieldMutable(1)]),
+        ] {
             compiled_script
                 .function_handles
                 .push(file_format::FunctionHandle {
@@ -223,7 +227,7 @@ mod tests {
                     return_: SignatureIndex(0),
                     type_parameters: vec![AbilitySet::EMPTY],
                     access_specifiers: None,
-                    attributes: vec![],
+                    attributes,
                 });
             compiled_script
                 .identifiers
@@ -272,20 +276,25 @@ mod tests {
         assert_eq!(insts[0].ty_args_id, insts[1].ty_args_id);
         assert_ne!(insts[0].ty_args_id, insts[2].ty_args_id);
 
-        for (idx, (expected_name, expected_ty)) in [
-            ("f", Type::U64),
-            ("g", Type::U64),
-            ("f", Type::Bool),
-            ("g", Type::Bool),
+        for (idx, (expected_name, expected_ty, expected_offset)) in [
+            ("f", Type::U64, None),
+            ("g", Type::U64, Some(1)),
+            ("f", Type::Bool, None),
+            ("g", Type::Bool, Some(1)),
         ]
         .into_iter()
         .enumerate()
         {
             let idx = idx as u16;
             match script.function_instantiation_handle_at(idx) {
-                FunctionHandle::Remote { module, name } => {
+                FunctionHandle::Remote {
+                    module,
+                    name,
+                    borrow_field_mut,
+                } => {
                     assert_eq!(module.name().as_str(), "m");
                     assert_eq!(name.as_str(), expected_name);
+                    assert_eq!(*borrow_field_mut, expected_offset);
                 },
                 FunctionHandle::Local(_) => panic!("scripts have no local functions"),
             }
