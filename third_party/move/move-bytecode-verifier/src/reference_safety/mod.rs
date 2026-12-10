@@ -127,24 +127,21 @@ fn call_or_specialize_borrow_field_mut(
 ) -> Result<(), PartialVMError> {
     let mut is_borrow_field_mutable = false;
     for attr in function_handle.attributes.iter() {
-        // Special handling for mutable borrow field functions:
-        // When we see a BorrowFieldMutable attribute, we skip the normal function call and
-        // directly perform borrow_field here instead. This is necessary because mutable
-        // references have move semantics when passed as function arguments, which would
-        // invalidate the original reference. By handling the borrow inline, we preserve
-        // correct reference tracking.
+        // Ordinary calls require the whole mutable argument to be writable. For both `Call`
+        // and `CallGeneric`, tracking the accessor's field lets the caller borrow disjoint
+        // fields independently. Immutable references can be copied and use the ordinary rule.
         //
-        // This approach relies on assumptions about the called function:
-        // 1. It has only one struct-API attribute (BorrowFieldMutable), checked by
-        //    struct_api_checker
-        // 2. Its signature takes one `&mut` struct and returns one `&mut` value, checked
-        //    up front by `struct_api_checker::check_function_handles` when enabled
-        // 3. Its implementation only borrows the specified field, checked by
-        //    `struct_api_checker::check_function` for local definitions and by linking for
-        //    imported handles
+        // Use the first `BorrowFieldMutable` on the function handle. Module verification allows
+        // at most one struct API attribute per function handle. For scripts, only
+        // `check_function_handles` enforces this: when it is disabled, script handles can repeat
+        // an attribute, and the linker checks each occurrence against the definition.
         //
-        // Note: Immutable references don't need this special case since they can be copied.
-        // The same special handling is done in call_generic below.
+        // When enabled, `check_function_handles` checks up front that the handle takes one mutable
+        // reference to a struct or enum and returns one mutable reference. For a local accessor,
+        // `check_function` verifies that it takes one mutable reference to the struct or enum and
+        // returns a mutable reference to the declared field. For an import, the linker checks the
+        // signature, attribute, and offset against the definition. Lazy loading can select a
+        // different definition, so `move-vm-runtime` rechecks the attribute and offset.
         if let FunctionAttribute::BorrowFieldMutable(field_offset) = attr {
             let id = safe_unwrap!(safe_unwrap!(verifier.stack.pop()).ref_id());
             let value = state.borrow_field(code_offset, true, id, *field_offset)?;

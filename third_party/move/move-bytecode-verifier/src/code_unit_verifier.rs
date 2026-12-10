@@ -78,12 +78,13 @@ impl<'a> CodeUnitVerifier<'a> {
         for (idx, function_definition) in module.function_defs().iter().enumerate() {
             let index = FunctionDefinitionIndex(idx as TableIndex);
 
-            // SECURITY: Validate this definition's struct API attributes against its bytecode.
-            // reference_safety (inside verify_function) trusts BorrowFieldMutable on call
-            // targets, which may be imported or defined later in the module. Their signature
-            // shape is checked up front by `check_function_handles` (when enabled), and their
-            // field offset by `check_function` for local definitions or by linking for imported
-            // handles. Only runs for VERSION_10+ modules (see guard above).
+            // SECURITY: Reference safety trusts `BorrowFieldMutable` on the function handle even
+            // when the callee is imported or defined later in this module. For modules at bytecode
+            // version 10 or later, `check_function_handles` (when enabled) has checked the
+            // signature shape of every such handle, and `check_function` verifies that each local
+            // mutable accessor borrows the declared field. For imports, the linker checks the
+            // attribute and offset against the definition. Lazy loading can select a different
+            // version, so `move-vm-runtime` checks the resolved callee too.
             if let Some(ctx) = &struct_api_ctx {
                 struct_api_checker::check_function(module, function_definition, ctx)
                     .map_err(|err| err.at_index(IndexKind::FunctionDefinition, index.0))?;
@@ -137,9 +138,10 @@ impl<'a> CodeUnitVerifier<'a> {
             }
         }
 
-        // A script has no function definitions for `check_function`, but its imported
-        // handles can carry struct API attributes that `reference_safety` (inside
-        // `verify_common`) trusts, so check them first.
+        // A script has no local function definitions for `check_function` to validate, but
+        // reference safety still trusts `BorrowFieldMutable` on imported handles, so check their
+        // signature shape first. The linker checks the attribute and offset against the
+        // definition, and `move-vm-runtime` checks them again when it resolves the callee.
         if verifier_config.check_borrow_field_handle_shape {
             struct_api_checker::check_function_handles(&resolver)?;
         }

@@ -282,6 +282,10 @@ const MONO_MOVE_DIVERGENCES: &[MonoMoveDivergence] = &[
         "tests/stack_size/unpack_variant_mismatch.masm",
         "variant mismatch message names no variant",
     ),
+    MonoMoveDivergence::semantic(
+        "tests/struct_api/borrow_mut_callee_without_attribute_invalid.masm",
+        "no check that the resolved callee declares the call site's `BorrowFieldMutable` offset",
+    ),
 ];
 
 pub static MOVE_VM: Corpus<MoveVmPayload> = Corpus {

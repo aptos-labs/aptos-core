@@ -795,13 +795,18 @@ where
     ) -> PartialVMResult<Rc<LoadedFunction>> {
         let (owner, function) = match handle {
             FunctionHandle::Local(f) => (frame.function.owner().clone(), f.clone()),
-            FunctionHandle::Remote { module, name } => {
+            FunctionHandle::Remote {
+                module,
+                name,
+                borrow_field_mut,
+            } => {
                 // There is no need to meter gas here: it has been charged during execution.
                 let module = self
                     .module_storage
                     .unmetered_get_existing_lazily_verified_module(module)
                     .map_err(|err| err.to_partial())?;
                 let function = module.get_function(name).map_err(|err| err.to_partial())?;
+                function.check_borrow_field_mut_expectation(*borrow_field_mut)?;
                 (LoadedFunctionOwner::Module(module), function)
             },
         };

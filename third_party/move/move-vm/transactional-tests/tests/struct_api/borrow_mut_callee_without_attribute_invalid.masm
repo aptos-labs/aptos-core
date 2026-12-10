@@ -1,0 +1,206 @@
+//# publish
+module 0x66::caller
+
+//# publish
+module 0x66::provider
+friend 0x66::caller
+
+struct S has drop
+    f0: u64
+    f1: u64
+
+struct G<T> has drop
+    f0: T
+    f1: T
+
+enum Color has drop
+  Red
+    r: u8
+  Green
+    g: u16
+
+public fun new(): S
+    ld_u64 1
+    ld_u64 2
+    pack S
+    ret
+
+public fun new_generic(): G<u64>
+    ld_u64 1
+    ld_u64 2
+    pack G<u64>
+    ret
+
+#[borrow_mut(0)] friend fun borrow_mut$S$0(l0: &mut S): &mut u64
+    move_loc l0
+    mut_borrow_field S, f0
+    ret
+
+#[borrow_mut(1)] friend fun borrow_mut$S$1(l0: &mut S): &mut u64
+    move_loc l0
+    mut_borrow_field S, f1
+    ret
+
+#[borrow_mut(0)] friend fun borrow_mut$G$0<T>(l0: &mut G<T>): &mut T
+    move_loc l0
+    mut_borrow_field G<T>, f0
+    ret
+
+#[borrow_mut(1)] friend fun borrow_mut$G$1<T>(l0: &mut G<T>): &mut T
+    move_loc l0
+    mut_borrow_field G<T>, f1
+    ret
+
+#[borrow_mut(0)] friend fun borrow_mut$Color$0$1(l0: &mut Color): &mut u16
+    move_loc l0
+    mut_borrow_variant_field Color, Green::g
+    ret
+
+//# publish
+module 0x66::caller
+use 0x66::provider
+
+// After republishing, the field 1 accessors lack their attributes and borrow field 0.
+// Checks that the Move VM rejects both calls and closure packing for these accessors.
+
+public fun write_f1_read_f0(): u64
+    local pair: provider::S
+    local r0: &mut u64
+    local r1: &mut u64
+    call provider::new
+    st_loc pair
+    mut_borrow_loc pair
+    call provider::borrow_mut$S$0
+    st_loc r0
+    mut_borrow_loc pair
+    call provider::borrow_mut$S$1
+    st_loc r1
+    ld_u64 3
+    move_loc r1
+    write_ref
+    move_loc r0
+    read_ref
+    ret
+
+public fun write_f1_read_f0_generic(): u64
+    local generic_pair: provider::G<u64>
+    local r0: &mut u64
+    local r1: &mut u64
+    call provider::new_generic
+    st_loc generic_pair
+    mut_borrow_loc generic_pair
+    call provider::borrow_mut$G$0<u64>
+    st_loc r0
+    mut_borrow_loc generic_pair
+    call provider::borrow_mut$G$1<u64>
+    st_loc r1
+    ld_u64 3
+    move_loc r1
+    write_ref
+    move_loc r0
+    read_ref
+    ret
+
+public fun pack_f1_accessor()
+    pack_closure provider::borrow_mut$S$1, 0
+    pop
+    ret
+
+public fun pack_f1_accessor_generic()
+    pack_closure provider::borrow_mut$G$1<u64>, 0
+    pop
+    ret
+
+// Checks that the Move VM rejects closure packing when the accessor's field offset changes.
+public fun pack_color_accessor()
+    pack_closure provider::borrow_mut$Color$0$1, 0
+    pop
+    ret
+
+//# run 0x66::caller::write_f1_read_f0
+
+//# run 0x66::caller::write_f1_read_f0_generic
+
+//# run 0x66::caller::pack_f1_accessor
+
+//# run 0x66::caller::pack_f1_accessor_generic
+
+//# run 0x66::caller::pack_color_accessor
+
+//# publish --skip-check-friend-linking
+module 0x66::provider
+friend 0x66::caller
+
+struct S has drop
+    f0: u64
+    f1: u64
+
+struct G<T> has drop
+    f0: T
+    f1: T
+
+enum Color has drop
+  Red
+    r: u8
+  Green
+    g: u16
+
+// With these struct names, `borrow_mut$S$1` and `borrow_mut$G$1` no longer name fields.
+// The functions can keep their names and omit the accessor attributes.
+struct S$1
+    x: u64
+
+struct G$1
+    x: u64
+
+// With `Color$0` defined, `borrow_mut$Color$0$1` names field 1 of that struct.
+struct Color$0 has drop
+    f0: u8
+    f1: u16
+
+public fun new(): S
+    ld_u64 1
+    ld_u64 2
+    pack S
+    ret
+
+public fun new_generic(): G<u64>
+    ld_u64 1
+    ld_u64 2
+    pack G<u64>
+    ret
+
+#[borrow_mut(0)] friend fun borrow_mut$S$0(l0: &mut S): &mut u64
+    move_loc l0
+    mut_borrow_field S, f0
+    ret
+
+friend fun borrow_mut$S$1(l0: &mut S): &mut u64
+    move_loc l0
+    mut_borrow_field S, f0
+    ret
+
+#[borrow_mut(0)] friend fun borrow_mut$G$0<T>(l0: &mut G<T>): &mut T
+    move_loc l0
+    mut_borrow_field G<T>, f0
+    ret
+
+friend fun borrow_mut$G$1<T>(l0: &mut G<T>): &mut T
+    move_loc l0
+    mut_borrow_field G<T>, f0
+    ret
+
+#[borrow_mut(1)] friend fun borrow_mut$Color$0$1(l0: &mut Color$0): &mut u16
+    move_loc l0
+    mut_borrow_field Color$0, f1
+    ret
+
+//# run --verbose 0x66::caller::write_f1_read_f0
+
+//# run --verbose 0x66::caller::write_f1_read_f0_generic
+
+//# run --verbose 0x66::caller::pack_f1_accessor
+
+//# run --verbose 0x66::caller::pack_f1_accessor_generic
+
+//# run --verbose 0x66::caller::pack_color_accessor

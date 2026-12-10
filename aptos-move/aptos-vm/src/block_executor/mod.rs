@@ -59,7 +59,7 @@ use std::{
     marker::PhantomData,
 };
 use triomphe::Arc as TriompheArc;
-use vm_wrapper::AptosExecutorTask;
+pub use vm_wrapper::AptosExecutorTask;
 
 /// Output type wrapper used by block executor. VM output is stored, and
 /// transformed into TransactionOutput type on materialization.
