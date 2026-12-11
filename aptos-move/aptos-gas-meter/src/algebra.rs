@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn slh_dsa_verification_costs_one_apt_at_100_octas_per_gas() {
+    fn slh_dsa_surcharge_costs_one_apt_at_100_octas_per_gas() {
         let gas_budget = Gas::new(1_001_000);
         let params = VMGasParameters::initial();
         let version = gas_feature_versions::RELEASE_V1_50_2_SLH_DSA;
@@ -575,8 +575,9 @@ mod tests {
         meter.charge_slh_dsa_sha2_128s().unwrap();
 
         let used = gas_budget.checked_sub(meter.balance()).unwrap();
-        assert_eq!(u64::from(used) * 100, 100_000_000);
         assert_eq!(meter.execution_gas_used(), Gas::new(138));
+        let surcharge_gas = used.checked_sub(meter.execution_gas_used()).unwrap();
+        assert_eq!(u64::from(surcharge_gas) * 100, 100_000_000);
         assert_eq!(meter.algebra().authentication_surcharge_used(), surcharge);
         assert!(meter.algebra().check_consistency().is_ok());
     }

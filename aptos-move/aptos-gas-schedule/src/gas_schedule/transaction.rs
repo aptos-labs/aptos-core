@@ -295,10 +295,10 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             slh_dsa_sha2_128s_surcharge: InternalGas,
             { RELEASE_V1_50_2_SLH_DSA.. => "slh_dsa_sha2_128s.surcharge" },
-            // Including the 138-gas execution charge, verification costs 1 APT at 100 octas
-            // per gas unit. The fee scales with the submitted gas unit price and follows the
-            // same burn and proposer reward rules as other gas charges.
-            999_862 * GAS_SCALING_FACTOR,
+            // At 100 octas per gas unit, this adds 1 APT to the execution charge above.
+            // It scales with the submitted gas unit price and follows the same burn and proposer
+            // reward rules as other gas charges.
+            1_000_000 * GAS_SCALING_FACTOR,
         ],
         [
             encrypted_txn_decryption_base_cost: InternalGas,
@@ -383,7 +383,10 @@ mod tests {
         let params = AptosGasParameters::initial();
         for (version, expected_surcharge) in [
             (RELEASE_V1_50, None),
-            (RELEASE_V1_50_2_SLH_DSA, Some(999_862 * GAS_SCALING_FACTOR)),
+            (
+                RELEASE_V1_50_2_SLH_DSA,
+                Some(1_000_000 * GAS_SCALING_FACTOR),
+            ),
         ] {
             let entries = params
                 .to_on_chain_gas_schedule(version)

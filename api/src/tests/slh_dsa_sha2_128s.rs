@@ -20,7 +20,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use rstest::rstest;
 use std::convert::TryInto;
 
-const SLH_DSA_SURCHARGE_GAS: u64 = 999_862;
+const SLH_DSA_SURCHARGE_GAS: u64 = 1_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[rstest(
@@ -105,7 +105,10 @@ async fn test_multi_slh_dsa_sha2_128s(
         ))
         .await;
     let gas_used: u64 = committed_txn["gas_used"].as_str().unwrap().parse().unwrap();
-    assert!(gas_used > 1_000_000, "SLH-DSA transfer used {gas_used} gas");
+    assert!(
+        gas_used > SLH_DSA_SURCHARGE_GAS,
+        "SLH-DSA transfer used {gas_used} gas"
+    );
     let fee_statement = &committed_txn["events"]
         .as_array()
         .unwrap()
