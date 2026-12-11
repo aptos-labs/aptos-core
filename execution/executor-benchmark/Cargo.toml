@@ -58,7 +58,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 dashmap = { workspace = true }
-derivative = { workspace = true }
+educe = { workspace = true }
 futures = { workspace = true }
 hyper = { workspace = true }
 indicatif = { workspace = true }
