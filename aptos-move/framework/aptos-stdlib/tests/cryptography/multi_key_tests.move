@@ -49,4 +49,14 @@ module aptos_std::multi_key_tests {
             multi_key.to_authentication_key() == x"c7ab91daf558b00b1f81207b702349a74029dddfbf0e99d54b3d7675714a61de",
         );
     }
+
+    #[test]
+    fun test_ed25519_and_slh_dsa_sha2_128s_multi_key() {
+        let mk_bytes: vector<u8> = x"020020aa9b5e7acc48169fdc3809b614532a5a675cf7d4c80cd4aea732b47e328bda1a0520000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02";
+        let multi_key = multi_key::new_public_key_from_bytes(mk_bytes);
+        assert!(bcs::to_bytes(&multi_key) == mk_bytes);
+        assert!(
+            multi_key.to_authentication_key() == x"66673ab68880cfcc529c0e720f802bb0b273961fbf1a58205a7ad34642c56639",
+        );
+    }
 }

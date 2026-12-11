@@ -1,5 +1,6 @@
 /// This module implements Single Key representations of public keys.
-/// It is used to represent public keys for the Ed25519, SECP256K1, WebAuthn, and Keyless schemes in a unified way.
+/// It is used to represent public keys for the Ed25519, SECP256K1, WebAuthn, Keyless, Federated Keyless and
+/// SLH-DSA-SHA2-128s schemes in a unified way.
 
 module aptos_std::single_key {
     use aptos_std::bcs_stream::{Self, deserialize_u8};
@@ -9,6 +10,7 @@ module aptos_std::single_key {
     use aptos_std::secp256r1;
     use aptos_std::bcs;
     use aptos_std::federated_keyless;
+    use aptos_std::slh_dsa_sha2_128s;
     use std::error;
     use std::hash;
 
@@ -44,6 +46,9 @@ module aptos_std::single_key {
     /// Scheme identifier for Federated Keyless single keys.
     const FEDERATED_KEYLESS_PUBLIC_KEY_TYPE: u8 = 4;
 
+    /// Scheme identifier for SLH-DSA-SHA2-128s single keys.
+    const SLH_DSA_SHA2_128S_PUBLIC_KEY_TYPE: u8 = 5;
+
     //
     // Structs
     //
@@ -53,7 +58,8 @@ module aptos_std::single_key {
         Secp256k1Ecdsa{pk: secp256k1::ECDSARawPublicKey},
         Secp256r1Ecdsa{pk: secp256r1::ECDSARawPublicKey},
         Keyless{pk: keyless::PublicKey},
-        FederatedKeyless{pk: federated_keyless::PublicKey}
+        FederatedKeyless{pk: federated_keyless::PublicKey},
+        SlhDsa_Sha2_128s{pk: slh_dsa_sha2_128s::PublicKey}
     }
 
     //
@@ -87,6 +93,9 @@ module aptos_std::single_key {
             pk = AnyPublicKey::Keyless{pk: keyless::deserialize_public_key(stream)};
         } else if (scheme_id == FEDERATED_KEYLESS_PUBLIC_KEY_TYPE) {
             pk = AnyPublicKey::FederatedKeyless{pk: federated_keyless::deserialize_public_key(stream)}
+        } else if (scheme_id == SLH_DSA_SHA2_128S_PUBLIC_KEY_TYPE) {
+            let public_key_bytes = bcs_stream::deserialize_vector(stream, |x| deserialize_u8(x));
+            pk = AnyPublicKey::SlhDsa_Sha2_128s{pk: slh_dsa_sha2_128s::new_public_key_from_bytes(public_key_bytes)};
         } else {
             abort error::invalid_argument(E_INVALID_PUBLIC_KEY_TYPE);
         };
@@ -110,6 +119,11 @@ module aptos_std::single_key {
     /// Converts an unvalidated Ed25519 public key to an AnyPublicKey.
     public fun from_ed25519_public_key(pk: ed25519::ValidatedPublicKey): AnyPublicKey {
         AnyPublicKey::Ed25519 { pk: pk.public_key_to_unvalidated() }
+    }
+
+    /// Converts an SLH-DSA-SHA2-128s public key to an AnyPublicKey.
+    public fun from_slh_dsa_sha2_128s_public_key(pk: slh_dsa_sha2_128s::PublicKey): AnyPublicKey {
+        AnyPublicKey::SlhDsa_Sha2_128s { pk }
     }
 
     /// Gets the authentication key for the AnyPublicKey.
