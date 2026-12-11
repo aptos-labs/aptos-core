@@ -1994,6 +1994,27 @@ module aptos_framework::account {
         assert!(Account[alice_addr].authentication_key == new_auth_key, 0);
     }
 
+    #[test(account = @aptos_framework)]
+    public entry fun test_rotate_ed25519_to_ed25519_and_slh_dsa_multi_key(account: &signer) acquires Account {
+        initialize(account);
+
+        let alice_addr = @0x1234;
+        let alice = create_account_unchecked(alice_addr);
+
+        // A 2-out-of-2 MultiKey of an Ed25519 PK and an SLH-DSA-SHA2-128s PK.
+        let (_ed_sk, ed_pk) = ed25519::generate_keys();
+        let ed_pk = single_key::from_ed25519_public_key(ed_pk);
+        let slh_pk = single_key::from_slh_dsa_sha2_128s_public_key(
+            aptos_std::slh_dsa_sha2_128s::new_public_key_from_bytes(
+                x"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            )
+        );
+        let mk = multi_key::new_multi_key_from_single_keys(vector[ed_pk, slh_pk], 2);
+
+        rotate_authentication_key_from_public_key(&alice, MULTI_KEY_SCHEME, bcs::to_bytes(&mk));
+        assert!(Account[alice_addr].authentication_key == mk.to_authentication_key(), 0);
+    }
+
 
     #[test(account = @aptos_framework)]
     #[expected_failure(abort_code = 0x20014, location = Self)]
