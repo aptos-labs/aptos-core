@@ -24,7 +24,7 @@ use aptos_protos::{
                 Jwk as ProtoJwk,
             },
         },
-        Ed25519, Keyless, Secp256k1Ecdsa, SlhDsaSha2128s, TransactionSizeInfo, WebAuthn,
+        Ed25519, Keyless, MlDsa44, Secp256k1Ecdsa, SlhDsaSha2128s, TransactionSizeInfo, WebAuthn,
     },
     util::timestamp,
 };
@@ -751,6 +751,13 @@ fn convert_signature(signature: &Signature) -> transaction::AnySignature {
                 },
             )),
         },
+        Signature::MlDsa44(s) => transaction::AnySignature {
+            r#type: transaction::any_signature::Type::MlDsa44 as i32,
+            signature: s.value.clone().into(),
+            signature_variant: Some(any_signature::SignatureVariant::MlDsa44(MlDsa44 {
+                signature: s.value.clone().into(),
+            })),
+        },
     }
 }
 
@@ -778,6 +785,10 @@ fn convert_public_key(public_key: &PublicKey) -> transaction::AnyPublicKey {
         },
         PublicKey::SlhDsa_Sha2_128s(p) => transaction::AnyPublicKey {
             r#type: transaction::any_public_key::Type::SlhDsaSha2128s as i32,
+            public_key: p.value.clone().into(),
+        },
+        PublicKey::MlDsa44(p) => transaction::AnyPublicKey {
+            r#type: transaction::any_public_key::Type::MlDsa44 as i32,
             public_key: p.value.clone().into(),
         },
     }
