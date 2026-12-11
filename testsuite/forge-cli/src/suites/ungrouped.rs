@@ -24,7 +24,7 @@ use aptos_forge::{
         SystemMetricsThreshold,
     },
     AdminContext, AdminTest, AptosContext, AptosTest, EmitJobMode, EmitJobRequest, ForgeConfig,
-    NetworkContext, NetworkContextSynchronizer, NetworkTest, NodeResourceOverride, Test,
+    NetworkContext, NetworkContextSynchronizer, NetworkTest, NodeResourceOverride, SwarmExt, Test,
     WorkflowProgress,
 };
 use aptos_logger::info;
