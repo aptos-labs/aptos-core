@@ -10,7 +10,7 @@ use prometheus::{
     proto::MetricFamily,
     Opts,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use sysinfo::{DiskRefreshKind, Disks};
 
 const DISK_SUBSYSTEM: &str = "disk";
@@ -74,6 +74,17 @@ impl Default for DiskMetricsCollector {
     }
 }
 
+/// Keeps the first entry for each label set and drops later entries with the same labels.
+fn dedup_by_labels<T>(
+    entries: impl IntoIterator<Item = ([String; 3], T)>,
+) -> Vec<([String; 3], T)> {
+    let mut seen_labels = HashSet::new();
+    entries
+        .into_iter()
+        .filter(|(labels, _)| seen_labels.insert(labels.clone()))
+        .collect()
+}
+
 impl Collector for DiskMetricsCollector {
     fn desc(&self) -> Vec<&Desc> {
         vec![&self.total_space, &self.available_space]
@@ -88,29 +99,35 @@ impl Collector for DiskMetricsCollector {
         let mut disks = disks.lock();
         disks.refresh_specifics(true, disk_refresh_kind());
 
-        disks
+        let disks = disks
             .iter()
             // Older sysinfo versions skipped disks without a known size.
             .filter(|disk| disk.total_space() != 0)
-            .flat_map(|disk| {
+            .map(|disk| {
+                let labels = [
+                    disk.name().to_string_lossy().into_owned(),
+                    format!("{:?}", disk.kind()),
+                    disk.file_system().to_string_lossy().into_owned(),
+                ];
+                (labels, (disk.total_space(), disk.available_space()))
+            });
+
+        // sysinfo lists one disk per mount point, so a device that is mounted at several paths
+        // (bind mounts in a container, for example) shows up several times with the same labels.
+        // Each label set is emitted once.
+        dedup_by_labels(disks)
+            .into_iter()
+            .flat_map(|(labels, (total_space, available_space))| {
                 let total_space = ConstMetric::new_counter(
                     self.total_space.clone(),
-                    disk.total_space() as f64,
-                    Some(&[
-                        disk.name().to_string_lossy().into_owned(),
-                        format!("{:?}", disk.kind()),
-                        disk.file_system().to_string_lossy().into_owned(),
-                    ]),
+                    total_space as f64,
+                    Some(&labels),
                 )
                 .unwrap();
                 let available_space = ConstMetric::new_counter(
                     self.available_space.clone(),
-                    disk.available_space() as f64,
-                    Some(&[
-                        disk.name().to_string_lossy().into_owned(),
-                        format!("{:?}", disk.kind()),
-                        disk.file_system().to_string_lossy().into_owned(),
-                    ]),
+                    available_space as f64,
+                    Some(&labels),
                 )
                 .unwrap();
 
@@ -123,8 +140,27 @@ impl Collector for DiskMetricsCollector {
 
 #[cfg(test)]
 mod tests {
-    use super::DiskMetricsCollector;
+    use super::{dedup_by_labels, DiskMetricsCollector};
     use prometheus::Registry;
+
+    fn labels(name: &str) -> [String; 3] {
+        [name.to_string(), "SSD".to_string(), "ext4".to_string()]
+    }
+
+    #[test]
+    fn test_dedup_by_labels_keeps_one_entry_per_label_set() {
+        let entries = vec![
+            (labels("/dev/md127"), 1),
+            (labels("/dev/md127"), 2),
+            (labels("/dev/nvme0n1p1"), 3),
+            (labels("/dev/md127"), 4),
+        ];
+
+        assert_eq!(dedup_by_labels(entries), vec![
+            (labels("/dev/md127"), 1),
+            (labels("/dev/nvme0n1p1"), 3),
+        ]);
+    }
 
     #[test]
     fn test_disk_collector_register() {
