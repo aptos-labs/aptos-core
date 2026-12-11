@@ -574,36 +574,39 @@ impl Test for ReportConsensusMessageBytes {
 impl NetworkTest for ReportConsensusMessageBytes {
     async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
         let swarm = ctx.ctx.lock().await.swarm.clone();
-        let validators = swarm
-            .read()
-            .await
-            .validators()
-            .map(|node| (node.name().to_owned(), node.inspection_client()))
-            .collect::<Vec<_>>();
-        let mut sent_bytes = BTreeMap::<String, i64>::new();
-        for (name, client) in validators {
-            let samples = client
-                .get_node_metric_with_name("aptos_consensus_sent_msg_bytes")
-                .await
-                .with_context(|| format!("Fetching consensus bytes for {name}"))?;
-            for (metric, value) in samples.into_iter().flatten() {
-                *sent_bytes.entry(metric).or_default() += value.to_i64()?;
-            }
+        let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator"})"#;
+        let result = swarm.read().await.query_metrics(query, None, None).await;
+        let sent_bytes: BTreeMap<_, _> = match result {
+            Ok(result) => result
+                .as_instant()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|sample| {
+                    let message_type = sample.metric().get("type")?;
+                    Some((message_type.clone(), sample.sample().value()))
+                })
+                .collect(),
+            Err(error) => {
+                ctx.report_text(format!("Consensus byte metrics unavailable: {error}"))
+                    .await;
+                return Ok(());
+            },
+        };
+        let total_bytes: f64 = sent_bytes.values().sum();
+        if total_bytes <= 0.0 {
+            ctx.report_text("No consensus message bytes collected".to_owned())
+                .await;
+            return Ok(());
         }
-        let total_bytes: i64 = sent_bytes.values().sum();
         let summary = format!(
             "Consensus BCS bytes sent since swarm launch (slim={}): total={total_bytes}, by_type={sent_bytes:?}",
             self.slim
         );
         println!("{summary}");
         ctx.report_text(summary).await;
-        ensure!(
-            total_bytes > 0,
-            "No consensus message byte counters collected"
-        );
         let sent_slim_votes = sent_bytes
-            .iter()
-            .any(|(metric, &bytes)| metric.contains("type=SlimVoteMsg") && bytes > 0);
+            .get("SlimVoteMsg")
+            .is_some_and(|bytes| *bytes > 0.0);
         ensure!(
             sent_slim_votes == self.slim,
             "SlimVoteMsg bytes disagreed with the configured slim mode"

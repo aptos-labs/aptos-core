@@ -23,22 +23,28 @@ use aptos_crypto::HashValue;
 use std::collections::BTreeMap;
 
 /// The number of rounds above the current round for which votes are kept.
-pub const MAX_FUTURE_VOTE_ROUNDS: Round = 2;
+pub const DEFAULT_FUTURE_VOTE_ROUNDS: Round = 2;
+const MAX_EXPERIMENTAL_FUTURE_VOTE_ROUNDS: Round = 30;
 
 /// The number of rounds above the highest ordered round for which order votes are kept.
 /// This is the same window that `RoundManager` accepts for regular order votes.
 pub const MAX_FUTURE_ORDER_VOTE_ROUNDS: Round = 100;
 
-#[derive(Default)]
 pub struct PendingSlimVotes {
+    max_future_vote_rounds: Round,
     votes: BTreeMap<Round, BTreeMap<Author, Vote>>,
     order_votes: BTreeMap<Round, BTreeMap<Author, OrderVote>>,
     timeouts: BTreeMap<Round, BTreeMap<Author, SlimRoundTimeoutMsg>>,
 }
 
 impl PendingSlimVotes {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(max_future_vote_rounds: Round) -> Self {
+        Self {
+            max_future_vote_rounds: max_future_vote_rounds.min(MAX_EXPERIMENTAL_FUTURE_VOTE_ROUNDS),
+            votes: BTreeMap::new(),
+            order_votes: BTreeMap::new(),
+            timeouts: BTreeMap::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -49,7 +55,9 @@ impl PendingSlimVotes {
     /// the window, or if the buffer already has a vote from the same author for that round.
     pub fn insert_vote(&mut self, current_round: Round, vote: Vote) -> bool {
         let round = vote.vote_data().proposed().round();
-        if round <= current_round || round > current_round.saturating_add(MAX_FUTURE_VOTE_ROUNDS) {
+        if round <= current_round
+            || round > current_round.saturating_add(self.max_future_vote_rounds)
+        {
             return false;
         }
         let votes = self.votes.entry(round).or_default();
@@ -123,7 +131,9 @@ impl PendingSlimVotes {
     /// author for that round.
     pub fn insert_timeout(&mut self, current_round: Round, timeout: SlimRoundTimeoutMsg) -> bool {
         let round = timeout.round();
-        if round < current_round || round > current_round.saturating_add(MAX_FUTURE_VOTE_ROUNDS) {
+        if round < current_round
+            || round > current_round.saturating_add(self.max_future_vote_rounds)
+        {
             return false;
         }
         let timeouts = self.timeouts.entry(round).or_default();
@@ -233,9 +243,9 @@ mod tests {
     #[test]
     fn timeouts_wait_for_their_round_and_qc() {
         let signers: Vec<_> = (0..3).map(|i| ValidatorSigner::random([i; 32])).collect();
-        let mut pending = PendingSlimVotes::new();
+        let mut pending = PendingSlimVotes::new(DEFAULT_FUTURE_VOTE_ROUNDS);
 
-        // Only rounds in [current, current + MAX_FUTURE_VOTE_ROUNDS] are kept.
+        // Only rounds in [current, current + DEFAULT_FUTURE_VOTE_ROUNDS] are kept.
         assert!(!pending.insert_timeout(10, slim_timeout(&signers[0], 9, 8)));
         assert!(pending.insert_timeout(10, slim_timeout(&signers[0], 10, 9)));
         assert!(pending.insert_timeout(10, slim_timeout(&signers[1], 10, 8)));
@@ -290,9 +300,9 @@ mod tests {
     #[test]
     fn votes_are_bounded_and_released_by_round() {
         let signers: Vec<_> = (0..3).map(|i| ValidatorSigner::random([i; 32])).collect();
-        let mut pending = PendingSlimVotes::new();
+        let mut pending = PendingSlimVotes::new(DEFAULT_FUTURE_VOTE_ROUNDS);
 
-        // Only rounds in (current, current + MAX_FUTURE_VOTE_ROUNDS] are kept.
+        // Only rounds in (current, current + DEFAULT_FUTURE_VOTE_ROUNDS] are kept.
         assert!(!pending.insert_vote(10, vote(&signers[0], 10)));
         assert!(pending.insert_vote(10, vote(&signers[0], 11)));
         assert!(pending.insert_vote(10, vote(&signers[1], 11)));
@@ -312,9 +322,26 @@ mod tests {
     }
 
     #[test]
+    fn larger_window_preserves_votes_and_timeouts_until_their_round() {
+        let signer = ValidatorSigner::random([1; 32]);
+        let mut pending = PendingSlimVotes::new(30);
+
+        assert!(pending.insert_vote(10, vote(&signer, 40)));
+        assert!(!pending.insert_vote(10, vote(&signer, 41)));
+        assert!(pending.insert_timeout(10, slim_timeout(&signer, 40, 9)));
+        assert!(!pending.insert_timeout(10, slim_timeout(&signer, 41, 9)));
+
+        assert!(pending.take_votes(39).is_empty());
+        assert!(pending.take_ready_timeouts(39, |_| true).is_empty());
+        assert_eq!(pending.take_votes(40).len(), 1);
+        assert!(pending.take_ready_timeouts(40, |_| false).is_empty());
+        assert_eq!(pending.take_ready_timeouts(40, |_| true).len(), 1);
+    }
+
+    #[test]
     fn order_votes_wait_for_their_qc() {
         let signers: Vec<_> = (0..2).map(|i| ValidatorSigner::random([i; 32])).collect();
-        let mut pending = PendingSlimVotes::new();
+        let mut pending = PendingSlimVotes::new(DEFAULT_FUTURE_VOTE_ROUNDS);
 
         assert!(!pending.insert_order_vote(5, order_vote(&signers[0], 5)));
         assert!(!pending

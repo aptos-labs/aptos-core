@@ -115,6 +115,9 @@ pub struct ConsensusConfig {
     /// the SyncInfo, also when a round stays stuck. A receiver without the QC asks the
     /// sender for its SyncInfo. Receivers accept both forms either way.
     pub slim_round_timeout_msgs: bool,
+    /// Experimental future-round window for slim votes and timeouts in failpoints builds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slim_future_vote_rounds: Option<u64>,
     /// EXPERIMENT ONLY. Interval of post-quantum (SLH-DSA) checkpoints of committed
     /// blocks, in milliseconds. 0 turns checkpoints off.
     pub pq_checkpoint_interval_ms: u64,
@@ -416,6 +419,7 @@ impl Default for ConsensusConfig {
             slim_opt_proposal_msgs: false,
             slim_proposal_msgs: false,
             slim_round_timeout_msgs: false,
+            slim_future_vote_rounds: None,
             pq_checkpoint_interval_ms: 0,
             proof_cache_capacity: 10_000,
             rand_rb_config: ReliableBroadcastConfig {

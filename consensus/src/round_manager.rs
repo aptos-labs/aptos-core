@@ -26,7 +26,9 @@ use crate::{
     network::NetworkSender,
     network_interface::ConsensusMsg,
     pending_order_votes::{OrderVoteReceptionResult, PendingOrderVotes},
-    pending_slim_votes::{PendingSlimVotes, MAX_FUTURE_ORDER_VOTE_ROUNDS},
+    pending_slim_votes::{
+        PendingSlimVotes, DEFAULT_FUTURE_VOTE_ROUNDS, MAX_FUTURE_ORDER_VOTE_ROUNDS,
+    },
     pending_votes::{VoteReceptionResult, VoteStatus},
     persistent_liveness_storage::PersistentLivenessStorage,
     quorum_store::types::BatchMsg,
@@ -575,6 +577,13 @@ impl RoundManager {
             .set(onchain_config.decoupled_execution() as i64);
         let vtxn_config = onchain_config.effective_validator_txn_config();
         debug!("vtxn_config={:?}", vtxn_config);
+        let future_vote_rounds = if cfg!(feature = "failpoints") {
+            local_config
+                .slim_future_vote_rounds
+                .unwrap_or(DEFAULT_FUTURE_VOTE_ROUNDS)
+        } else {
+            DEFAULT_FUTURE_VOTE_ROUNDS
+        };
         Self {
             epoch_state,
             block_store,
@@ -593,7 +602,7 @@ impl RoundManager {
             jwk_consensus_config,
             chunky_dkg_config,
             pending_order_votes: PendingOrderVotes::new(),
-            pending_slim_votes: PendingSlimVotes::new(),
+            pending_slim_votes: PendingSlimVotes::new(future_vote_rounds),
             last_sync_info_request: None,
             last_sync_info_reply: HashMap::new(),
             futures: FuturesUnordered::new(),

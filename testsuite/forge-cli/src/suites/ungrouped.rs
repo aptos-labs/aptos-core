@@ -4,6 +4,7 @@
 use super::{
     db::large_db_simple_test,
     land_blocking::set_compatibility_test_features,
+    realistic_environment::max_load_50_validators_genesis,
     realistic_workloads::{
         individual_workload_tests, mainnet_like_simulation_test, workload_mix_test,
         workload_vs_perf_benchmark,
@@ -84,6 +85,8 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
+        "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2)),
+        "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -371,6 +374,93 @@ fn changing_working_quorum_test_high_load() -> ForgeConfig {
             check_period_s: 53,
         },
     )
+}
+
+fn pq_slim_buffer_test(rounds: u64) -> ForgeConfig {
+    let mut suite = changing_working_quorum_test_helper(
+        40,
+        300,
+        100,
+        70,
+        true,
+        true,
+        true,
+        ChangingWorkingQuorumTest {
+            min_tps: 15,
+            always_healthy_nodes: 2,
+            max_down_nodes: 13,
+            num_large_validators: 0,
+            add_execution_delay: false,
+            check_period_s: 53,
+        },
+    );
+    let genesis = suite.genesis_helm_config_fn.take();
+    let validator_config = suite.validator_override_node_config_fn.take();
+    suite
+        .with_initial_fullnode_count(0)
+        .with_genesis_helm_config_fn(Arc::new(move |values| {
+            if let Some(configure) = &genesis {
+                configure(values);
+            }
+            max_load_50_validators_genesis(values);
+        }))
+        .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
+            if let Some(configure) = &validator_config {
+                configure(config, base_config);
+            }
+            config.consensus.slim_vote_msgs = true;
+            config.consensus.slim_proposal_msgs = false;
+            config.consensus.slim_opt_proposal_msgs = false;
+            config.consensus.slim_round_timeout_msgs = true;
+            config.consensus.slim_future_vote_rounds = Some(rounds);
+        }))
+        .add_network_test(super::super::ReportConsensusMessageBytes { slim: true })
+        .add_network_test(ReportSlimBufferMetrics { rounds })
+}
+
+struct ReportSlimBufferMetrics {
+    rounds: u64,
+}
+
+impl Test for ReportSlimBufferMetrics {
+    fn name(&self) -> &'static str {
+        "network::slim-buffer-metrics"
+    }
+}
+
+#[async_trait]
+impl NetworkTest for ReportSlimBufferMetrics {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query = r#"sum by (type, outcome) (aptos_consensus_slim_vote_msgs{role="validator"})"#;
+        let result = swarm.read().await.query_metrics(query, None, None).await;
+        let report = match result {
+            Ok(result) => {
+                let counts: std::collections::BTreeMap<_, _> = result
+                    .as_instant()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|sample| {
+                        let labels = sample.metric();
+                        let kind = labels.get("type")?;
+                        let outcome = labels.get("outcome")?;
+                        Some((format!("{kind}:{outcome}"), sample.sample().value()))
+                    })
+                    .collect();
+                format!(
+                    "Slim buffer window={} rounds outcomes={counts:?}",
+                    self.rounds
+                )
+            },
+            Err(error) => format!(
+                "Slim buffer metrics unavailable ({} rounds): {error}",
+                self.rounds
+            ),
+        };
+        println!("{report}");
+        ctx.report_text(report).await;
+        Ok(())
+    }
 }
 
 fn changing_working_quorum_test() -> ForgeConfig {

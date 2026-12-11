@@ -689,7 +689,7 @@ fn scaled_block_output_execution_config(multiplier: u64) -> OnChainExecutionConf
 
 /// Genesis for the 50-validator max load tests: randomness, Chunky DKG, and encrypted
 /// transactions are off, so that signature schemes are the only change between builds.
-fn max_load_50_validators_genesis(helm_values: &mut serde_yaml::Value) {
+pub(super) fn max_load_50_validators_genesis(helm_values: &mut serde_yaml::Value) {
     helm_values["chain"]["epoch_duration_secs"] = 300.into();
     helm_values["chain"]["on_chain_consensus_config"] =
         serde_yaml::to_value(OnChainConsensusConfig::default_for_genesis())
