@@ -490,16 +490,16 @@ mod tests {
     }
 
     #[test]
-    fn test_opt_batch_availability_checks_stored_size() {
+    fn test_opt_batch_availability_checks_stored_metadata() {
         let author = PeerId::random();
         let digest = HashValue::random();
         let batch_id = BatchId::new_for_test(1);
-        let batch_info = |num_txns, num_bytes| {
+        let batch_info = |author, num_txns, num_bytes| {
             BatchInfo::new(author, batch_id, 1, 20, digest, num_txns, num_bytes, 0)
         };
         let (commit_tx, _commit_rx) = futures::channel::mpsc::channel(1);
         let manager = QuorumStorePayloadManager::new(
-            Arc::new(LocalBatchReader(batch_info(2, 200))),
+            Arc::new(LocalBatchReader(batch_info(author, 2, 200))),
             Box::new(QuorumStoreCommitNotifier::new(commit_tx)),
             None,
             vec![author],
@@ -507,9 +507,13 @@ mod tests {
         );
 
         assert!(manager
-            .check_opt_batch_availability(&[batch_info(2, 200)], 10)
+            .check_opt_batch_availability(&[batch_info(author, 2, 200)], 10)
             .is_ok());
-        for metadata in [batch_info(1, 200), batch_info(2, 199)] {
+        for metadata in [
+            batch_info(author, 1, 200),
+            batch_info(author, 2, 199),
+            batch_info(PeerId::random(), 2, 200),
+        ] {
             assert!(matches!(
                 manager.check_opt_batch_availability(&[metadata], 10),
                 Err(PayloadAvailabilityError::MetadataMismatch(_)),

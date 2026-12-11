@@ -7,7 +7,7 @@ use crate::{
         batch_requester::BatchRequester,
         counters,
         quorum_store_db::QuorumStoreStorage,
-        types::{ensure_batch_metadata, Batch, PersistedValue, StorageMode},
+        types::{Batch, PersistedValue, StorageMode},
         utils::TimeExpirations,
     },
 };
@@ -602,18 +602,10 @@ struct BatchFetchUnit {
     fut: Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>,
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct BatchFetchKey {
-    digest: HashValue,
-    author: PeerId,
-    num_txns: u64,
-    num_bytes: u64,
-}
-
 pub struct BatchReaderImpl<T> {
     batch_store: Arc<BatchStore>,
     batch_requester: Arc<BatchRequester<T>>,
-    inflight_fetch_requests: Arc<Mutex<HashMap<BatchFetchKey, BatchFetchUnit>>>,
+    inflight_fetch_requests: Arc<Mutex<HashMap<HashValue, BatchFetchUnit>>>,
 }
 
 impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
@@ -632,16 +624,10 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
     ) -> Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>> {
         let mut responders = responders.into_iter().collect();
         let batch_digest = *batch_info.digest();
-        let fetch_key = BatchFetchKey {
-            digest: batch_digest,
-            author: batch_info.author(),
-            num_txns: batch_info.num_txns(),
-            num_bytes: batch_info.num_bytes(),
-        };
 
         self.inflight_fetch_requests
             .lock()
-            .entry(fetch_key)
+            .entry(batch_digest)
             .and_modify(|fetch_unit| {
                 fetch_unit.responders.lock().append(&mut responders);
             })
@@ -655,17 +641,21 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
 
                 let fut = async move {
                     defer!({
-                        inflight_requests_clone.lock().remove(&fetch_key);
+                        inflight_requests_clone.lock().remove(&batch_digest);
                     });
                     if let Ok(mut value) = batch_store.get_batch_from_local(&batch_digest) {
-                        ensure_batch_metadata(&batch_info, value.batch_info())?;
                         Ok(value.take_payload().expect("Must have payload"))
                     } else {
                         // Quorum store metrics
                         counters::MISSED_BATCHES_COUNT.inc();
                         let subscriber_rx = batch_store.subscribe(batch_digest);
                         let value = requester
-                            .request_batch(&batch_info, responders, subscriber_rx)
+                            .request_batch(
+                                batch_digest,
+                                batch_info.expiration(),
+                                responders,
+                                subscriber_rx,
+                            )
                             .await?
                             .with_proposal_retention(&batch_info);
                         let payload = value

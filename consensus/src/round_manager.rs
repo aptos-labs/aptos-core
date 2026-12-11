@@ -896,6 +896,7 @@ impl RoundManager {
             );
         }
 
+        self.block_store.check_payload(&proposal)?;
         self.process_verified_proposal(proposal).await
     }
 
@@ -2309,7 +2310,7 @@ impl RoundManager {
                         },
                         Err(err) => {
                             counters::CONSENSUS_PROPOSAL_PAYLOAD_FETCH_DURATION.with_label_values(&["error"]).observe(elapsed);
-                            warn!("unable to fetch payload for block {}: {}", id, err);
+                            warn!("Payload unavailable for voting on block {}: {:#}", id, err);
                         },
                     };
                 },

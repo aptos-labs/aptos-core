@@ -30,6 +30,10 @@ pub enum PayloadAvailabilityError {
     MetadataMismatch(#[from] anyhow::Error),
 }
 
+#[derive(Debug, Error)]
+#[error("Fetched optimistic batches are unavailable in local storage")]
+pub(crate) struct FetchedPayloadUnavailable;
+
 /// A trait that defines the interface for a payload manager. The payload manager is responsible for
 /// resolving the transactions in a block's payload.
 #[async_trait]

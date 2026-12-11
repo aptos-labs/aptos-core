@@ -6,10 +6,11 @@ use crate::{
     network::QuorumStoreSender,
     quorum_store::{
         counters,
-        types::{ensure_batch_metadata, BatchRequest, BatchResponse, PersistedValue},
+        types::{BatchRequest, BatchResponse, PersistedValue},
     },
 };
-use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt};
+use aptos_consensus_types::proof_of_store::BatchInfoExt;
+use aptos_crypto::HashValue;
 use aptos_executor_types::*;
 use aptos_infallible::Mutex;
 use aptos_logger::prelude::*;
@@ -99,12 +100,11 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
 
     pub(crate) async fn request_batch(
         &self,
-        batch_info: &BatchInfo,
+        digest: HashValue,
+        expiration: u64,
         responders: Arc<Mutex<BTreeSet<PeerId>>>,
         mut subscriber_rx: oneshot::Receiver<PersistedValue<BatchInfoExt>>,
     ) -> ExecutorResult<PersistedValue<BatchInfoExt>> {
-        let digest = *batch_info.digest();
-        let expiration = batch_info.expiration();
         let validator_verifier = self.validator_verifier.clone();
         let mut request_state = BatchRequesterState::new(responders, self.retry_limit);
         let network_sender = self.network_sender.clone();
@@ -135,7 +135,6 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match response {
                             Ok(BatchResponse::Batch(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
-                                ensure_batch_metadata(batch_info, batch.batch_info())?;
                                 return Ok(PersistedValue::from(batch).into());
                             }
                             // Short-circuit if the chain has moved beyond expiration
@@ -152,7 +151,6 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                             }
                             Ok(BatchResponse::BatchV2(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
-                                ensure_batch_metadata(batch_info, batch.batch_info())?;
                                 return Ok(batch.into());
                             }
                             Err(e) => {
@@ -165,7 +163,6 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match result {
                             Ok(persisted_value) => {
                                 counters::RECEIVED_BATCH_FROM_SUBSCRIPTION_COUNT.inc();
-                                ensure_batch_metadata(batch_info, persisted_value.batch_info())?;
                                 return Ok(persisted_value);
                             }
                             Err(err) => {

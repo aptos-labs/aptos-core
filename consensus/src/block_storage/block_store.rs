@@ -9,7 +9,7 @@ use crate::{
         BlockReader,
     },
     counters,
-    payload_manager::{PayloadAvailabilityError, TPayloadManager},
+    payload_manager::{FetchedPayloadUnavailable, PayloadAvailabilityError, TPayloadManager},
     persistent_liveness_storage::{
         PersistentLivenessStorage, RecoveryData, RootInfo, RootMetadata,
     },
@@ -606,8 +606,10 @@ impl BlockStore {
         let duration = deadline.saturating_sub(self.time_service.get_current_timestamp());
         tokio::time::timeout(duration, self.payload_manager.get_transactions(block, None))
             .await??;
-        self.check_payload(block)?;
-        Ok(())
+        self.check_payload(block).map_err(|error| match error {
+            PayloadAvailabilityError::Missing(_) => FetchedPayloadUnavailable.into(),
+            error @ PayloadAvailabilityError::MetadataMismatch(_) => error.into(),
+        })
     }
 
     pub fn check_denied_inline_transactions(

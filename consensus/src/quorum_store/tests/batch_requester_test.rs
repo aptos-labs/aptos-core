@@ -3,16 +3,22 @@
 
 use crate::{
     network::QuorumStoreSender,
+    payload_manager::{
+        FetchedPayloadUnavailable, PayloadAvailabilityError, QuorumStoreCommitNotifier,
+        QuorumStorePayloadManager, TPayloadManager,
+    },
     quorum_store::{
         batch_requester::BatchRequester,
         batch_store::{BatchReader, BatchReaderImpl, BatchStore},
         quorum_store_db::QuorumStoreDB,
         types::{Batch, BatchRequest, BatchResponse, PersistedValue},
     },
-    test_utils::create_vec_signed_transactions,
+    test_utils::{build_empty_tree_with_payload_manager, create_vec_signed_transactions},
 };
 use aptos_consensus_types::{
-    common::Author,
+    block::{block_test_utils::certificate_for_genesis, Block},
+    common::{Author, Payload},
+    payload::{OptQuorumStorePayload, PayloadExecutionLimit},
     proof_of_store::{
         BatchInfo, BatchInfoExt, BatchKind, ProofOfStore, SignedBatchInfo, TBatchInfo,
     },
@@ -133,62 +139,50 @@ async fn test_batch_request_exists() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            batch.batch_info(),
+            *batch.digest(),
+            batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
         .await;
     let expected: PersistedValue<BatchInfoExt> = PersistedValue::from(batch.clone()).into();
     assert_ok_eq!(result, expected);
+}
 
-    for (author, num_txns, num_bytes, expected_error) in [
-        (
-            validator_signer.author(),
-            batch.num_txns(),
-            batch.num_bytes(),
-            "but the batch author is",
-        ),
-        (
-            batch.author(),
-            batch.num_txns() + 1,
-            batch.num_bytes(),
-            "but the batch has",
-        ),
-        (
-            batch.author(),
-            batch.num_txns(),
-            batch.num_bytes() + 1,
-            "but the batch has",
-        ),
-    ] {
-        let proposal_info = BatchInfo::new(
-            author,
-            batch.batch_id(),
-            batch.epoch(),
-            batch.expiration(),
-            *batch.digest(),
-            num_txns,
-            num_bytes,
-            batch.gas_bucket_start(),
-        );
-        let (_subscriber_tx, subscriber_rx) = oneshot::channel();
-        let error = batch_requester
-            .request_batch(
-                &proposal_info,
-                Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
-                subscriber_rx,
-            )
-            .await
-            .expect_err("batch metadata must match the proposal");
-        assert!(error.to_string().contains(expected_error));
-    }
+fn block_with_batch(batch_info: BatchInfo, signer: &ValidatorSigner) -> Block {
+    Block::new_proposal(
+        Payload::OptQuorumStore(OptQuorumStorePayload::new(
+            Vec::<(BatchInfo, Vec<_>)>::new().into(),
+            vec![batch_info].into(),
+            Vec::<ProofOfStore<BatchInfo>>::new().into(),
+            PayloadExecutionLimit::None,
+        )),
+        1,
+        10,
+        certificate_for_genesis(),
+        signer,
+        vec![],
+    )
+    .unwrap()
+}
+
+fn payload_manager(reader: Arc<dyn BatchReader>, author: Author) -> Arc<QuorumStorePayloadManager> {
+    let (sender, _receiver) = futures::channel::mpsc::channel(1);
+    Arc::new(QuorumStorePayloadManager::new(
+        reader,
+        Box::new(QuorumStoreCommitNotifier::new(sender)),
+        None,
+        vec![author],
+        [(author, 0)].into(),
+    ))
 }
 
 #[tokio::test]
 async fn test_fetched_batch_preserves_metadata_for_relay() {
+    let txns = create_vec_signed_transactions(1);
     let batch = Batch::new_v2(
         BatchId::new_for_test(1),
-        create_vec_signed_transactions(1),
+        txns.clone(),
         10,
         50,
         AccountAddress::random(),
@@ -196,6 +190,7 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
         BatchKind::Normal,
     );
     let digest = *batch.digest();
+    let author = batch.author();
     let proposal_expiration = 55;
     let proposal = BatchInfo::new(
         batch.author(),
@@ -230,7 +225,7 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
         signer.clone(),
         0,
     );
-    let reader = BatchReaderImpl::new(
+    let reader = Arc::new(BatchReaderImpl::new(
         store.clone(),
         BatchRequester::new(
             10,
@@ -242,15 +237,32 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
             MockBatchRequester::new(BatchResponse::BatchV2(batch)),
             ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
         ),
-    );
+    ));
 
     let responder = AccountAddress::random();
-    let valid_fetch = reader.get_batch(proposal, vec![responder]);
-    let invalid_fetch = reader.get_batch(mismatched_proposal, vec![responder]);
-    let (valid, invalid) = tokio::join!(valid_fetch, invalid_fetch);
-    valid.unwrap();
-    let error = invalid.expect_err("a shared fetch must validate each proposal's metadata");
-    assert!(error.to_string().contains("but the batch has"));
+    let valid_fetch = reader.get_batch(proposal.clone(), vec![responder]);
+    let other_fetch = reader.get_batch(mismatched_proposal.clone(), vec![responder]);
+    assert!(valid_fetch.ptr_eq(&other_fetch));
+    let (valid, other) = tokio::join!(valid_fetch, other_fetch);
+    assert_eq!(valid.unwrap(), txns);
+    assert_eq!(other.unwrap(), txns);
+
+    let manager = payload_manager(reader, author);
+    let valid_block = block_with_batch(proposal, &signer);
+    let mismatched_block = block_with_batch(mismatched_proposal, &signer);
+    assert!(manager.check_payload_availability(&valid_block).is_ok());
+    assert!(matches!(
+        manager.check_payload_availability(&mismatched_block),
+        Err(PayloadAvailabilityError::MetadataMismatch(_))
+    ));
+    assert_eq!(
+        manager
+            .get_transactions(&mismatched_block, None)
+            .await
+            .unwrap()
+            .0,
+        txns
+    );
     let stored: Batch<BatchInfoExt> = store
         .get_batch_from_local(&digest)
         .unwrap()
@@ -259,6 +271,60 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
     stored.verify_with_digest(digest).unwrap();
     assert!(stored.is_v2());
     assert_eq!(stored.expiration(), proposal_expiration);
+}
+
+#[tokio::test]
+async fn test_wait_for_payload_requires_local_storage() {
+    let txns = create_vec_signed_transactions(1);
+    let signer = ValidatorSigner::random(None);
+    let batch = Batch::new(
+        BatchId::new_for_test(1),
+        txns.clone(),
+        1,
+        50,
+        signer.author(),
+        0,
+    );
+    let digest = *batch.digest();
+    let block = block_with_batch(batch.batch_info().clone(), &signer);
+    let db_path = TempPath::new();
+    let store = BatchStore::new(
+        1,
+        false,
+        0,
+        Arc::new(QuorumStoreDB::new(&db_path)),
+        0,
+        0,
+        1,
+        signer.clone(),
+        0,
+    );
+    let reader = Arc::new(BatchReaderImpl::new(
+        store,
+        BatchRequester::new(
+            1,
+            signer.author(),
+            1,
+            2,
+            100,
+            100,
+            MockBatchRequester::new(BatchResponse::Batch(batch)),
+            ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
+        ),
+    ));
+    let manager = payload_manager(reader.clone(), signer.author());
+    let block_store = build_empty_tree_with_payload_manager(manager.clone());
+
+    let error = block_store
+        .wait_for_payload(&block, Duration::from_secs(1))
+        .await
+        .expect_err("voting requires a locally available batch");
+    assert!(error.is::<FetchedPayloadUnavailable>());
+    assert!(reader.get_batch_info(&digest).is_none());
+    assert_eq!(
+        manager.get_transactions(&block, None).await.unwrap().0,
+        txns
+    );
 }
 
 fn create_ledger_info_with_timestamp(
@@ -342,7 +408,8 @@ async fn test_batch_request_not_exists_not_expired() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            batch.batch_info(),
+            *batch.digest(),
+            batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
@@ -386,7 +453,8 @@ async fn test_batch_request_not_exists_expired() {
     let (_subscriber_tx, subscriber_rx) = oneshot::channel();
     let result = batch_requester
         .request_batch(
-            batch.batch_info(),
+            *batch.digest(),
+            batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
         )
