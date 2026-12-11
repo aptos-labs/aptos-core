@@ -130,12 +130,6 @@ impl TimedFeatureOverride {
             (Replay, _ModuleComplexityCheck) => Some(true),
             // TODO: we may want to remove this before merging, but keep it for replay run.
             (Replay, UniformVariantFieldHandles) => Some(true),
-            // TODO: we may want to remove this before merging, but keep it for replay run.
-            (Replay, BoundVerifierConstructedTypes) => Some(true),
-            (Replay, ScriptComplexityCheck) => Some(true),
-            // TODO: we may want to remove this before merging, but keep it for replay run.
-            (Replay, MeterVariantInstantiationTables) => Some(true),
-            (Replay, LinkPublicAsPersistent) => Some(true),
             // Add overrides for testing here.
             (Testing, EntryCompatibility) => Some(true),
 
@@ -411,7 +405,6 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // TODO: set actual dates instead of the following dummy ones.
             // Note: Set to a future date so forge's framework-upgrade compat test runs
             // with this feature off (see MeterClosureTypeArguments).
             (BoundVerifierConstructedTypes, TESTING) => Los_Angeles
@@ -419,11 +412,11 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
             (BoundVerifierConstructedTypes, TESTNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .with_ymd_and_hms(2026, 12, 17, 18, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
             (BoundVerifierConstructedTypes, MAINNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 
@@ -435,11 +428,11 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
             (ScriptComplexityCheck, TESTNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .with_ymd_and_hms(2026, 12, 17, 18, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
             (ScriptComplexityCheck, MAINNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 
@@ -451,23 +444,22 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
             (MeterVariantInstantiationTables, TESTNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .with_ymd_and_hms(2026, 12, 17, 18, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
             (MeterVariantInstantiationTables, MAINNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 14, 0, 0)
+                .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 
             // For testing, time set to 1 hour after the beginning of time to test the old and new behaviors in tests.
             (LinkPublicAsPersistent, TESTING) => BEGINNING_OF_TIME.with_hour(1).unwrap(),
-            // TODO: set actual dates instead of the following dummy ones.
             (LinkPublicAsPersistent, TESTNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .with_ymd_and_hms(2026, 12, 17, 18, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
             (LinkPublicAsPersistent, MAINNET) => Los_Angeles
-                .with_ymd_and_hms(2026, 12, 31, 10, 0, 0)
+                .with_ymd_and_hms(2026, 12, 22, 12, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
 
@@ -716,6 +708,55 @@ mod test {
                 assert!(!before.is_enabled(flag), "{flag:?} activated early");
                 assert!(at.is_enabled(flag), "{flag:?} did not activate on time");
             }
+        }
+    }
+
+    #[test]
+    fn test_v1_50_hotfix_activation_times() {
+        use TimedFeatureFlag::*;
+
+        let flags = [
+            BoundVerifierConstructedTypes,
+            ScriptComplexityCheck,
+            MeterVariantInstantiationTables,
+            LinkPublicAsPersistent,
+        ];
+        for (chain_id, activation_time) in [
+            (ChainId::testnet(), (2026, 12, 17, 18)),
+            (ChainId::mainnet(), (2026, 12, 22, 12)),
+        ] {
+            let activation_micros = Los_Angeles
+                .with_ymd_and_hms(
+                    activation_time.0,
+                    activation_time.1,
+                    activation_time.2,
+                    activation_time.3,
+                    0,
+                    0,
+                )
+                .unwrap()
+                .timestamp_micros() as u64;
+            let before = TimedFeaturesBuilder::new(chain_id, activation_micros - 1);
+            let at = TimedFeaturesBuilder::new(chain_id, activation_micros);
+
+            for flag in flags {
+                assert!(!before.is_enabled(flag), "{flag:?} activated early");
+                assert!(at.is_enabled(flag), "{flag:?} did not activate on time");
+            }
+        }
+    }
+
+    #[test]
+    fn test_v1_50_hotfix_flags_follow_chain_time_in_replay() {
+        use TimedFeatureFlag::*;
+
+        for flag in [
+            BoundVerifierConstructedTypes,
+            ScriptComplexityCheck,
+            MeterVariantInstantiationTables,
+            LinkPublicAsPersistent,
+        ] {
+            assert_eq!(TimedFeatureOverride::Replay.get_override(flag), None);
         }
     }
 }
