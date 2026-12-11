@@ -10,6 +10,7 @@ use aptos_consensus_types::{
 use aptos_executor_types::*;
 use aptos_types::transaction::SignedTransaction;
 use async_trait::async_trait;
+use thiserror::Error;
 
 mod co_payload_manager;
 mod direct_mempool_payload_manager;
@@ -20,6 +21,18 @@ pub use direct_mempool_payload_manager::DirectMempoolPayloadManager;
 #[cfg(test)]
 pub use quorum_store_payload_manager::TQuorumStoreCommitNotifier;
 pub use quorum_store_payload_manager::{QuorumStoreCommitNotifier, QuorumStorePayloadManager};
+
+#[derive(Debug, Error)]
+pub enum PayloadAvailabilityError {
+    #[error("Optimistic batches missing from local storage")]
+    Missing(BitVec),
+    #[error(transparent)]
+    MetadataMismatch(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Error)]
+#[error("Fetched optimistic batches are unavailable in local storage")]
+pub(crate) struct FetchedPayloadUnavailable;
 
 /// A trait that defines the interface for a payload manager. The payload manager is responsible for
 /// resolving the transactions in a block's payload.
@@ -45,7 +58,7 @@ pub trait TPayloadManager: Send + Sync {
     /// Check if the transactions corresponding are available. This is specific to payload
     /// manager implementations. For optimistic quorum store, we only check if optimistic
     /// batches are available locally.
-    fn check_payload_availability(&self, block: &Block) -> Result<(), BitVec>;
+    fn check_payload_availability(&self, block: &Block) -> Result<(), PayloadAvailabilityError>;
 
     /// Get the transactions in a block's payload. This function returns a vector of transactions.
     async fn get_transactions(
