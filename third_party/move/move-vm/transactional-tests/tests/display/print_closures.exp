@@ -1,0 +1,9 @@
+processed 3 tasks
+task 0 lines 1-26:  publish [module 0x42::print_closures {]
+task 1 lines 28-28:  run 0x42::print_closures::store --signers 0x42
+task 2 lines 30-30:  view --address 0x42 --resource 0x42::print_closures::Holder
+key 0x42::print_closures::Holder {
+    capture_first: 0x42::print_closures::add2(5)
+    capture_ends: 0x42::print_closures::add3(5, _, 7)
+    capture_none: 0x42::print_closures::add3()
+}

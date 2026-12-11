@@ -7,7 +7,7 @@ Move supports closures (function values) via three bytecode instructions:
 - `PackClosure(func, mask)` / `PackClosureGeneric(func, mask)` — create a closure by partially applying arguments
 - `CallClosure(sig)` — invoke a closure value
 
-A `ClosureMask` is a `u64` bitmask indicating which of the function's parameters are captured at pack time vs. provided at call time. For example, for `f(a, _, b, _)` with mask `0b0101`, positions 0 and 2 are captured. At call time, the caller provides the remaining (uncaptured) arguments, and the runtime reconstructs the full argument list by interleaving captured and provided values.
+A `ClosureMask` is a `u64` bitmask indicating which of the function's parameters are captured at pack time vs. provided at call time. For example, for `f(a, _, b, _)` with mask `0b0101`, positions 0 and 2 are captured. Only positions 0 through 63 can be captured; a target may have more parameters, and those past position 63 are always provided. At call time, the caller provides the remaining (uncaptured) arguments, and the runtime reconstructs the full argument list by interleaving captured and provided values.
 
 The destacking pass translates these stack-based instructions into explicit named slots. The missing piece is the runtime: value representation, micro-ops, GC integration, and the calling convention for closures.
 
@@ -148,7 +148,7 @@ PackClosure(Box<PackClosureOp>)
 struct PackClosureOp {
     dst: FrameOffset,
     func_ref: ClosureFuncRef,
-    mask: u64,
+    mask: ClosureMask,
     /// Descriptor for the ClosureCapturedData (Materialized) heap object.
     captured_descriptor_id: DescriptorId,
     /// Each captured value's frame location and byte size, in mask order.

@@ -124,7 +124,7 @@ use crate::{
     FunctionPtr,
 };
 use move_binary_format::file_format::ConstantPoolIndex;
-use move_core_types::int256::U256;
+use move_core_types::{function::ClosureMask, int256::U256};
 use std::fmt;
 
 // Submodules for instruction.
@@ -252,8 +252,9 @@ pub struct PackClosureOp {
     pub dst: FrameOffset,
     /// Target function.
     pub func_ref: ClosureFuncRef,
-    /// Bitmask of which function parameters are captured vs provided.
-    pub mask: u64,
+    /// Bit `i` is set when parameter `i` (zero-based) is captured. The caller
+    /// supplies all other arguments, including those at indices 64 and above.
+    pub mask: ClosureMask,
     /// Whether the target is persistent (public or `#[persistent]`). Only a
     /// closure over a persistent target can be serialized.
     pub persistent: bool,
@@ -1237,9 +1238,9 @@ pub enum MicroOp {
     /// parameter region (using the mask and the callee's `param_slots`),
     /// then performs the standard call protocol.
     ///
-    /// For v0 this only supports `ClosureFuncRef::Resolved` closures whose
-    /// captured data is `Materialized`. A raw-captured-data path (for
-    /// closures loaded from storage) is future work.
+    /// The first call resolves an `Unresolved` target and decodes any `Raw`
+    /// captures into `MaterializedRaw`. Later calls reuse the resolved target
+    /// and decoded captures. Decoding **MAY TRIGGER GC**.
     CallClosure(Box<CallClosureOp>),
 
     //======================================================================
@@ -1972,7 +1973,7 @@ impl fmt::Display for MicroOp {
             MicroOp::PackClosure(op) => {
                 write!(
                     f,
-                    "PackClosure [{}] <- func_ref={}, mask={:b}, persistent={}, captured_desc=",
+                    "PackClosure [{}] <- func_ref={}, mask={}, persistent={}, captured_desc=",
                     op.dst.0, op.func_ref, op.mask, op.persistent
                 )?;
                 match op.captured_data_descriptor_id {
@@ -2191,21 +2192,16 @@ const _: () = assert!(VEC_DATA_OFFSET.is_multiple_of(MAX_ALIGN));
 // 8-byte header lives at `obj_ptr - 8`; allocator bookkeeping is hidden
 // from per-type layouts.
 //
-// `func_ref` is an inline `ClosureFuncRef` enum. Reserved as 16 bytes to
-// leave room for a future `Unresolved` variant; v0 uses only `Resolved`:
-//
-//   within func_ref:
-//     offset 0:  tag (u8)   — FUNC_REF_TAG_RESOLVED = 0
+// The 16-byte `func_ref` region has the following layout:
+//     offset 0:  target tag (u8, 0 = Resolved, 1 = Unresolved)
 //     offset 1:  closure flags (u8)
 //     offset 2:  padding (6 bytes)
-//     offset 8:  payload (8-byte pointer)
+//     offset 8:  pointer to `Function` (Resolved) or `FunctionRef` (Unresolved)
 //
 // The flags byte describes the closure, not its target, so resolving an
 // `Unresolved` func-ref leaves it unchanged.
 
-/// Reserved size for an inline `ClosureFuncRef` inside a closure heap object.
-/// Sized to accommodate a future `Unresolved` variant without on-disk layout
-/// changes.
+/// Byte length of the closure object's inline `func_ref` region.
 pub const CLOSURE_FUNC_REF_SIZE: usize = 16;
 
 /// Offset of the `func_ref` field within a closure heap object's data region.

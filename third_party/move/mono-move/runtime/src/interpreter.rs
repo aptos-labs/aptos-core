@@ -18,9 +18,9 @@ use crate::{
     },
     invariant_violation,
     memory::{
-        copy_8, read_account_address, read_bool, read_closure_persistent, read_descriptor,
-        read_enum_tag, read_fat_ptr, read_int, read_obj_size, read_ptr, read_u32, read_u64,
-        read_u8, read_vec_len, vec_elem_ptr, write_bool, write_closure_func_ref_and_mask,
+        copy_8, read_account_address, read_bool, read_closure_mask, read_closure_persistent,
+        read_descriptor, read_enum_tag, read_fat_ptr, read_int, read_obj_size, read_ptr, read_u32,
+        read_u64, read_u8, read_vec_len, vec_elem_ptr, write_bool, write_closure_func_ref_and_mask,
         write_enum_tag, write_fat_ptr, write_int, write_ptr, write_u32, write_u64, write_u8,
         MemoryRegion,
     },
@@ -63,13 +63,14 @@ use mono_move_core::{
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID, CLOSURE_FUNC_REF_OFFSET,
-    CLOSURE_MASK_OFFSET, FRAME_METADATA_SIZE, FUNC_REF_PAYLOAD_OFFSET, FUNC_REF_TAG_OFFSET,
-    FUNC_REF_TAG_RESOLVED, FUNC_REF_TAG_UNRESOLVED, MAX_ALIGN, OBJECT_HEADER_SIZE,
+    FRAME_METADATA_SIZE, FUNC_REF_PAYLOAD_OFFSET, FUNC_REF_TAG_OFFSET, FUNC_REF_TAG_RESOLVED,
+    FUNC_REF_TAG_UNRESOLVED, MAX_ALIGN, OBJECT_HEADER_SIZE,
 };
 use mono_move_global_context::LoadedModule;
 use mono_move_loader::{Loader, ModuleReadSet};
 use move_core_types::{
     account_address::AccountAddress,
+    function::ClosureMask,
     identifier::{IdentStr, Identifier},
     int256::{I256, U256},
     language_storage::ModuleId,
@@ -657,7 +658,11 @@ fn stored_closure_target_not_persistent(callee: &Function) -> VMInternalError {
 /// at the call site, as V1's runtime type checks do. Each provided argument must
 /// be assignable to the callee's parameter, and each callee result to the
 /// expected result.
-fn check_closure_signature(callee: &Function, mask: u64, closure_ty: InternedType) -> VMResult<()> {
+fn check_closure_signature(
+    callee: &Function,
+    mask: ClosureMask,
+    closure_ty: InternedType,
+) -> VMResult<()> {
     let Type::Function { args, results, .. } = view_type(closure_ty) else {
         invariant_violation!(ClosureTypeNotFunction);
     };
@@ -668,7 +673,7 @@ fn check_closure_signature(callee: &Function, mask: u64, closure_ty: InternedTyp
         .param_tys
         .iter()
         .enumerate()
-        .filter(|(param_idx, _)| (mask >> param_idx) & 1 == 0)
+        .filter(|&(param_idx, _)| !mask.is_captured(param_idx))
         .map(|(_, &ty)| ty);
     let params_match = params.clone().count() == args.len()
         && params
@@ -3504,7 +3509,7 @@ impl InterpreterContext<'_> {
             // local `closure` above would dangle. A `Resolved` closure re-reads
             // the same pointer.
             let closure = read_ptr(fp, op.closure_src);
-            let mask = read_u64(closure, CLOSURE_MASK_OFFSET);
+            let mask = read_closure_mask(closure);
             let captured_data = read_ptr(closure, CLOSURE_CAPTURED_DATA_PTR_OFFSET);
 
             // Callee-dependent validation runs once, on the first resolution of
@@ -3517,13 +3522,16 @@ impl InterpreterContext<'_> {
             // immutable, so re-validation is unnecessary.
             if resolved_now {
                 let num_params = callee.param_slots.len();
-                if num_params > 64 {
-                    invariant_violation!(TooManyClosureParams { num_params });
-                }
                 // The mask must not reference parameters the resolved callee
                 // lacks, or the captured-read cursor below would desync.
-                if num_params < 64 && (mask >> num_params) != 0 {
-                    invariant_violation!(ClosureMaskExceedsParams { mask, num_params });
+                if mask
+                    .max_captured()
+                    .is_some_and(|max_captured| max_captured >= num_params)
+                {
+                    invariant_violation!(ClosureMaskExceedsParams {
+                        mask: mask.bits(),
+                        num_params
+                    });
                 }
                 // A closure marked persistent, as every closure read from
                 // storage is, must call a persistent function. Only those have
@@ -3539,7 +3547,7 @@ impl InterpreterContext<'_> {
                 check_closure_signature(callee, mask, op.closure_ty)?;
             }
 
-            let captured_data = if mask == 0 {
+            let captured_data = if mask == ClosureMask::empty() {
                 captured_data
             } else {
                 if captured_data.is_null() {
@@ -3623,12 +3631,11 @@ impl InterpreterContext<'_> {
             // overwrite provided arguments before they are read.
             let mut cursor = 0usize;
             let mut provided_idx = 0usize;
-            for (i, pslot) in callee.param_slots.iter().enumerate() {
+            for (param_idx, pslot) in callee.param_slots.iter().enumerate() {
                 let param_size = pslot.size;
                 // Destination is the parameter's aligned offset in the callee frame.
                 let dst = new_fp.add(pslot.offset.0 as usize);
-                let is_captured = (mask >> i) & 1 != 0;
-                if is_captured {
+                if mask.is_captured(param_idx) {
                     let (offset, next) = next_captured_value_offset(
                         cursor,
                         param_size as usize,
@@ -3648,7 +3655,7 @@ impl InterpreterContext<'_> {
                         invariant_violation!(ClosureArgSizeMismatch {
                             provided_idx,
                             provided_size: slot.size,
-                            param_idx: i,
+                            param_idx,
                             param_size,
                         });
                     }
@@ -3686,7 +3693,7 @@ impl InterpreterContext<'_> {
     unsafe fn check_packed_captures(
         &self,
         callee: &Function,
-        mask: u64,
+        mask: ClosureMask,
         captured_data: *const u8,
     ) -> VMResult<()> {
         let guard = self.loader.guard();
@@ -3697,18 +3704,20 @@ impl InterpreterContext<'_> {
         let Some(LayoutKind::Struct { fields: packed }) = guard.layout(id).map(|l| &l.kind) else {
             invariant_violation!(ClosureCapturedValuesLayoutMissing { id: id.as_u32() });
         };
-        let captured = mask.count_ones() as usize;
+        let captured = usize::from(mask.captured_count());
         if packed.len() != captured {
             invariant_violation!(ClosureCapturedCountMismatch {
                 packed: packed.len(),
                 captured,
             });
         }
-        let mut capture_idx = 0usize;
-        for (param_idx, &param_ty) in callee.param_tys.iter().enumerate() {
-            if (mask >> param_idx) & 1 == 0 {
-                continue;
-            }
+        for (capture_idx, (param_idx, &param_ty)) in callee
+            .param_tys
+            .iter()
+            .enumerate()
+            .filter(|&(param_idx, _)| mask.is_captured(param_idx))
+            .enumerate()
+        {
             let Some(param_id) = guard.layout_id(param_ty) else {
                 invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
             };
@@ -3722,7 +3731,6 @@ impl InterpreterContext<'_> {
                     param_id: param_id.as_u32(),
                 });
             }
-            capture_idx += 1;
         }
         Ok(())
     }
@@ -3745,7 +3753,7 @@ impl InterpreterContext<'_> {
         &mut self,
         regs: VMRegisters,
         callee: &Function,
-        mask: u64,
+        mask: ClosureMask,
         closure_src: FrameOffset,
     ) -> VMResult<*mut u8> {
         let guard = self.loader.guard();
@@ -3753,14 +3761,14 @@ impl InterpreterContext<'_> {
         // The values region is laid out from the callee's parameters. The GC
         // traces exactly the pointers each capture's layout holds, as it does
         // for a packed closure's captures.
-        let mut capture_layouts = Vec::with_capacity(mask.count_ones() as usize);
+        let mut capture_layouts = Vec::with_capacity(usize::from(mask.captured_count()));
         let mut pointer_offsets = vec![];
         let mut values_size = 0usize;
         for (capture_idx, (param_idx, pslot)) in callee
             .param_slots
             .iter()
             .enumerate()
-            .filter(|(param_idx, _)| (mask >> param_idx) & 1 != 0)
+            .filter(|&(param_idx, _)| mask.is_captured(param_idx))
             .enumerate()
         {
             let ty = callee.param_tys[param_idx];
