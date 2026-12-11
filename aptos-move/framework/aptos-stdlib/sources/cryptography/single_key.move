@@ -1,5 +1,10 @@
 /// This module implements Single Key representations of public keys.
-/// It is used to represent public keys for the Ed25519, SECP256K1, WebAuthn, and Keyless schemes in a unified way.
+/// It is used to represent public keys for the Ed25519, SECP256K1, WebAuthn, Keyless, Federated Keyless,
+/// SLH-DSA-SHA2-128s, and ML-DSA-44 schemes in a unified way.
+///
+/// SLH-DSA-SHA2-128s and ML-DSA-44 public keys are only accepted while the `SLH_DSA_SHA2_128S_SIGNATURE` and
+/// `ML_DSA_44_SIGNATURE` feature flags, respectively, are on. Transactions signed with these keys are rejected while
+/// the flag is off, so this keeps accounts from being rotated to a key they cannot use yet.
 
 module aptos_std::single_key {
     use aptos_std::bcs_stream::{Self, deserialize_u8};
@@ -9,7 +14,10 @@ module aptos_std::single_key {
     use aptos_std::secp256r1;
     use aptos_std::bcs;
     use aptos_std::federated_keyless;
+    use aptos_std::slh_dsa_sha2_128s;
+    use aptos_std::ml_dsa_44;
     use std::error;
+    use std::features;
     use std::hash;
 
     // Error codes
@@ -20,6 +28,9 @@ module aptos_std::single_key {
 
     /// There are extra bytes in the input when deserializing a Single Key public key.
     const E_INVALID_SINGLE_KEY_EXTRA_BYTES: u64 = 2;
+
+    /// The public key type is known, but the feature flag that enables its signature scheme is off.
+    const E_PUBLIC_KEY_TYPE_NOT_ENABLED: u64 = 3;
 
     //
     // Constants
@@ -44,16 +55,26 @@ module aptos_std::single_key {
     /// Scheme identifier for Federated Keyless single keys.
     const FEDERATED_KEYLESS_PUBLIC_KEY_TYPE: u8 = 4;
 
+    /// Scheme identifier for SLH-DSA-SHA2-128s single keys.
+    const SLH_DSA_SHA2_128S_PUBLIC_KEY_TYPE: u8 = 5;
+
+    /// Scheme identifier for ML-DSA-44 single keys.
+    const ML_DSA_44_PUBLIC_KEY_TYPE: u8 = 6;
+
     //
     // Structs
     //
 
+    /// The variant order must match `AnyPublicKey` in `types/src/transaction/authenticator.rs`: BCS encodes a
+    /// variant by its index, and `to_authentication_key` hashes that encoding. New variants may only be appended.
     enum AnyPublicKey has copy, drop, store {
         Ed25519{pk: ed25519::UnvalidatedPublicKey},
         Secp256k1Ecdsa{pk: secp256k1::ECDSARawPublicKey},
         Secp256r1Ecdsa{pk: secp256r1::ECDSARawPublicKey},
         Keyless{pk: keyless::PublicKey},
-        FederatedKeyless{pk: federated_keyless::PublicKey}
+        FederatedKeyless{pk: federated_keyless::PublicKey},
+        SlhDsa_Sha2_128s{pk: slh_dsa_sha2_128s::PublicKey},
+        MlDsa44{pk: ml_dsa_44::PublicKey}
     }
 
     //
@@ -71,6 +92,7 @@ module aptos_std::single_key {
     }
 
     /// Deserializes a Single Key public key from a BCS stream.
+    /// Aborts with `E_PUBLIC_KEY_TYPE_NOT_ENABLED` on an SLH-DSA-SHA2-128s or ML-DSA-44 key whose feature flag is off.
     public fun deserialize_any_public_key(stream: &mut bcs_stream::BCSStream): AnyPublicKey {
         let scheme_id = bcs_stream::deserialize_u8(stream);
         let pk: AnyPublicKey;
@@ -87,6 +109,17 @@ module aptos_std::single_key {
             pk = AnyPublicKey::Keyless{pk: keyless::deserialize_public_key(stream)};
         } else if (scheme_id == FEDERATED_KEYLESS_PUBLIC_KEY_TYPE) {
             pk = AnyPublicKey::FederatedKeyless{pk: federated_keyless::deserialize_public_key(stream)}
+        } else if (scheme_id == SLH_DSA_SHA2_128S_PUBLIC_KEY_TYPE) {
+            assert!(
+                features::slh_dsa_sha2_128s_signature_enabled(),
+                error::invalid_state(E_PUBLIC_KEY_TYPE_NOT_ENABLED)
+            );
+            let public_key_bytes = bcs_stream::deserialize_vector(stream, |x| deserialize_u8(x));
+            pk = AnyPublicKey::SlhDsa_Sha2_128s{pk: slh_dsa_sha2_128s::new_public_key_from_bytes(public_key_bytes)}
+        } else if (scheme_id == ML_DSA_44_PUBLIC_KEY_TYPE) {
+            assert!(features::ml_dsa_44_signature_enabled(), error::invalid_state(E_PUBLIC_KEY_TYPE_NOT_ENABLED));
+            let public_key_bytes = bcs_stream::deserialize_vector(stream, |x| deserialize_u8(x));
+            pk = AnyPublicKey::MlDsa44{pk: ml_dsa_44::new_public_key_from_bytes(public_key_bytes)}
         } else {
             abort error::invalid_argument(E_INVALID_PUBLIC_KEY_TYPE);
         };
