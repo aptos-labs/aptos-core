@@ -1420,9 +1420,12 @@ mod tests {
         }
         let config_shard = ON_CHAIN_CONFIG_KEY.get_shard_id();
 
-        // Each of `keys` takes 33 bytes (key hash and a 1-byte value), so either cap keeps the
-        // newest item in each shard, except that the config alone exceeds the byte cap.
-        for (max_items, max_bytes, num_hot_in_config_shard) in [(1, u64::MAX, 1), (100, 33, 0)] {
+        // Each of `keys` takes 33 bytes (key hash and a 1-byte value), so a cap of 1 item or 33
+        // bytes keeps the newest item in each shard, except that the config alone exceeds the byte
+        // cap. A cap of 0 items keeps nothing.
+        for (max_items, max_bytes, max_hot, num_hot_in_config_shard) in
+            [(1, u64::MAX, 1, 1), (100, 33, 1, 0), (0, u64::MAX, 0, 0)]
+        {
             let empty = LedgerState::new_empty(TEST_CONFIG);
             // Like a reconfig txn, v1 shrinks the hot state and is a checkpoint.
             let write_sets = [creations(&keys), vec![(
@@ -1435,7 +1438,7 @@ mod tests {
                 let num_hot = if shard_id == config_shard {
                     num_hot_in_config_shard
                 } else {
-                    num_keys[shard_id].min(1)
+                    num_keys[shard_id].min(max_hot)
                 };
                 assert_eq!(state.num_hot_items(shard_id), num_hot);
                 let [before, at_change] = &updates.shards[shard_id][..] else {
@@ -1448,7 +1451,7 @@ mod tests {
                 assert!(evictions.values().all(|op| op.eviction_version == 1));
             }
             let config = state.hot_state_config;
-            assert_eq!(config.max_items(0).get() as u64, max_items);
+            assert_eq!(config.max_items(0) as u64, max_items);
             assert_eq!(config.max_bytes(0) as u64, max_bytes);
         }
     }

@@ -259,7 +259,7 @@ impl Default for RocksdbConfigs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HotStateConfig {
-    /// Max number of items in each shard.
+    /// Max number of items in each shard. Zero keeps the hot state empty.
     pub max_items_per_shard: usize,
     /// Max sum of key and value sizes in each shard, counting each key as its 32-byte hash, which is
     /// all the hot state keeps. Values vary a lot in size, so capping the item count alone doesn't
