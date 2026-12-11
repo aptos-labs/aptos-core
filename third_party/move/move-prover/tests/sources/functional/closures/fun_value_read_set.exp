@@ -1,0 +1,104 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_value_read_set.move:97:9
+   │
+97 │         ensures false;
+   │         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_value_read_set.move:91: f_two_closures_absurd
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_read_set.move:92: f_two_closures_absurd
+   =     at tests/sources/functional/closures/fun_value_read_set.move:93: f_two_closures_absurd
+   =     at tests/sources/functional/closures/fun_value_read_set.move:97: f_two_closures_absurd (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:105:5
+    │
+103 │           t_apply(|x| set_other(x), a);
+    │           ---------------------------- abort happened here with code 0x0
+104 │       }
+105 │ ╭     spec f_two_closures_aborts {
+106 │ │         aborts_if !exists<C>(a);
+107 │ │         aborts_if C[a].n + 1 > MAX_U64;
+108 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:101: f_two_closures_aborts
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:102: f_two_closures_aborts
+    =     at tests/sources/functional/closures/fun_value_read_set.move:103: f_two_closures_aborts
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:132:9
+    │
+132 │         ensures Other[a].m == 7;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:123: f_first_only
+    =     at tests/sources/functional/closures/fun_value_read_set.move:131: f_first_only (spec)
+    =     at tests/sources/functional/closures/fun_value_read_set.move:123: f_first_only
+    =         a = <redacted>
+    =         both = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:124: f_first_only
+    =     at tests/sources/functional/closures/fun_value_read_set.move:125: f_first_only
+    =     at tests/sources/functional/closures/fun_value_read_set.move:126: f_first_only
+    =     at tests/sources/functional/closures/fun_value_read_set.move:123: f_first_only
+    =     at tests/sources/functional/closures/fun_value_read_set.move:132: f_first_only (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:142:9
+    │
+142 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:135: f_closure_and_unknown
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:136: f_closure_and_unknown
+    =     at tests/sources/functional/closures/fun_value_read_set.move:137: f_closure_and_unknown
+    =     at tests/sources/functional/closures/fun_value_read_set.move:142: f_closure_and_unknown (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:166:9
+    │
+166 │         ensures G<bool>[a].n == old(G<bool>[a].n) + 2;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:159: f_generic
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:160: f_generic
+    =     at tests/sources/functional/closures/fun_value_read_set.move:161: f_generic
+    =     at tests/sources/functional/closures/fun_value_read_set.move:162: f_generic
+    =     at tests/sources/functional/closures/fun_value_read_set.move:166: f_generic (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:198:9
+    │
+198 │         ensures result == C[a].n + C[a].n;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:192: f_get_both
+    =     at tests/sources/functional/closures/fun_value_read_set.move:197: f_get_both (spec)
+    =     at tests/sources/functional/closures/fun_value_read_set.move:192: f_get_both
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:193: f_get_both
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:198: f_get_both (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_read_set.move:221:9
+    │
+221 │         ensures result == 0;
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_read_set.move:213: f_get_after_write
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:214: f_get_after_write
+    =         before = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:215: f_get_after_write
+    =     at tests/sources/functional/closures/fun_value_read_set.move:216: f_get_after_write
+    =     at tests/sources/functional/closures/fun_value_read_set.move:217: f_get_after_write
+    =     at tests/sources/functional/closures/fun_value_read_set.move:213: f_get_after_write
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/fun_value_read_set.move:221: f_get_after_write (spec)

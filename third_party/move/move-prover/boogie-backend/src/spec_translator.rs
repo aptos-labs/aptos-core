@@ -64,6 +64,41 @@ pub struct LabelInfo {
     pub modified_types: BTreeSet<QualifiedInstId<StructId>>,
 }
 
+/// The label whose variable holds `memory` at state `label`: the label itself if the memory is
+/// modified there, otherwise the same for its pre-state, back to the function's entry state
+/// (None). A label without info (one the code saves memory under, or one a state quantifier
+/// binds) holds its own memory.
+pub(crate) fn resolve_label_for_memory(
+    label_info: &BTreeMap<MemoryLabel, LabelInfo>,
+    label: MemoryLabel,
+    memory: &QualifiedInstId<StructId>,
+) -> Option<MemoryLabel> {
+    let mut visited = BTreeSet::new();
+    let mut label = label;
+    loop {
+        if !visited.insert(label) {
+            return None; // a cycle: the entry state
+        }
+        match label_info.get(&label) {
+            Some(info) if info.modified_types.contains(memory) => return Some(label),
+            Some(info) => label = info.pre?,
+            None => return Some(label),
+        }
+    }
+}
+
+/// The variables that references to `pairs` (memory at a label) read: each pair with its label
+/// resolved along the label chain. A pair that resolves to the entry state reads the global
+/// memory and is left out.
+pub(crate) fn resolve_label_memory_pairs<'a>(
+    label_info: &'a BTreeMap<MemoryLabel, LabelInfo>,
+    pairs: impl IntoIterator<Item = &'a (MemoryLabel, QualifiedInstId<StructId>)> + 'a,
+) -> impl Iterator<Item = (MemoryLabel, QualifiedInstId<StructId>)> + 'a {
+    pairs.into_iter().filter_map(move |(label, memory)| {
+        resolve_label_for_memory(label_info, *label, memory).map(|to| (to, memory.clone()))
+    })
+}
+
 #[derive(Clone)]
 pub struct SpecTranslator<'env> {
     /// The global environment.
@@ -256,36 +291,7 @@ impl<'env> SpecTranslator<'env> {
         label: MemoryLabel,
         memory: &QualifiedInstId<StructId>,
     ) -> Option<MemoryLabel> {
-        let mut visited = BTreeSet::new();
-        self.resolve_label_for_memory_inner(label, memory, &mut visited)
-    }
-
-    fn resolve_label_for_memory_inner(
-        &self,
-        label: MemoryLabel,
-        memory: &QualifiedInstId<StructId>,
-        visited: &mut BTreeSet<MemoryLabel>,
-    ) -> Option<MemoryLabel> {
-        if !visited.insert(label) {
-            return None; // cycle detected — treat as entry state
-        }
-        let label_info = self.label_info.borrow();
-        if let Some(info) = label_info.get(&label) {
-            if info.modified_types.contains(memory) {
-                Some(label)
-            } else if let Some(pre) = info.pre {
-                drop(label_info); // must drop before recursive call
-                self.resolve_label_for_memory_inner(pre, memory, visited)
-            } else {
-                None // old/entry state
-            }
-        } else {
-            // Label not in label_info (e.g., SaveMem labels from opaque calls).
-            // Preserve as-is — the label has a corresponding Boogie variable
-            // from SaveMem. Resolving to None would incorrectly use old() (function
-            // entry state) instead of the saved pre-call state.
-            Some(label)
-        }
+        resolve_label_for_memory(&self.label_info.borrow(), label, memory)
     }
 
     /// Sets the old-memory context for translating spec function bodies that use old().
@@ -4458,11 +4464,14 @@ impl SpecTranslator<'_> {
                 scan_targets.push(pat);
             }
         }
-        let mut all_body_labels: BTreeSet<(MemoryLabel, QualifiedInstId<StructId>)> =
-            BTreeSet::new();
+        let mut referenced: BTreeSet<(MemoryLabel, QualifiedInstId<StructId>)> = BTreeSet::new();
         for exp in &scan_targets {
-            all_body_labels.extend(self.collect_intermediate_labels_from_exp(exp));
+            referenced.extend(self.collect_intermediate_labels_from_exp(exp));
         }
+        // The variables the body reads: a reference to memory at a label defined in the body
+        // can resolve to the bound state, which must then bind that memory too.
+        let all_body_labels: BTreeSet<(MemoryLabel, QualifiedInstId<StructId>)> =
+            resolve_label_memory_pairs(&self.label_info.borrow(), &referenced).collect();
         let mut state_domain_labels: BTreeMap<
             Symbol,
             BTreeSet<(MemoryLabel, QualifiedInstId<StructId>)>,

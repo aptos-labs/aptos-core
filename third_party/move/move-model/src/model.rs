@@ -6134,8 +6134,11 @@ impl<'env> FunctionEnv<'env> {
     /// - The body is never proven (`pragma verify = false`), so no proof of this function
     ///   rests on memory being untouched across the invoke.
     /// - The specification names no global memory, so after a caller havocs what the
-    ///   closure writes, nothing in this function's contract re-establishes a claim about
-    ///   it.
+    ///   closure writes, the only claims this function's contract re-establishes about it
+    ///   are those of behavioral predicates over the parameter. Those are the closure's own
+    ///   contract, evaluated from the state at the call, which the call site saves for them
+    ///   (`TranslatedSpec::fun_param_entry_labels`), or from a state the specification
+    ///   names.
     ///
     /// Either alone is not enough: a proven body consumes the frame even when the
     /// conditions are memory-free, and conditions that constrain memory are assumed by

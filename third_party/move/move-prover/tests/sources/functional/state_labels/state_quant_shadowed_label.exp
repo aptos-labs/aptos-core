@@ -1,0 +1,18 @@
+Move prover returns: exiting with compilation errors
+error: state label `S` is already bound by an enclosing quantifier; use a different name
+   ┌─ tests/sources/functional/state_labels/state_quant_shadowed_label.move:12:21
+   │
+12 │             (forall S in *: (S2 |~ global<C>(a).n) == (S |~ global<C>(a).n));
+   │                     ^
+
+error: state label `S` is already bound by an enclosing quantifier; use a different name
+   ┌─ tests/sources/functional/state_labels/state_quant_shadowed_label.move:19:25
+   │
+19 │                 (exists S in *: (S |~ global<Other>(a).m) == (S |~ global<Other>(a).m)
+   │                         ^
+
+error: state label `S` is already bound by an enclosing quantifier; use a different name
+   ┌─ tests/sources/functional/state_labels/state_quant_shadowed_label.move:26:45
+   │
+26 │         ensures forall S in * where (exists S in *: (S |~ global<C>(a).n) == 0):
+   │                                             ^
