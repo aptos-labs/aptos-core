@@ -119,6 +119,11 @@ impl NativeExtension for EventStore {
 /// `0x1::event::write_module_event_to_store<T>(msg: T)`
 //
 // TODO(metering): charge gas.
+//
+// TODO(correctness): build the `ContractEvent` here. The V1 VM aborts with
+// `ECANNOT_CREATE_EVENT` (code 1) if it cannot compute the event size, for
+// example when the type tag nests too deeply to serialize. MonoMove lets the
+// caller continue and reports an error when it builds the transaction output.
 pub fn native_write_module_event_to_store<C: NativeContext>(ctx: &C) -> VMResult<NativeStatus> {
     let msg_ty = ctx.ty_arg(0)?;
 
@@ -151,6 +156,12 @@ pub fn native_write_module_event_to_store<C: NativeContext>(ctx: &C) -> VMResult
 /// `0x1::event::write_to_event_store<T>(guid: vector<u8>, count: u64, msg: T)`
 //
 // TODO(metering): charge gas.
+//
+// TODO(correctness): decode `guid` and build the `ContractEvent` here. The
+// V1 VM raises `EVENT_KEY_MISMATCH` for a malformed event key and aborts
+// with `ECANNOT_CREATE_EVENT` (code 1) if it cannot compute the event size.
+// MonoMove lets the caller continue and reports a different status for either
+// failure when it builds the transaction output.
 pub fn native_write_to_event_store<C: NativeContext>(ctx: &C) -> VMResult<NativeStatus> {
     // SAFETY: arg 0 is `guid: vector<u8>`.
     let guid_vec = unsafe { ctx.arg::<Vector<u8>>(0)? };
