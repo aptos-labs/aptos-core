@@ -85,8 +85,10 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
-        "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2)),
-        "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30)),
+        "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2, false)),
+        "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
+        "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
+        "pq_slim_egress_bls_2" => Some(pq_slim_cadence_test(false)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -376,7 +378,7 @@ fn changing_working_quorum_test_high_load() -> ForgeConfig {
     )
 }
 
-fn pq_slim_buffer_test(rounds: u64) -> ForgeConfig {
+fn pq_slim_buffer_test(rounds: u64, paced: bool) -> ForgeConfig {
     let mut suite = changing_working_quorum_test_helper(
         40,
         300,
@@ -413,9 +415,128 @@ fn pq_slim_buffer_test(rounds: u64) -> ForgeConfig {
             config.consensus.slim_opt_proposal_msgs = false;
             config.consensus.slim_round_timeout_msgs = true;
             config.consensus.slim_future_vote_rounds = Some(rounds);
+            if paced {
+                // A larger block budget keeps the 100 TPS load sustainable at 3 blocks/s.
+                config.consensus.max_sending_block_txns = 100;
+                config.consensus.max_receiving_block_txns = 100;
+                let failpoints = config.failpoints.get_or_insert_with(Default::default);
+                for name in [
+                    "consensus::send::broadcast_proposal",
+                    "consensus::send::broadcast_opt_proposal",
+                ] {
+                    failpoints.insert(name.to_owned(), "sleep(370)".to_owned());
+                }
+            }
         }))
         .add_network_test(super::super::ReportConsensusMessageBytes { slim: true })
         .add_network_test(ReportSlimBufferMetrics { rounds })
+}
+
+fn pq_slim_cadence_test(paced: bool) -> ForgeConfig {
+    pq_slim_buffer_test(2, paced).add_network_test(ReportConsensusEgressAndCadence { paced })
+}
+
+struct ReportConsensusEgressAndCadence {
+    paced: bool,
+}
+
+impl Test for ReportConsensusEgressAndCadence {
+    fn name(&self) -> &'static str {
+        "network::consensus-egress-and-cadence"
+    }
+}
+
+#[async_trait]
+impl NetworkTest for ReportConsensusEgressAndCadence {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query = r#"sum by (protocol_id) (aptos_network_app_outbound_traffic_sum{role="validator",metric="size",protocol_id=~"Consensus(DirectSend|Rpc).*"})"#;
+        let metrics = swarm.read().await.query_metrics(query, None, None).await?;
+        let by_protocol: std::collections::BTreeMap<_, _> = metrics
+            .as_instant()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|sample| {
+                Some((
+                    sample.metric().get("protocol_id")?.clone(),
+                    sample.sample().value(),
+                ))
+            })
+            .collect();
+        let total: f64 = by_protocol.values().sum();
+        anyhow::ensure!(total > 0.0, "No encoded consensus egress samples");
+        ctx.report_text(format!(
+            "Encoded consensus outbound bytes total={total:.0} by_protocol={by_protocol:?}"
+        ))
+        .await;
+
+        // Read one consistent prefix of the committed block stream even as the chain advances.
+        let (_, client) = swarm
+            .read()
+            .await
+            .get_client_with_newest_ledger_version()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No validator ledger available for cadence check"))?;
+        let (latest, state) = client
+            .get_new_block_events_bcs(None, Some(1))
+            .await?
+            .into_parts();
+        let last = latest
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("No committed block events"))?
+            .sequence_number;
+        let mut next = state.oldest_block_height.max(1); // Skip the genesis event.
+        let mut timestamps = Vec::new();
+        while next <= last {
+            let limit = (last - next + 1).min(1000) as u16;
+            let events = client
+                .get_new_block_events_bcs(Some(next), Some(limit))
+                .await?
+                .into_inner();
+            anyhow::ensure!(!events.is_empty(), "Missing block event at sequence {next}");
+            for block in events {
+                anyhow::ensure!(
+                    block.sequence_number == next,
+                    "Missing block event at sequence {next}"
+                );
+                timestamps.push(block.event.proposed_time());
+                next += 1;
+            }
+        }
+        anyhow::ensure!(
+            timestamps.len() >= 4,
+            "Too few blocks to validate block cadence"
+        );
+        anyhow::ensure!(
+            timestamps.is_sorted(),
+            "Committed block timestamps went backwards"
+        );
+        let mut window_start = 0;
+        let mut peak_blocks = 0;
+        for (index, timestamp) in timestamps.iter().enumerate() {
+            while timestamp - timestamps[window_start] >= 1_000_000 {
+                window_start += 1;
+            }
+            peak_blocks = peak_blocks.max(index + 1 - window_start);
+        }
+        let elapsed_usecs = timestamps[timestamps.len() - 1] - timestamps[0];
+        anyhow::ensure!(
+            elapsed_usecs > 0,
+            "Block timestamps have no measurable elapsed time"
+        );
+        let average = (timestamps.len() - 1) as f64 * 1_000_000.0 / elapsed_usecs as f64;
+        ctx.report_text(format!(
+            "Committed block cadence blocks={} elapsed_secs={:.3} avg_blocks_per_sec={average:.3} peak_rolling_blocks_per_sec={peak_blocks}",
+            timestamps.len(),
+            elapsed_usecs as f64 / 1_000_000.0,
+        ))
+        .await;
+        anyhow::ensure!(
+            !self.paced || peak_blocks <= 3,
+            "Paced run exceeded 3 blocks in a rolling second: {peak_blocks}"
+        );
+        Ok(())
+    }
 }
 
 struct ReportSlimBufferMetrics {
