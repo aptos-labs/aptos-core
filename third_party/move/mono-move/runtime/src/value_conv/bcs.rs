@@ -22,9 +22,7 @@
 
 use crate::{
     error::{RuntimeError, RuntimeInvariantViolation},
-    heap::{
-        alloc_enum_no_gc, alloc_vec_no_gc, heap_alloc, AllocationError, AllocationResult, Heap,
-    },
+    heap::{alloc_enum_no_gc, alloc_vec_no_gc, heap_alloc, AllocationResult, Heap},
     memory::{
         read_closure_persistent, read_enum_tag, read_ptr, read_u32, read_u64, read_vec_len,
         write_closure_func_ref_and_mask, write_ptr, write_u32,
@@ -208,16 +206,28 @@ unsafe fn serialize_impl<T: LayoutProvider + ?Sized>(
                     )
                 };
                 out.extend_from_slice(vec_data);
+                // Bulk copying must still satisfy the decoder's element-size
+                // lower bound.
+                debug_assert!(
+                    elem_layout.min_serialized_size() as usize <= elem_size,
+                    "a bulk-copied vector element is smaller than its layout's minimum BCS size"
+                );
             } else {
                 for i in 0..len as usize {
                     // SAFETY: ith element lies within the vector data region,
                     // so the pointer is non-null and new pointer points within
                     // the data region.
                     let elem_ptr = unsafe { vec_ptr.add(VEC_DATA_OFFSET + i * elem_size) };
+                    let elem_start = out.len();
                     // SAFETY: element pointer is a valid value of the given
                     // element layout, as guaranteed by the valid `base` value
                     // pointer passed into this function.
                     unsafe { serialize_impl(layouts, elem_ptr, elem_layout, encoding, out)? };
+                    debug_assert!(
+                        out.len().saturating_sub(elem_start)
+                            >= elem_layout.min_serialized_size() as usize,
+                        "a vector element encodes to fewer bytes than its layout's minimum BCS size"
+                    );
                 }
             }
             Ok(())
@@ -239,6 +249,7 @@ unsafe fn serialize_impl<T: LayoutProvider + ?Sized>(
             write_uleb128_len(out, tag);
 
             let variant_layout = layouts.layout(variant_id).ok_or(RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound))?;
+            let body_start = out.len();
             // SAFETY: the variant body lives at the specified offset within
             // the object.
             unsafe {
@@ -250,6 +261,11 @@ unsafe fn serialize_impl<T: LayoutProvider + ?Sized>(
                     out,
                 )?
             };
+            // The bound for the selected body excludes the tag.
+            debug_assert!(
+                out.len().saturating_sub(body_start) >= variant_layout.min_serialized_size() as usize,
+                "an enum variant body encodes to fewer bytes than its layout's minimum BCS size"
+            );
             Ok(())
         },
         // SAFETY: a function slot holds a closure pointer, as guaranteed by the
@@ -562,10 +578,14 @@ fn serialize_captured_layout<T: LayoutProvider + ?Sized>(
 ///
 /// # Allocating semantics
 ///
-/// May allocate data on the heap, e.g. for vectors. **Never runs GC** and
-/// instead fails gracefully with an [`AllocationError`] if there is not enough
-/// heap space; it is the caller's responsibility to run GC and retry. Heap
-/// exhaustion is a normal error, never undefined behavior.
+/// May allocate on the VM heap without running GC. On `OutOfHeapMemory`,
+/// the caller can collect and retry. Requests above the single-allocation
+/// limit fail regardless of free space.
+///
+/// Before allocating a vector or enum, the decoder checks the remaining bytes
+/// against the BCS lower bound for the declared elements or selected variant
+/// body. If allocation then fails, the decoder returns that error without
+/// validating the rest of the input.
 ///
 /// # Precondition
 ///
@@ -853,21 +873,14 @@ unsafe fn deserialize_impl<T: LayoutProvider + ?Sized>(
             })?;
             let elem_size = elem_layout.size as usize;
 
-            // Lengths exceeding the maximum allocation size are invalid BCS input;
-            // insufficient remaining heap is a VM resource error.
-            let vec_ptr =
-                alloc_vec_no_gc(heap, *descriptor_id, elem_layout.size, len).map_err(|err| {
-                    match err {
-                        AllocationError::RuntimeError(
-                            RuntimeError::AllocationTooLarge { .. }
-                            | RuntimeError::VecAllocSizeOverflow,
-                        ) => {
-                            AllocationError::RuntimeError(RuntimeError::BCSSequenceTooLong { len })
-                        },
-                        other @ (AllocationError::OutOfHeapMemory { .. }
-                        | AllocationError::RuntimeError(_)) => other,
-                    }
-                })?;
+            // Reject input shorter than the BCS lower bound before allocating.
+            let min_elem_bcs_size = u64::from(elem_layout.min_serialized_size());
+            let remaining = bytes.len().saturating_sub(*cursor) as u64;
+            if len.saturating_mul(min_elem_bcs_size) > remaining {
+                return Err(RuntimeError::BCSEof.into());
+            }
+
+            let vec_ptr = alloc_vec_no_gc(heap, *descriptor_id, elem_layout.size, len)?;
             // The allocation checked this product against overflow.
             let data_size = len as usize * elem_size;
 
@@ -937,6 +950,12 @@ unsafe fn deserialize_impl<T: LayoutProvider + ?Sized>(
             let variant_layout = layouts.layout(variants[tag as usize].id).ok_or({
                 RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
             })?;
+            // Check the selected body's BCS lower bound before allocating an
+            // object sized for the largest variant.
+            let remaining = bytes.len().saturating_sub(*cursor) as u64;
+            if u64::from(variant_layout.min_serialized_size()) > remaining {
+                return Err(RuntimeError::BCSEof.into());
+            }
 
             let obj_ptr = alloc_enum_no_gc(
                 heap,
@@ -1457,9 +1476,9 @@ mod tests {
         types::{InternedTypeList, EMPTY_TYPE_LIST, U128_TY, U16_TY, U64_TY},
         value_layout::{
             ADDRESS_LAYOUT_ID, BOOL_LAYOUT_ID, FUNCTION_LAYOUT_ID, SIGNER_LAYOUT_ID, U16_LAYOUT_ID,
-            U64_LAYOUT_ID, U8_LAYOUT_ID,
+            U256_LAYOUT_ID, U64_LAYOUT_ID, U8_LAYOUT_ID,
         },
-        DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ObjectDescriptorTable,
+        BcsSize, DescriptorId, FieldValueLayout, LayoutFlags, LayoutId, ObjectDescriptorTable,
         ValueLayoutTable, VariantValueLayout, CAPTURED_DATA_BLOB_SIZE_OFFSET,
         CAPTURED_DATA_VALUES_SIZE_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_DESCRIPTOR_ID,
         CLOSURE_FLAGS_OFFSET, CLOSURE_FLAG_PERSISTENT, OBJECT_HEADER_SIZE, TRIVIAL_DESCRIPTOR_ID,
@@ -1607,6 +1626,131 @@ mod tests {
             result,
             Err(AllocationError::OutOfHeapMemory { .. })
         ));
+    }
+
+    /// Each payload is one byte short of its BCS lower bound. The decoder
+    /// reports EOF without allocating whether or not the vector would fit.
+    #[test]
+    fn deserialize_rejects_length_past_input_without_allocating() {
+        let mut table = ValueLayoutTable::new();
+        let u8s = table.push(vector_layout(U64_TY, U8_LAYOUT_ID));
+        let u64s = table.push(vector_layout(U64_TY, U64_LAYOUT_ID));
+        let nested = table.push(vector_layout(U64_TY, u8s));
+        let record = build_struct_layout(&table, Some(U128_TY), 16, vec![
+            (0, U64_LAYOUT_ID),
+            (8, u8s),
+        ]);
+        let record_id = table.push(record);
+        let records = table.push(vector_layout(U64_TY, record_id));
+        let tagged_id = build_enum_layout(&mut table, U16_TY, vec![
+            (8, vec![(0, U64_LAYOUT_ID)]),
+            (8, vec![(0, U64_LAYOUT_ID)]),
+        ]);
+        let tagged = table.push(vector_layout(U64_TY, tagged_id));
+        let functions = table.push(vector_layout(U64_TY, FUNCTION_LAYOUT_ID));
+        let len_1000 = [0xE8u8, 0x07];
+        let cases = [
+            (u8s, [len_1000.as_slice(), &[0u8; 999]].concat()),
+            (u64s, [[0x03u8].as_slice(), &[0u8; 23]].concat()),
+            // Even an empty inner vector needs a length byte.
+            (nested, [len_1000.as_slice(), &[0u8; 999]].concat()),
+            // Each record needs eight bytes for the integer and one for the vector length.
+            (records, [[0x03u8].as_slice(), &[0u8; 26]].concat()),
+            // Either variant needs a tag byte and eight bytes for its field.
+            (tagged, [[0x03u8].as_slice(), &[0u8; 26]].concat()),
+            // Each closure needs at least 46 header bytes.
+            (functions, [[0x03u8].as_slice(), &[0u8; 137]].concat()),
+        ];
+        for (id, bytes) in cases {
+            let layout = table.layout(id).unwrap();
+            let mut heap = Heap::new(128);
+            let mut slot = 0u64;
+            let mut cursor = 0;
+            // SAFETY: `slot` is a writable, aligned 8-byte slot for the vector pointer.
+            let result = unsafe {
+                deserialize_impl(
+                    &table,
+                    &mut heap,
+                    layout,
+                    &bytes,
+                    &mut cursor,
+                    &mut slot as *mut u64 as *mut u8,
+                    None,
+                )
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(AllocationError::RuntimeError(RuntimeError::BCSEof))
+                ),
+                "{result:?}"
+            );
+            assert_eq!(heap.used(), 0);
+        }
+    }
+
+    /// The decoder reports EOF for a missing byte in the selected variant body
+    /// before trying to allocate an enum object that exceeds the heap.
+    #[test]
+    fn deserialize_rejects_enum_variant_past_input_without_allocating() {
+        let mut table = ValueLayoutTable::new();
+        let id = build_enum_layout(&mut table, U16_TY, vec![
+            (0, vec![]),
+            (128, vec![
+                (0, U256_LAYOUT_ID),
+                (32, U256_LAYOUT_ID),
+                (64, U256_LAYOUT_ID),
+                (96, U256_LAYOUT_ID),
+            ]),
+        ]);
+        let layout = table.layout(id).unwrap();
+        let bytes = [[0x01u8].as_slice(), &[0u8; 127]].concat();
+        let mut heap = Heap::new(128);
+        let mut slot = 0u64;
+        let mut cursor = 0;
+        // SAFETY: `slot` is a writable, aligned 8-byte slot for the enum pointer.
+        let result = unsafe {
+            deserialize_impl(
+                &table,
+                &mut heap,
+                layout,
+                &bytes,
+                &mut cursor,
+                &mut slot as *mut u64 as *mut u8,
+                None,
+            )
+        };
+        assert!(
+            matches!(
+                result,
+                Err(AllocationError::RuntimeError(RuntimeError::BCSEof))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(heap.used(), 0);
+    }
+
+    /// Each empty inner vector takes one BCS byte and an eight-byte pointer
+    /// slot. The valid encoding passes the size check, then the outer vector's
+    /// allocation request exceeds the single-allocation limit.
+    #[test]
+    fn deserialize_vector_past_allocation_cap_is_allocation_error() {
+        let mut table = ValueLayoutTable::new();
+        let u8s = table.push(vector_layout(U64_TY, U8_LAYOUT_ID));
+        let nested = table.push(vector_layout(U64_TY, u8s));
+        let layout = table.layout(nested).unwrap();
+        let bytes = bcs::to_bytes(&vec![Vec::<u8>::new(); 600_000]).unwrap();
+        // SAFETY: a vector layout fits the 8-byte slot `decode` writes.
+        let result = unsafe { decode(&table, layout, &bytes, None) };
+        assert!(
+            matches!(
+                result,
+                Err(AllocationError::RuntimeError(
+                    RuntimeError::AllocationTooLarge { .. }
+                ))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -2057,30 +2201,25 @@ mod tests {
         ));
     }
 
-    /// Builds a struct layout from field offsets/ids and the in-memory size,
-    /// deriving the const BCS size and no-padding flag as the specializer does.
+    /// Derives the test struct's BCS size and layout flags from its fields
+    /// using the specializer's rules.
     fn build_struct_layout(
         table: &ValueLayoutTable,
         ty: Option<InternedType>,
         size: u32,
         fields: Vec<(u32, LayoutId)>,
     ) -> ValueLayout {
-        let mut const_total = 0u64;
-        let mut data_dependent = false;
+        let mut bcs_size = BcsSize::Fixed(0);
         let mut packed_size = 0u32;
         let mut fields_no_pointers_no_padding = true;
         let mut all_bytes_valid = true;
         for &(_, id) in &fields {
             let child = table.layout(id).unwrap();
-            match child.fixed_serialized_size() {
-                Some(n) => const_total += n as u64,
-                None => data_dependent = true,
-            }
+            bcs_size = bcs_size.followed_by(child.bcs_size);
             packed_size += child.size;
             fields_no_pointers_no_padding &= child.has_no_pointers_no_padding();
             all_bytes_valid &= child.all_byte_patterns_valid();
         }
-        let const_bcs = (!data_dependent).then_some(const_total as u32);
         let mut flags = LayoutFlags::empty();
         if fields_no_pointers_no_padding && packed_size == size {
             flags |= LayoutFlags::NO_POINTERS_NO_PADDING;
@@ -2097,7 +2236,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        ValueLayout::struct_layout(ty, size, 8, const_bcs, flags, field_layouts)
+        ValueLayout::struct_layout(ty, size, 8, bcs_size, flags, field_layouts)
     }
 
     /// Checks the walks for a fixed-size struct against the Rust oracle:
@@ -2452,6 +2591,17 @@ mod tests {
         unsafe { check_roundtrip(&table, vid, 8, &values) };
     }
 
+    /// Checks that an empty inner vector round-trips in either position.
+    #[test]
+    fn test_vector_nested_empty_element() {
+        let mut table = ValueLayoutTable::new();
+        let inner_id = table.push(vector_layout(U64_TY, U64_LAYOUT_ID));
+        let vid = table.push(vector_layout(U64_TY, inner_id));
+        let values = [vec![vec![1u64], vec![]], vec![vec![], vec![1u64]]];
+        // SAFETY: a vector value is an 8-byte pointer slot, matching `size`.
+        unsafe { check_roundtrip(&table, vid, 8, &values) };
+    }
+
     #[test]
     fn test_vector_of_struct() {
         // Element is a padded struct, so the vector recurses per element into
@@ -2539,10 +2689,12 @@ mod tests {
         variants: Vec<(u32, Vec<(u32, LayoutId)>)>,
     ) -> LayoutId {
         let mut variant_ids = Vec::with_capacity(variants.len());
+        let mut variant_sizes = Vec::with_capacity(variants.len());
         let mut max_data = 0u32;
         for (size, fields) in variants {
             max_data = max_data.max(size);
             let layout = build_struct_layout(table, None, size, fields);
+            variant_sizes.push(layout.bcs_size);
             variant_ids.push(table.push_anonymous(layout));
         }
         let max_size_across_variants = align_up_u32(8 + max_data, 8);
@@ -2554,8 +2706,13 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let layout =
-            ValueLayout::frozen_enum(ty, DescriptorId(3), variants, max_size_across_variants);
+        let layout = ValueLayout::frozen_enum(
+            ty,
+            DescriptorId(3),
+            variants,
+            max_size_across_variants,
+            BcsSize::enum_of_variants(variant_sizes),
+        );
         table.push(layout)
     }
 
@@ -3004,6 +3161,44 @@ mod tests {
             (variants, vec![1u8, 1u8]),
         ]);
         assert_eq!(closure_round_trip(&bytes).unwrap(), bytes);
+    }
+
+    /// A valid closure at the 46-byte lower bound decodes as a vector element.
+    #[test]
+    fn deserialize_vector_of_smallest_closure() {
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = ctx.try_execution_context(0).unwrap();
+        let mut table = ValueLayoutTable::new();
+        let functions = table.push(vector_layout(U64_TY, FUNCTION_LAYOUT_ID));
+        let layouts = InternedLayouts {
+            table: &table,
+            guard: &guard,
+        };
+        // Five header elements and no captures.
+        let mut closure = vec![5u8];
+        closure.extend_from_slice(&FUNCTION_DATA_SERIALIZATION_FORMAT_V1.to_le_bytes());
+        closure.extend_from_slice(&AccountAddress::TWO.into_bytes());
+        // An empty module name, an empty function name and no type arguments.
+        closure.extend_from_slice(&[0, 0, 0]);
+        closure.extend_from_slice(&ClosureMask::new(0).bits().to_le_bytes());
+        let bytes = [[0x01u8].as_slice(), &closure].concat();
+
+        let mut heap = Heap::new(4096);
+        // SAFETY: a vector is held as one heap pointer.
+        let vec_ptr = unsafe {
+            decode_ptr(
+                &mut heap,
+                &layouts,
+                table.layout(functions).unwrap(),
+                &bytes,
+            )
+        };
+        // SAFETY: `vec_ptr` is the vector just decoded onto `heap`.
+        assert_eq!(unsafe { read_vec_len(vec_ptr) }, 1);
+        assert_eq!(
+            closure.len(),
+            ValueLayout::function().min_serialized_size() as usize
+        );
     }
 
     #[test]

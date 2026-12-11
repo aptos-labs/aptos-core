@@ -762,8 +762,8 @@ entry public fun takes_option_of_private(o: option::Option<Private>)
     ret
 "#;
 
-/// Entry functions taking the framework types a transaction argument may
-/// construct, so their values can be checked.
+/// No-op entry functions whose signatures exercise argument validation for
+/// byte vectors and framework types.
 const CALLABLE_ENTRY_FUNCTIONS: &str = r#"
 module 0xcafe::callable
 use 0x1::string
@@ -793,6 +793,9 @@ entry public fun takes_object_of_primitive(o: object::Object<u64>)
     ret
 
 entry public fun takes_object_generic<T>(o: object::Object<T>)
+    ret
+
+entry public fun takes_bytes(bytes: vector<u8>)
     ret
 "#;
 
@@ -1128,6 +1131,25 @@ fn overlong_option_argument_rejected() {
     assert_rejected_by_both(&fx, txn, StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT);
 }
 
+/// Both VMs accept an empty byte vector. With a length prefix at the BCS
+/// sequence limit and no payload, both keep the transaction with
+/// `FAILED_TO_DESERIALIZE_ARGUMENT`.
+#[test]
+fn vector_length_past_argument_bytes_rejected() {
+    let (mut fx, alice, _bob) = setup();
+    let address = publish_module(&mut fx, CALLABLE_ENTRY_FUNCTIONS);
+    let txn = |bytes: Vec<u8>| call_txn(&alice, address, "callable", "takes_bytes", vec![bytes]);
+    assert_succeeds_like_v1(&fx, &alice, txn(vec![0x00]));
+    // The BCS sequence limit (2^31 - 1), encoded as ULEB128.
+    let malformed = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x07];
+    assert_kept_with_code_like_v1(
+        &fx,
+        &alice,
+        txn(malformed),
+        StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT,
+    );
+}
+
 /// Public structs and enums, packed through their pack functions, and the
 /// shapes that disqualify one: no pack function, a missing variant pack
 /// function, `key`, no `copy`, and a field of a disqualified type.
@@ -1171,6 +1193,12 @@ struct Box<T: copy+drop> has copy+drop
 struct Closured has copy+drop
   f: |u64|u64 has copy+drop
 
+struct Wide has copy+drop
+  first: u256
+  second: u256
+  third: u256
+  label: string::String
+
 #[pack] public fun pack$Bar(l0: u64): Bar
     move_loc l0
     pack Bar
@@ -1212,6 +1240,14 @@ struct Closured has copy+drop
     pack Closured
     ret
 
+#[pack] public fun pack$Wide(first: u256, second: u256, third: u256, label: string::String): Wide
+    move_loc first
+    move_loc second
+    move_loc third
+    move_loc label
+    pack Wide
+    ret
+
 entry public fun takes_foo(f: Foo)
     ret
 
@@ -1246,6 +1282,9 @@ entry public fun takes_boxed_objects(v: vector<Box<object::Object<object::Object
     ret
 
 entry public fun takes_closured(c: Closured)
+    ret
+
+entry public fun takes_wides(wides: vector<Wide>)
     ret
 "#;
 
@@ -1296,6 +1335,36 @@ fn malformed_string_in_public_struct_in_vector_rejected() {
     ]
     .concat()]);
     assert_rejected_by_both(&fx, txn, StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT);
+}
+
+/// Both VMs accept the valid `vector<Wide>` and keep the transaction with
+/// `FAILED_TO_DESERIALIZE_ARGUMENT` for the truncated vector. MonoMove must
+/// reject the input before allocating a vector that would exceed its heap.
+#[test]
+fn public_struct_vector_length_past_argument_bytes_rejected_like_v1() {
+    let u256_fields_size = 3 * 32;
+    let (mut fx, alice, _bob) = setup();
+    let address = publish_module(&mut fx, PUBLIC_STRUCT_ENTRY_FUNCTIONS);
+    let txn = |wides: Vec<u8>| call_txn(&alice, address, "pubs", "takes_wides", vec![wides]);
+    let valid = [
+        vec![0x01],
+        vec![1u8; 32],
+        vec![2u8; 32],
+        vec![3u8; 32],
+        bcs::to_bytes("hi").unwrap(),
+    ]
+    .concat();
+    assert_succeeds_like_v1(&fx, &alice, txn(valid));
+    let count = mono_move_runtime::DEFAULT_HEAP_SIZE / u256_fields_size + 1;
+    // The payload is too short for the integer fields alone. The first
+    // string's length prefix also has no terminating byte.
+    let malformed = bcs::to_bytes(&vec![0xFFu8; count]).unwrap();
+    assert_kept_with_code_like_v1(
+        &fx,
+        &alice,
+        txn(malformed),
+        StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT,
+    );
 }
 
 /// A malformed `String` field of a public enum variant is refused.

@@ -12,11 +12,11 @@ use mono_move_core::{
         InternedType, InternedTypeList, Type, ADDRESS_TY, EMPTY_TYPE_LIST, U32_TY, U64_TY, U8_TY,
     },
     value_layout::{FUNCTION_LAYOUT_ID, U32_LAYOUT_ID, U64_LAYOUT_ID, U8_LAYOUT_ID},
-    CallClosureOp, ClosureFuncRef, Code, CodeOffset as CO, ConstantPoolIndex, DescriptorId,
-    DescriptorProvider, FieldValueLayout, FrameLayoutInfo, FrameOffset as FO, Function,
-    FunctionDefinitionIndex, FunctionPtr, IntBinaryOp, IntNegateOp, IntOperand, IntShiftOp, IntTy,
-    JumpValueCmpOp, JumpValueRefCmpOp, LayoutFlags, LayoutId, LayoutProvider, MicroOp,
-    ObjectDescriptor, ObjectDescriptorTable, PackClosureOp, SafePointEntry, ShiftOperand,
+    BcsSize, CallClosureOp, ClosureFuncRef, Code, CodeOffset as CO, ConstantPoolIndex,
+    DescriptorId, DescriptorProvider, FieldValueLayout, FrameLayoutInfo, FrameOffset as FO,
+    Function, FunctionDefinitionIndex, FunctionPtr, IntBinaryOp, IntNegateOp, IntOperand,
+    IntShiftOp, IntTy, JumpValueCmpOp, JumpValueRefCmpOp, LayoutFlags, LayoutId, LayoutProvider,
+    MicroOp, ObjectDescriptor, ObjectDescriptorTable, PackClosureOp, SafePointEntry, ShiftOperand,
     SizedSlot, SortedSafePointEntries, ValueCmpOp, ValueLayout, ValueLayoutTable, ValueRefCmpOp,
     VecUnpackOp, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
 };
@@ -56,7 +56,7 @@ fn push_captured_layout(
         None,
         size,
         8,
-        None,
+        BcsSize::AtLeast(0),
         LayoutFlags::empty(),
         fields.into_boxed_slice(),
     ))
@@ -2049,7 +2049,7 @@ fn non_pointer_aggregate_layout_flag_applies_to_values_and_constants() {
         Some(ty),
         16,
         8,
-        Some(16),
+        BcsSize::Fixed(16),
         LayoutFlags::NO_POINTERS_NO_PADDING,
         vec![
             FieldValueLayout {
