@@ -584,7 +584,6 @@ datatest-stable = "0.3.3"
 dearbitrary = { version = "1.0.4", features = ["derive"] }
 debug-ignore = { version = "1.0.3", features = ["serde"] }
 derivation-path = "0.2.0"
-derivative = "2.2.0"
 derive_builder = "0.20.0"
 derive_more = { version = "2.1.1", features = ["add", "deref", "deref_mut"] }
 determinator = "0.13.0"
@@ -604,6 +603,7 @@ dudect-bencher = "0.6"
 dunce = "1.0.4"
 ed25519-dalek = { version = "1.0.1", features = ["rand_core", "std", "serde"] }
 ed25519-dalek-bip32 = "0.2.0"
+educe = "0.8.2"
 either = "1.19.0"
 enum_dispatch = "0.3.12"
 env_logger = "0.11.11"
