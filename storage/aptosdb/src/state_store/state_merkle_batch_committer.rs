@@ -6,7 +6,6 @@
 use crate::{
     common::{run_batch_committer_loop, CommitMessage, MerkleBatch},
     metrics::{LATEST_SNAPSHOT_VERSION, OTHER_TIMERS_SECONDS},
-    pruner::PrunerManager,
     schema::jellyfish_merkle_node::JellyfishMerkleNodeSchema,
     state_store::{persisted_state::PersistedState, StateDb},
 };
@@ -92,22 +91,7 @@ impl StateMerkleBatchCommitter {
                 "State snapshot committed."
             );
             LATEST_SNAPSHOT_VERSION.set(current_version as i64);
-            state_db
-                .state_pruner
-                .hot_state_merkle_pruner
-                .maybe_set_pruner_target_db_version(current_version);
-            state_db
-                .state_pruner
-                .hot_epoch_snapshot_pruner
-                .maybe_set_pruner_target_db_version(current_version);
-            state_db
-                .state_pruner
-                .state_merkle_pruner
-                .maybe_set_pruner_target_db_version(current_version);
-            state_db
-                .state_pruner
-                .epoch_snapshot_pruner
-                .maybe_set_pruner_target_db_version(current_version);
+            state_db.state_pruner.wake_merkle_pruners(current_version);
 
             check_usage_consistency(&state_db, &snapshot).unwrap();
 
