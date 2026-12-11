@@ -16,6 +16,7 @@ use anyhow::{bail, ensure, Error, Result};
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature},
     hash::CryptoHash,
+    ml_dsa_44,
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
     secp256k1_ecdsa, secp256r1_ecdsa, signing_message, slh_dsa_sha2_128s,
     traits::Signature,
@@ -1390,6 +1391,11 @@ pub enum AnySignature {
     SlhDsa_Sha2_128s {
         signature: Box<slh_dsa_sha2_128s::Signature>,
     },
+    /// NOTE: Unlike `SlhDsa_Sha2_128s`, this is not wrapped in a `Box`: `ml_dsa_44::Signature`
+    /// already stores its 2,420 bytes on the heap, so this variant is pointer-sized.
+    MlDsa44 {
+        signature: ml_dsa_44::Signature,
+    },
 }
 
 impl AnySignature {
@@ -1407,6 +1413,10 @@ impl AnySignature {
         }
     }
 
+    pub fn ml_dsa_44(signature: ml_dsa_44::Signature) -> Self {
+        Self::MlDsa44 { signature }
+    }
+
     pub fn webauthn(signature: PartialAuthenticatorAssertionResponse) -> Self {
         Self::WebAuthn { signature }
     }
@@ -1420,6 +1430,7 @@ impl AnySignature {
             Self::Ed25519 { .. } => "Ed25519",
             Self::Secp256k1Ecdsa { .. } => "Secp256k1Ecdsa",
             Self::SlhDsa_Sha2_128s { .. } => "SlhDsaSha2_128s",
+            Self::MlDsa44 { .. } => "MlDsa44",
             Self::WebAuthn { .. } => "WebAuthn",
             Self::Keyless { .. } => "Keyless",
         }
@@ -1441,6 +1452,9 @@ impl AnySignature {
                 Self::SlhDsa_Sha2_128s { signature },
                 AnyPublicKey::SlhDsa_Sha2_128s { public_key },
             ) => signature.verify(message, public_key),
+            (Self::MlDsa44 { signature }, AnyPublicKey::MlDsa44 { public_key }) => {
+                signature.verify(message, public_key)
+            },
             (Self::WebAuthn { signature }, _) => signature.verify(message, public_key),
             (Self::Keyless { signature }, AnyPublicKey::Keyless { public_key: _ }) => {
                 Self::verify_keyless_ephemeral_signature(message, signature)
@@ -1517,6 +1531,9 @@ pub enum AnyPublicKey {
     SlhDsa_Sha2_128s {
         public_key: slh_dsa_sha2_128s::PublicKey,
     },
+    MlDsa44 {
+        public_key: ml_dsa_44::PublicKey,
+    },
 }
 
 impl AnyPublicKey {
@@ -1536,6 +1553,10 @@ impl AnyPublicKey {
         Self::SlhDsa_Sha2_128s { public_key }
     }
 
+    pub fn ml_dsa_44(public_key: ml_dsa_44::PublicKey) -> Self {
+        Self::MlDsa44 { public_key }
+    }
+
     pub fn keyless(public_key: KeylessPublicKey) -> Self {
         Self::Keyless { public_key }
     }
@@ -1549,7 +1570,8 @@ impl AnyPublicKey {
             Self::Ed25519 { .. }
             | Self::Secp256k1Ecdsa { .. }
             | Self::Secp256r1Ecdsa { .. }
-            | Self::SlhDsa_Sha2_128s { .. } => true,
+            | Self::SlhDsa_Sha2_128s { .. }
+            | Self::MlDsa44 { .. } => true,
             Self::Keyless { .. } | Self::FederatedKeyless { .. } => false,
         }
     }
@@ -2423,6 +2445,71 @@ mod tests {
         let signed_txn = maul_raw_groth16_txn(pk, sig, raw_txn);
 
         assert!(signed_txn.verify_signature().is_err());
+    }
+
+    #[test]
+    fn test_ml_dsa_44_single_key_authenticator() {
+        use aptos_crypto::ml_dsa_44;
+
+        let sk = ml_dsa_44::PrivateKey::generate(&mut rand::thread_rng());
+        let pk = ml_dsa_44::PublicKey::from(&sk);
+        let any_pk = AnyPublicKey::ml_dsa_44(pk.clone());
+
+        // The BCS variant indices are wire format: ML-DSA-44 is appended after SLH-DSA-SHA2-128s.
+        let pk_bytes = bcs::to_bytes(&any_pk).unwrap();
+        assert_eq!(pk_bytes[0], 6);
+        // uleb128(1312) = 0xa0 0x0a, followed by the raw FIPS 204 public key.
+        assert_eq!(pk_bytes[1..3], [0xA0, 0x0A]);
+        assert_eq!(pk_bytes[3..], pk.to_bytes()[..]);
+
+        let raw_txn = crate::test_helpers::transaction_test_helpers::get_test_signed_txn(
+            AccountAddress::random(),
+            0,
+            &Ed25519PrivateKey::generate_for_testing(),
+            Ed25519PrivateKey::generate_for_testing().public_key(),
+            None,
+        )
+        .into_raw_transaction();
+        let signed_txn = raw_txn
+            .clone()
+            .sign_ml_dsa_44(&sk, pk.clone())
+            .unwrap()
+            .into_inner();
+        let AccountAuthenticator::SingleKey { authenticator } = signed_txn.authenticator().sender()
+        else {
+            panic!("expected a SingleKey authenticator");
+        };
+        assert_eq!(authenticator.signature().name(), "MlDsa44");
+        let sig_bytes = authenticator.signature_bytes();
+        assert_eq!(sig_bytes[0], 5);
+        // uleb128(2420) = 0xf4 0x12, followed by the raw FIPS 204 signature.
+        assert_eq!(sig_bytes[1..3], [0xF4, 0x12]);
+        assert_eq!(sig_bytes.len(), 3 + ml_dsa_44::SIGNATURE_LENGTH);
+        assert!(signed_txn.verify_signature().is_ok());
+
+        // The auth key is derived via the SingleKey scheme, like every other `AnyPublicKey`.
+        assert_eq!(
+            AccountAuthenticator::single_key(authenticator.clone()).authentication_key(),
+            Some(AuthenticationKey::any_key(any_pk.clone())),
+        );
+
+        // A signature over a different message, or under a different key, does not verify.
+        let other_sk = ml_dsa_44::PrivateKey::generate(&mut rand::thread_rng());
+        let wrong_key = SingleKeyAuthenticator::new(
+            AnyPublicKey::ml_dsa_44(ml_dsa_44::PublicKey::from(&other_sk)),
+            authenticator.signature().clone(),
+        );
+        assert!(wrong_key.verify(&raw_txn).is_err());
+        let ed25519_pk =
+            AnyPublicKey::ed25519(Ed25519PrivateKey::generate_for_testing().public_key());
+        let mismatched = SingleKeyAuthenticator::new(ed25519_pk, authenticator.signature().clone());
+        assert!(mismatched.verify(&raw_txn).is_err());
+
+        // `ml_dsa_44::Signature` is heap-backed, so the variant does not need a `Box`.
+        assert_eq!(
+            std::mem::size_of::<ml_dsa_44::Signature>(),
+            std::mem::size_of::<usize>()
+        );
     }
 
     #[test]
