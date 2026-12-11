@@ -9,6 +9,7 @@
 ///
 /// Change log:
 /// - V56 (`RELEASE_V1_51`):
+///   - New `txn.ml_dsa_44.base` parameter: gas charged for ML-DSA-44 signature verification
 ///   - New `reflect.resolve_per_byte` parameter: `reflect::resolve` charges per byte of the
 ///     module and function names, and rejects names over the identifier size limit
 ///   - New `reflect.resolve_not_found` parameter: `reflect::resolve` charges it when the module

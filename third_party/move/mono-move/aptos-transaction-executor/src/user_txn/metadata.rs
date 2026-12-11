@@ -32,6 +32,9 @@ pub(crate) struct TxnMetadata {
     /// Whether any signer authenticates with an SLH-DSA signature (a gas
     /// surcharge applies).
     pub is_slh_dsa: bool,
+    /// Whether any signer authenticates with an ML-DSA-44 signature (a gas
+    /// surcharge applies).
+    pub is_ml_dsa_44: bool,
     pub expiration_timestamp_secs: u64,
     pub chain_id: u8,
     /// Whether the transaction carries an encrypted payload.
@@ -115,6 +118,14 @@ impl TxnMetadata {
                     auths.iter().any(|auth| {
                         matches!(auth.signature(), AnySignature::SlhDsa_Sha2_128s { .. })
                     })
+                })
+                .unwrap_or(false),
+            is_ml_dsa_44: authenticator
+                .to_single_key_authenticators()
+                .map(|auths| {
+                    auths
+                        .iter()
+                        .any(|auth| matches!(auth.signature(), AnySignature::MlDsa44 { .. }))
                 })
                 .unwrap_or(false),
             expiration_timestamp_secs: txn.expiration_timestamp_secs(),

@@ -64,7 +64,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         let extensions = transaction_extensions(&txn_data, self.usage);
 
         // TODO(metering): charge the transaction's base cost: intrinsic gas
-        // plus the keyless, SLH-DSA, and decryption surcharges.
+        // plus the keyless, SLH-DSA, ML-DSA-44, and decryption surcharges.
         let mut interp = InterpreterContext::new(
             loader,
             // TODO(metering): MonoMove gas units are uncalibrated; budgeting

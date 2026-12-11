@@ -13,7 +13,8 @@ use aptos_gas_algebra::{
 };
 use aptos_gas_schedule::{
     gas_params::txn::{
-        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, SLH_DSA_SHA2_128S_BASE_COST,
+        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, ML_DSA_44_BASE_COST,
+        SLH_DSA_SHA2_128S_BASE_COST,
     },
     AptosGasParameters, TransactionGasParameters, VMGasParameters,
 };
@@ -198,6 +199,7 @@ impl<'a> PreExecutionChecker<'a> {
     fn check_gas_budget_covers_base_cost(&self) -> Result<(), PreExecutionCheckFailure> {
         let keyless = self.surcharge(self.txn_data.is_keyless, KEYLESS_BASE_COST);
         let slh_dsa = self.surcharge(self.txn_data.is_slh_dsa, SLH_DSA_SHA2_128S_BASE_COST);
+        let ml_dsa_44 = self.surcharge(self.txn_data.is_ml_dsa_44, ML_DSA_44_BASE_COST);
         let decryption = self.surcharge(
             self.txn_data.is_encrypted_txn,
             ENCRYPTED_TXN_DECRYPTION_BASE_COST,
@@ -206,7 +208,7 @@ impl<'a> PreExecutionChecker<'a> {
             .txn_gas_params()
             .calculate_intrinsic_gas(self.txn_size())
             .evaluate(self.gas_feature_version, &self.gas_params.vm);
-        let base_cost: Gas = (intrinsic + keyless + slh_dsa + decryption)
+        let base_cost: Gas = (intrinsic + keyless + slh_dsa + ml_dsa_44 + decryption)
             .to_unit_round_up_with_params(self.txn_gas_params());
         if self.max_gas() < base_cost {
             return Err(PreExecutionCheckFailure::GasBudgetBelowIntrinsicCost {

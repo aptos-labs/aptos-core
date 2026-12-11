@@ -132,6 +132,10 @@ pub trait AptosGasMeter: MoveGasMeter {
     /// expensive computation required (5x more expensive than ed25519).
     fn charge_slh_dsa_sha2_128s(&mut self) -> VMResult<()>;
 
+    /// Charges an additional cost for ML-DSA-44 signature verification (provisionally, on par
+    /// with the base cost of an ed25519 transaction).
+    fn charge_ml_dsa_44(&mut self) -> VMResult<()>;
+
     /// Charges an additional cost for encrypted transaction decryption to compensate for the
     /// block-level decryption latency (~120ms amortized over expected batch size).
     fn charge_encrypted_txn_decryption(&mut self) -> VMResult<()>;

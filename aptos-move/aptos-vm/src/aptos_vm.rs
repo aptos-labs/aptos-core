@@ -1107,6 +1107,9 @@ impl AptosVM {
         if txn_data.is_slh_dsa_sha2_128s() {
             gas_meter.charge_slh_dsa_sha2_128s()?;
         }
+        if txn_data.is_ml_dsa_44() {
+            gas_meter.charge_ml_dsa_44()?;
+        }
         if txn_data.is_encrypted_txn() {
             gas_meter.charge_encrypted_txn_decryption()?;
         }

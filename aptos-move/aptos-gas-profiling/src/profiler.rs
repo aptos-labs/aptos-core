@@ -38,6 +38,7 @@ pub struct GasProfiler<G> {
     intrinsic_cost: Option<InternalGas>,
     keyless_cost: Option<InternalGas>,
     slh_dsa_sha2_128s_cost: Option<InternalGas>,
+    ml_dsa_44_cost: Option<InternalGas>,
     encrypted_txn_decryption_cost: Option<InternalGas>,
     dependencies: Vec<Dependency>,
     frames: Vec<CallFrame>,
@@ -97,6 +98,7 @@ impl<G> GasProfiler<G> {
             intrinsic_cost: None,
             keyless_cost: None,
             slh_dsa_sha2_128s_cost: None,
+            ml_dsa_44_cost: None,
             encrypted_txn_decryption_cost: None,
             dependencies: vec![],
             frames: vec![CallFrame::new_script()],
@@ -119,6 +121,7 @@ impl<G> GasProfiler<G> {
             intrinsic_cost: None,
             keyless_cost: None,
             slh_dsa_sha2_128s_cost: None,
+            ml_dsa_44_cost: None,
             encrypted_txn_decryption_cost: None,
             dependencies: vec![],
             frames: vec![CallFrame::new_function(module_id, func_name, ty_args)],
@@ -760,6 +763,14 @@ where
         res
     }
 
+    fn charge_ml_dsa_44(&mut self) -> VMResult<()> {
+        let (cost, res) = self.delegate_charge(|base| base.charge_ml_dsa_44());
+
+        self.ml_dsa_44_cost = Some(self.ml_dsa_44_cost.unwrap_or_else(InternalGas::zero) + cost);
+
+        res
+    }
+
     fn charge_encrypted_txn_decryption(&mut self) -> VMResult<()> {
         let (cost, res) = self.delegate_charge(|base| base.charge_encrypted_txn_decryption());
 
@@ -837,6 +848,7 @@ where
             slh_dsa_sha2_128s_cost: self
                 .slh_dsa_sha2_128s_cost
                 .unwrap_or_else(InternalGas::zero),
+            ml_dsa_44_cost: self.ml_dsa_44_cost.unwrap_or_else(InternalGas::zero),
             encrypted_txn_decryption_cost: self
                 .encrypted_txn_decryption_cost
                 .unwrap_or_else(InternalGas::zero),
