@@ -824,6 +824,20 @@ module aptos_framework::confidential_asset {
     /// Enables or disables confidentiality for the APT token.
     public fun set_confidentiality_for_apt(aptos_framework: &signer, allowed: bool) {
         system_addresses::assert_aptos_framework(aptos_framework);
+
+        // TODO: Remove this `init_module` call once testnet is initialized.
+        //
+        // When a chain like testnet is wiped and restarted, the VM does not call `init_module` automatically: genesis
+        // writes framework bytecode directly. Instead, the Rust genesis code (`initialize_confidential_asset` in
+        // `aptos-move/vm-genesis/src/lib.rs`) calls it explicitly. However, that genesis code skipped testnet, because it
+        // did not account for us ever wiping testnet. So, after testnet was wiped, this module was never initialized.
+        //
+        // This fixes it: governance can enable APT via a proposal that calls this function, which now first calls
+        // `init_module` if it was not previously called.
+        if (!exists<GlobalConfig>(@aptos_framework)) {
+            init_module(aptos_framework);
+        };
+
         let asset_type = object::address_to_object<fungible_asset::Metadata>(@aptos_fungible_asset);
         set_confidentiality_for_asset_type(aptos_framework, asset_type, allowed)
     }
