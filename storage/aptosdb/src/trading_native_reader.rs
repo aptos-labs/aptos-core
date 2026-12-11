@@ -10,8 +10,11 @@
 
 use crate::db::{CollateralBundle, OrderBundle, PositionBundle};
 use aptos_storage_interface::state_store::{
-    collateral::CollateralView, orders::OrderView, positions::NativeStateView,
+    collateral::CollateralView,
+    orders::{OrderOverlay, OrderView},
+    positions::NativeStateView,
 };
+use aptos_types::transaction::Version;
 use std::sync::Arc;
 
 /// The stores attached to this DB, each read at the same chunk.
@@ -82,5 +85,21 @@ impl TradingNativeReader {
                 .with_view(tip, |view| with_orders(Some(view))),
             _ => with_orders(None),
         }
+    }
+
+    /// A specific order overlay, a block's say, over the order base. `None`
+    /// when no order store is attached.
+    pub fn with_order_view_of<R>(
+        &self,
+        overlay: &OrderOverlay,
+        f: impl FnOnce(&OrderView<'_>) -> R,
+    ) -> Option<R> {
+        let bundle = self.order.as_ref()?;
+        Some(bundle.order_base.with_view(overlay, f))
+    }
+
+    /// Version of the published order tip.
+    pub fn order_tip_version(&self) -> Option<Version> {
+        self.order.as_ref()?.orders.lock().version()
     }
 }
