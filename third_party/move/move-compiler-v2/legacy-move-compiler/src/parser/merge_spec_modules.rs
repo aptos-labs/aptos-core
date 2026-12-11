@@ -20,7 +20,7 @@ use crate::{
     shared::*,
 };
 use move_symbol_pool::Symbol;
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 /// Given a parsed program, merge all specification modules into their target modules.
 pub fn program(compilation_env: &mut CompilationEnv, prog: Program) -> Program {
@@ -112,8 +112,18 @@ fn extract_spec_module(
     m: ModuleDefinition,
 ) -> Option<ModuleDefinition> {
     if m.is_spec_module {
-        // TODO check for duplicate spec modules?
-        spec_modules.insert(module_key(address_opt, &m), m);
+        // A module can have multiple spec modules, e.g. one in its own package and one
+        // in a package depending on it. Combine them instead of keeping only the last one.
+        match spec_modules.entry(module_key(address_opt, &m)) {
+            Entry::Vacant(e) => {
+                e.insert(m);
+            },
+            Entry::Occupied(mut e) => {
+                let existing = e.get_mut();
+                existing.attributes.extend(m.attributes);
+                existing.members.extend(m.members);
+            },
+        }
         None
     } else {
         Some(m)
