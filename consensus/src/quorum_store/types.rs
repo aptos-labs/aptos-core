@@ -18,6 +18,29 @@ use std::{
     ops::Deref,
 };
 
+pub(crate) fn ensure_batch_metadata(
+    expected: &impl TBatchInfo,
+    actual: &impl TBatchInfo,
+) -> anyhow::Result<()> {
+    ensure!(
+        expected.author() == actual.author(),
+        "Batch {} claims author {}, but the batch author is {}",
+        expected.digest(),
+        expected.author(),
+        actual.author(),
+    );
+    ensure!(
+        expected.num_txns() == actual.num_txns() && expected.num_bytes() == actual.num_bytes(),
+        "Batch {} claims {} transactions and {} bytes, but the batch has {} transactions and {} bytes",
+        expected.digest(),
+        expected.num_txns(),
+        expected.num_bytes(),
+        actual.num_txns(),
+        actual.num_bytes(),
+    );
+    Ok(())
+}
+
 #[derive(Clone, Eq, Deserialize, Serialize, PartialEq, Debug)]
 pub struct PersistedValue<T> {
     info: T,
@@ -81,6 +104,29 @@ impl<T: TBatchInfo> PersistedValue<T> {
 
     pub fn unpack(self) -> (T, Option<Vec<SignedTransaction>>) {
         (self.info, self.maybe_payload)
+    }
+}
+
+impl PersistedValue<BatchInfoExt> {
+    pub(super) fn with_retention(mut self, epoch: u64, expiration: u64) -> Self {
+        // Epoch and expiration are local retention inputs. The response supplies the
+        // metadata that is checked against the transactions when the batch is served.
+        let info = BatchInfo::new(
+            self.author(),
+            self.batch_id(),
+            epoch,
+            expiration,
+            *self.digest(),
+            self.num_txns(),
+            self.num_bytes(),
+            self.gas_bucket_start(),
+        );
+        match &mut self.info {
+            BatchInfoExt::V1 { info: stored } | BatchInfoExt::V2 { info: stored, .. } => {
+                *stored = info;
+            },
+        }
+        self
     }
 }
 

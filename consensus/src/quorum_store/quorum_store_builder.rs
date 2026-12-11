@@ -270,7 +270,11 @@ impl InnerBuilder {
             Duration::from_secs(60).as_micros() as u64,
         );
         self.batch_store = Some(batch_store.clone());
-        let batch_reader = Arc::new(BatchReaderImpl::new(batch_store.clone(), batch_requester));
+        let batch_reader = Arc::new(BatchReaderImpl::new(
+            batch_store.clone(),
+            batch_requester,
+            &self.config,
+        ));
         self.batch_reader = Some(batch_reader.clone());
 
         batch_reader
