@@ -560,11 +560,12 @@ mod tests {
     fn slh_dsa_verification_costs_one_apt_at_100_octas_per_gas() {
         let gas_budget = Gas::new(1_001_000);
         let params = VMGasParameters::initial();
-        let cost = params.txn.slh_dsa_sha2_128s_base_cost;
-        assert!(cost > params.txn.max_execution_gas);
+        let version = gas_feature_versions::RELEASE_V1_50_2_SLH_DSA;
+        let surcharge = params.txn.slh_dsa_verification_surcharge(version);
+        assert!(surcharge > params.txn.max_execution_gas);
 
         let mut meter = StandardGasMeter::new(StandardGasAlgebra::new(
-            LATEST_GAS_FEATURE_VERSION,
+            version,
             params,
             StorageGasParameters::latest(),
             None,
@@ -575,15 +576,15 @@ mod tests {
 
         let used = gas_budget.checked_sub(meter.balance()).unwrap();
         assert_eq!(u64::from(used) * 100, 100_000_000);
-        assert_eq!(meter.execution_gas_used(), Gas::zero());
-        assert_eq!(meter.algebra().authentication_surcharge_used(), cost);
+        assert_eq!(meter.execution_gas_used(), Gas::new(138));
+        assert_eq!(meter.algebra().authentication_surcharge_used(), surcharge);
         assert!(meter.algebra().check_consistency().is_ok());
     }
 
     #[test]
     fn legacy_slh_dsa_verification_charges_execution_gas() {
         let mut meter = StandardGasMeter::new(StandardGasAlgebra::new(
-            gas_feature_versions::RELEASE_V1_51,
+            gas_feature_versions::RELEASE_V1_50,
             VMGasParameters::initial(),
             StorageGasParameters::latest(),
             None,

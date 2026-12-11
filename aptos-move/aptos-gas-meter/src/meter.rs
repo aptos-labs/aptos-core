@@ -700,14 +700,20 @@ where
             return Ok(());
         }
 
-        let charge = if self.feature_version() >= RELEASE_V1_52 {
-            let cost = self.vm_gas_params().txn.slh_dsa_sha2_128s_base_cost;
-            self.algebra.charge_authentication_surcharge(cost)
-        } else {
+        self.algebra
+            .charge_execution(SLH_DSA_SHA2_128S_BASE_COST)
+            .map_err(|err| err.finish(Location::Undefined))?;
+
+        let surcharge = self
+            .vm_gas_params()
+            .txn
+            .slh_dsa_verification_surcharge(self.feature_version());
+        if !surcharge.is_zero() {
             self.algebra
-                .charge_execution(LEGACY_SLH_DSA_SHA2_128S_BASE_COST)
-        };
-        charge.map_err(|e| e.finish(Location::Undefined))
+                .charge_authentication_surcharge(surcharge)
+                .map_err(|err| err.finish(Location::Undefined))?;
+        }
+        Ok(())
     }
 
     fn charge_encrypted_txn_decryption(&mut self) -> VMResult<()> {

@@ -749,6 +749,8 @@ where
     }
 
     fn charge_slh_dsa_sha2_128s(&mut self) -> VMResult<()> {
+        // Count only the execution delta here. The balance delta also includes the
+        // authentication surcharge, which has its own counter outside execution and IO.
         let execution_before = self.algebra().execution_gas_used();
         let res = self.base.charge_slh_dsa_sha2_128s();
         let cost = self
