@@ -53,6 +53,10 @@ CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3"
 # `librocksdb-sys` doesn't define `ROCKSDB_MALLOC_USABLE_SIZE` like RocksDB's
 # CMake does, which RocksDB needs for accurate memory accounting.
 CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -DROCKSDB_MALLOC_USABLE_SIZE"
+# Always compile the AWS-LC sources vendored in the pinned `aws-lc-sys` crate instead of linking
+# an AWS-LC that `aws-lc-sys` might auto-detect on the build host (via OPENSSL_DIR or pkg-config):
+# ML-DSA-44 signature verification (aptos-crypto) must not depend on the build host.
+AWS_LC_SYS_USE_SYSTEM = "0"
 
 # 64 bit MSVC
 [target.x86_64-pc-windows-msvc]
