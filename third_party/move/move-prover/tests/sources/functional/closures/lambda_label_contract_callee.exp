@@ -1,0 +1,26 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/lambda_label_contract_callee.move:58:9
+   │
+58 │         ensures result == 7; // error
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:52: entry_value
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:57: entry_value (spec)
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:52: entry_value
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:53: entry_value
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:58: entry_value (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/lambda_label_contract_callee.move:67:9
+   │
+67 │         ensures false; // error
+   │         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:62: absurd
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:63: absurd
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/lambda_label_contract_callee.move:67: absurd (spec)

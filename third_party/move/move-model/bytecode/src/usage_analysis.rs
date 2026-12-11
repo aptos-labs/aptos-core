@@ -589,6 +589,107 @@ pub fn behavioral_transition_guarded_in(
     })
 }
 
+/// The functions each function's body calls, with their type arguments, as the bodies were
+/// before the spec instrumentation cleared or rewrote them (`record_calls_before_instrumentation`).
+/// A function without a body then is absent.
+#[derive(Clone, Default)]
+pub struct CallsBeforeInstrumentation(
+    pub BTreeMap<QualifiedId<FunId>, Vec<(QualifiedId<FunId>, Vec<Type>)>>,
+);
+
+/// The function calls in `code`, an opaque call marked by `OpaqueCallBegin` included.
+fn calls_in(code: &[Bytecode]) -> Vec<(QualifiedId<FunId>, Vec<Type>)> {
+    code.iter()
+        .filter_map(|bc| match bc {
+            Bytecode::Call(_, _, Operation::Function(mid, fid, targs), _, _)
+            | Bytecode::Call(_, _, Operation::OpaqueCallBegin(mid, fid, targs), _, _) => {
+                Some((mid.qualified(*fid), targs.clone()))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Records `CallsBeforeInstrumentation` for every function in `targets` with a body, so that
+/// [`write_bound_in`] can walk the code after the instrumentation has cleared bodies.
+pub fn record_calls_before_instrumentation(env: &GlobalEnv, targets: &FunctionTargetsHolder) {
+    let calls = targets
+        .get_funs()
+        .filter_map(|fun_id| {
+            let data = targets.get_data(&fun_id, &FunctionVariant::Baseline)?;
+            (!data.code.is_empty()).then(|| (fun_id, calls_in(&data.code)))
+        })
+        .collect();
+    env.set_extension(CallsBeforeInstrumentation(calls));
+}
+
+/// A bound on what a call to `fun_id` at `inst` may write, over the usage summaries recorded
+/// in `targets` and the calls recorded before instrumentation: [`call_effects`], what the
+/// functions encoded from their contracts that its code reaches write
+/// ([`contract_effects_reached`]), and the declared frames of its function-typed parameters.
+/// `None` when any of these is not known, including a function-typed parameter without a
+/// declared frame; a body cleared by the instrumentation does not make it unknown.
+pub fn write_bound_in(
+    env: &GlobalEnv,
+    targets: &FunctionTargetsHolder,
+    fun_id: QualifiedId<FunId>,
+    inst: &[Type],
+) -> Option<BTreeSet<QualifiedInstId<StructId>>> {
+    let summary_of = |callee: QualifiedId<FunId>| {
+        targets
+            .get_data(&callee, &FunctionVariant::Baseline)
+            .and_then(|data| data.annotations.get::<UsageState>().cloned())
+    };
+    let fun = env.get_function(fun_id);
+    let mut writes = call_effects(env, fun_id, inst, &summary_of)?.writes;
+    if !is_encoded_from_contract(&fun) {
+        let recorded = env.get_extension::<CallsBeforeInstrumentation>();
+        let calls_of = |id: QualifiedId<FunId>| recorded.as_ref()?.0.get(&id).cloned();
+        let reached = contract_effects_reached_by(env, &calls_of, &summary_of, fun_id, inst)?;
+        writes.extend(reached.effects.writes);
+    }
+    for access in fun_param_frames(&fun, inst, true)? {
+        writes.extend(
+            access
+                .old_memory
+                .iter()
+                .map(|mem| mem.instantiate_ref(inst)),
+        );
+    }
+    Some(writes)
+}
+
+/// The declared frames of `fun`'s function-typed parameters. `None` when one is a wildcard or
+/// names open memory at `inst`, or is undeclared and `undeclared_unknown`; an undeclared frame
+/// is otherwise skipped.
+fn fun_param_frames<'a>(
+    fun: &'a FunctionEnv,
+    inst: &[Type],
+    undeclared_unknown: bool,
+) -> Option<Vec<&'a FunParamAccessOf>> {
+    let accesses = fun.get_fun_param_access_of();
+    let mut frames = vec![];
+    for param in fun.get_parameters() {
+        if !param.1.skip_reference().is_function() {
+            continue;
+        }
+        let Some(access) = accesses.iter().find(|access| access.fun_param == param.0) else {
+            if undeclared_unknown {
+                return None;
+            }
+            continue;
+        };
+        if access.frame_spec.modifies_all
+            || access.frame_spec.reads_all
+            || frame_names_open_memory(access, inst)
+        {
+            return None;
+        }
+        frames.push(access);
+    }
+    Some(frames)
+}
+
 /// What a closure built in some function writes and accesses, as the prover sees a call to
 /// its target.
 #[derive(Clone, Debug)]
@@ -619,9 +720,10 @@ pub fn is_encoded_from_contract(fun: &FunctionEnv) -> bool {
 ///   still being computed), or when the summary has `unbounded_invoke` or a wildcard invoke
 ///   frame: some function value it runs has effects nothing records.
 ///
-/// A native or intrinsic also writes and accesses what the declared frames of its
-/// function-typed parameters allow, since it may invoke them; with a parameter whose frame is
-/// undeclared or a wildcard, the effects are not known.
+/// A function encoded from its contract also writes and accesses what the declared frames
+/// of its function-typed parameters allow: its contract may speak of invoking them whatever
+/// its body does, and a native has no body to summarize. With a wildcard frame, or an
+/// undeclared one on a native or intrinsic, the effects are not known.
 pub fn call_effects(
     env: &GlobalEnv,
     fun_id: QualifiedId<FunId>,
@@ -630,19 +732,11 @@ pub fn call_effects(
 ) -> Option<ClosureEffects> {
     let fun = env.get_function(fun_id);
     let mut effects = own_call_effects(env, &fun, fun_id, inst, summary_of)?;
-    if fun.is_native_or_intrinsic() {
-        let accesses = fun.get_fun_param_access_of();
-        for param in fun.get_parameters() {
-            if !param.1.skip_reference().is_function() {
-                continue;
-            }
-            let access = accesses
-                .iter()
-                .find(|access| access.fun_param == param.0)
-                .filter(|access| !access.frame_spec.modifies_all && !access.frame_spec.reads_all)?;
-            if frame_names_open_memory(access, inst) {
-                return None;
-            }
+    let native = fun.is_native_or_intrinsic();
+    if native || is_encoded_from_contract(&fun) {
+        // An undeclared frame of a Move function is empty, or left to the call site, whose
+        // function accounts for it ([`deferred_closure_targets`]).
+        for access in fun_param_frames(&fun, inst, native)? {
             effects.writes.extend(
                 access
                     .old_memory
@@ -1040,6 +1134,22 @@ pub fn contract_effects_reached(
     fun_id: QualifiedId<FunId>,
     inst: &[Type],
 ) -> Option<ReachedEffects> {
+    let calls_of = |id: QualifiedId<FunId>| {
+        let data = targets.get_data(&id, &FunctionVariant::Baseline)?;
+        (!data.code.is_empty()).then(|| calls_in(&data.code))
+    };
+    contract_effects_reached_by(env, &calls_of, summary_of, fun_id, inst)
+}
+
+/// [`contract_effects_reached`] over the calls `calls_of` gives for a function's body, `None`
+/// for a function without one.
+fn contract_effects_reached_by(
+    env: &GlobalEnv,
+    calls_of: &dyn Fn(QualifiedId<FunId>) -> Option<Vec<(QualifiedId<FunId>, Vec<Type>)>>,
+    summary_of: &dyn Fn(QualifiedId<FunId>) -> Option<UsageState>,
+    fun_id: QualifiedId<FunId>,
+    inst: &[Type],
+) -> Option<ReachedEffects> {
     let mut effects = ClosureEffects {
         writes: BTreeSet::new(),
         accessed: BTreeSet::new(),
@@ -1055,21 +1165,10 @@ pub fn contract_effects_reached(
             return None;
         }
         through.insert(id);
-        let fun = env.get_function(id);
-        let data = targets.get_data(&id, &FunctionVariant::Baseline)?;
-        if data.code.is_empty() {
-            return None;
-        }
-        for bc in FunctionTarget::new(&fun, data).get_bytecode() {
-            // An inlined body the spec instrumentation has processed marks an opaque call by
-            // `OpaqueCallBegin` in place of the call.
-            let (Bytecode::Call(_, _, Operation::Function(mid, fid, callee_targs), _, _)
-            | Bytecode::Call(_, _, Operation::OpaqueCallBegin(mid, fid, callee_targs), _, _)) = bc
-            else {
-                continue;
-            };
-            let callee_id = mid.qualified(*fid);
-            let callee_inst = Type::instantiate_vec(callee_targs.clone(), &inst);
+        // An inlined body the spec instrumentation has processed marks an opaque call by
+        // `OpaqueCallBegin` in place of the call (`calls_in`).
+        for (callee_id, callee_targs) in calls_of(id)? {
+            let callee_inst = Type::instantiate_vec(callee_targs, &inst);
             if is_encoded_from_contract(&env.get_function(callee_id)) {
                 let callee_effects = call_effects(env, callee_id, &callee_inst, summary_of)?;
                 through.insert(callee_id);
