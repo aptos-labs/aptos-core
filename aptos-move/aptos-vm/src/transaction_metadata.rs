@@ -37,6 +37,7 @@ pub struct TransactionMetadata {
     pub script_size: NumBytes,
     pub is_keyless: bool,
     pub is_slh_dsa_sha2_128s: bool,
+    pub is_ml_dsa_44: bool,
     pub is_encrypted_txn: bool,
     pub entry_function_payload: Option<EntryFunction>,
     pub multisig_payload: Option<Multisig>,
@@ -151,6 +152,18 @@ impl TransactionMetadata {
                     authenticators
                         .iter()
                         .any(|auth| matches!(auth.signature(), aptos_types::transaction::authenticator::AnySignature::SlhDsa_Sha2_128s { .. }))
+                })
+                .unwrap_or(false),
+            is_ml_dsa_44: txn
+                .authenticator_ref()
+                .to_single_key_authenticators()
+                .map(|authenticators| {
+                    authenticators.iter().any(|auth| {
+                        matches!(
+                            auth.signature(),
+                            aptos_types::transaction::authenticator::AnySignature::MlDsa44 { .. }
+                        )
+                    })
                 })
                 .unwrap_or(false),
             is_encrypted_txn: txn.is_encrypted_txn(),
@@ -318,6 +331,10 @@ impl TransactionMetadata {
 
     pub fn is_slh_dsa_sha2_128s(&self) -> bool {
         self.is_slh_dsa_sha2_128s
+    }
+
+    pub fn is_ml_dsa_44(&self) -> bool {
+        self.is_ml_dsa_44
     }
 
     pub fn is_encrypted_txn(&self) -> bool {
