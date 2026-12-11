@@ -418,7 +418,7 @@ impl NodeSetup {
             window_size,
             Arc::new(Mutex::new(PendingBlocks::new())),
             None,
-            None,
+            local_consensus_config.skip_sync_small_gap_rounds,
         ));
         let block_store_clone = Arc::clone(&block_store);
         let callback = Box::new(

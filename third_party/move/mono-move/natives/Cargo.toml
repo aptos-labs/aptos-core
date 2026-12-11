@@ -11,6 +11,12 @@ publish = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+# Enables the test-only natives (crypto key generation, signing, PoP creation,
+# insecure randomness, event queries). See the TODO(security) in src/lib.rs:
+# this gate should become an explicit runtime flag.
+testing = ["aptos-crypto/fuzzing", "ark-std", "rand"]
+
 [dependencies]
 ahash = { workspace = true }
 aptos-crypto = { workspace = true }
@@ -45,9 +51,3 @@ shared-dsa = { workspace = true }
 siphasher = { workspace = true }
 smallvec = { workspace = true }
 tiny-keccak = { workspace = true }
-
-[features]
-# Enables the test-only natives (crypto key generation, signing, PoP creation,
-# insecure randomness, event queries). See the TODO(security) in src/lib.rs:
-# this gate should become an explicit runtime flag.
-testing = ["aptos-crypto/fuzzing", "ark-std", "rand"]

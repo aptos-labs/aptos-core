@@ -1,13 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Overlay resolution for Verex `.lean_exp` baselines.
+//! Overlay resolution for Verex expectations.
 //!
-//! Expectations for Move sources inside `$APTOS_CORE_ROOT` live under
+//! Expectations for sources inside `$APTOS_CORE_ROOT` live under
 //! `$VEREX_ROOT/overlay/aptos-core/`, mirroring paths relative to
-//! `$APTOS_CORE_ROOT`.
+//! `$APTOS_CORE_ROOT`. Ordinary `.exp` expectations opt in individually when
+//! their mirrored file exists. Move Prover `.lean_exp` baselines use the
+//! directory rule below.
 //!
-//! Lookup rule (by directory):
+//! `.lean_exp` lookup rule (by directory):
 //! - Let `D` be the directory of the Move source relative to `$APTOS_CORE_ROOT`
 //!   (checked by canonicalized path components).
 //! - If `$VEREX_ROOT/overlay/aptos-core/D` is an **authoritative** overlay
@@ -25,6 +27,7 @@
 //!   with its `.overlay` marker on first write and preserving `.overlay` when
 //!   removing a now-clean baseline.
 
+use crate::roots;
 use anyhow::{bail, Context, Result};
 use std::{
     fs::{self, OpenOptions},
@@ -40,6 +43,89 @@ pub const OVERLAY_MARKER: &str = ".overlay";
 
 /// Extension of Verex Move Prover baseline files.
 pub const LEAN_EXP_EXT: &str = "lean_exp";
+
+/// Resolves an ordinary `.exp` expectation path, using its file-by-file Verex
+/// shadow when `VEREX_ROOT` is set. An unset root retains the ordinary path
+/// without inspecting either checkout; a set but invalid root is an error.
+pub fn resolve_expectation_baseline(
+    ordinary_path: &Path,
+    aptos_core_root: &Path,
+) -> Result<PathBuf> {
+    let verex_root = if roots::verex_root_is_set() {
+        Some(roots::verex_root()?)
+    } else {
+        None
+    };
+    resolve_expectation_baseline_with_root(ordinary_path, aptos_core_root, verex_root.as_deref())
+}
+
+/// Pure form of [`resolve_expectation_baseline`]. Only a regular mirrored
+/// `.exp` file opts in; update mode deliberately has no role in this choice.
+fn resolve_expectation_baseline_with_root(
+    ordinary_path: &Path,
+    aptos_core_root: &Path,
+    verex_root: Option<&Path>,
+) -> Result<PathBuf> {
+    let Some(verex_root) = verex_root else {
+        return Ok(ordinary_path.to_path_buf());
+    };
+    let canonical_aptos_root = fs::canonicalize(aptos_core_root).with_context(|| {
+        format!(
+            "failed to canonicalize aptos-core root {}",
+            aptos_core_root.display()
+        )
+    })?;
+    let canonical_verex_root = fs::canonicalize(verex_root)
+        .with_context(|| format!("failed to canonicalize verex root {}", verex_root.display()))?;
+    let absolute_ordinary = if ordinary_path.exists() {
+        fs::canonicalize(ordinary_path).with_context(|| {
+            format!(
+                "failed to canonicalize expectation path {}",
+                ordinary_path.display()
+            )
+        })?
+    } else {
+        let raw_parent = match ordinary_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let file_name = ordinary_path.file_name().with_context(|| {
+            format!(
+                "expectation path {} has no file name",
+                ordinary_path.display()
+            )
+        })?;
+        fs::canonicalize(raw_parent)
+            .with_context(|| {
+                format!(
+                    "failed to canonicalize expectation directory {}",
+                    raw_parent.display()
+                )
+            })?
+            .join(file_name)
+    };
+
+    // Component-boundary check: an expectation outside this aptos-core
+    // checkout never acquires an overlay meaning.
+    let Ok(relative) = absolute_ordinary.strip_prefix(&canonical_aptos_root) else {
+        return Ok(ordinary_path.to_path_buf());
+    };
+    let overlay = canonical_verex_root
+        .join(OVERLAY_APTOS_CORE_REL)
+        .join(relative);
+    match fs::metadata(&overlay) {
+        Ok(meta) if meta.is_file() => Ok(overlay),
+        Ok(_) => Ok(ordinary_path.to_path_buf()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            Ok(ordinary_path.to_path_buf())
+        },
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect expectation shadow {}", overlay.display())),
+    }
+}
 
 /// Returns `Ok(true)` iff `overlay_dir` is an authoritative overlay directory:
 /// it exists as a directory and directly holds either `.overlay` or at least
@@ -316,6 +402,84 @@ mod tests {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn expectation_shadow_is_file_scoped_and_shared_by_compare_ub_and_upbl() {
+        let fx = Fixture::new("expectation-shadow");
+        let rel = "third_party/move/move-compiler-v2/transactional-tests/tests/verex/closures.exp";
+        let aptos_exp = fx.write_aptos(rel, "aptos-copy\n");
+        let overlay_exp = fx.write_overlay(rel, "shadow\n");
+
+        for (index, update_mode) in [None, Some("UB"), Some("UPBL")].into_iter().enumerate() {
+            let resolved =
+                resolve_expectation_baseline_with_root(&aptos_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, overlay_exp, "mode={update_mode:?}");
+            if let Some(mode) = update_mode {
+                let updated = format!("updated by {mode}\n");
+                apply_baseline_write(&resolved, &updated).unwrap();
+                assert_eq!(fs::read_to_string(&overlay_exp).unwrap(), updated);
+            } else {
+                assert_eq!(fs::read_to_string(&resolved).unwrap(), "shadow\n");
+            }
+            assert_eq!(
+                fs::read_to_string(&aptos_exp).unwrap(),
+                "aptos-copy\n",
+                "aptos-core changed at control {index}"
+            );
+        }
+
+        // Neither UB nor UPBL opts in an unshadowed neighbor, including the
+        // framework's ordinary Boogie counter-model expectation.
+        let counter_rel = "aptos-move/framework/tests/counter_model/sources/counter_model.exp";
+        let counter_exp = fx.write_aptos(counter_rel, "counter-model\n");
+        for update_mode in [None, Some("UB"), Some("UPBL")] {
+            let resolved =
+                resolve_expectation_baseline_with_root(&counter_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, counter_exp, "mode={update_mode:?}");
+        }
+
+        // Just an update request cannot create a new shadow target.
+        let sibling_rel =
+            "third_party/move/move-compiler-v2/transactional-tests/tests/verex/calls.exp";
+        let sibling_exp = fx.write_aptos(sibling_rel, "sibling\n");
+        for update_mode in [Some("UB"), Some("UPBL")] {
+            let resolved =
+                resolve_expectation_baseline_with_root(&sibling_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, sibling_exp, "mode={update_mode:?}");
+        }
+    }
+
+    #[test]
+    fn expectation_without_verex_root_keeps_ordinary_path() {
+        let fx = Fixture::new("expectation-no-root");
+        let rel = "aptos-move/framework/tests/move_prover_tests.exp";
+        let aptos_exp = fx.write_aptos(rel, "ordinary\n");
+        fx.write_overlay(rel, "unused shadow\n");
+        let missing_roots = fx.root.join("roots-need-not-exist-when-unset");
+
+        assert_eq!(
+            resolve_expectation_baseline_with_root(&aptos_exp, &missing_roots, None).unwrap(),
+            aptos_exp
+        );
+    }
+
+    #[test]
+    fn non_regular_expectation_shadow_does_not_opt_in() {
+        let fx = Fixture::new("expectation-non-regular");
+        let rel = "tests/verex/example.exp";
+        let aptos_exp = fx.write_aptos(rel, "ordinary\n");
+        let overlay_exp = fx.verex.join(OVERLAY_APTOS_CORE_REL).join(rel);
+        fs::create_dir_all(&overlay_exp).unwrap();
+
+        assert_eq!(
+            resolve_expectation_baseline_with_root(&aptos_exp, &fx.aptos, Some(&fx.verex),)
+                .unwrap(),
+            aptos_exp
+        );
     }
 
     #[test]

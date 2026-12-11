@@ -1,35 +1,15 @@
 ## IMPORTANT NOTE TO EDITORS OF THIS FILE ##
 
-## Note that when you create a PR the jobs in this file are triggered off the
-## `pull_request_target` event instead of `pull_request` event. This is because
-## the `pull_request` event makes secrets only available to PRs from branches,
-## not from forks, and some of these jobs require secrets. So with `pull_request_target`
-## we're making secrets available to fork-based PRs too. Using `pull_request_target"
-## has a side effect, which is that the workflow execution will be driven by the
-## state of the <workflow>.yaml on the `main` (=target) branch, even if you edited
-## the <workflow>.yaml in your PR. So when you for example add a new job here, you
-## won't see that job appear in the PR itself. It will only become effective once
-## you merge the PR to main. Therefore, if you want to add a new job here and want
-## to test it's functionality prior to a merge to main, you have to to _temporarily_
-## change the trigger event from `pull_request_target` to `pull_request`.
-
-## Additionally, because `pull_request_target` gets secrets injected for forked PRs
-## we use `https://github.com/sushichop/action-repository-permission` to ensure these
-## jobs are only executed when a repo member with "write" permission has triggered
-## the workflow (directly through a push or indirectly by applying a label or enabling
-## auto_merge).
-
-## Even with that check, these jobs build and run the PR head commit with secrets and
-## an OIDC token, so a maintainer labeling an unreviewed fork PR would hand that code
-## our credentials. `permission-check` therefore fails for PRs whose head lives in a
-## fork. To run these jobs for a fork PR, a maintainer must review it and push its
-## head commit to a branch in this repository (e.g. by opening a PR from that branch).
+## These jobs need secrets, so they run only for PRs from branches in this repository
+## (`pull_request` withholds secrets from forks). `permission-check` also requires the
+## triggering user to have "write" permission. To run these jobs for a fork PR, a
+## maintainer must review it and push its head commit to a branch in this repository.
 
 name: "Build+Test Docker Images"
 on: # build on main branch OR when a PR is labeled with `CICD:build-images`
   # Allow us to run this specific workflow without a PR
   workflow_dispatch:
-  pull_request_target:
+  pull_request:
     types: [labeled, opened, synchronize, reopened, auto_merge_enabled]
   push:
     branches:
@@ -72,7 +52,7 @@ env:
 
   # On PRs, only build and push to GCP
   # On push, build and push to all remote registries
-  TARGET_REGISTRY: ${{ github.event_name == 'pull_request_target' && 'remote' || 'remote-all' }}
+  TARGET_REGISTRY: ${{ github.event_name == 'pull_request' && 'remote' || 'remote-all' }}
 
 # Jobs that need GCP Workload Identity federation (id-token) or PR comments
 # (pull-requests) request them individually.
@@ -97,7 +77,7 @@ jobs:
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
       - name: Reject pull requests from forks
-        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
           echo "::error::This workflow does not run fork PR code with repository secrets. A maintainer must review the PR and push its head commit to a branch in ${GITHUB_REPOSITORY} to run these jobs."
           exit 1
@@ -154,7 +134,7 @@ jobs:
       PROFILE: release
       BUILD_ADDL_TESTING_IMAGES: true
       TARGET_REGISTRY: ${{ needs.determine-docker-build-metadata.outputs.targetRegistry }}
-      SKIP_JOB: ${{ github.event_name == 'pull_request_target' && needs.e2e-test-determinator.outputs.docker_images == 'false' && !contains(join(github.event.pull_request.labels.*.name, ','), 'CICD:build-') && !contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-framework-upgrade-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-consensus-only-perf-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-multiregion-test') }}
+      SKIP_JOB: ${{ github.event_name == 'pull_request' && needs.e2e-test-determinator.outputs.docker_images == 'false' && !contains(join(github.event.pull_request.labels.*.name, ','), 'CICD:build-') && !contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-framework-upgrade-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-consensus-only-perf-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-multiregion-test') }}
 
   rust-images-failpoints:
     permissions:

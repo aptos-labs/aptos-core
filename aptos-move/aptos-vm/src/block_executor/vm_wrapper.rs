@@ -22,9 +22,7 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use aptos_vm_logging::{log_schema::AdapterLogSchema, prelude::*};
 use aptos_vm_types::{
-    module_and_script_storage::{
-        code_storage::AptosCodeStorage, read_recording::ReadRecordingCodeStorage,
-    },
+    module_and_script_storage::code_storage::AptosCodeStorage,
     output::UnorderedReadSet,
     resolver::{BlockSynchronizationKillSwitch, ExecutorView, ResourceGroupView},
 };
@@ -70,14 +68,10 @@ impl ExecutorTask for AptosExecutorTask {
 
         let log_context = AdapterLogSchema::new(self.id, txn_idx as usize);
         let resolver = self.vm.as_move_resolver_with_group_view(view);
-        let code_storage = ReadRecordingCodeStorage::new(view);
-        match self.vm.execute_single_transaction(
-            txn,
-            &resolver,
-            &code_storage,
-            &log_context,
-            auxiliary_info,
-        ) {
+        match self
+            .vm
+            .execute_single_transaction(txn, &resolver, view, &log_context, auxiliary_info)
+        {
             Ok((vm_status, mut vm_output)) => {
                 // Discarded transactions commit no state changes, so their reads must not feed
                 // hot-state promotion. Only carry the read set for outputs that can commit.
@@ -88,18 +82,21 @@ impl ExecutorTask for AptosExecutorTask {
                     );
                     UnorderedReadSet::default()
                 } else {
-                    UnorderedReadSet::new(
-                        resolver.take_recorded_reads(),
-                        code_storage.into_recorded_reads(),
-                    )
+                    UnorderedReadSet::new(resolver.take_recorded_reads())
                 };
                 if let SignatureVerifiedTransaction::Valid(Transaction::BlockEpilogue(_)) = txn {
-                    // The payload is computed before the epilogue runs, so it cannot cover the
-                    // epilogue's own reads. They only depend on the epilogue's execution, so
+                    // So far the output promotes `to_make_hot` from the epilogue's payload: the
+                    // keys read but not written by the transactions before it. That set is built
+                    // before the epilogue runs, so also promote the keys the epilogue itself reads
+                    // but doesn't write. They only depend on the epilogue's execution, so
                     // re-execution during state sync reproduces them.
-                    // TODO(HotState): keys written earlier in the block (e.g.
-                    // `CurrentTimeMicroseconds`) are promoted redundantly, since re-execution may
-                    // start mid-block and can't see those writes.
+                    //
+                    // Keys written earlier in the block (e.g. `CurrentTimeMicroseconds`) are
+                    // promoted redundantly. This is imperfect, but keeps things simple at little
+                    // cost: excluding them would make the write set depend on the whole block,
+                    // and chunk execution runs several blocks at once without tracking writes per
+                    // block. To storage, such a `MakeHot` is at most an early refresh of a key
+                    // that is already hot.
                     let num_added = vm_output.add_read_only_hotness(read_set.iter());
                     BLOCK_EPILOGUE_READ_ONLY_PROMOTIONS.observe(num_added as f64);
                 }

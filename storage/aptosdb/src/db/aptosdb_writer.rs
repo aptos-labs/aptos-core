@@ -82,7 +82,10 @@ impl DbWriter for AptosDB {
 
             self.state_store.live()?.buffered_state().lock().update(
                 chunk.result_ledger_state_with_summary(),
-                chunk.hot_state_updates.clone(),
+                (
+                    chunk.hot_state_updates.clone(),
+                    chunk.cold_state_updates.clone(),
+                ),
                 chunk.estimated_total_state_updates(),
                 sync_commit || chunk.is_reconfig,
             )?;
@@ -763,8 +766,7 @@ impl AptosDB {
 
         self.state_store.put_state_updates(
             chunk.state,
-            chunk.state_update_refs,
-            chunk.state_reads,
+            chunk.cold_state_updates,
             &mut ledger_metadata_batch,
             &mut sharded_state_kv_batches,
         )?;

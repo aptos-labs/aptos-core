@@ -82,6 +82,21 @@ module aptos_std::storage_slots_allocator {
         for (i in 0..num_to_allocate) {
             let slot_index = self.next_slot_index();
             self.maybe_push_to_reuse_queue(slot_index);
+        } spec {
+            invariant self.should_reuse;
+            invariant self.new_slot_index == old(self.new_slot_index) + i;
+            invariant self.reuse_spare_count == old(self.reuse_spare_count) + i;
+            invariant i == 0 ==> self.slots == old(self.slots);
+            invariant i > 0 ==> self.slots.is_some();
+            // Indices from `new_slot_index` on are untouched.
+            invariant self.slots.is_some() ==> (forall k: u64 where k >= self.new_slot_index:
+                table_with_length::spec_contains(option::borrow(self.slots), k)
+                    == (old(self.slots).is_some()
+                        && table_with_length::spec_contains(option::borrow(old(self.slots)), k)));
+            // The indices allocated so far were free.
+            invariant old(self.slots).is_some() ==> (forall k: u64
+                where k >= old(self.new_slot_index) && k < old(self.new_slot_index) + i:
+                    !table_with_length::spec_contains(option::borrow(old(self.slots)), k));
         };
     }
 

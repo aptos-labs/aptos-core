@@ -1078,19 +1078,23 @@ fn initialize_keyless_accounts(
     }
 }
 
+/// Call `init_module` for `confidential_asset`: genesis publishes module bytes directly, bypassing
+/// the flow that auto-invokes it. Skipped for mainnet, where the module is only ever set up via
+/// governance. `init_module` itself picks chain-specific settings (e.g., the allow list) from the
+/// chain id, which `initialize` has already set by now.
 fn initialize_confidential_asset(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl AptosModuleStorage,
     chain_id: ChainId,
     traversal_context: &mut TraversalContext,
 ) {
-    if !chain_id.is_mainnet() && !chain_id.is_testnet() {
+    if !chain_id.is_mainnet() {
         exec_function(
             session,
             module_storage,
             traversal_context,
             "confidential_asset",
-            "init_module_for_devnet",
+            "init_module",
             vec![],
             serialize_values(&vec![MoveValue::Signer(CORE_CODE_ADDRESS)]),
         );

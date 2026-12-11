@@ -61,14 +61,10 @@ use aptos_storage_interface::{
         hot_state_config::EffectiveHotStateConfig,
         state::{LedgerState, State},
         state_summary::{ProvableStateSummary, StateSummary},
-        state_update_refs::{PerVersionStateUpdateRefs, StateUpdateRefs},
-        state_view::{
-            cached_state_view::{ShardedStateCache, StateCacheShard},
-            hot_state_view::{EmptyHotState, HotStateView},
-        },
+        state_update_refs::StateUpdateRefs,
+        state_view::hot_state_view::{EmptyHotState, HotStateView},
         state_with_summary::{LedgerStateWithSummary, StateWithSummary},
-        versioned_state_value::StateUpdateRef,
-        HotStateUpdates,
+        ColdKvWrite, ColdKvWrites, ColdStateUpdates, HotStateUpdates,
     },
     AptosDbError, CheckpointStateReader, Result, StateSnapshotReceiver,
 };
@@ -77,7 +73,6 @@ use aptos_types::{
     state_store::{
         hot_state::{HotStateValue, HotStateValueChunkWithProof},
         state_key::StateKey,
-        state_slot::{StateSlot, StateSlotKind},
         state_storage_usage::StateStorageUsage,
         state_value::{StaleStateValueByKeyHashIndex, StateValue, StateValueChunkWithProof},
         NUM_STATE_SHARDS,
@@ -89,7 +84,6 @@ use claims::{assert_ge, assert_le};
 use itertools::Itertools;
 use rayon::prelude::*;
 use std::{
-    borrow::Cow,
     ops::Deref,
     sync::{Arc, MutexGuard},
 };
@@ -909,13 +903,14 @@ impl LiveState {
         );
         let current_state = self.current_state_locked().clone();
         let (hot_state, state) = self.persisted_state.get_state();
-        let (new_state, _state_reads, hot_state_updates) = current_state
+        let (new_state, hot_state_updates, cold_state_updates) = current_state
             .ledger_state()
             .update_with_db_reader(&state, hot_state, &state_update_refs, state_db.clone())?;
         let state_summary = self.persisted_state.get_state_summary();
         let new_state_summary = current_state.ledger_state_summary().update(
             &ProvableStateSummary::new(state_summary, state_db.as_ref()),
             &hot_state_updates,
+            &cold_state_updates,
             &state_update_refs,
         )?;
         let updated = LedgerStateWithSummary::from_state_and_summary(new_state, new_state_summary);
@@ -933,6 +928,7 @@ impl LiveState {
         self.buffered_state.lock().update_and_report(
             updated,
             hot_state_updates,
+            cold_state_updates,
             0,    /* estimated_items, doesn't matter since we sync-commit */
             true, /* sync_commit */
         )?;
@@ -1005,11 +1001,11 @@ impl StateStore {
         state_update_refs: &StateUpdateRefs,
         ledger_batch: &mut SchemaBatch,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
-    ) -> Result<(LedgerState, HotStateUpdates)> {
+    ) -> Result<(LedgerState, HotStateUpdates, ColdStateUpdates)> {
         let live = self.live()?;
         let current = live.current_state_locked().ledger_state();
         let (hot_state, persisted) = live.persisted_state.get_state();
-        let (new_state, reads, hot_state_updates) = current.update_with_db_reader(
+        let (new_state, hot_state_updates, cold_state_updates) = current.update_with_db_reader(
             &persisted,
             hot_state,
             state_update_refs,
@@ -1018,13 +1014,12 @@ impl StateStore {
 
         self.put_state_updates(
             &new_state,
-            state_update_refs,
-            &reads,
+            &cold_state_updates,
             ledger_batch,
             sharded_state_kv_batches,
         )?;
 
-        Ok((new_state, hot_state_updates))
+        Ok((new_state, hot_state_updates, cold_state_updates))
     }
 
     /// Applies `state_update_refs` on top of the DB state right before them and puts the resulting
@@ -1043,7 +1038,7 @@ impl StateStore {
             self.get_usage(base_version)?,
             EffectiveHotStateConfig::from_local(HotStateConfig::default()),
         );
-        let (new_state, reads, _hot_state_updates) = LedgerState::new(base.clone())
+        let (new_state, _hot_state_updates, cold_state_updates) = LedgerState::new(base.clone())
             .update_with_db_reader(
                 &base,
                 Arc::new(EmptyHotState),
@@ -1051,80 +1046,58 @@ impl StateStore {
                 self.state_db.clone(),
             )?;
 
-        let updates = self.state_kv_updates(state_update_refs);
+        let kv_writes = cold_state_updates.kv_writes(self.squash_state_kv_writes_per_block);
         self.put_stats_and_indices(
             &base,
             &new_state,
-            &updates,
-            &reads,
+            &kv_writes,
             ledger_batch,
             sharded_state_kv_batches,
         )?;
-        self.put_state_values(&updates, sharded_state_kv_batches)
+        self.put_state_values(&kv_writes, sharded_state_kv_batches)
     }
 
     pub fn put_state_updates(
         &self,
         state: &LedgerState,
-        state_update_refs: &StateUpdateRefs,
-        state_reads: &ShardedStateCache,
+        cold_state_updates: &ColdStateUpdates,
         ledger_batch: &mut SchemaBatch,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
     ) -> Result<()> {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_value_sets"]);
         let current_state = self.live()?.current_state_locked().state().clone();
-        let updates = self.state_kv_updates(state_update_refs);
+        let kv_writes = cold_state_updates.kv_writes(self.squash_state_kv_writes_per_block);
 
         self.put_stats_and_indices(
             &current_state,
             state,
-            &updates,
-            state_reads,
+            &kv_writes,
             ledger_batch,
             sharded_state_kv_batches,
         )?;
 
-        self.put_state_values(&updates, sharded_state_kv_batches)
-    }
-
-    /// The updates to persist to state KV.
-    fn state_kv_updates<'a, 'kv>(
-        &self,
-        state_update_refs: &'a StateUpdateRefs<'kv>,
-    ) -> Cow<'a, PerVersionStateUpdateRefs<'kv>> {
-        if self.squash_state_kv_writes_per_block {
-            Cow::Owned(state_update_refs.last_value_writes_per_block())
-        } else {
-            Cow::Borrowed(&state_update_refs.per_version)
-        }
+        self.put_state_values(&kv_writes, sharded_state_kv_batches)
     }
 
     pub fn put_state_values(
         &self,
-        state_update_refs: &PerVersionStateUpdateRefs,
+        kv_writes: &ColdKvWrites,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
     ) -> Result<()> {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["add_state_kv_batch"]);
 
-        // TODO(aldenhu): put by refs; batch put
+        // TODO(aldenhu): batch put
         sharded_state_kv_batches
             .par_iter_mut()
-            .zip_eq(state_update_refs.shards.par_iter())
-            .try_for_each(|(batch, updates)| {
-                updates
-                    .iter()
-                    .filter_map(|(key, update)| {
-                        update
-                            .state_op
-                            .as_write_op_opt()
-                            .map(|write_op| (key, update.version, write_op))
-                    })
-                    .try_for_each(|(key, version, write_op)| {
-                        batch.put::<StateValueByKeyHashSchema>(
-                            &(CryptoHash::hash(*key), version),
-                            &write_op.as_state_value_opt().cloned(),
-                        )
-                    })
+            .zip_eq(kv_writes.par_iter())
+            .try_for_each(|(batch, writes)| {
+                writes.iter().try_for_each(|kv_write| {
+                    let write = kv_write.write;
+                    batch.put::<StateValueByKeyHashSchema>(
+                        &(write.key_hash, write.version),
+                        &write.value,
+                    )
+                })
             })
     }
 
@@ -1213,28 +1186,19 @@ impl StateStore {
     /// 1. A deletion at current version is always coupled with stale index for the tombstone with
     /// `stale_since_version` equal to the version, to ensure tombstone is cleared from db after
     /// pruner processes the current version.
-    /// 2. An update at current version will first try to find the corresponding old value, if it
-    /// exists, a stale index of that old value will be added. Otherwise, it's a no-op. Because
-    /// non-existence means either the key never shows up or it got deleted. Neither case needs
-    /// extra stale index as 1 cover the latter case.
+    /// 2. A write at current version makes the row it supersedes stale. If there is none, the
+    /// index still gets an entry with `NO_PREV_VERSION`.
     pub fn put_stats_and_indices(
         &self,
         current_state: &State,
         latest_state: &LedgerState,
-        state_update_refs: &PerVersionStateUpdateRefs,
-        // TODO(grao): Restructure this function.
-        state_reads: &ShardedStateCache,
+        kv_writes: &ColdKvWrites,
         batch: &mut SchemaBatch,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
     ) -> Result<()> {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_stats_and_indices"]);
 
-        Self::put_stale_state_value_index(
-            state_update_refs,
-            sharded_state_kv_batches,
-            state_reads,
-            latest_state.usage().is_untracked() || current_state.version().is_none(), // ignore_state_cache_miss
-        );
+        Self::put_stale_state_value_index(kv_writes, sharded_state_kv_batches);
 
         {
             let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_stats_and_indices__put_usage"]);
@@ -1249,87 +1213,42 @@ impl StateStore {
     }
 
     fn put_stale_state_value_index(
-        state_update_refs: &PerVersionStateUpdateRefs,
+        kv_writes: &ColdKvWrites,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
-        sharded_state_cache: &ShardedStateCache,
-        ignore_state_cache_miss: bool,
     ) {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_stale_kv_index"]);
 
-        // calculate total state size in bytes
-        sharded_state_cache
-            .shards
+        kv_writes
             .par_iter()
-            .zip_eq(state_update_refs.shards.par_iter())
             .zip_eq(sharded_state_kv_batches.par_iter_mut())
             .enumerate()
-            .for_each(|(shard_id, ((cache, updates), batch))| {
-                Self::put_stale_state_value_index_for_shard(
-                    shard_id,
-                    state_update_refs.first_version,
-                    state_update_refs.num_versions,
-                    cache,
-                    updates,
-                    batch,
-                    ignore_state_cache_miss,
-                );
+            .for_each(|(shard_id, (writes, batch))| {
+                Self::put_stale_state_value_index_for_shard(shard_id, writes, batch);
             })
     }
 
-    fn put_stale_state_value_index_for_shard<'kv>(
+    fn put_stale_state_value_index_for_shard(
         shard_id: usize,
-        first_version: Version,
-        num_versions: usize,
-        cache: &StateCacheShard,
-        updates: &[(&'kv StateKey, StateUpdateRef<'kv>)],
+        writes: &[ColdKvWrite],
         batch: &mut NativeBatch,
-        ignore_state_cache_miss: bool,
     ) {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&[&format!("put_stale_kv_index__{shard_id}")]);
 
-        let mut iter = updates.iter();
-        for version in first_version..first_version + num_versions as Version {
-            let ver_iter = iter
-                .take_while_ref(|(_k, u)| u.version == version)
-                // ignore hot state only ops
-                // TODO(HotState): revisit
-                .filter(|(_key, update)| update.state_op.is_value_write_op());
-
-            for (key, update_to_cold) in ver_iter {
-                if update_to_cold.state_op.expect_as_write_op().is_delete() {
-                    // This is a tombstone, can be pruned once this `version` goes out of
-                    // the pruning window.
-                    Self::put_state_kv_index(batch, version, version, key);
-                }
-
-                // TODO(aldenhu): cache changes here, should consume it.
-                let old_entry = cache
-                    // TODO(HotState): Revisit: assuming every write op results in a hot slot
-                    .insert(
-                        (*key).clone(),
-                        update_to_cold
-                            .to_result_slot((*key).clone())
-                            .expect("hot state ops should have been filtered out above"),
-                    )
-                    .unwrap_or_else(|| {
-                        // n.b. all updated state items must be read and recorded in the state cache,
-                        // otherwise we can't calculate the correct usage. The is_untracked() hack
-                        // is to allow some db tests without real execution layer to pass.
-                        assert!(ignore_state_cache_miss, "Must cache read.");
-                        StateSlot::new((*key).clone(), StateSlotKind::ColdVacant)
-                    });
-
-                let old_version = if old_entry.is_occupied() {
-                    // The value at the old version can be pruned once the pruning window hits
-                    // this `version`.
-                    old_entry.expect_value_version()
-                } else {
-                    // First write to this key — no old version to prune, but we still record
-                    // the index so that truncation can discover and clean up this entry.
-                    StaleStateValueByKeyHashIndex::NO_PREV_VERSION
-                };
-                Self::put_state_kv_index(batch, version, old_version, key);
+        for kv_write in writes {
+            let write = kv_write.write;
+            if write.value.is_none() {
+                // This is a tombstone, can be pruned once this `version` goes out of the pruning
+                // window.
+                Self::put_state_kv_index(batch, write.version, write.version, write.key_hash);
             }
+            let old_version = match kv_write.superseded_version {
+                // The superseded row can be pruned once the pruning window hits this `version`.
+                Some(version) => version,
+                // Nothing to prune, but the index still records the write, so that truncation can
+                // find its row.
+                None => StaleStateValueByKeyHashIndex::NO_PREV_VERSION,
+            };
+            Self::put_state_kv_index(batch, write.version, old_version, write.key_hash);
         }
     }
 
@@ -1337,14 +1256,14 @@ impl StateStore {
         batch: &mut NativeBatch,
         stale_since_version: Version,
         version: Version,
-        key: &StateKey,
+        state_key_hash: HashValue,
     ) {
         batch
             .put::<StaleStateValueIndexByKeyHashSchema>(
                 &StaleStateValueByKeyHashIndex {
                     stale_since_version,
                     version,
-                    state_key_hash: key.hash(),
+                    state_key_hash,
                 },
                 &(),
             )
@@ -1772,7 +1691,7 @@ mod test_only {
             let mut ledger_batch = SchemaBatch::new();
             let mut sharded_state_kv_batches = self.state_kv_db.new_sharded_native_batches();
 
-            let (new_ledger_state, hot_state_updates) = self
+            let (new_ledger_state, hot_state_updates, cold_state_updates) = self
                 .calculate_state_and_put_updates(
                     &state_update_refs,
                     &mut ledger_batch,
@@ -1795,6 +1714,7 @@ mod test_only {
                 .update(
                     &ProvableStateSummary::new(persisted, self.state_db.as_ref()),
                     &hot_state_updates,
+                    &cold_state_updates,
                     &state_update_refs,
                 )
                 .unwrap();
@@ -1807,7 +1727,7 @@ mod test_only {
                         new_ledger_state,
                         new_state_summary,
                     ),
-                    hot_state_updates,
+                    (hot_state_updates, cold_state_updates),
                     0,    /* estimated_items, doesn't matter since we sync-commit */
                     true, /* sync_commit */
                 )

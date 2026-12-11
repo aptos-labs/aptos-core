@@ -224,6 +224,8 @@ impl AptosDB {
             Arc::clone(&self.state_store),
             Arc::clone(&self.ledger_db),
             self.position.clone(),
+            self.order.clone(),
+            self.collateral.clone(),
         )
     }
 

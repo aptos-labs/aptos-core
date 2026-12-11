@@ -13,15 +13,16 @@ use crate::{
         StateDb,
     },
 };
+use aptos_crypto::HashValue;
 use aptos_infallible::Mutex;
 use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::state_store::{
     state_with_summary::{LedgerStateWithSummary, StateWithSummary},
-    HotStateShardUpdates, HotStateUpdates,
+    ColdStateUpdates, ColdWrite, HotStateShardUpdates, HotStateUpdates,
 };
 use aptos_types::state_store::NUM_STATE_SHARDS;
 use itertools::Itertools;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const ASYNC_COMMIT_CHANNEL_BUFFER_SIZE: u64 = 1;
 pub(crate) const TARGET_SNAPSHOT_INTERVAL_IN_VERSION: u64 = 100_000;
@@ -30,45 +31,55 @@ pub type BufferedState = crate::common::BufferedState<
     LedgerStateWithSummary,
     StateWithSummary,
     SnapshotToCommit,
-    HotStateAccumulator,
+    SnapshotAccumulator,
 >;
 
-/// `pending` covers `(last_snapshot, current.last_checkpoint()]` and
-/// drains into the snapshot payload on every flush.
-pub struct HotStateAccumulator {
+/// `pending` and `cold_writes` cover `(last_snapshot, current.last_checkpoint()]` and
+/// drain into the snapshot payload on every flush.
+pub struct SnapshotAccumulator {
     pending: [HotStateShardUpdates; NUM_STATE_SHARDS],
+    /// The last cold write to each key, for the cold JMT.
+    cold_writes: [HashMap<HashValue, ColdWrite>; NUM_STATE_SHARDS],
 }
 
-impl HotStateAccumulator {
+impl SnapshotAccumulator {
     pub fn new() -> Self {
         Self {
             pending: Default::default(),
+            cold_writes: Default::default(),
         }
     }
 }
 
-impl Default for HotStateAccumulator {
+impl Default for SnapshotAccumulator {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl BufferedStateExtras<SnapshotToCommit, StateWithSummary> for HotStateAccumulator {
-    type ChunkInput = HotStateUpdates;
+impl BufferedStateExtras<SnapshotToCommit, StateWithSummary> for SnapshotAccumulator {
+    type ChunkInput = (HotStateUpdates, ColdStateUpdates);
 
-    fn absorb_chunk(&mut self, input: HotStateUpdates) {
-        for (pending, blocks) in self.pending.iter_mut().zip_eq(input.shards) {
+    fn absorb_chunk(&mut self, (hot, cold): (HotStateUpdates, ColdStateUpdates)) {
+        for (pending, blocks) in self.pending.iter_mut().zip_eq(hot.shards) {
             for block in blocks {
                 pending.merge(block);
+            }
+        }
+        for (cold_writes, blocks) in self.cold_writes.iter_mut().zip_eq(cold.shards) {
+            for write in blocks.into_iter().flatten() {
+                cold_writes.insert(write.key_hash, write);
             }
         }
     }
 
     fn build_payload(&mut self, snapshot: StateWithSummary) -> SnapshotToCommit {
         let hot_state_updates = std::mem::take(&mut self.pending);
+        let cold_writes = std::mem::take(&mut self.cold_writes);
         SnapshotToCommit {
             snapshot,
             hot_state_updates,
+            cold_writes,
         }
     }
 }
@@ -106,7 +117,7 @@ impl BufferedState {
                 target_items,
                 TARGET_SNAPSHOT_INTERVAL_IN_VERSION,
             ),
-            HotStateAccumulator::new(),
+            SnapshotAccumulator::new(),
         )
     }
 
@@ -116,6 +127,7 @@ impl BufferedState {
         &mut self,
         new_state: LedgerStateWithSummary,
         hot_state_updates: HotStateUpdates,
+        cold_state_updates: ColdStateUpdates,
         estimated_new_items: usize,
         sync_commit: bool,
     ) -> aptos_storage_interface::Result<()> {
@@ -123,7 +135,7 @@ impl BufferedState {
         let version = new_state.last_checkpoint().version();
         self.update(
             new_state,
-            hot_state_updates,
+            (hot_state_updates, cold_state_updates),
             estimated_new_items,
             sync_commit,
         )?;
