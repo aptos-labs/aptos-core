@@ -523,6 +523,10 @@ assert_approx_eq = "1.1.0"
 async-mutex = "1.4.0"
 async-recursion = "1.2.0"
 async-trait = "0.1.92"
+# Pinned exactly: `aptos-crypto` uses it for ML-DSA-44 signature verification, which becomes
+# consensus-critical once ML-DSA transaction authenticators are enabled. Non-FIPS build;
+# `prebuilt-nasm` only matters on Windows x86_64 hosts without NASM (CLI builds).
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["non-fips", "prebuilt-nasm"] }
 axum = "0.8.9"
 backoff = { version = "0.4.0", features = ["tokio"] }
 backtrace = "0.3.77"
@@ -888,6 +892,7 @@ whoami = "2.1.0"
 # This allows for zeroize 1.6 to be used. Version 1.2.0 of x25519-dalek locks zeroize to 1.3.
 x25519-dalek = { git = "https://github.com/aptos-labs/x25519-dalek", rev = "b9cdbaf36bf2a83438d9f660e5a708c82ed60d8e" }
 z3tracer = "0.11.2"
+zeroize = "1.8.1"
 
 # MOVE DEPENDENCIES
 aptos-collateral-natives = { path = "aptos-move/framework/collateral-natives" }
