@@ -99,6 +99,7 @@ blake2 = { workspace = true }
 blake2-rfc = { workspace = true }
 byteorder = { workspace = true }
 criterion = { workspace = true }
+libcrux-ml-dsa = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 serde_json = { workspace = true }

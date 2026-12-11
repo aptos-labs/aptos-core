@@ -1,0 +1,968 @@
+{
+ "source": {
+  "repository": "https://github.com/C2SP/wycheproof",
+  "commit": "c0cfeee0654850a5f407628a00381e6e685227cd",
+  "file": "testvectors_v1/mldsa_44_sign_seed_test.json",
+  "filter": "all cases except external-mu-only ones (flag 'Internal')",
+  "trimming": "publicKey and sig replaced by their SHA-256 (the tests recompute them from privateSeed); privateKeyPkcs8, source and notes dropped",
+  "numberOfTestsUpstream": 86,
+  "generator": "crates/aptos-crypto/test_vectors/ml_dsa_44/trim_vectors.py"
+ },
+ "testGroups": [
+  {
+   "privateSeed": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+   "pk_sha256": "d87f8ca136ac1aa55e2d6c4521680efb3a378cbb9bc0bfb446e9c60893931ea3",
+   "tests": [
+    {
+     "tcId": 1,
+     "comment": "baseline",
+     "flags": [
+      "ValidSignature"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "8cd6fc03daa72e87210a4e721523e84c14f27733789075e65736744d4787fdd5",
+     "result": "valid"
+    },
+    {
+     "tcId": 2,
+     "comment": "empty provided context",
+     "flags": [
+      "ValidSignature"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "ctx": "",
+     "sig_sha256": "8cd6fc03daa72e87210a4e721523e84c14f27733789075e65736744d4787fdd5",
+     "result": "valid"
+    },
+    {
+     "tcId": 3,
+     "comment": "non-empty context",
+     "flags": [
+      "ValidSignature"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "ctx": "436f6e74657874",
+     "sig_sha256": "17749906eeb78bc6c57e549c237b4d2a27a011edac02bd1ad7e6534795e8ceff",
+     "result": "valid"
+    },
+    {
+     "tcId": 4,
+     "comment": "longest context",
+     "flags": [
+      "ValidSignature"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "ctx": "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141",
+     "sig_sha256": "dae231581c2a12a8919dc67bc1c0315ea0d20ef5e7ccb643ca261f7d1d186be9",
+     "result": "valid"
+    },
+    {
+     "tcId": 5,
+     "comment": "context too long",
+     "flags": [
+      "InvalidContext"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "ctx": "41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141",
+     "result": "invalid"
+    },
+    {
+     "tcId": 6,
+     "comment": "signature that takes 1 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0500000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "abbc313b9c81e6a372a5a3502fc329ef278a2b34df1308194e005048581957d7",
+     "result": "valid"
+    },
+    {
+     "tcId": 7,
+     "comment": "signature that takes 2 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0100000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "ee6dc4ca0a907cb63a51d62f0e588871a96ad0b2f3dd309c9c1b55c09094197c",
+     "result": "valid"
+    },
+    {
+     "tcId": 8,
+     "comment": "signature that takes 3 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0e00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "ac7f37b216e86e6478db2b9ca83f1b7e2c3dd202031ab018a225fec8334f8c2d",
+     "result": "valid"
+    },
+    {
+     "tcId": 9,
+     "comment": "signature that takes 4 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0600000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "2216629bf4e8ef7d143197c431f579a1e5252605170aecc315baa3fcbf7cfae9",
+     "result": "valid"
+    },
+    {
+     "tcId": 10,
+     "comment": "signature that takes 5 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0300000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "3223e04eef80913d63b76e296bb0bae7fd9c7b42d997ac7c98bd60f49088c6b4",
+     "result": "valid"
+    },
+    {
+     "tcId": 11,
+     "comment": "signature that takes 6 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1f00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "0c6bbdf4a1fafe4ea9e9cc8dd98d0310d9fc43fdd15c1a268abd3c6856128f53",
+     "result": "valid"
+    },
+    {
+     "tcId": 12,
+     "comment": "signature that takes 7 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0b00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "b30bf185abd9e60efb994f9c3e615e18e56bb6cdcccc8bc710cead7f23021a3c",
+     "result": "valid"
+    },
+    {
+     "tcId": 13,
+     "comment": "signature that takes 8 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1e00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "8bd7b817cfa0c4516e5209516c70a407491ce4d4ab5303e6d771b0b65c276f1d",
+     "result": "valid"
+    },
+    {
+     "tcId": 14,
+     "comment": "signature that takes 9 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "2a00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "b0a7263c912302a06b6ed76ca2a805df49da905be5d52af5dac78f45034155b6",
+     "result": "valid"
+    },
+    {
+     "tcId": 15,
+     "comment": "signature that takes 10 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "3600000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "0df9a2dadd8eeded2eb424a10e59bd31fda9bb2c44819a038f3254f6228e4dbe",
+     "result": "valid"
+    },
+    {
+     "tcId": 16,
+     "comment": "signature that takes 11 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "7a00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "06bf92e2ca83942ed5bf97b9c72817afcc3d95cc5f49cfc8bf013dad1ffbddf0",
+     "result": "valid"
+    },
+    {
+     "tcId": 17,
+     "comment": "signature that takes 12 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1d00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "08e4abdb2f4a66d821368bd1a5fbb0ae0aa19ab4ff7a59a053aabfe5f2a460fb",
+     "result": "valid"
+    },
+    {
+     "tcId": 18,
+     "comment": "signature that takes 13 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "9e00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "c6e29362618e01de3e7563359ff606297e76d4adc029e48eb73faade4d613bc3",
+     "result": "valid"
+    },
+    {
+     "tcId": 19,
+     "comment": "signature that takes 14 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "6e00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "f77466de6aed8b25ba64648e8f824c7185d3b9678dc28d79d4dbb4fbf1e1395e",
+     "result": "valid"
+    },
+    {
+     "tcId": 20,
+     "comment": "signature that takes 15 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "8501000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "5707d6aaf698ea09c1929a8cf3d30244619b6145c70f41ed32b49c079607e83c",
+     "result": "valid"
+    },
+    {
+     "tcId": 21,
+     "comment": "signature that takes 16 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0c00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "1554afd3a00e5afe10521ffc771e202d8992fcdf08bce01ec88f6952dc8dba74",
+     "result": "valid"
+    },
+    {
+     "tcId": 22,
+     "comment": "signature that takes 17 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1c00000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "36a48e2ffd6b5f214ca6a5468dd90ac98dc535dc262f34a0ebcbcac64e99f4c1",
+     "result": "valid"
+    },
+    {
+     "tcId": 23,
+     "comment": "signature that takes 18 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "f202000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "83fc9538ae6d551786fcdc2b6780b5b28f8c80730728b6666e35c5d1eed7a4fc",
+     "result": "valid"
+    },
+    {
+     "tcId": 24,
+     "comment": "signature that takes 19 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "3300000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "51507a2432481ad0d9c52d8120d003f62b4c8b0bf41cc9d48b84957f5ae91c9e",
+     "result": "valid"
+    },
+    {
+     "tcId": 25,
+     "comment": "signature that takes 20 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1601000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "78e459e78f533708cdd2ee268492f283aef9383c93c2ece8fffbbdf266b7c76e",
+     "result": "valid"
+    },
+    {
+     "tcId": 26,
+     "comment": "signature that takes 21 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "b600000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "f79ef305452e375fe49c9ad8fbd8da69ceb5d264d23adc24802622404c57cdf8",
+     "result": "valid"
+    },
+    {
+     "tcId": 27,
+     "comment": "signature that takes 22 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "5c01000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "62f9293eeb57e7aa979a10c8af3a85da9d81f3e8b87c8d5ed9429e9d88cbfdad",
+     "result": "valid"
+    },
+    {
+     "tcId": 28,
+     "comment": "signature that takes 23 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "a707000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "29b97383980c610818ac7ab964e725ac538085cef7d2fa051d3b045c1933c253",
+     "result": "valid"
+    },
+    {
+     "tcId": 29,
+     "comment": "signature that takes 24 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "6006000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "e1bab01c4986cc74f5db261d00216dce52f766fbc94cf2546af07f9c1c9dfa7b",
+     "result": "valid"
+    },
+    {
+     "tcId": 30,
+     "comment": "signature that takes 25 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "6f07000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "cf2a2d2266ae625449a9d3a65e36be85645f039ed6afa630233ab4833878494d",
+     "result": "valid"
+    },
+    {
+     "tcId": 31,
+     "comment": "signature that takes 26 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0e12000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "cb918cdc6e5dae79e3efe28e73dc5f8a4f6020bbf5f8ee57f3503c5839db090e",
+     "result": "valid"
+    },
+    {
+     "tcId": 32,
+     "comment": "signature that takes 27 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "a306000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "39082b15624d6da265038801edfbfce537a52b0fdad54c5735c901920bac872f",
+     "result": "valid"
+    },
+    {
+     "tcId": 33,
+     "comment": "signature that takes 28 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "4408000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "2e7b5c2d17a1b8424f3a943b7729ca9a9bffb149238555e165d27ce21937d5a4",
+     "result": "valid"
+    },
+    {
+     "tcId": 34,
+     "comment": "signature that takes 29 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "d420000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "bfb82c8ae931fba7283336189ed142db4ea7aa13277b41043bd619058c19ab68",
+     "result": "valid"
+    },
+    {
+     "tcId": 35,
+     "comment": "signature that takes 30 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "ca1b000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "155cf2752431c00ba0aaf45b66d7bd7d4b450eb635ff632515eb71876884c51f",
+     "result": "valid"
+    },
+    {
+     "tcId": 36,
+     "comment": "signature that takes 31 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "d308000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "b7283fba08223af9e31e8a0f4be43be280b767c5e87c2ffbf0542dab08b8411e",
+     "result": "valid"
+    },
+    {
+     "tcId": 37,
+     "comment": "signature that takes 32 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "bb10000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "23794d0e735e2e05cff87c3ed5c7e1c283c4ff924220e0c45b42b3d8375933ee",
+     "result": "valid"
+    },
+    {
+     "tcId": 38,
+     "comment": "signature that takes 34 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "1611000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "da0f8f2ef176bfaf74ea13826cf509436d91137837b37d6176e303a9e751d5cc",
+     "result": "valid"
+    },
+    {
+     "tcId": 39,
+     "comment": "signature that takes 39 iteration(s)",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "3216000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "27819dc79244cc9746c4cad5dd0ac98035be881df324596462e7de1953c222de",
+     "result": "valid"
+    },
+    {
+     "tcId": 40,
+     "comment": "sample_in_ball requires 1 SHAKE blocks",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "0100000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "ee6dc4ca0a907cb63a51d62f0e588871a96ad0b2f3dd309c9c1b55c09094197c",
+     "result": "valid"
+    },
+    {
+     "tcId": 41,
+     "comment": "sample_in_ball requires 61 SHAKE bytes",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "a53e000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "22d1c869ab8d882a5383fad3636d7ca2a19b01cf709d800d2386eed0fbd4c336",
+     "result": "valid"
+    },
+    {
+     "tcId": 42,
+     "comment": "z_max below the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "4800000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "8cf3e8f30bd049e5dc1d0b199b1efbaa265f42439792eee83d524e43575f3259",
+     "result": "valid"
+    },
+    {
+     "tcId": 43,
+     "comment": "z_max above the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "8100000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "7ae4e04f7f8c54a9000d4b2fe4800cedbd812af0509b8b9e3f6c18c4a40532b9",
+     "result": "valid"
+    },
+    {
+     "tcId": 44,
+     "comment": "r0_max below the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "8600000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "c969f62fa46b4be27f2d7e576f361ffe4dc2ab3ae36f7a9df6fc314cbb8729a8",
+     "result": "valid"
+    },
+    {
+     "tcId": 45,
+     "comment": "r0_max above the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "8000000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "c01d2b98d94cc324680ffbb247c8c60a1cf667fc895e0bbe3b999923ab534dad",
+     "result": "valid"
+    },
+    {
+     "tcId": 46,
+     "comment": "h_ones below the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "1300000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "7c1db920e08cc9e58783c48ce3f093735de62b3686c4bda001cadda440dae28e",
+     "result": "valid"
+    },
+    {
+     "tcId": 47,
+     "comment": "h_ones above the limit",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "9201000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "f4fc8715094c4c94ec219e1041b5cd88c7d96656b19dae48da69c4b907c7c006",
+     "result": "valid"
+    },
+    {
+     "tcId": 48,
+     "comment": "high_bits called on the edge case",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "a901000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "a7a8206fb7baf152b80e4eb2a8f5846edba0965da4feb6d3b663b2ad8a999add",
+     "result": "valid"
+    },
+    {
+     "tcId": 49,
+     "comment": "low_bits called on the edge case",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "7205000000000000000000000000000000000000000000000000000000000000",
+     "sig_sha256": "916017601d6d5c6d0828686016ebd3ced8bbc16c40b066bcf928ba2d45f1d96b",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "0100000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "86149ae2b8bffb0615d48701b83523d478687ed223ecdc307b59422f6e2041d8",
+   "tests": [
+    {
+     "tcId": 54,
+     "comment": "rej_ntt_poly (sample_uniform) requires 5 SHAKE blocks",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "f59942f4eeacf9c7e53b0645abda25b923cec79f823b32d7acf0dc92ff2e82e5",
+     "result": "valid"
+    },
+    {
+     "tcId": 55,
+     "comment": "expand_a requires 80 SHAKE blocks",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "f59942f4eeacf9c7e53b0645abda25b923cec79f823b32d7acf0dc92ff2e82e5",
+     "result": "valid"
+    },
+    {
+     "tcId": 56,
+     "comment": "rej_bounded_poly (sample_uniform_eta) requires 2 SHAKE blocks",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "f59942f4eeacf9c7e53b0645abda25b923cec79f823b32d7acf0dc92ff2e82e5",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "a60b000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "7eb9795e5a83b773260a92cf8d426da9cb2a131ed1b54112f46f8f38d6c538d7",
+   "tests": [
+    {
+     "tcId": 57,
+     "comment": "rej_ntt_poly (sample_uniform) requires 783 SHAKE bytes",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "92d7aac9aa3125ee074c70c9dbff5b11f0fb4f773d2f579684e5ab3fcf825c24",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "ac8c000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "fc82cf34d3709584d373fdb07775a456be6327ac2741f9705a4118de28c6e39d",
+   "tests": [
+    {
+     "tcId": 58,
+     "comment": "expand_a requires 12330 SHAKE bytes",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "81d15f26717866f918af1297536096a4a1b7123af43b11a639d358223838749a",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "cb00000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "ffa68ba54c72fbafa5e77842b05ce1373f0952b976cdd78316b179e1f483461e",
+   "tests": [
+    {
+     "tcId": 59,
+     "comment": "expand_s requires 16 SHAKE blocks",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "0a6d1709fc7ef630e4959b0785228a0f4737846b45d9cd5e20f0e599c97da5e6",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "8c55060000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "00b645a460f9b24e90995c8f78ddc7923b9ba39c73b4dd8ba86ef256fbe3d32d",
+   "tests": [
+    {
+     "tcId": 60,
+     "comment": "rej_bounded_poly (sample_uniform_eta) requires 149 SHAKE bytes",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "668b73382020d231dcdeac5aa8fe88a658aea2b0aff70cff9091c5204d5f6cb7",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "227e0e0000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "b5bdb020b0f4ab30c380589ffc962f4213d8288f432a35253092f9855b4b8392",
+   "tests": [
+    {
+     "tcId": 61,
+     "comment": "expand_s requires 1125 SHAKE bytes",
+     "flags": [
+      "ValidSignature",
+      "ManySteps"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "1edf3ad3b638e805d3d62e82d166967ae92974093f904879363ff3086d0db76b",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "0300000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "08fbf684a5026affb1cdecf4e7c86265f3a361535a43b8f6257e3c6007862332",
+   "tests": [
+    {
+     "tcId": 62,
+     "comment": "power_2_round returns a remainder of 4096",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "e2632c1ef37670bd1f8caeb8349edce16e479c5fac1989bf5ef01cd371402c31",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "0600000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "8cac670bbb2367362b35a75bc7c99e854f0528b12d131329e028e8a7135d2d50",
+   "tests": [
+    {
+     "tcId": 63,
+     "comment": "power_2_round returns a remainder of -4095",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "sig_sha256": "4ca2a6bdd74dd56f8cb4d9be1836878a02dfc6ce988264cd1b1d328e5e330cda",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "7514000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "98514db7557f803c94225cfee2f556095b5f2db7fd34d820a8638e70319d7dd0",
+   "tests": [
+    {
+     "tcId": 71,
+     "comment": "sampleNTT samples the value 0 during matrix A expansion",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "",
+     "sig_sha256": "e6e867de89881c68bf5c011655eef41b4717ac54c9990466c41e76df31c426de",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "7a00000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "32091e1b76c8dd8ee0c567555d1bdbaeeb46b31c1459a8431cd4b841e5d315db",
+   "tests": [
+    {
+     "tcId": 72,
+     "comment": "sampleNTT samples the value q-1 during matrix A expansion",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "",
+     "sig_sha256": "02b79d0b67f0381884f647b9df4fe283e39c610f015b40b6b1dbf4d2b30fece6",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "350b000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "6b36989c4ad830d16379e96494bded86b1b6c9993212b9d879c3bf7fe411a369",
+   "tests": [
+    {
+     "tcId": 73,
+     "comment": "sampleNTT encounters the value q (rejected) during matrix A expansion",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "",
+     "sig_sha256": "35e48cac288a253bdd01e3d8aed741d6b07e8d32bde38b1fae171971b131c38a",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "0000000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "eb4e7302842153b0fa19e8620739ad258af4929c26dd89079a7ec7d4282208e1",
+   "tests": [
+    {
+     "tcId": 74,
+     "comment": "decompose coefficient mod 2*gamma2 = gamma2+1 during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "000000000000001a",
+     "sig_sha256": "7c87999b75dec4c907fc817f026de8890b7b3075eddfb2b5cbebf1dc86181314",
+     "result": "valid"
+    },
+    {
+     "tcId": 75,
+     "comment": "decompose coefficient mod 2*gamma2 = gamma2+2 during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "0000000000000040",
+     "sig_sha256": "88b755ce0658d7798a4d21760639bbd19fe410b33f8f1a2629e5d270903b174e",
+     "result": "valid"
+    },
+    {
+     "tcId": 76,
+     "comment": "centered_mod output is 0 (coefficient is multiple of 2*gamma2) during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "0000000000000063",
+     "sig_sha256": "42f2319333257b7ee804e1e449e39bdbd6358be44139bef3dc4dfe23b852afeb",
+     "result": "valid"
+    },
+    {
+     "tcId": 77,
+     "comment": "centered_mod output is 1 during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "00000000000000bc",
+     "sig_sha256": "f906018277db5cd1772125c5d70c1f1464982278ed9835d158c7e8d1edd197e1",
+     "result": "valid"
+    },
+    {
+     "tcId": 78,
+     "comment": "centered_mod output is -1 during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "0000000000000162",
+     "sig_sha256": "d0bc145b69b7104f7ef1cafe068bbd7e9d7ee940034347205d440d4b4aa05004",
+     "result": "valid"
+    },
+    {
+     "tcId": 79,
+     "comment": "decompose coefficient mod 2*gamma2 = gamma2 during verification",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "000000000000023f",
+     "sig_sha256": "6feec4a1714555b6012458cf7b9738aa99b63a4b145dc7b09d411aa24bbd2fc0",
+     "result": "valid"
+    },
+    {
+     "tcId": 80,
+     "comment": "signing lowBits boundary in decompose special case (skip r0 adjustment)",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "0000000000001387",
+     "sig_sha256": "7100e0930d5934ca047911046e495380c72aab74b814bbd6c3ad34088c2d66b2",
+     "result": "valid"
+    },
+    {
+     "tcId": 81,
+     "comment": "signing lowBits boundary in decompose special case (r0 adjustment flipped)",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "0000000000001387",
+     "sig_sha256": "7100e0930d5934ca047911046e495380c72aab74b814bbd6c3ad34088c2d66b2",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "0000000000000000000000000000000000000000000000000000000000000000",
+   "pk_sha256": "eb4e7302842153b0fa19e8620739ad258af4929c26dd89079a7ec7d4282208e1",
+   "tests": [
+    {
+     "tcId": 82,
+     "comment": "valid signature with maximum (\u03c9) hints",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "000000000000003f",
+     "sig_sha256": "9e8eef520edf0ead99f11a1c9bf0cfdd256cff729678b19ac7187fb85f2892a8",
+     "result": "valid"
+    },
+    {
+     "tcId": 83,
+     "comment": "valid signature where one polynomial has zero hints",
+     "flags": [
+      "BoundaryCondition"
+     ],
+     "msg": "00000000001f602c",
+     "sig_sha256": "81df4c3e853de30d7b25636da0d7e98db02a3809e737cc23d9fc52ed3f1ffbd0",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "",
+   "tests": [
+    {
+     "tcId": 84,
+     "comment": "empty private seed",
+     "flags": [
+      "IncorrectPrivateKeyLength"
+     ],
+     "msg": "",
+     "result": "invalid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "00000000000000000000000000000000000000000000000000000000000000",
+   "tests": [
+    {
+     "tcId": 85,
+     "comment": "private seed one byte too short",
+     "flags": [
+      "IncorrectPrivateKeyLength"
+     ],
+     "msg": "",
+     "result": "invalid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "000000000000000000000000000000000000000000000000000000000000000000",
+   "tests": [
+    {
+     "tcId": 86,
+     "comment": "private seed one byte too long",
+     "flags": [
+      "IncorrectPrivateKeyLength"
+     ],
+     "msg": "",
+     "result": "invalid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "51838e29e8fe1f357a656ac106254856d8f0de83d39dd9c431334cfa6ac040b0",
+   "pk_sha256": "62debe1fc934afd48017c5c057b40cb5c03a32a34ab0966f6db3e355ff2886ac",
+   "tests": [
+    {
+     "tcId": 87,
+     "comment": "signing exercises all rejection paths",
+     "flags": [
+      "ValidSignature"
+     ],
+     "msg": "6db38e80af5f19d9b0cfad58c727ae124e7da31ae385c6aaf6a19ab1e9e0fe891ec56f101824aba86d03d03dc3ff67e73a9594c849518fa065cb20292a6df7f2",
+     "sig_sha256": "168715843ed39bf548c97db3b813ca1b7d9f404178a4d2c14d3af52b4447b8c8",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+   "pk_sha256": "718ad4d73b08db1337adba93786ba5af04b26cf666e08d706dc7aedc8121026a",
+   "tests": [
+    {
+     "tcId": 89,
+     "comment": "deterministic signature with ctx length exactly 255 bytes (upper boundary of FIPS 204 domain separator)",
+     "flags": [
+      "ValidSignature",
+      "BoundaryCondition"
+     ],
+     "msg": "577963686570726f6f66206374782d626f756e6461727920746573743a20637478206c656e6774682065786163746c7920323535206279746573",
+     "ctx": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe",
+     "sig_sha256": "5069eac91a282d7914cd2bbe00813bcd55edf923a10b6e2d3cd93e93ec4b583c",
+     "result": "valid"
+    }
+   ]
+  },
+  {
+   "privateSeed": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+   "pk_sha256": "d87f8ca136ac1aa55e2d6c4521680efb3a378cbb9bc0bfb446e9c60893931ea3",
+   "tests": [
+    {
+     "tcId": 90,
+     "comment": "randomized valid signature",
+     "flags": [
+      "Randomized",
+      "ValidSignature"
+     ],
+     "msg": "48656c6c6f20776f726c64",
+     "rnd": "60879ebd4f33a5d8e6238983cca4b03abfafa716d836f2ab3f500cde36b3b1e3",
+     "sig_sha256": "eb8b84c747ca9afff8368ce5705fe62d555fda39d2a992b0427e4b0b7f296130",
+     "result": "valid"
+    }
+   ]
+  }
+ ]
+}
