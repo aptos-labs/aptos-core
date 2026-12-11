@@ -42,7 +42,7 @@ use std::{
     collections::{hash_map::Entry, HashMap},
     marker::PhantomData,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
@@ -127,6 +127,13 @@ where
     priority_inbound_peers: Vec<PeerId>,
     /// Rate limiting configuration for inbound network traffic per peer
     inbound_rate_limit_config: Option<RateLimitConfig>,
+    /// Last time an inbound connection replaced an existing inbound
+    /// connection for a PeerId. Used to cool down rapid duplicate inbound
+    /// dials (see `constants::INBOUND_CONNECTION_REPLACEMENT_COOLDOWN`).
+    /// Entries are retained past disconnect until they expire so cycling a
+    /// connection cannot reset the cooldown, and are pruned opportunistically
+    /// to keep the map bounded.
+    last_inbound_replacement_times: HashMap<PeerId, Instant>,
 }
 
 impl<TTransport, TSocket> PeerManager<TTransport, TSocket>
@@ -201,6 +208,7 @@ where
             access_control_policy,
             priority_inbound_peers,
             inbound_rate_limit_config,
+            last_inbound_replacement_times: HashMap::new(),
         }
     }
 
@@ -729,6 +737,27 @@ where
         }
     }
 
+    /// Returns `true` if an inbound/inbound replacement for `peer_id`
+    /// happened within the cooldown window ending at `now`. Expired entries
+    /// are pruned opportunistically once the map grows large, keeping it
+    /// bounded without scanning it on every duplicate dial.
+    fn inbound_replacement_in_cooldown(&mut self, peer_id: PeerId, now: Instant) -> bool {
+        const PRUNE_THRESHOLD: usize = 1024;
+        if self.last_inbound_replacement_times.len() >= PRUNE_THRESHOLD {
+            self.last_inbound_replacement_times
+                .retain(|_, replaced_at| {
+                    now.saturating_duration_since(*replaced_at)
+                        < constants::INBOUND_CONNECTION_REPLACEMENT_COOLDOWN
+                });
+        }
+        self.last_inbound_replacement_times
+            .get(&peer_id)
+            .is_some_and(|replaced_at| {
+                now.saturating_duration_since(*replaced_at)
+                    < constants::INBOUND_CONNECTION_REPLACEMENT_COOLDOWN
+            })
+    }
+
     fn disconnect(&mut self, connection: Connection<TSocket>) {
         let network_context = self.network_context;
         let time_service = self.time_service.clone();
@@ -774,15 +803,53 @@ where
         let mut send_new_peer_notification = true;
 
         // Check for and handle simultaneous dialing
-        if let Entry::Occupied(active_entry) = self.active_peers.entry(peer_id) {
-            let (curr_conn_metadata, _) = active_entry.get();
+        let existing_origin = self
+            .active_peers
+            .get(&peer_id)
+            .map(|(curr_conn_metadata, _)| curr_conn_metadata.origin);
+        if let Some(existing_origin) = existing_origin {
+            // Cool down inbound/inbound replacement: the first duplicate
+            // inbound connection may replace the existing one (e.g. a
+            // legitimate reconnect), but further duplicates within the
+            // cooldown window are rejected and the live connection is kept.
+            // Without this, a peer repeatedly dialing with the same PeerId
+            // bypasses the inbound connection limit (which is skipped for
+            // already-active peers) and forces a handshake/teardown storm.
+            if existing_origin == ConnectionOrigin::Inbound
+                && conn_meta.origin == ConnectionOrigin::Inbound
+            {
+                let now = self.time_service.now();
+                if self.inbound_replacement_in_cooldown(peer_id, now) {
+                    // Sampled: duplicates can arrive at flood rate.
+                    sample!(
+                        SampleRate::Duration(Duration::from_secs(15)),
+                        info!(
+                            NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
+                            "{} Rejecting duplicate inbound connection from Peer {}: inbound replacement cooldown in effect, keeping existing connection",
+                            self.network_context,
+                            peer_id.short_str()
+                        )
+                    );
+                    counters::connections_rejected(
+                        &self.network_context,
+                        ConnectionOrigin::Inbound,
+                    )
+                    .inc();
+                    self.disconnect(connection);
+                    return Ok(());
+                }
+                self.last_inbound_replacement_times.insert(peer_id, now);
+            }
             if Self::simultaneous_dial_tie_breaking(
                 self.network_context.peer_id(),
                 peer_id,
-                curr_conn_metadata.origin,
+                existing_origin,
                 conn_meta.origin,
             ) {
-                let (_, peer_handle) = active_entry.remove();
+                let (_, peer_handle) = self
+                    .active_peers
+                    .remove(&peer_id)
+                    .expect("active peer checked above");
                 // Drop the existing connection and replace it with the new connection
                 drop(peer_handle);
                 info!(
