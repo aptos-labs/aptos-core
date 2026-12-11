@@ -108,14 +108,14 @@ impl<T: TBatchInfo> PersistedValue<T> {
 }
 
 impl PersistedValue<BatchInfoExt> {
-    pub(super) fn with_proposal_retention(mut self, proposal_info: &BatchInfo) -> Self {
+    pub(super) fn with_retention(mut self, epoch: u64, expiration: u64) -> Self {
         // Epoch and expiration are local retention inputs. The response supplies the
         // metadata that is checked against the transactions when the batch is served.
         let info = BatchInfo::new(
             self.author(),
             self.batch_id(),
-            proposal_info.epoch(),
-            proposal_info.expiration(),
+            epoch,
+            expiration,
             *self.digest(),
             self.num_txns(),
             self.num_bytes(),

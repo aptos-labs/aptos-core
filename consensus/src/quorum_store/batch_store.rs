@@ -7,15 +7,19 @@ use crate::{
         batch_requester::BatchRequester,
         counters,
         quorum_store_db::QuorumStoreStorage,
-        types::{Batch, PersistedValue, StorageMode},
+        types::{ensure_batch_metadata, Batch, PersistedValue, StorageMode},
         utils::TimeExpirations,
     },
 };
 use anyhow::bail;
-use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt, SignedBatchInfo, TBatchInfo};
+use aptos_config::config::QuorumStoreConfig;
+use aptos_consensus_types::{
+    common::verify_batch_info_limits,
+    proof_of_store::{BatchInfo, BatchInfoExt, SignedBatchInfo, TBatchInfo},
+};
 use aptos_crypto::{CryptoMaterialError, HashValue};
 use aptos_executor_types::{ExecutorError, ExecutorResult};
-use aptos_infallible::Mutex;
+use aptos_infallible::{duration_since_epoch, Mutex};
 use aptos_logger::prelude::*;
 use aptos_types::{transaction::SignedTransaction, validator_signer::ValidatorSigner, PeerId};
 use dashmap::{
@@ -26,7 +30,7 @@ use fail::fail_point;
 use futures::{future::Shared, FutureExt};
 use once_cell::sync::OnceCell;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -598,6 +602,7 @@ pub trait BatchReader: Send + Sync {
 }
 
 struct BatchFetchUnit {
+    proposals: HashSet<BatchInfo>,
     responders: Arc<Mutex<BTreeSet<PeerId>>>,
     fut: Shared<Pin<Box<dyn Future<Output = ExecutorResult<Vec<SignedTransaction>>> + Send>>>,
 }
@@ -605,14 +610,24 @@ struct BatchFetchUnit {
 pub struct BatchReaderImpl<T> {
     batch_store: Arc<BatchStore>,
     batch_requester: Arc<BatchRequester<T>>,
+    max_batch_txns: u64,
+    max_batch_bytes: u64,
+    max_batch_expiry_gap_usecs: u64,
     inflight_fetch_requests: Arc<Mutex<HashMap<HashValue, BatchFetchUnit>>>,
 }
 
 impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
-    pub(crate) fn new(batch_store: Arc<BatchStore>, batch_requester: BatchRequester<T>) -> Self {
+    pub(crate) fn new(
+        batch_store: Arc<BatchStore>,
+        batch_requester: BatchRequester<T>,
+        config: &QuorumStoreConfig,
+    ) -> Self {
         Self {
             batch_store,
             batch_requester: Arc::new(batch_requester),
+            max_batch_txns: config.receiver_max_batch_txns as u64,
+            max_batch_bytes: config.receiver_max_batch_bytes as u64,
+            max_batch_expiry_gap_usecs: config.batch_expiry_gap_when_init_usecs,
             inflight_fetch_requests: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -630,6 +645,7 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
             .entry(batch_digest)
             .and_modify(|fetch_unit| {
                 fetch_unit.responders.lock().append(&mut responders);
+                fetch_unit.proposals.insert(batch_info.clone());
             })
             .or_insert_with(|| {
                 let responders = Arc::new(Mutex::new(responders));
@@ -639,32 +655,79 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                 let batch_store = self.batch_store.clone();
                 let requester = self.batch_requester.clone();
 
+                let max_batch_txns = self.max_batch_txns;
+                let max_batch_bytes = self.max_batch_bytes;
+                let max_batch_expiry_gap_usecs = self.max_batch_expiry_gap_usecs;
+                let requested_expiration = batch_info.expiration();
+
                 let fut = async move {
-                    defer!({
-                        inflight_requests_clone.lock().remove(&batch_digest);
-                    });
                     if let Ok(mut value) = batch_store.get_batch_from_local(&batch_digest) {
-                        Ok(value.take_payload().expect("Must have payload"))
-                    } else {
-                        // Quorum store metrics
-                        counters::MISSED_BATCHES_COUNT.inc();
-                        let subscriber_rx = batch_store.subscribe(batch_digest);
-                        let value = requester
-                            .request_batch(
-                                batch_digest,
-                                batch_info.expiration(),
-                                responders,
-                                subscriber_rx,
-                            )
-                            .await?
-                            .with_proposal_retention(&batch_info);
-                        let payload = value
-                            .payload()
-                            .clone()
-                            .expect("Fetched batch must have payload");
-                        batch_store.persist(vec![value]);
-                        Ok(payload)
+                        inflight_requests_clone.lock().remove(&batch_digest);
+                        return Ok(value.take_payload().expect("Must have payload"));
                     }
+
+                    counters::MISSED_BATCHES_COUNT.inc();
+                    let subscriber_rx = batch_store.subscribe(batch_digest);
+                    let result = requester
+                        .request_batch(
+                            batch_digest,
+                            requested_expiration,
+                            responders,
+                            subscriber_rx,
+                        )
+                        .await;
+                    batch_store.persist_subscribers.remove_if_mut(
+                        &batch_digest,
+                        |_, subscribers| {
+                            subscribers.retain(|subscriber| !subscriber.is_closed());
+                            subscribers.is_empty()
+                        },
+                    );
+
+                    let expiration = {
+                        let mut inflight = inflight_requests_clone.lock();
+                        let fetch = inflight
+                            .get(&batch_digest)
+                            .expect("Batch fetch must be registered");
+                        let expiration = result.as_ref().ok().and_then(|value| {
+                            verify_batch_info_limits(
+                                value.batch_info(),
+                                max_batch_txns,
+                                max_batch_bytes,
+                            )
+                            .ok()?;
+                            fetch
+                                .proposals
+                                .iter()
+                                .filter(|proposal| {
+                                    proposal.epoch() == batch_store.epoch()
+                                        && ensure_batch_metadata(*proposal, value.batch_info())
+                                            .is_ok()
+                                })
+                                .map(TBatchInfo::expiration)
+                                .max()
+                        });
+                        if expiration.is_none() {
+                            // A later caller can start a new fetch with a matching proposal.
+                            inflight.remove(&batch_digest);
+                        }
+                        expiration
+                    };
+
+                    let mut value = result?;
+                    if let Some(expiration) = expiration {
+                        let max_expiration = (duration_since_epoch().as_micros() as u64)
+                            .saturating_add(max_batch_expiry_gap_usecs);
+                        batch_store.persist(vec![value
+                            .clone()
+                            .with_retention(batch_store.epoch(), expiration.min(max_expiration))]);
+                        inflight_requests_clone.lock().remove(&batch_digest);
+                    }
+                    // An ordered block can use the digest-verified payload even if storage
+                    // admission failed. Voting also requires the batch to be available locally.
+                    Ok(value
+                        .take_payload()
+                        .expect("Fetched batch must have payload"))
                 }
                 .boxed()
                 .shared();
@@ -672,6 +735,7 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                 tokio::spawn(fut.clone());
 
                 BatchFetchUnit {
+                    proposals: HashSet::from([batch_info.clone()]),
                     responders: responders_clone,
                     fut,
                 }

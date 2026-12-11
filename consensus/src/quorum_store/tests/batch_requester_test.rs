@@ -15,6 +15,7 @@ use crate::{
     },
     test_utils::{build_empty_tree_with_payload_manager, create_vec_signed_transactions},
 };
+use aptos_config::config::QuorumStoreConfig;
 use aptos_consensus_types::{
     block::{block_test_utils::certificate_for_genesis, Block},
     common::{Author, Payload},
@@ -24,7 +25,7 @@ use aptos_consensus_types::{
     },
 };
 use aptos_crypto::HashValue;
-use aptos_infallible::Mutex;
+use aptos_infallible::{duration_since_epoch, Mutex};
 use aptos_temppath::TempPath;
 use aptos_types::{
     aggregate_signature::PartialSignatures,
@@ -177,6 +178,49 @@ fn payload_manager(reader: Arc<dyn BatchReader>, author: Author) -> Arc<QuorumSt
     ))
 }
 
+fn batch_store(
+    db_path: &TempPath,
+    epoch: u64,
+    last_certified_time: u64,
+    db_quota: usize,
+    signer: &ValidatorSigner,
+) -> Arc<BatchStore> {
+    BatchStore::new(
+        epoch,
+        false,
+        last_certified_time,
+        Arc::new(QuorumStoreDB::new(db_path)),
+        0,
+        db_quota,
+        1,
+        signer.clone(),
+        0,
+    )
+}
+
+fn batch_reader(
+    store: Arc<BatchStore>,
+    epoch: u64,
+    signer: &ValidatorSigner,
+    response: BatchResponse,
+    config: &QuorumStoreConfig,
+) -> Arc<BatchReaderImpl<MockBatchRequester>> {
+    Arc::new(BatchReaderImpl::new(
+        store,
+        BatchRequester::new(
+            epoch,
+            signer.author(),
+            1,
+            2,
+            100,
+            100,
+            MockBatchRequester::new(response),
+            ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
+        ),
+        config,
+    ))
+}
+
 #[tokio::test]
 async fn test_fetched_batch_preserves_metadata_for_relay() {
     let txns = create_vec_signed_transactions(1);
@@ -214,34 +258,18 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
     );
     let signer = ValidatorSigner::random(None);
     let db_path = TempPath::new();
-    let store = BatchStore::new(
-        10,
-        false,
-        10,
-        Arc::new(QuorumStoreDB::new(&db_path)),
-        0,
-        2001,
-        2001,
-        signer.clone(),
-        0,
-    );
-    let reader = Arc::new(BatchReaderImpl::new(
+    let store = batch_store(&db_path, 10, 10, 2001, &signer);
+    let reader = batch_reader(
         store.clone(),
-        BatchRequester::new(
-            10,
-            signer.author(),
-            1,
-            2,
-            100,
-            100,
-            MockBatchRequester::new(BatchResponse::BatchV2(batch)),
-            ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
-        ),
-    ));
+        10,
+        &signer,
+        BatchResponse::BatchV2(batch),
+        &QuorumStoreConfig::default(),
+    );
 
     let responder = AccountAddress::random();
-    let valid_fetch = reader.get_batch(proposal.clone(), vec![responder]);
     let other_fetch = reader.get_batch(mismatched_proposal.clone(), vec![responder]);
+    let valid_fetch = reader.get_batch(proposal.clone(), vec![responder]);
     assert!(valid_fetch.ptr_eq(&other_fetch));
     let (valid, other) = tokio::join!(valid_fetch, other_fetch);
     assert_eq!(valid.unwrap(), txns);
@@ -274,6 +302,134 @@ async fn test_fetched_batch_preserves_metadata_for_relay() {
 }
 
 #[tokio::test]
+async fn test_fetched_batch_storage_admission() {
+    let txns = create_vec_signed_transactions(1);
+    let signer = ValidatorSigner::random(None);
+    let batch = Batch::new(
+        BatchId::new_for_test(1),
+        txns.clone(),
+        1,
+        50,
+        signer.author(),
+        0,
+    );
+    let digest = *batch.digest();
+    let mismatched = BatchInfo::new(
+        AccountAddress::random(),
+        batch.batch_id(),
+        batch.epoch(),
+        batch.expiration(),
+        digest,
+        batch.num_txns(),
+        batch.num_bytes(),
+        batch.gas_bucket_start(),
+    );
+    let db_path = TempPath::new();
+    let store = batch_store(&db_path, 1, 0, 2001, &signer);
+    let reader = batch_reader(
+        store.clone(),
+        1,
+        &signer,
+        BatchResponse::Batch(batch.clone()),
+        &QuorumStoreConfig::default(),
+    );
+    let manager = payload_manager(reader.clone(), mismatched.author());
+    let block_store = build_empty_tree_with_payload_manager(manager.clone());
+    let block = block_with_batch(mismatched, &signer);
+
+    let error = block_store
+        .wait_for_payload(&block, Duration::from_secs(1))
+        .await
+        .expect_err("unmatched batches must not be admitted for voting");
+    assert!(error.is::<FetchedPayloadUnavailable>());
+    assert_eq!(
+        manager.get_transactions(&block, None).await.unwrap().0,
+        txns
+    );
+    assert!(reader.get_batch_info(&digest).is_none());
+
+    let limited_reader = batch_reader(
+        store,
+        1,
+        &signer,
+        BatchResponse::Batch(batch.clone()),
+        &QuorumStoreConfig {
+            receiver_max_batch_bytes: batch.num_bytes() as usize - 1,
+            ..QuorumStoreConfig::default()
+        },
+    );
+    assert_eq!(
+        limited_reader
+            .get_batch(batch.batch_info().clone(), vec![signer.author()])
+            .await
+            .unwrap(),
+        txns
+    );
+    assert!(limited_reader.get_batch_info(&digest).is_none());
+
+    // Admission failures leave room for a subsequent matching request.
+    assert_eq!(
+        reader
+            .get_batch(batch.batch_info().clone(), vec![signer.author()])
+            .await
+            .unwrap(),
+        txns
+    );
+    assert_eq!(
+        reader.get_batch_info(&digest).as_ref(),
+        Some(batch.batch_info())
+    );
+}
+
+#[tokio::test]
+async fn test_fetched_batch_retention_is_bounded() {
+    let signer = ValidatorSigner::random(None);
+    let batch = Batch::new(
+        BatchId::new_for_test(1),
+        create_vec_signed_transactions(1),
+        1,
+        50,
+        signer.author(),
+        0,
+    );
+    let now = duration_since_epoch().as_micros() as u64;
+    let max_gap = Duration::from_secs(60).as_micros() as u64;
+    let proposal = BatchInfo::new(
+        batch.author(),
+        batch.batch_id(),
+        batch.epoch(),
+        now + max_gap * 60,
+        *batch.digest(),
+        batch.num_txns(),
+        batch.num_bytes(),
+        batch.gas_bucket_start(),
+    );
+    let db_path = TempPath::new();
+    let store = batch_store(&db_path, 1, now, 2001, &signer);
+    let reader = batch_reader(
+        store,
+        1,
+        &signer,
+        BatchResponse::Batch(batch),
+        &QuorumStoreConfig {
+            batch_expiry_gap_when_init_usecs: max_gap,
+            ..QuorumStoreConfig::default()
+        },
+    );
+
+    reader
+        .get_batch(proposal.clone(), vec![signer.author()])
+        .await
+        .unwrap();
+    let expiration = reader
+        .get_batch_info(proposal.digest())
+        .unwrap()
+        .expiration();
+    assert!(expiration >= now + max_gap);
+    assert!(expiration <= duration_since_epoch().as_micros() as u64 + max_gap);
+}
+
+#[tokio::test]
 async fn test_wait_for_payload_requires_local_storage() {
     let txns = create_vec_signed_transactions(1);
     let signer = ValidatorSigner::random(None);
@@ -288,30 +444,14 @@ async fn test_wait_for_payload_requires_local_storage() {
     let digest = *batch.digest();
     let block = block_with_batch(batch.batch_info().clone(), &signer);
     let db_path = TempPath::new();
-    let store = BatchStore::new(
-        1,
-        false,
-        0,
-        Arc::new(QuorumStoreDB::new(&db_path)),
-        0,
-        0,
-        1,
-        signer.clone(),
-        0,
-    );
-    let reader = Arc::new(BatchReaderImpl::new(
+    let store = batch_store(&db_path, 1, 0, 0, &signer);
+    let reader = batch_reader(
         store,
-        BatchRequester::new(
-            1,
-            signer.author(),
-            1,
-            2,
-            100,
-            100,
-            MockBatchRequester::new(BatchResponse::Batch(batch)),
-            ValidatorVerifier::new_single(signer.author(), signer.public_key()).into(),
-        ),
-    ));
+        1,
+        &signer,
+        BatchResponse::Batch(batch),
+        &QuorumStoreConfig::default(),
+    );
     let manager = payload_manager(reader.clone(), signer.author());
     let block_store = build_empty_tree_with_payload_manager(manager.clone());
 
