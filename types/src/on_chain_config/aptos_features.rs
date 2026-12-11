@@ -236,6 +236,20 @@ pub enum FeatureFlag {
     /// Rejects publishing new modules that would run eager `init_module`. Modules must
     /// use a newer compiler with lazy initialization support instead. Off by default.
     DISABLE_EAGER_MODULE_INITIALIZATION = 130,
+<<<<<<< HEAD
+=======
+    /// Checks phantom type parameter positions inside references in struct fields, rejecting
+    /// types such as `|&T|u64` for phantom `T`. Enabling this also prevents loading previously
+    /// published modules that violate the check.
+    CHECK_PHANTOM_PARAMS_BEHIND_REFERENCES = 131,
+    /// When enabled, the bytecode verifier checks the signature shape of every function
+    /// handle with a borrow field struct API attribute, rejecting mismatches with
+    /// `INVALID_STRUCT_API_CODE`. Gated because it changes the recorded status of
+    /// transactions that fail either way.
+    CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
+    /// Whether ML-DSA-44 (FIPS 204) signature scheme is enabled for transaction authentication.
+    ML_DSA_44_SIGNATURE = 133,
+>>>>>>> aab6ff7436 ([vm] Feature-gate ML-DSA-44 authenticators)
 }
 
 /// Environment variable that adds [`FeatureFlag::ENABLE_MONO_MOVE`] to the default
@@ -359,6 +373,7 @@ impl FeatureFlag {
             Self::ENABLE_FUNCTION_REFLECTION,
             Self::VM_BINARY_FORMAT_V10,
             Self::SLH_DSA_SHA2_128S_SIGNATURE,
+            Self::ML_DSA_44_SIGNATURE,
             Self::PUBLIC_STRUCT_ENUM_ARGS,
             Self::MULTISIG_SCRIPT,
             Self::TRANSACTION_LIMITS,
