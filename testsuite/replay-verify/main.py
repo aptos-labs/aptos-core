@@ -1955,10 +1955,10 @@ def main() -> None:
         if txn_mismatch_logs:
             url = scheduler.humio_hash_mismatch_url(start_time, time.time())
             logger.error(f"Transaction mismatch logs found. All mismatch logs: {url}")
-            exit(2)
+            sys.exit(2)
         if len(failed_logs) > 0:
             logger.error("Failed tasks found.")
-            exit(1)
+            sys.exit(1)
         if args.framework_usage_output_dir:
             merge_framework_usage_reports(
                 args.framework_usage_bucket,
