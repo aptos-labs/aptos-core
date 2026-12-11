@@ -34,12 +34,23 @@ fn benchmark_groups(c: &mut Criterion) {
 
     group.sample_size(10);
 
+    keygen(&mut group);
     sig_deserialize(&mut group);
     pk_deserialize(&mut group);
     sign_32_bytes(&mut group);
     verify_32_bytes(&mut group);
 
     group.finish();
+}
+
+/// Benchmarks the time to generate a fresh SLH-DSA-SHA2-128s key pair.
+fn keygen<M: Measurement>(g: &mut BenchmarkGroup<M>) {
+    let mut csprng = thread_rng();
+
+    g.throughput(Throughput::Elements(1_u64));
+    g.bench_function("keygen", move |b| {
+        b.iter(|| PrivateKey::generate(&mut csprng))
+    });
 }
 
 /// Benchmarks the time to deserialize an SLH-DSA signature from a sequence of bytes.
