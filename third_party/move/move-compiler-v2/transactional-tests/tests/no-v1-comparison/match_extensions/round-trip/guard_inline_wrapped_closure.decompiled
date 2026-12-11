@@ -1,0 +1,28 @@
+//**** Cross-compiled for `move` syntax from `tests/no-v1-comparison/match_extensions/guard_inline_wrapped_closure.move`
+
+//# publish
+module 0xc0ffee::moved_matched {
+    struct Coin has drop {
+        v: u64,
+    }
+    fun peek_coin(p0: &Coin): bool {
+        *&p0.v > 3
+    }
+    fun run_fv(p0: ||bool has drop): bool {
+        p0()
+    }
+    public fun wrapped_matched_unused(p0: u64): u64 {
+        let _v0 = Coin{v: p0};
+        let _v1 = &_v0;
+        if (run_fv(|| lambda__1__wrapped_matched_unused(_v0))) return 1;
+        0
+    }
+    fun lambda__1__wrapped_matched_unused(p0: Coin): bool {
+        peek_coin(&p0)
+    }
+}
+
+
+//# run 0xc0ffee::moved_matched::wrapped_matched_unused --args 5u64
+
+//# run 0xc0ffee::moved_matched::wrapped_matched_unused --args 1u64

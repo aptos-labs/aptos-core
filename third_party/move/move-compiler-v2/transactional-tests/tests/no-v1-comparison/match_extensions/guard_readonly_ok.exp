@@ -1,4 +1,4 @@
-processed 27 tasks
+processed 50 tasks
 task 0 lines 1-139:  publish [module 0xc0ffee::m {]
 task 1 lines 141-141:  run 0xc0ffee::m::enum_reads --args 11u64
 return values: 1
@@ -52,3 +52,47 @@ task 25 lines 189-189:  run 0xc0ffee::m::unrelated_effects
 return values: 212
 task 26 lines 191-191:  run 0xc0ffee::m::disjoint_field
 return values: 1
+task 27 lines 193-200:  publish [module 0xc0ffee::lib2 {]
+task 28 lines 202-327:  publish [module 0xc0ffee::lambdas {]
+task 29 lines 329-329:  run 0xc0ffee::lambdas::reads_copyable --args 2u64
+return values: 2
+task 30 lines 331-331:  run 0xc0ffee::lambdas::reads_copyable --args 7u64
+return values: 0
+task 31 lines 333-333:  run 0xc0ffee::lambdas::borrow_payload --args 5u64
+return values: 5
+task 32 lines 335-335:  run 0xc0ffee::lambdas::borrow_payload --args 1u64
+return values: 0
+task 33 lines 337-337:  run 0xc0ffee::lambdas::mut_binding --args 11u64
+return values: 100
+task 34 lines 339-339:  run 0xc0ffee::lambdas::mut_binding --args 3u64
+return values: 303
+task 35 lines 341-341:  run 0xc0ffee::lambdas::matched_mut_ref --args 11u64
+return values: 1
+task 36 lines 343-343:  run 0xc0ffee::lambdas::matched_mut_ref --args 3u64
+return values: 2
+task 37 lines 345-345:  run 0xc0ffee::lambdas::lambda_param_shadows --args 50u64 100u64
+return values: 50101
+task 38 lines 347-347:  run 0xc0ffee::lambdas::lambda_param_shadows --args 900u64 100u64
+return values: 101
+task 39 lines 349-349:  run 0xc0ffee::lambdas::caller_name_clash --args 7u64
+return values: 7501
+task 40 lines 351-351:  run 0xc0ffee::lambdas::payload_cross_module --args 5u64
+return values: 5
+task 41 lines 353-353:  run 0xc0ffee::lambdas::payload_cross_module --args 1u64
+return values: 0
+task 42 lines 355-355:  run 0xc0ffee::lambdas::payload_receiver --args 5u64
+return values: 5
+task 43 lines 357-357:  run 0xc0ffee::lambdas::payload_receiver --args 1u64
+return values: 0
+task 44 lines 359-359:  run 0xc0ffee::lambdas::payload_wrapped --args 5u64
+return values: 5
+task 45 lines 361-361:  run 0xc0ffee::lambdas::payload_wrapped --args 1u64
+return values: 0
+task 46 lines 363-363:  run 0xc0ffee::lambdas::payload_generic --args 5u64
+return values: 5
+task 47 lines 365-365:  run 0xc0ffee::lambdas::payload_generic --args 1u64
+return values: 0
+task 48 lines 367-367:  run 0xc0ffee::lambdas::mut_binding_cross_module --args 11u64
+return values: 1
+task 49 lines 369-369:  run 0xc0ffee::lambdas::mut_binding_cross_module --args 3u64
+return values: 0
