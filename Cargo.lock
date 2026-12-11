@@ -5149,6 +5149,7 @@ dependencies = [
  "hex",
  "itertools 0.15.0",
  "jsonwebtoken 8.3.0",
+ "libcrux-ml-dsa",
  "lru",
  "move-binary-format",
  "move-core-types",

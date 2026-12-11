@@ -107,6 +107,7 @@ claims = { workspace = true }
 coset = { workspace = true }
 criterion = { workspace = true }
 derivative = { workspace = true }
+libcrux-ml-dsa = { workspace = true }
 move-core-types = { workspace = true, features = ["fuzzing"] }
 p256 = { workspace = true }
 passkey-authenticator = { workspace = true }
