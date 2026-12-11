@@ -1,0 +1,354 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `lambda_deferred_frame_prestate_labels::late` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:237:5
+    │
+237 │ ╭     spec late {
+238 │ │         pragma opaque;
+239 │ │         pragma verify = false;
+240 │ │         pragma aborts_if_is_partial = true;
+241 │ │         ensures exists S in *: S.. |~ ensures_of<f>(old(x), x);
+242 │ │     }
+    │ ╰─────^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:64:9
+   │
+64 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 2;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:59: once_wrong_amount
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:60: once_wrong_amount
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:64: once_wrong_amount (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:73:9
+   │
+73 │         ensures Counter[@0x42].n == old(Counter[@0x42].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:68: once_unchanged
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:69: once_unchanged
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:73: once_unchanged (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:93:9
+   │
+93 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 1;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:87: write_before_ignored
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:88: write_before_ignored
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:89: write_before_ignored
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:87: write_before_ignored
+   =         x = <redacted>
+   =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:93: write_before_ignored (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:113:9
+    │
+113 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:107: twice_as_once
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:108: twice_as_once
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:109: twice_as_once
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:107: twice_as_once
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:113: twice_as_once (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:173:9
+    │
+173 │         ensures global<Log>(@0x42).count == old(global<Log>(@0x42).count);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:168: outer_gen_unchanged
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:169: outer_gen_unchanged
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:138: apply_gen (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:169: outer_gen_unchanged
+    =         result = <redacted>
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:173: outer_gen_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:259:9
+    │
+259 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:254: two_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:255: two_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:259: two_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:268:9
+    │
+268 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:263: two_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:264: two_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:268: two_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:286:9
+    │
+286 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:281: exists_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:282: exists_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:286: exists_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:295:9
+    │
+295 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:290: exists_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:291: exists_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:295: exists_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:304:9
+    │
+304 │         ensures Counter[@0x42].n == old(Counter[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:299: late_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:300: late_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:304: late_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:313:9
+    │
+313 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:308: late_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:309: late_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:313: late_false (spec)
+
+error: precondition does not hold at this call
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:423:9
+    │
+423 │         requires requires_of<f>(a);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:517: req_large
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:523: req_large (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:524: req_large (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:517: req_large
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:518: req_large
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:519: req_large
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:423: apply_req (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:465:9
+    │
+465 │         ensures C[@0x42].n == old(C[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:460: nomod_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:461: nomod_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:465: nomod_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:474:9
+    │
+474 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:469: nomod_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:470: nomod_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:474: nomod_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:494:9
+    │
+494 │         ensures result == 9;
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:488: let_nine
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:489: let_nine
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:490: let_nine
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:412: apply_let (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:490: let_nine
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:488: let_nine
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:494: let_nine (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:504:9
+    │
+504 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:498: let_false
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:499: let_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:500: let_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:412: apply_let (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:500: let_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:498: let_false
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:504: let_false (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:541:5
+    │
+539 │           run_then_abort(|x| bump_r(x), a)
+    │           -------------------------------- abort happened here with code 0x0
+540 │       }
+541 │ ╭     spec abort_never {
+542 │ │         requires exists<R>(a);
+543 │ │         requires R[a].v == 0;
+544 │ │         aborts_if false;
+545 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:538: abort_never
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:542: abort_never (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:543: abort_never (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:538: abort_never
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:539: abort_never
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:562:9
+    │
+562 │         ensures R[a].v == old(R[a].v);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:557: seq_r_unchanged
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:558: seq_r_unchanged
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:562: seq_r_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:571:9
+    │
+571 │         ensures Other[a].m == old(Other[a].m) + k + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:566: seq_other_wrong
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:567: seq_other_wrong
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:571: seq_other_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:580:9
+    │
+580 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:575: seq_false
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:576: seq_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:580: seq_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:669:9
+    │
+669 │         ensures C[@0x42].n == old(C[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:664: star_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:665: star_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:669: star_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:678:9
+    │
+678 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:673: star_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:674: star_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:678: star_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:696:9
+    │
+696 │         ensures R[a].v == old(R[a].v);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:691: mix_r_unchanged
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:692: mix_r_unchanged
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:696: mix_r_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:705:9
+    │
+705 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:700: mix_false
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:701: mix_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:705: mix_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:738:9
+    │
+738 │         ensures C[@0x42].n == old(C[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:733: let_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:734: let_as_one
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:718: twice_let (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:734: let_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:738: let_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_deferred_frame_prestate.move:747:9
+    │
+747 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:742: let_alias_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:743: let_alias_false
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:718: twice_let (spec)
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:743: let_alias_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_deferred_frame_prestate.move:747: let_alias_false (spec)

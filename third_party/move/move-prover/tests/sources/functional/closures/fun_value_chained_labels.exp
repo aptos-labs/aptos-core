@@ -1,0 +1,47 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_value_chained_labels.move:77:9
+   │
+77 │         ensures result_1 == old(C[a].n) + 2;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:70: f_three_labels
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:71: f_three_labels
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:72: f_three_labels
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:73: f_three_labels
+   =         result_1 = <redacted>
+   =         result_2 = <redacted>
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:77: f_three_labels (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_value_chained_labels.move:87:9
+   │
+87 │         ensures C[a].n == old(C[a].n) + 3;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:80: f_three_labels_end
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:81: f_three_labels_end
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:82: f_three_labels_end
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:83: f_three_labels_end
+   =         result_1 = <redacted>
+   =         result_2 = <redacted>
+   =     at tests/sources/functional/closures/fun_value_chained_labels.move:87: f_three_labels_end (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_chained_labels.move:148:9
+    │
+148 │         ensures result_1 == 8;
+    │         ^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:140: f_pure_call
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:141: f_pure_call
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:142: f_pure_call
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:143: f_pure_call
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:144: f_pure_call
+    =         result_1 = <redacted>
+    =         result_2 = <redacted>
+    =         result_3 = <redacted>
+    =     at tests/sources/functional/closures/fun_value_chained_labels.move:148: f_pure_call (spec)

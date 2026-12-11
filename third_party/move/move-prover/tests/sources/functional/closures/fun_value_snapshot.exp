@@ -1,0 +1,53 @@
+Move prover returns: exiting with verification errors
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/fun_value_snapshot.move:75:9
+   │
+75 │         aborts_if aborts_of<g>(a);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:66: f_unknown_reader_after_write_aborts
+   =         g = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:69: f_unknown_reader_after_write_aborts
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:70: f_unknown_reader_after_write_aborts
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:68: f_unknown_reader_after_write_aborts
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:74: f_unknown_reader_after_write_aborts (spec)
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:75: f_unknown_reader_after_write_aborts (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/fun_value_snapshot.move:72:5
+   │
+70 │           t_check_then_run(g, |x| bump_c(x), a)
+   │           ------------------------------------- abort happened here with code 0x0
+71 │       }
+72 │ ╭     spec f_unknown_reader_after_write_aborts {
+73 │ │         reads_of<g> Other;
+74 │ │         aborts_if !exists<Other>(a);
+75 │ │         aborts_if aborts_of<g>(a);
+76 │ │         aborts_if !exists<C>(a);
+77 │ │         aborts_if C[a].n + 1 > MAX_U64;
+78 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:66: f_unknown_reader_after_write_aborts
+   =         g = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:69: f_unknown_reader_after_write_aborts
+   =     at tests/sources/functional/closures/fun_value_snapshot.move:70: f_unknown_reader_after_write_aborts
+   =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_snapshot.move:138:9
+    │
+138 │         ensures result == result_of<f>(a);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_snapshot.move:131: f_forward_writer_after_write
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_snapshot.move:132: f_forward_writer_after_write
+    =     at tests/sources/functional/closures/fun_value_snapshot.move:133: f_forward_writer_after_write
+    =     at tests/sources/functional/closures/fun_value_snapshot.move:131: f_forward_writer_after_write
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/fun_value_snapshot.move:138: f_forward_writer_after_write (spec)
