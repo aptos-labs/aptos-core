@@ -63,6 +63,10 @@ impl<A: GasAlgebra> GasAlgebra for ZeroChargeAlgebra<A> {
         Ok(())
     }
 
+    fn charge_authentication_surcharge(&mut self, _amount: InternalGas) -> PartialVMResult<()> {
+        Ok(())
+    }
+
     fn charge_storage_fee(
         &mut self,
         _abstract_amount: impl GasExpression<VMGasParameters, Unit = Octa>,
@@ -81,6 +85,10 @@ impl<A: GasAlgebra> GasAlgebra for ZeroChargeAlgebra<A> {
 
     fn io_gas_used(&self) -> InternalGas {
         self.0.io_gas_used()
+    }
+
+    fn authentication_surcharge_used(&self) -> InternalGas {
+        self.0.authentication_surcharge_used()
     }
 
     fn storage_fee_used_in_gas_units(&self) -> InternalGas {

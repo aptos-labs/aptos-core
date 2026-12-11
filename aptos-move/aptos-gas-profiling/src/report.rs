@@ -172,6 +172,12 @@ impl TransactionGasLog {
             "summary-io-gas".to_string(),
             Value::String(fmt_gas(self.exec_io.io_gas)),
         );
+        if !self.authentication_surcharge.is_zero() {
+            data.insert(
+                "summary-authentication-surcharge".to_string(),
+                Value::String(fmt_gas(self.authentication_surcharge)),
+            );
+        }
         data.insert(
             "summary-storage-fee".to_string(),
             Value::String(fmt_apt(self.storage.total)),

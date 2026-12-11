@@ -65,6 +65,9 @@ pub trait GasAlgebra {
         abstract_amount: impl GasExpression<VMGasParameters, Unit = InternalGasUnit>,
     ) -> PartialVMResult<()>;
 
+    /// Debits a verification surcharge from the gas budget outside the execution and IO limits.
+    fn charge_authentication_surcharge(&mut self, amount: InternalGas) -> PartialVMResult<()>;
+
     /// Charges storage fee.
     ///
     /// The amount charged can be a quantity or an abstract expression containing
@@ -83,6 +86,9 @@ pub trait GasAlgebra {
 
     /// Returns the amount of gas used under the IO category.
     fn io_gas_used(&self) -> InternalGas;
+
+    /// Returns billed authentication surcharges in internal gas units.
+    fn authentication_surcharge_used(&self) -> InternalGas;
 
     /// Returns the amount of storage fee used, measured in internal gas units.
     fn storage_fee_used_in_gas_units(&self) -> InternalGas;

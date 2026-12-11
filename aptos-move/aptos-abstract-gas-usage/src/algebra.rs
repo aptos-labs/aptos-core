@@ -78,6 +78,10 @@ impl<A: GasAlgebra> GasAlgebra for CalibrationAlgebra<A> {
         Ok(())
     }
 
+    fn charge_authentication_surcharge(&mut self, amount: InternalGas) -> PartialVMResult<()> {
+        self.base.charge_authentication_surcharge(amount)
+    }
+
     fn charge_storage_fee(
         &mut self,
         abstract_amount: impl GasExpression<VMGasParameters, Unit = Octa>,
@@ -97,6 +101,10 @@ impl<A: GasAlgebra> GasAlgebra for CalibrationAlgebra<A> {
 
     fn io_gas_used(&self) -> InternalGas {
         self.base.io_gas_used()
+    }
+
+    fn authentication_surcharge_used(&self) -> InternalGas {
+        self.base.authentication_surcharge_used()
     }
 
     fn storage_fee_used_in_gas_units(&self) -> InternalGas {
