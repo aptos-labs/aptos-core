@@ -118,6 +118,11 @@ AnyPublicKey:
         STRUCT:
           - public_key:
               TYPENAME: SlhDsa_Sha2_128s_PublicKey
+    6:
+      MlDsa44:
+        STRUCT:
+          - public_key:
+              TYPENAME: MlDsa44_PublicKey
 AnySignature:
   ENUM:
     0:
@@ -145,6 +150,11 @@ AnySignature:
         STRUCT:
           - signature:
               TYPENAME: SlhDsa_Sha2_128s_Signature
+    5:
+      MlDsa44:
+        STRUCT:
+          - signature:
+              TYPENAME: MlDsa44_Signature
 AssertionSignature:
   ENUM:
     0:
@@ -662,6 +672,12 @@ KeylessSignature:
         TYPENAME: EphemeralPublicKey
     - ephemeral_signature:
         TYPENAME: EphemeralSignature
+MlDsa44_PrivateKey:
+  NEWTYPESTRUCT: BYTES
+MlDsa44_PublicKey:
+  NEWTYPESTRUCT: BYTES
+MlDsa44_Signature:
+  NEWTYPESTRUCT: BYTES
 ModuleId:
   STRUCT:
     - address:
