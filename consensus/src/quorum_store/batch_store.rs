@@ -716,8 +716,13 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
 
                     let mut value = result?;
                     if let Some(expiration) = expiration {
-                        let max_expiration = (duration_since_epoch().as_micros() as u64)
-                            .saturating_add(max_batch_expiry_gap_usecs);
+                        // Storage checks expiration against certified time, which can be
+                        // ahead of the local clock.
+                        let retention_base = batch_store
+                            .last_certified_time()
+                            .max(duration_since_epoch().as_micros() as u64);
+                        let max_expiration =
+                            retention_base.saturating_add(max_batch_expiry_gap_usecs);
                         batch_store.persist(vec![value
                             .clone()
                             .with_retention(batch_store.epoch(), expiration.min(max_expiration))]);

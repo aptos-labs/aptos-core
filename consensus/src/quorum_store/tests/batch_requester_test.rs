@@ -404,29 +404,36 @@ async fn test_fetched_batch_retention_is_bounded() {
         batch.num_bytes(),
         batch.gas_bucket_start(),
     );
-    let db_path = TempPath::new();
-    let store = batch_store(&db_path, 1, now, 2001, &signer);
-    let reader = batch_reader(
-        store,
-        1,
-        &signer,
-        BatchResponse::Batch(batch),
-        &QuorumStoreConfig {
-            batch_expiry_gap_when_init_usecs: max_gap,
-            ..QuorumStoreConfig::default()
-        },
-    );
+    // Check the cap with a local clock both caught up to and behind certified time.
+    for certified_time in [now, now + 2 * max_gap] {
+        let db_path = TempPath::new();
+        let store = batch_store(&db_path, 1, certified_time, 2001, &signer);
+        let reader = batch_reader(
+            store,
+            1,
+            &signer,
+            BatchResponse::Batch(batch.clone()),
+            &QuorumStoreConfig {
+                batch_expiry_gap_when_init_usecs: max_gap,
+                ..QuorumStoreConfig::default()
+            },
+        );
+        let block_store =
+            build_empty_tree_with_payload_manager(payload_manager(reader.clone(), signer.author()));
+        let block = block_with_batch(proposal.clone(), &signer);
 
-    reader
-        .get_batch(proposal.clone(), vec![signer.author()])
-        .await
-        .unwrap();
-    let expiration = reader
-        .get_batch_info(proposal.digest())
-        .unwrap()
-        .expiration();
-    assert!(expiration >= now + max_gap);
-    assert!(expiration <= duration_since_epoch().as_micros() as u64 + max_gap);
+        block_store
+            .wait_for_payload(&block, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let expiration = reader
+            .get_batch_info(proposal.digest())
+            .unwrap()
+            .expiration();
+        let latest_time = duration_since_epoch().as_micros() as u64;
+        assert!(expiration >= now.max(certified_time) + max_gap);
+        assert!(expiration <= latest_time.max(certified_time) + max_gap);
+    }
 }
 
 #[tokio::test]
