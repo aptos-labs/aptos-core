@@ -10,7 +10,6 @@ use aptos_types::{
     transaction::Version,
 };
 use once_cell::sync::Lazy;
-use std::num::NonZeroUsize;
 
 pub(crate) static ON_CHAIN_CONFIG_KEY: Lazy<StateKey> = Lazy::new(|| {
     StateKey::on_chain_config::<OnChainHotStateConfig>().expect("Must be a valid state key.")
@@ -22,18 +21,16 @@ pub(crate) static ON_CHAIN_CONFIG_KEY: Lazy<StateKey> = Lazy::new(|| {
 pub struct EffectiveHotStateConfig {
     /// The fallback, kept to resolve later changes of the on-chain config.
     local: HotStateConfig,
-    max_items_per_shard: [NonZeroUsize; NUM_STATE_SHARDS],
+    max_items_per_shard: [usize; NUM_STATE_SHARDS],
     max_bytes_per_shard: [usize; NUM_STATE_SHARDS],
     refresh_interval_versions: Version,
 }
 
 impl EffectiveHotStateConfig {
     pub fn from_local(local: HotStateConfig) -> Self {
-        let max_items = NonZeroUsize::new(local.max_items_per_shard)
-            .expect("max_items_per_shard must be positive.");
         Self {
             local,
-            max_items_per_shard: [max_items; NUM_STATE_SHARDS],
+            max_items_per_shard: [local.max_items_per_shard; NUM_STATE_SHARDS],
             max_bytes_per_shard: [local.max_bytes_per_shard; NUM_STATE_SHARDS],
             refresh_interval_versions: local.refresh_interval_versions,
         }
@@ -50,8 +47,7 @@ impl EffectiveHotStateConfig {
             OnChainHotStateConfig::V1(config) => Self {
                 local,
                 max_items_per_shard: std::array::from_fn(|shard_id| {
-                    NonZeroUsize::new(config.max_items_per_shard[shard_id] as usize)
-                        .expect("Already validated.")
+                    config.max_items_per_shard[shard_id] as usize
                 }),
                 max_bytes_per_shard: std::array::from_fn(|shard_id| {
                     config.max_bytes_per_shard[shard_id] as usize
@@ -87,7 +83,7 @@ impl EffectiveHotStateConfig {
         Ok(config)
     }
 
-    pub fn max_items(&self, shard_id: usize) -> NonZeroUsize {
+    pub fn max_items(&self, shard_id: usize) -> usize {
         self.max_items_per_shard[shard_id]
     }
 
@@ -173,19 +169,20 @@ mod tests {
     fn test_missing_on_chain_config_uses_local() {
         let config = EffectiveHotStateConfig::new(LOCAL, None);
         assert_eq!(config, EffectiveHotStateConfig::from_local(LOCAL));
-        assert_eq!(config.max_items(0).get(), 100);
+        assert_eq!(config.max_items(0), 100);
         assert_eq!(config.max_bytes(0), 10_000);
         assert_eq!(config.refresh_interval_versions(), 10);
     }
 
     #[test]
     fn test_on_chain_config_overrides_local() {
-        let max_items = (1..=NUM_STATE_SHARDS as u64).collect();
+        // Zero is a valid cap for either.
+        let max_items = (0..NUM_STATE_SHARDS as u64).collect();
         let max_bytes = (0..NUM_STATE_SHARDS as u64).map(|i| i * 1000).collect();
         let config =
             EffectiveHotStateConfig::new(LOCAL, Some(&on_chain_bytes(max_items, max_bytes, 7)));
         for shard_id in 0..NUM_STATE_SHARDS {
-            assert_eq!(config.max_items(shard_id).get(), shard_id + 1);
+            assert_eq!(config.max_items(shard_id), shard_id);
             assert_eq!(config.max_bytes(shard_id), shard_id * 1000);
         }
         assert_eq!(config.refresh_interval_versions(), 7);
@@ -200,7 +197,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "only accepts valid configs")]
     fn test_invalid_on_chain_config_panics() {
-        let zero_items = on_chain_bytes(vec![0; NUM_STATE_SHARDS], vec![5; NUM_STATE_SHARDS], 7);
-        EffectiveHotStateConfig::new(LOCAL, Some(&zero_items));
+        let missing_shard =
+            on_chain_bytes(vec![5; NUM_STATE_SHARDS - 1], vec![5; NUM_STATE_SHARDS], 7);
+        EffectiveHotStateConfig::new(LOCAL, Some(&missing_shard));
     }
 }

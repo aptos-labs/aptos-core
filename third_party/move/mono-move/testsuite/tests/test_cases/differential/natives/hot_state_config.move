@@ -1,7 +1,7 @@
 // Differential test for `hot_state_config::validate_internal`.
 //
 // `Config` mirrors the BCS layout of the Rust `OnChainHotStateConfig`. A valid
-// config has 16 entries in each per-shard vector and no zero item cap.
+// config has 16 entries in each per-shard vector.
 
 // RUN: publish
 module 0x1::hot_state_config {
@@ -87,7 +87,7 @@ module 0x1::hot_state_config {
 // CHECK: results: false
 
 // RUN: execute 0x1::hot_state_config::zero_items
-// CHECK: results: false
+// CHECK: results: true
 
 // RUN: execute 0x1::hot_state_config::trailing_byte
 // CHECK: results: false

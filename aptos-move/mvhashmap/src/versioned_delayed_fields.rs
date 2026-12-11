@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::types::{AtomicTxnIndex, MVDelayedFieldsError, TxnIndex};
+use crate::types::{AtomicTxnIndex, FastBuildHasher, MVDelayedFieldsError, TxnIndex};
 use aptos_aggregator::{
     delayed_change::{ApplyBase, DelayedApplyEntry, DelayedEntry},
     types::{DelayedFieldValue, ReadPosition},
@@ -405,7 +405,7 @@ pub trait TVersionedDelayedFieldView<K> {
 /// caller side, even if IDs are re-used (say among incarnations) by e.g. assigning odd and
 /// even ids to Aggregators and AggregatorSnapshots, and it allows asserting the uses strictly.
 pub struct VersionedDelayedFields<K> {
-    values: DashMap<K, VersionedValue<K>>,
+    values: DashMap<K, VersionedValue<K>, FastBuildHasher>,
 
     /// No deltas are allowed below next_idx_to_commit version, as all deltas (and snapshots)
     /// must be materialized and converted to Values during commit.
@@ -420,7 +420,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
     /// new should only be used from the crate.
     pub(crate) fn empty() -> Self {
         Self {
-            values: DashMap::new(),
+            values: DashMap::default(),
             next_idx_to_commit: CachePadded::new(AtomicTxnIndex::new(0)),
             total_base_value_size: CachePadded::new(AtomicU64::new(0)),
         }

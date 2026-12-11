@@ -96,9 +96,6 @@ module aptos_framework::confidential_asset {
     /// An internal error occurred: there is either a bug or a misconfiguration in the contract.
     const E_INTERNAL_ERROR: u64 = 999;
 
-    /// #[test_only] The confidential asset module initialization failed.
-    const E_INIT_MODULE_FAILED_FOR_DEVNET: u64 = 1000;
-
     // === Constants (2 out of 13) ===
 
     /// Any natural number that fits in this # of bits will be less than the Ristretto255 order $p$ and thus fit in its scalar field $\mathbb{Z}_p$ without "wrapping around."
@@ -351,24 +348,6 @@ module aptos_framework::confidential_asset {
                 emergency_paused: false,
             }
         );
-    }
-
-    /// Initializes the module for devnet/tests. Asserts non-mainnet, non-testnet chain.
-    fun init_module_for_devnet(deployer: &signer) {
-        assert!(
-            signer::address_of(deployer) == @aptos_framework,
-            error::invalid_argument(E_INIT_MODULE_FAILED_FOR_DEVNET)
-        );
-        assert!(
-            chain_id::get() != MAINNET_CHAIN_ID,
-            error::invalid_state(E_INIT_MODULE_FAILED_FOR_DEVNET)
-        );
-        assert!(
-            chain_id::get() != TESTNET_CHAIN_ID,
-            error::invalid_state(E_INIT_MODULE_FAILED_FOR_DEVNET)
-        );
-
-        init_module(deployer)
     }
 
     // === Entry functions (6 out of 13) ===
@@ -845,6 +824,20 @@ module aptos_framework::confidential_asset {
     /// Enables or disables confidentiality for the APT token.
     public fun set_confidentiality_for_apt(aptos_framework: &signer, allowed: bool) {
         system_addresses::assert_aptos_framework(aptos_framework);
+
+        // TODO: Remove this `init_module` call once testnet is initialized.
+        //
+        // When a chain like testnet is wiped and restarted, the VM does not call `init_module` automatically: genesis
+        // writes framework bytecode directly. Instead, the Rust genesis code (`initialize_confidential_asset` in
+        // `aptos-move/vm-genesis/src/lib.rs`) calls it explicitly. However, that genesis code skipped testnet, because it
+        // did not account for us ever wiping testnet. So, after testnet was wiped, this module was never initialized.
+        //
+        // This fixes it: governance can enable APT via a proposal that calls this function, which now first calls
+        // `init_module` if it was not previously called.
+        if (!exists<GlobalConfig>(@aptos_framework)) {
+            init_module(aptos_framework);
+        };
+
         let asset_type = object::address_to_object<fungible_asset::Metadata>(@aptos_fungible_asset);
         set_confidentiality_for_asset_type(aptos_framework, asset_type, allowed)
     }
