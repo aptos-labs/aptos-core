@@ -98,12 +98,15 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
         }
     }
 
+    /// `finish_unavailable` closes a shared fetch on timeout (`None`) or decides
+    /// whether certified time has expired every joined request (`Some`).
     pub(crate) async fn request_batch(
         &self,
         digest: HashValue,
-        expiration: u64,
+        initial_expiration: u64,
         responders: Arc<Mutex<BTreeSet<PeerId>>>,
         mut subscriber_rx: oneshot::Receiver<PersistedValue<BatchInfoExt>>,
+        finish_unavailable: impl Fn(Option<u64>) -> bool + Send,
     ) -> ExecutorResult<PersistedValue<BatchInfoExt>> {
         let validator_verifier = self.validator_verifier.clone();
         let mut request_state = BatchRequesterState::new(responders, self.retry_limit);
@@ -140,9 +143,11 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                             // Short-circuit if the chain has moved beyond expiration
                             Ok(BatchResponse::NotFound(ledger_info)) => {
                                 counters::RECEIVED_BATCH_NOT_FOUND_COUNT.inc();
+                                let certified_time = ledger_info.commit_info().timestamp_usecs();
                                 if ledger_info.commit_info().epoch() == epoch
-                                    && ledger_info.commit_info().timestamp_usecs() > expiration
+                                    && certified_time > initial_expiration
                                     && ledger_info.verify_signatures(&validator_verifier).is_ok()
+                                    && finish_unavailable(Some(certified_time))
                                 {
                                     counters::RECEIVED_BATCH_EXPIRED_COUNT.inc();
                                     debug!("QS: batch request expired, digest:{}", digest);
@@ -172,6 +177,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                     },
                 }
             }
+            finish_unavailable(None);
             counters::RECEIVED_BATCH_REQUEST_TIMEOUT_COUNT.inc();
             debug!("QS: batch request timed out, digest:{}", digest);
             Err(ExecutorError::CouldNotGetData)

@@ -47,11 +47,15 @@ use tokio::sync::oneshot;
 #[derive(Clone)]
 struct MockBatchRequester {
     return_value: BatchResponse,
+    initial_response: Arc<Mutex<Option<BatchResponse>>>,
 }
 
 impl MockBatchRequester {
     fn new(return_value: BatchResponse) -> Self {
-        Self { return_value }
+        Self {
+            return_value,
+            initial_response: Arc::new(Mutex::new(None)),
+        }
     }
 }
 
@@ -63,7 +67,11 @@ impl QuorumStoreSender for MockBatchRequester {
         _recipient: Author,
         _timeout: Duration,
     ) -> anyhow::Result<BatchResponse> {
-        Ok(self.return_value.clone())
+        Ok(self
+            .initial_response
+            .lock()
+            .take()
+            .unwrap_or_else(|| self.return_value.clone()))
     }
 
     async fn send_signed_batch_info_msg(
@@ -144,6 +152,7 @@ async fn test_batch_request_exists() {
             batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
+            |_| true,
         )
         .await;
     let expected: PersistedValue<BatchInfoExt> = PersistedValue::from(batch.clone()).into();
@@ -523,6 +532,57 @@ fn create_ledger_info_with_timestamp(
 }
 
 #[tokio::test]
+async fn test_joined_fetch_uses_later_expiration() {
+    let signer = ValidatorSigner::random(None);
+    let txns = create_vec_signed_transactions(1);
+    let earlier = Batch::new(
+        BatchId::new_for_test(1),
+        txns.clone(),
+        1,
+        40,
+        signer.author(),
+        0,
+    );
+    let later = Batch::new(
+        BatchId::new_for_test(1),
+        txns.clone(),
+        1,
+        60,
+        signer.author(),
+        0,
+    );
+    let later_info = later.batch_info().clone();
+    let (ledger_info, verifier) = create_ledger_info_with_timestamp(50);
+    let db_path = TempPath::new();
+    let store = batch_store(&db_path, 1, 10, 2001, &signer);
+    let reader = BatchReaderImpl::new(
+        store,
+        BatchRequester::new(
+            1,
+            signer.author(),
+            1,
+            2,
+            100,
+            100,
+            MockBatchRequester {
+                return_value: BatchResponse::Batch(later),
+                initial_response: Arc::new(Mutex::new(Some(BatchResponse::NotFound(ledger_info)))),
+            },
+            verifier.into(),
+        ),
+        &QuorumStoreConfig::default(),
+    );
+
+    let earlier_fetch = reader.get_batch(earlier.batch_info().clone(), vec![signer.author()]);
+    let later_fetch = reader.get_batch(later_info.clone(), vec![signer.author()]);
+    assert!(earlier_fetch.ptr_eq(&later_fetch));
+    let (earlier, later) = tokio::join!(earlier_fetch, later_fetch);
+    assert_ok_eq!(earlier, txns);
+    assert_ok_eq!(later, txns);
+    assert_eq!(reader.get_batch_info(later_info.digest()), Some(later_info));
+}
+
+#[tokio::test]
 async fn test_batch_request_not_exists_not_expired() {
     let retry_interval_ms = 1_000;
     let expiration = 10_000;
@@ -559,6 +619,7 @@ async fn test_batch_request_not_exists_not_expired() {
             batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
+            |_| true,
         )
         .await;
     let request_duration = request_start.elapsed();
@@ -604,6 +665,7 @@ async fn test_batch_request_not_exists_expired() {
             batch.expiration(),
             Arc::new(Mutex::new(btreeset![AccountAddress::random()])),
             subscriber_rx,
+            |_| true,
         )
         .await;
     let request_duration = request_start.elapsed();

@@ -200,10 +200,11 @@ impl BatchStore {
         last_certified_time: u64,
         expiration_buffer_usecs: u64,
         batch_store: &BatchStore,
-        label: &str,
+        is_v2: bool,
         db_content: HashMap<HashValue, PersistedValue<BatchInfoExt>>,
         delete_fn: impl FnOnce(Vec<HashValue>) + Send + 'static,
     ) {
+        let label = if is_v2 { "v2" } else { "v1" };
         info!(
             epoch = current_epoch,
             "QS: Read {} batches from storage. Len: {}, Last Certified Time: {}",
@@ -228,10 +229,18 @@ impl BatchStore {
                         .insert_to_cache(&batch.into())
                         .expect("Storage limit exceeded upon BatchReader construction");
                 },
-                Err(error) => warn!(
-                    "QS: Ignoring invalid {} batch {} from storage: {}",
-                    label, digest, error
-                ),
+                Err(error) => {
+                    warn!(
+                        "QS: Ignoring invalid {} batch {} from storage: {}",
+                        label, digest, error
+                    );
+                    if let Err(error) = batch_store.db.delete_invalid_batch(&digest, is_v2) {
+                        warn!(
+                            "QS: Could not remove invalid {} batch {}: {}",
+                            label, digest, error
+                        );
+                    }
+                },
             }
         }
 
@@ -261,7 +270,7 @@ impl BatchStore {
             last_certified_time,
             expiration_buffer_usecs,
             batch_store,
-            "v1",
+            false,
             db_content,
             move |keys| {
                 db.delete_batches(keys)
@@ -285,7 +294,7 @@ impl BatchStore {
             last_certified_time,
             expiration_buffer_usecs,
             batch_store,
-            "v2",
+            true,
             db_content,
             move |keys| {
                 db.delete_batches_v2(keys)
@@ -674,6 +683,21 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                             requested_expiration,
                             responders,
                             subscriber_rx,
+                            |certified_time| {
+                                // Check all joined proposals and close the failed fetch under
+                                // the same lock that registers new callers.
+                                let mut inflight = inflight_requests_clone.lock();
+                                let fetch = inflight
+                                    .get(&batch_digest)
+                                    .expect("Batch fetch must be registered");
+                                if certified_time.is_some_and(|timestamp| {
+                                    fetch.proposals.iter().any(|p| p.expiration() >= timestamp)
+                                }) {
+                                    return false;
+                                }
+                                inflight.remove(&batch_digest);
+                                true
+                            },
                         )
                         .await;
                     batch_store.persist_subscribers.remove_if_mut(
@@ -684,18 +708,19 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                         },
                     );
 
+                    let mut value = result?;
                     let expiration = {
                         let mut inflight = inflight_requests_clone.lock();
                         let fetch = inflight
                             .get(&batch_digest)
                             .expect("Batch fetch must be registered");
-                        let expiration = result.as_ref().ok().and_then(|value| {
-                            verify_batch_info_limits(
-                                value.batch_info(),
-                                max_batch_txns,
-                                max_batch_bytes,
-                            )
-                            .ok()?;
+                        let expiration = if verify_batch_info_limits(
+                            value.batch_info(),
+                            max_batch_txns,
+                            max_batch_bytes,
+                        )
+                        .is_ok()
+                        {
                             fetch
                                 .proposals
                                 .iter()
@@ -706,7 +731,9 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                                 })
                                 .map(TBatchInfo::expiration)
                                 .max()
-                        });
+                        } else {
+                            None
+                        };
                         if expiration.is_none() {
                             // A later caller can start a new fetch with a matching proposal.
                             inflight.remove(&batch_digest);
@@ -714,7 +741,6 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                         expiration
                     };
 
-                    let mut value = result?;
                     if let Some(expiration) = expiration {
                         // Storage checks expiration against certified time, which can be
                         // ahead of the local clock.
