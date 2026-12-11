@@ -1208,6 +1208,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "aptos-crypto-derive",
+ "aptos-mldsa-native",
  "arbitrary",
  "ark-bls12-381 0.4.0",
  "ark-bls12-381 0.5.0",
@@ -1276,6 +1277,7 @@ dependencies = [
  "trybuild",
  "typenum",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -3289,6 +3291,14 @@ dependencies = [
  "once_cell",
  "paste",
  "prometheus 0.14.0",
+]
+
+[[package]]
+name = "aptos-mldsa-native"
+version = "0.1.0"
+source = "git+https://github.com/aptos-labs/aptos-mldsa-native?rev=959f2fa3956ab160fd097c996cd6c8e40f5ecd43#959f2fa3956ab160fd097c996cd6c8e40f5ecd43"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -392,4 +392,8 @@ pub(crate) mod private {
     impl Sealed for crate::slh_dsa_sha2_128s::PrivateKey {}
     impl Sealed for crate::slh_dsa_sha2_128s::PublicKey {}
     impl Sealed for crate::slh_dsa_sha2_128s::Signature {}
+
+    impl Sealed for crate::ml_dsa_44::PrivateKey {}
+    impl Sealed for crate::ml_dsa_44::PublicKey {}
+    impl Sealed for crate::ml_dsa_44::Signature {}
 }
