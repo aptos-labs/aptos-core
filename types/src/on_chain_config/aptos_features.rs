@@ -245,6 +245,8 @@ pub enum FeatureFlag {
     /// `INVALID_STRUCT_API_CODE`. Gated because it changes the recorded status of
     /// transactions that fail either way.
     CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
+    /// Whether ML-DSA-44 (FIPS 204) signature scheme is enabled for transaction authentication.
+    ML_DSA_44_SIGNATURE = 133,
 }
 
 /// Environment variable that adds [`FeatureFlag::ENABLE_MONO_MOVE`] to the default
@@ -368,6 +370,7 @@ impl FeatureFlag {
             Self::ENABLE_FUNCTION_REFLECTION,
             Self::VM_BINARY_FORMAT_V10,
             Self::SLH_DSA_SHA2_128S_SIGNATURE,
+            Self::ML_DSA_44_SIGNATURE,
             Self::PUBLIC_STRUCT_ENUM_ARGS,
             Self::MULTISIG_SCRIPT,
             Self::TRANSACTION_LIMITS,
