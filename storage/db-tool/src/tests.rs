@@ -83,8 +83,8 @@ mod dbtool_tests {
     use aptos_config::config::HotStateConfig;
     use aptos_db::AptosDB;
     use aptos_executor_test_helpers::integration_test_impl::{
-        commit_blocks_with_onchain_features, test_execution_with_storage_impl,
-        test_execution_with_storage_impl_inner,
+        commit_blocks_with_onchain_features, test_execution_with_hot_state_roots,
+        test_execution_with_storage_impl, test_execution_with_storage_impl_inner,
     };
     use aptos_storage_interface::DbReader;
     use aptos_temppath::TempPath;
@@ -287,13 +287,31 @@ mod dbtool_tests {
         old_db_dir: PathBuf,
         new_db_dir: PathBuf,
     ) -> (Runtime, String) {
+        db_restore_test_setup_impl(
+            start, end, backup_dir, old_db_dir, new_db_dir, false, /* commit_hot_state_roots */
+        )
+    }
+
+    #[cfg(test)]
+    fn db_restore_test_setup_impl(
+        start: Version,
+        end: Version,
+        backup_dir: PathBuf,
+        old_db_dir: PathBuf,
+        new_db_dir: PathBuf,
+        commit_hot_state_roots: bool,
+    ) -> (Runtime, String) {
         use aptos_config::config::{
             RocksdbConfigs, StorageDirPaths, BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
             NO_OP_STORAGE_PRUNER_CONFIG,
         };
         use aptos_db_indexer::utils::PrefixedStateValueIterator as IndexerPrefixedStateValueIterator;
         use aptos_indexer_grpc_table_info::internal_indexer_db_service::InternalIndexerDBService;
-        let db = test_execution_with_storage_impl_inner(false, old_db_dir.as_path());
+        let db = if commit_hot_state_roots {
+            test_execution_with_hot_state_roots(old_db_dir.as_path())
+        } else {
+            test_execution_with_storage_impl_inner(false, old_db_dir.as_path())
+        };
         let (rt, port) = start_local_backup_service(Arc::clone(&db));
         let server_addr = format!(" http://localhost:{}", port);
         // Backup the local_test DB
@@ -459,6 +477,7 @@ mod dbtool_tests {
         let internal_indexer_db =
             InternalIndexerDBService::get_indexer_db_for_restore(new_db_dir.as_path()).unwrap();
 
+        // Open like a node that keeps the restored hot state.
         let aptos_db: Arc<dyn DbReader> = Arc::new(
             AptosDB::open(
                 StorageDirPaths::from_path(new_db_dir),
@@ -468,7 +487,10 @@ mod dbtool_tests {
                 BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
                 1000,
                 Some(internal_indexer_db.clone()),
-                HotStateConfig::default(),
+                HotStateConfig {
+                    delete_on_restart: false,
+                    ..Default::default()
+                },
             )
             .unwrap(),
         );
@@ -494,6 +516,26 @@ mod dbtool_tests {
         // Verify the indexer iterator returns results
         let new_keys: Vec<_> = new_iter.map(|e| e.unwrap().0).collect();
         assert!(!new_keys.is_empty());
+
+        let committed_hot_root = aptos_db
+            .get_transaction_info_iterator(aptos_db.expect_synced_version(), 1)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .hot_state_checkpoint_hash();
+        assert_eq!(committed_hot_root.is_some(), commit_hot_state_roots);
+        if let Some(committed_hot_root) = committed_hot_root {
+            assert_eq!(
+                aptos_db
+                    .get_pre_committed_ledger_summary()
+                    .unwrap()
+                    .state_summary
+                    .hot_root_hash()
+                    .unwrap(),
+                committed_hot_root
+            );
+        }
 
         let ledger_version = aptos_db.get_latest_ledger_info_version().unwrap();
         for ver in start..=ledger_version {
@@ -544,6 +586,44 @@ mod dbtool_tests {
             PathBuf::from(backup_dir.path()),
             PathBuf::from(old_db_dir.path()),
             PathBuf::from(new_db_dir.path()),
+        );
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    /// Replaying on top of the restored snapshot only reproduces the committed hot state roots
+    /// if the hot state got restored along with it.
+    #[test]
+    fn test_restore_db_with_replay_with_hot_state_roots() {
+        let backup_dir = TempPath::new();
+        backup_dir.create_as_dir().unwrap();
+        let new_db_dir = TempPath::new();
+        let old_db_dir = TempPath::new();
+        let (rt, _) = db_restore_test_setup_impl(
+            16,
+            29,
+            PathBuf::from(backup_dir.path()),
+            PathBuf::from(old_db_dir.path()),
+            PathBuf::from(new_db_dir.path()),
+            true, /* commit_hot_state_roots */
+        );
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    /// Like `test_restore_db_with_replay_with_hot_state_roots`, with the hot state coming
+    /// along a tree-only restore of the snapshot, on top of replayed KVs.
+    #[test]
+    fn test_restore_archive_db_with_hot_state_roots() {
+        let backup_dir = TempPath::new();
+        backup_dir.create_as_dir().unwrap();
+        let new_db_dir = TempPath::new();
+        let old_db_dir = TempPath::new();
+        let (rt, _) = db_restore_test_setup_impl(
+            1,
+            29,
+            PathBuf::from(backup_dir.path()),
+            PathBuf::from(old_db_dir.path()),
+            PathBuf::from(new_db_dir.path()),
+            true, /* commit_hot_state_roots */
         );
         rt.shutdown_timeout(Duration::from_secs(1));
     }
