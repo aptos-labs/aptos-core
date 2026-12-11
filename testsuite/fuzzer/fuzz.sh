@@ -3,7 +3,7 @@
 export RUSTFLAGS="${RUSTFLAGS} --cfg tokio_unstable -C target-cpu=native"
 export EXTRAFLAGS="-Ztarget-applies-to-host -Zhost-config"
 # Nightly version control
-NIGHTLY_VERSION="nightly-2025-08-07"
+NIGHTLY_VERSION="nightly-2026-09-25"
 
 # GDRIVE format https://docs.google.com/uc?export=download&id=DOCID
 # "https://storage.googleapis.com/aptos-core-corpora/move_aptosvm_publish_seed_corpus.zip"
