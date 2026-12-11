@@ -1416,6 +1416,131 @@ impl<'de> serde::Deserialize<'de> for BlockMetadataTransaction {
         deserializer.deserialize_struct("aptos.transaction.v1.BlockMetadataTransaction", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for DecryptedPayloadState {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.decrypted_payload.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("aptos.transaction.v1.DecryptedPayloadState", len)?;
+        if let Some(v) = self.decrypted_payload.as_ref() {
+            match v {
+                decrypted_payload_state::DecryptedPayload::EntryFunctionPayload(v) => {
+                    struct_ser.serialize_field("entryFunctionPayload", v)?;
+                }
+                decrypted_payload_state::DecryptedPayload::ScriptPayload(v) => {
+                    struct_ser.serialize_field("scriptPayload", v)?;
+                }
+                decrypted_payload_state::DecryptedPayload::MultisigPayload(v) => {
+                    struct_ser.serialize_field("multisigPayload", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for DecryptedPayloadState {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "entry_function_payload",
+            "entryFunctionPayload",
+            "script_payload",
+            "scriptPayload",
+            "multisig_payload",
+            "multisigPayload",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            EntryFunctionPayload,
+            ScriptPayload,
+            MultisigPayload,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "entryFunctionPayload" | "entry_function_payload" => Ok(GeneratedField::EntryFunctionPayload),
+                            "scriptPayload" | "script_payload" => Ok(GeneratedField::ScriptPayload),
+                            "multisigPayload" | "multisig_payload" => Ok(GeneratedField::MultisigPayload),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = DecryptedPayloadState;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct aptos.transaction.v1.DecryptedPayloadState")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> std::result::Result<DecryptedPayloadState, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut decrypted_payload__ = None;
+                while let Some(k) = map.next_key()? {
+                    match k {
+                        GeneratedField::EntryFunctionPayload => {
+                            if decrypted_payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("entryFunctionPayload"));
+                            }
+                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::EntryFunctionPayload)
+;
+                        }
+                        GeneratedField::ScriptPayload => {
+                            if decrypted_payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("scriptPayload"));
+                            }
+                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::ScriptPayload)
+;
+                        }
+                        GeneratedField::MultisigPayload => {
+                            if decrypted_payload__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("multisigPayload"));
+                            }
+                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::MultisigPayload)
+;
+                        }
+                    }
+                }
+                Ok(DecryptedPayloadState {
+                    decrypted_payload: decrypted_payload__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("aptos.transaction.v1.DecryptedPayloadState", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for DeleteModule {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -2259,6 +2384,116 @@ impl<'de> serde::Deserialize<'de> for Ed25519Signature {
         deserializer.deserialize_struct("aptos.transaction.v1.Ed25519Signature", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for EncryptedTransactionPayload {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.state.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("aptos.transaction.v1.EncryptedTransactionPayload", len)?;
+        if let Some(v) = self.state.as_ref() {
+            match v {
+                encrypted_transaction_payload::State::FailedDecryption(v) => {
+                    struct_ser.serialize_field("failedDecryption", v)?;
+                }
+                encrypted_transaction_payload::State::Decrypted(v) => {
+                    struct_ser.serialize_field("decrypted", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for EncryptedTransactionPayload {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "failed_decryption",
+            "failedDecryption",
+            "decrypted",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            FailedDecryption,
+            Decrypted,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "failedDecryption" | "failed_decryption" => Ok(GeneratedField::FailedDecryption),
+                            "decrypted" => Ok(GeneratedField::Decrypted),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = EncryptedTransactionPayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct aptos.transaction.v1.EncryptedTransactionPayload")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> std::result::Result<EncryptedTransactionPayload, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut state__ = None;
+                while let Some(k) = map.next_key()? {
+                    match k {
+                        GeneratedField::FailedDecryption => {
+                            if state__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("failedDecryption"));
+                            }
+                            state__ = map.next_value::<::std::option::Option<_>>()?.map(encrypted_transaction_payload::State::FailedDecryption)
+;
+                        }
+                        GeneratedField::Decrypted => {
+                            if state__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("decrypted"));
+                            }
+                            state__ = map.next_value::<::std::option::Option<_>>()?.map(encrypted_transaction_payload::State::Decrypted)
+;
+                        }
+                    }
+                }
+                Ok(EncryptedTransactionPayload {
+                    state: state__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("aptos.transaction.v1.EncryptedTransactionPayload", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for EntryFunctionId {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -3013,145 +3248,74 @@ impl<'de> serde::Deserialize<'de> for ExtraConfigV1 {
     }
 }
 impl serde::Serialize for FailedDecryptionPayloadState {
+    #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where S: serde::Serializer {
+    where
+        S: serde::Serializer,
+    {
         use serde::ser::SerializeStruct;
         let len = 0;
-        let s = serializer.serialize_struct("FailedDecryptionPayloadState", len)?;
-        s.end()
+        let struct_ser = serializer.serialize_struct("aptos.transaction.v1.FailedDecryptionPayloadState", len)?;
+        struct_ser.end()
     }
 }
 impl<'de> serde::Deserialize<'de> for FailedDecryptionPayloadState {
+    #[allow(deprecated)]
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
-        #[derive(serde::Deserialize)]
-        #[serde(field_identifier, rename_all = "camelCase")]
-        enum Field { }
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = FailedDecryptionPayloadState;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("struct FailedDecryptionPayloadState")
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                            Err(serde::de::Error::unknown_field(value, FIELDS))
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
             }
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> where A: serde::de::MapAccess<'de> {
-                while let Some(k) = map.next_key::<Field>()? {
-                    match k { }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FailedDecryptionPayloadState;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct aptos.transaction.v1.FailedDecryptionPayloadState")
+            }
+
+            fn visit_map<V>(self, mut map: V) -> std::result::Result<FailedDecryptionPayloadState, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                while map.next_key::<GeneratedField>()?.is_some() {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
                 }
                 Ok(FailedDecryptionPayloadState {
                 })
             }
         }
-        deserializer.deserialize_struct("FailedDecryptionPayloadState", &[], V)
-    }
-}
-impl serde::Serialize for DecryptedPayloadState {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where S: serde::Serializer {
-        use serde::ser::SerializeStruct;
-        let mut len = 0;
-        if self.decrypted_payload.is_some() { len += 1; }
-        let mut s = serializer.serialize_struct("DecryptedPayloadState", len)?;
-        if let Some(v) = self.decrypted_payload.as_ref() {
-            match v {
-                decrypted_payload_state::DecryptedPayload::EntryFunctionPayload(v) => {
-                    s.serialize_field("entryFunctionPayload", v)?;
-                }
-                decrypted_payload_state::DecryptedPayload::ScriptPayload(v) => {
-                    s.serialize_field("scriptPayload", v)?;
-                }
-                decrypted_payload_state::DecryptedPayload::MultisigPayload(v) => {
-                    s.serialize_field("multisigPayload", v)?;
-                }
-            }
-        }
-        s.end()
-    }
-}
-impl<'de> serde::Deserialize<'de> for DecryptedPayloadState {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
-        #[derive(serde::Deserialize)]
-        #[serde(field_identifier, rename_all = "camelCase")]
-        enum Field { EntryFunctionPayload, ScriptPayload, MultisigPayload }
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = DecryptedPayloadState;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("struct DecryptedPayloadState")
-            }
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> where A: serde::de::MapAccess<'de> {
-                let mut decrypted_payload__ = None;
-                while let Some(k) = map.next_key()? {
-                    match k {
-                        Field::EntryFunctionPayload => {
-                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::EntryFunctionPayload);
-                        }
-                        Field::ScriptPayload => {
-                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::ScriptPayload);
-                        }
-                        Field::MultisigPayload => {
-                            decrypted_payload__ = map.next_value::<::std::option::Option<_>>()?.map(decrypted_payload_state::DecryptedPayload::MultisigPayload);
-                        }
-                    }
-                }
-                Ok(DecryptedPayloadState {
-                    decrypted_payload: decrypted_payload__,
-                })
-            }
-        }
-        deserializer.deserialize_struct("DecryptedPayloadState", &["entryFunctionPayload", "scriptPayload", "multisigPayload"], V)
-    }
-}
-impl serde::Serialize for EncryptedTransactionPayload {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where S: serde::Serializer {
-        use serde::ser::SerializeStruct;
-        let mut len = 0;
-        if self.state.is_some() { len += 1; }
-        let mut s = serializer.serialize_struct("EncryptedTransactionPayload", len)?;
-        if let Some(v) = self.state.as_ref() {
-            match v {
-                encrypted_transaction_payload::State::FailedDecryption(v) => {
-                    s.serialize_field("failedDecryption", v)?;
-                }
-                encrypted_transaction_payload::State::Decrypted(v) => {
-                    s.serialize_field("decrypted", v)?;
-                }
-            }
-        }
-        s.end()
-    }
-}
-impl<'de> serde::Deserialize<'de> for EncryptedTransactionPayload {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where D: serde::Deserializer<'de> {
-        #[derive(serde::Deserialize)]
-        #[serde(field_identifier, rename_all = "camelCase")]
-        enum Field { FailedDecryption, Decrypted }
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = EncryptedTransactionPayload;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("struct EncryptedTransactionPayload")
-            }
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> where A: serde::de::MapAccess<'de> {
-                let mut state__ = None;
-                while let Some(k) = map.next_key()? {
-                    match k {
-                        Field::FailedDecryption => {
-                            state__ = map.next_value::<::std::option::Option<_>>()?.map(encrypted_transaction_payload::State::FailedDecryption);
-                        }
-                        Field::Decrypted => {
-                            state__ = map.next_value::<::std::option::Option<_>>()?.map(encrypted_transaction_payload::State::Decrypted);
-                        }
-                    }
-                }
-                Ok(EncryptedTransactionPayload {
-                    state: state__,
-                })
-            }
-        }
-        deserializer.deserialize_struct("EncryptedTransactionPayload", &["failedDecryption", "decrypted"], V)
+        deserializer.deserialize_struct("aptos.transaction.v1.FailedDecryptionPayloadState", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for FeePayerSignature {
@@ -6320,6 +6484,7 @@ impl<'de> serde::Deserialize<'de> for multisig_transaction_payload::Type {
         const FIELDS: &[&str] = &[
             "TYPE_UNSPECIFIED",
             "TYPE_ENTRY_FUNCTION_PAYLOAD",
+            "TYPE_SCRIPT_PAYLOAD",
         ];
 
         struct GeneratedVisitor;
@@ -6364,6 +6529,7 @@ impl<'de> serde::Deserialize<'de> for multisig_transaction_payload::Type {
                 match value {
                     "TYPE_UNSPECIFIED" => Ok(multisig_transaction_payload::Type::Unspecified),
                     "TYPE_ENTRY_FUNCTION_PAYLOAD" => Ok(multisig_transaction_payload::Type::EntryFunctionPayload),
+                    "TYPE_SCRIPT_PAYLOAD" => Ok(multisig_transaction_payload::Type::ScriptPayload),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }
