@@ -10,12 +10,15 @@ from kubernetes import client, config as KubernetesConfig
 from kubernetes.client.rest import ApiException
 import logging
 import os
+from pathlib import Path
+import re
 import sys
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception_type
 import time
 from typing import Optional
 import urllib.error
 import urllib.parse
+from uuid import uuid4
 import yaml
 
 
@@ -1167,18 +1170,10 @@ class ReplayScheduler:
             self.task_stats[worker_pod.name].set_end_time()
 
     def cleanup(self):
-        self.kill_all_pods()
-        self.delete_all_pvcs()
+        delete_run_resources(self.client, self.namespace, self.get_label())
 
     def kill_all_pods(self):
-        # Delete all pods in the namespace
-        response = self.client.delete_collection_namespaced_pod(
-            namespace=self.namespace,
-            label_selector=f"run={self.get_label()}",
-        )
-
-    def delete_all_pvcs(self):
-        response = self.client.delete_collection_namespaced_persistent_volume_claim(
+        self.client.delete_collection_namespaced_pod(
             namespace=self.namespace,
             label_selector=f"run={self.get_label()}",
         )
@@ -1444,8 +1439,15 @@ def parse_args() -> argparse.Namespace:
         help="Local directory for merged framework usage reports",
     )
     parser.add_argument("--cleanup", required=False, action="store_true", default=False)
+    parser.add_argument(
+        "--run-label-file",
+        type=Path,
+        help="Write the run label, or read it with --cleanup",
+    )
     args = parser.parse_args()
 
+    if args.cleanup and args.run_label_file is None:
+        parser.error("--cleanup requires --run-label-file")
     if args.start is not None and args.start_time is not None:
         parser.error("--start and --start-time are mutually exclusive")
     if args.end is not None and args.end_time is not None:
@@ -1855,12 +1857,34 @@ def merge_framework_usage_reports(
     logger.info(f"Wrote merged framework usage reports to {output_dir}")
 
 
-if __name__ == "__main__":
+def delete_run_resources(api: client.CoreV1Api, namespace: str, run_label: str) -> None:
+    scope = {"namespace": namespace, "label_selector": f"run={run_label}"}
+    try:
+        api.delete_collection_namespaced_pod(**scope)
+    finally:
+        api.delete_collection_namespaced_persistent_volume_claim(**scope)
+
+
+def main() -> None:
     args = parse_args()
+    if args.cleanup:
+        run_label = args.run_label_file.read_text(encoding="utf-8")
+        valid_label = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", run_label)
+        if not valid_label or not run_label.endswith(f"-{args.network}"):
+            raise ValueError("Invalid replay run label for the selected network")
+        get_kubectl_credentials("aptos-devinfra-0", "us-central1", "devinfra-usce1-0")
+        KubernetesConfig.load_kube_config(
+            context="gke_aptos-devinfra-0_us-central1_devinfra-usce1-0"
+        )
+        logger.info("Cleaning up replay resources with run=%s", run_label)
+        delete_run_resources(client.CoreV1Api(), args.namespace, run_label)
+        return
+
     get_kubectl_credentials("aptos-devinfra-0", "us-central1", "devinfra-usce1-0")
     (start, end, skip_ranges) = read_skip_ranges(args.network)
     image = get_image(profile=args.image_profile, image_tag=args.image_tag)
-    run_id = f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{image[-5:]}"
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_id = f"{timestamp}-{uuid4().hex[:12]}-{image[-5:]}"
     network = Network.from_string(args.network)
     config = ReplayConfig(network)
     if args.framework_usage_output_dir:
@@ -1920,35 +1944,34 @@ if __name__ == "__main__":
         framework_usage_bucket=args.framework_usage_bucket,
     )
     logger.info(f"scheduler: {scheduler}")
-    cleanup = args.cleanup
-    if cleanup:
-        scheduler.cleanup()
-        exit(0)
-    else:
+    if args.run_label_file is not None:
+        args.run_label_file.write_text(scheduler.get_label(), encoding="utf-8")
+    try:
         scheduler.start_pvc_creation_pipeline()
-        try:
-            start_time = time.time()
-            (failed_logs, txn_mismatch_logs) = scheduler.schedule(from_scratch=True)
-            scheduler.print_stats()
-            print_logs(failed_logs, txn_mismatch_logs)
-            if txn_mismatch_logs:
-                url = scheduler.humio_hash_mismatch_url(start_time, time.time())
-                logger.error(
-                    f"Transaction mismatch logs found. All mismatch logs: {url}"
-                )
-                exit(2)
-            if len(failed_logs) > 0:
-                logger.error("Failed tasks found.")
-                exit(1)
-            if args.framework_usage_output_dir:
-                merge_framework_usage_reports(
-                    args.framework_usage_bucket,
-                    scheduler.get_label(),
-                    args.framework_usage_output_dir,
-                    scheduler.total_tasks,
-                    scheduler.start_version,
-                    scheduler.end_version,
-                    str(scheduler.network),
-                )
-        finally:
-            scheduler.cleanup()
+        start_time = time.time()
+        (failed_logs, txn_mismatch_logs) = scheduler.schedule(from_scratch=True)
+        scheduler.print_stats()
+        print_logs(failed_logs, txn_mismatch_logs)
+        if txn_mismatch_logs:
+            url = scheduler.humio_hash_mismatch_url(start_time, time.time())
+            logger.error(f"Transaction mismatch logs found. All mismatch logs: {url}")
+            exit(2)
+        if len(failed_logs) > 0:
+            logger.error("Failed tasks found.")
+            exit(1)
+        if args.framework_usage_output_dir:
+            merge_framework_usage_reports(
+                args.framework_usage_bucket,
+                scheduler.get_label(),
+                args.framework_usage_output_dir,
+                scheduler.total_tasks,
+                scheduler.start_version,
+                scheduler.end_version,
+                str(scheduler.network),
+            )
+    finally:
+        scheduler.cleanup()
+
+
+if __name__ == "__main__":
+    main()
