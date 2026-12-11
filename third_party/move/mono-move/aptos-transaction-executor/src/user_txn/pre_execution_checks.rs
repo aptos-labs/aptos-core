@@ -54,8 +54,8 @@ impl<'a> PreExecutionChecker<'a> {
         self.check_gas_budget_upper_bound()?;
         self.check_gas_budget_covers_base_cost()?;
         // TODO(security, completeness): the authenticator feature gates
-        // (`SingleSender`, WebAuthn, SLH-DSA) are not enforced, so an
-        // authenticator governance has disabled still executes.
+        // (`SingleSender`, WebAuthn, SLH-DSA, ML-DSA-44) are not enforced, so
+        // an authenticator governance has disabled still executes.
         Ok(())
     }
 
