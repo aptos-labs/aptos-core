@@ -40,6 +40,8 @@ mod jwks;
 #[cfg(test)]
 mod keyless;
 #[cfg(test)]
+mod ml_dsa_44;
+#[cfg(test)]
 mod network;
 #[cfg(test)]
 mod priority_fee;
