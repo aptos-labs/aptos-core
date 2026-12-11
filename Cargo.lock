@@ -414,6 +414,7 @@ dependencies = [
  "rand 0.7.3",
  "regex",
  "reqwest 0.11.27",
+ "rustls 0.23.46",
  "self_update",
  "semver",
  "serde",
@@ -546,9 +547,11 @@ dependencies = [
  "regex",
  "reqwest 0.11.27",
  "rstest",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls 0.26.6",
  "warp",
 ]
 
@@ -2641,6 +2644,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk 0.27.1",
  "prometheus 0.14.0",
+ "rustls 0.23.46",
  "serde",
  "tempfile",
  "tokio",
@@ -2710,6 +2714,7 @@ dependencies = [
  "redis",
  "redis-test",
  "ripemd",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "tokio",
@@ -4747,6 +4752,7 @@ dependencies = [
  "aptos-metrics-core",
  "aptos-rest-client",
  "aptos-types",
+ "aptos-warp-webserver",
  "base64 0.23.1",
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
  "chrono",
@@ -5470,9 +5476,14 @@ dependencies = [
  "aptos-config",
  "aptos-logger",
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
+ "futures",
  "hyper 0.14.28",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls 0.26.6",
  "warp",
 ]
 
@@ -5496,6 +5507,7 @@ dependencies = [
  "maplit",
  "processor",
  "rand 0.7.3",
+ "rustls 0.23.46",
  "tempfile",
  "tokio",
  "tokio-util 0.7.20",
@@ -5961,6 +5973,8 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "tokio",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -8987,9 +9001,9 @@ dependencies = [
 
 [[package]]
 name = "dunce"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56ce8c6da7551ec6c462cbaf3bfbc75131ebbfa1c944aeaa9dab51ca1c5f0c3b"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dw"
@@ -11304,7 +11318,7 @@ dependencies = [
  "rustls-native-certs 0.7.0",
  "rustls-pki-types",
  "tokio",
- "tokio-rustls 0.26.0",
+ "tokio-rustls 0.26.6",
  "tower-service",
 ]
 
@@ -14628,9 +14642,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.29.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -16030,9 +16044,9 @@ dependencies = [
 
 [[package]]
 name = "pkg-config"
-version = "0.3.28"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69d3587f8a9e599cc7ec2c00e331f71c4e69a5f9a4b8a6efd5b07466b9736f9a"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plain"
@@ -16096,9 +16110,9 @@ dependencies = [
 
 [[package]]
 name = "poem"
-version = "3.1.7"
+version = "3.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16307709c77324450688718f77323a9b1cbd1bd4aa5b99fcc97643e19e353f5b"
+checksum = "9f977080932c87287147dca052951c3e2696f8759863f6b4e4c0c9ffe7a4cc8b"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -16113,7 +16127,7 @@ dependencies = [
  "hyper-util",
  "mime",
  "multer 3.1.0",
- "nix 0.29.0",
+ "nix 0.30.1",
  "parking_lot 0.12.5",
  "percent-encoding",
  "pin-project-lite",
@@ -16121,7 +16135,6 @@ dependencies = [
  "quick-xml 0.36.2",
  "regex",
  "rfc7239",
- "rustls-pemfile 2.1.1",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -16133,7 +16146,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tokio-rustls 0.25.0",
  "tokio-stream",
  "tokio-util 0.7.20",
  "tracing",
@@ -16142,9 +16154,9 @@ dependencies = [
 
 [[package]]
 name = "poem-derive"
-version = "3.1.0"
+version = "3.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdfed15c1102d2a9a51b9f1aba945628c72ccb52fc5d3e4ad4ffbbd222e11821"
+checksum = "056e2fea6de1cb240ffe23cfc4fc370b629f8be83b5f27e16b7acd5231a72de4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -17698,7 +17710,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper 1.0.1",
  "tokio",
- "tokio-rustls 0.26.0",
+ "tokio-rustls 0.26.6",
  "tokio-util 0.7.20",
  "tower-service",
  "url",
@@ -20392,23 +20404,11 @@ dependencies = [
 
 [[package]]
 name = "tokio-rustls"
-version = "0.25.0"
+version = "0.26.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "775e0c0f0adb3a2f22a00c4745d728b479985fc15ee7ca6a2608388c5569860f"
-dependencies = [
- "rustls 0.22.4",
- "rustls-pki-types",
- "tokio",
-]
-
-[[package]]
-name = "tokio-rustls"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c7bc40d0e5a97695bb96e27995cd3a08538541b0a846f65bba7a359f36700d4"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls 0.23.46",
- "rustls-pki-types",
  "tokio",
 ]
 
@@ -20446,9 +20446,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
-version = "0.20.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "212d5dcb2a1ce06d81107c3d0ffa3121fe974b73f068c8282cb1c32328113b6c"
+checksum = "c83b561d025642014097b66e6c1bb422783339e0909e4429cde4749d1990bc38"
 dependencies = [
  "futures-util",
  "log",
@@ -20675,7 +20675,7 @@ dependencies = [
  "rustls-pemfile 2.1.1",
  "socket2 0.5.5",
  "tokio",
- "tokio-rustls 0.26.0",
+ "tokio-rustls 0.26.6",
  "tokio-stream",
  "tower 0.4.13",
  "tower-layer",
@@ -20986,14 +20986,14 @@ dependencies = [
 
 [[package]]
 name = "tungstenite"
-version = "0.20.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e3dac10fd62eaf6617d3a904ae222845979aec67c615d1c842b4002c7666fb9"
+checksum = "9ef1a641ea34f399a848dea702823bbecfb4c486f911735368f1f137cb8257e1"
 dependencies = [
  "byteorder",
  "bytes",
  "data-encoding",
- "http 0.2.11",
+ "http 1.1.0",
  "httparse",
  "log",
  "rand 0.8.8",
@@ -21572,9 +21572,9 @@ dependencies = [
 
 [[package]]
 name = "warp"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1e92e22e03ff1230c03a1a8ee37d2f89cd489e2e541b7550d6afad96faed169"
+checksum = "4378d202ff965b011c64817db11d5829506d3404edeadb61f190d111da3f231c"
 dependencies = [
  "bytes",
  "futures-channel",
@@ -21588,14 +21588,11 @@ dependencies = [
  "multer 2.1.0",
  "percent-encoding",
  "pin-project 1.1.3",
- "rustls-pemfile 1.0.4",
  "scoped-tls",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "tokio",
- "tokio-rustls 0.24.1",
- "tokio-stream",
  "tokio-tungstenite",
  "tokio-util 0.7.20",
  "tower-service",
