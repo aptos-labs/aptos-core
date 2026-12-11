@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write #required for GCP Workload Identity federation which we use to login into Google Artifact Registry
   issues: read
   pull-requests: read
 
@@ -37,6 +36,11 @@ jobs:
           echo "Network: ${{ inputs.NETWORK }}"
 
   provision-testnet:
+    permissions:
+      contents: read
+      id-token: write
+      issues: read
+      pull-requests: read
     if: |
       github.event_name == 'workflow_dispatch' && (inputs.NETWORK == 'testnet' || inputs.NETWORK == 'all')
     needs: determine-test-metadata
@@ -46,6 +50,11 @@ jobs:
       NETWORK: testnet
 
   provision-mainnet:
+    permissions:
+      contents: read
+      id-token: write
+      issues: read
+      pull-requests: read
     if: |
       github.event_name == 'workflow_dispatch' && (inputs.NETWORK == 'mainnet' || inputs.NETWORK == 'all')
     needs: determine-test-metadata

@@ -101,13 +101,14 @@ jobs:
       job_ids: ${{ steps.gen-jobs.outputs.job_ids }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.GIT_SHA }}
 
       - name: Load cached aptos-debugger binary
         id: cache-aptos-debugger-binary
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # copy the binary to the root of the repo and cache it there, because rust-setup calls a cache-rust action
           # which cleans up the target directory in its post action
@@ -130,7 +131,7 @@ jobs:
           cp target/release/aptos-debugger .
 
       - name: Install GCloud SDK
-        uses: "google-github-actions/setup-gcloud@v2"
+        uses: "google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f" # v2
         with:
           version: ">= 418.0.0"
           install_components: "kubectl,gke-gcloud-auth-plugin"
@@ -140,7 +141,7 @@ jobs:
         run: echo "ts=$(date +%s)" >> $GITHUB_OUTPUT
 
       - name: Load cached backup storage metadata cache dir (and save back afterwards)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: metadata_cache
           key: metadata-cache-${{ inputs.BUCKET }}/${{ inputs.SUB_DIR }}-${{ steps.get-timestamp.outputs.ts }}
@@ -151,13 +152,17 @@ jobs:
         env:
           BUCKET: ${{ inputs.BUCKET }}
           SUB_DIR: ${{ inputs.SUB_DIR }}
+          BACKUP_CONFIG_TEMPLATE_PATH: ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }}
+          HISTORY_START: ${{ inputs.HISTORY_START }}
+          RANGES_TO_SKIP: ${{ inputs.RANGES_TO_SKIP }}
+          MAX_VERSIONS_PER_RANGE: ${{ inputs.MAX_VERSIONS_PER_RANGE }}
         run: |
           ./aptos-debugger aptos-db gen-replay-verify-jobs  \
             --metadata-cache-dir ./metadata_cache \
-            --command-adapter-config ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }} \
-            --start-version ${{ inputs.HISTORY_START }} \
-            --ranges-to-skip "${{ inputs.RANGES_TO_SKIP }}" \
-            --max-versions-per-range ${{ inputs.MAX_VERSIONS_PER_RANGE }} \
+            --command-adapter-config "$BACKUP_CONFIG_TEMPLATE_PATH" \
+            --start-version "$HISTORY_START" \
+            --ranges-to-skip "$RANGES_TO_SKIP" \
+            --max-versions-per-range "$MAX_VERSIONS_PER_RANGE" \
             \
             --max-ranges-per-job 16 \
             --output-json-file jobs.json \
@@ -171,7 +176,7 @@ jobs:
           echo "job_ids=$(cat job_ids.json)" >> $GITHUB_OUTPUT
 
       - name: Cache backup storage config and job definition
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }}
@@ -188,7 +193,7 @@ jobs:
         job_id: ${{ fromJson(needs.prepare.outputs.job_ids) }}
     steps:
       - name: Load cached aptos-debugger binary
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             aptos-debugger
@@ -196,14 +201,14 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Load cached backup storage metadata cache dir
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: metadata_cache
           key: metadata-cache-${{ inputs.BUCKET }}/${{ inputs.SUB_DIR }}-
           fail-on-cache-miss: true
 
       - name: Load cached backup storage config and job definitions
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }}
@@ -212,7 +217,7 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Install GCloud SDK
-        uses: "google-github-actions/setup-gcloud@v2"
+        uses: "google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f" # v2
         with:
           version: ">= 418.0.0"
           install_components: "kubectl,gke-gcloud-auth-plugin"
@@ -221,6 +226,8 @@ jobs:
         env:
           BUCKET: ${{ inputs.BUCKET }}
           SUB_DIR: ${{ inputs.SUB_DIR }}
+          BACKUP_CONFIG_TEMPLATE_PATH: ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }}
+          JOB_ID: ${{ matrix.job_id }}
         shell: bash
         run: |
           set -o nounset -o errexit -o pipefail
@@ -250,7 +257,7 @@ jobs:
                 res=0
                 ./aptos-debugger aptos-db replay-verify \
                   --metadata-cache-dir $MC \
-                  --command-adapter-config ${{ inputs.BACKUP_CONFIG_TEMPLATE_PATH }} \
+                  --command-adapter-config "$BACKUP_CONFIG_TEMPLATE_PATH" \
                   --start-version $begin \
                   --end-version $end \
                   \
@@ -277,7 +284,7 @@ jobs:
 
               pids[$idx]=$!
               idx=$((idx+1))
-          done < <(jq '.[${{ matrix.job_id }}][]' jobs.json)
+          done < <(jq --argjson jid "$JOB_ID" '.[$jid][]' jobs.json)
 
           res=0
           for idx in `seq 0 $((idx-1))`
