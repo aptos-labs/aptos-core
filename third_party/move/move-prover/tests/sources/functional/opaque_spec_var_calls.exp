@@ -1,0 +1,168 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `c7::inc` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:19:5
+   │
+19 │ ╭     spec inc {
+20 │ │         pragma opaque;
+21 │ │         pragma disable_invariants_in_body;
+22 │ │         aborts_if !exists<R>(@0x42);
+   · │
+25 │ │         ensures global<R>(@0x42).n == old(global<R>(@0x42).n) + 1;
+26 │ │     }
+   │ ╰─────^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:32:27
+   │
+32 │     spec call_inc_false { ensures false; }
+   │                           ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:31: call_inc_false
+   =     at tests/sources/functional/opaque_spec_var_calls.move:32: call_inc_false (spec)
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:38:5
+   │
+38 │     invariant update [suspendable] g >= old(g);
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:44: call_dec
+   =     at tests/sources/functional/opaque_spec_var_calls.move:38
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:38:5
+   │
+38 │     invariant update [suspendable] g >= old(g);
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:46: call_dec_false
+   =     at tests/sources/functional/opaque_spec_var_calls.move:38
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:69:31
+   │
+69 │     spec call_top_unchanged { ensures v1a::g == old(v1a::g); }
+   │                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:68: call_top_unchanged
+   =     at tests/sources/functional/opaque_spec_var_calls.move:69: call_top_unchanged (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:78:28
+   │
+78 │     spec call_top2_false { ensures false; }
+   │                            ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:77: call_top2_false
+   =     at tests/sources/functional/opaque_spec_var_calls.move:78: call_top2_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_calls.move:91:29
+   │
+91 │     spec call_w_unchanged { ensures g == old(g); }
+   │                             ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_calls.move:90: call_w_unchanged
+   =     at tests/sources/functional/opaque_spec_var_calls.move:91: call_w_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:108:23
+    │
+108 │     spec call_false { ensures false; }
+    │                       ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:107: call_false
+    =     at tests/sources/functional/opaque_spec_var_calls.move:108: call_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:125:33
+    │
+125 │     spec call_reset_inc_false { ensures false; }
+    │                                 ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:124: call_reset_inc_false
+    =     at tests/sources/functional/opaque_spec_var_calls.move:116: reset_inc (spec)
+    =     at tests/sources/functional/opaque_spec_var_calls.move:125: call_reset_inc_false (spec)
+
+error: precondition does not hold at this call
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:142:48
+    │
+142 │     spec inc { pragma opaque; aborts_if false; requires g < 255; update g = g + 1; }
+    │                                                ^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:148: call_inc_noreq
+    =     at tests/sources/functional/opaque_spec_var_calls.move:142: inc (spec)
+
+error: spec variable update value is out of the variable type's value domain
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:156:49
+    │
+156 │     spec over { pragma opaque; aborts_if false; update g = g + 1; }
+    │                                                 ^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:155: over
+    =     at tests/sources/functional/opaque_spec_var_calls.move:156: over (spec)
+
+error: spec variable update value is out of the variable type's value domain
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:166:52
+    │
+166 │     spec nat_inc { pragma opaque; aborts_if false; update g = g + 1; }
+    │                                                    ^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:168: call_nat
+    =     at tests/sources/functional/opaque_spec_var_calls.move:166: nat_inc (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:235:27
+    │
+235 │     spec mint_two_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:234: mint_two_false
+    =         result_1 = <redacted>
+    =         result_2 = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_calls.move:235: mint_two_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:251:19
+    │
+251 │     spec two_eq { ensures result_1 == result_2; }
+    │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:250: two_eq
+    =         result_1 = <redacted>
+    =         result_2 = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_calls.move:251: two_eq (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:254:22
+    │
+254 │     spec two_false { ensures false; }
+    │                      ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:253: two_false
+    =         result_1 = <redacted>
+    =         result_2 = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_calls.move:254: two_false (spec)
+
+error: spec variable update value is out of the variable type's value domain
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:263:71
+    │
+263 │     spec inc { pragma opaque; pragma verify = false; aborts_if false; update g = g + 1; }
+    │                                                                       ^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:266: call_at_max
+    =     at tests/sources/functional/opaque_spec_var_calls.move:267: call_at_max (spec)
+    =     at tests/sources/functional/opaque_spec_var_calls.move:266: call_at_max
+    =     at tests/sources/functional/opaque_spec_var_calls.move:263: inc (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_calls.move:301:41
+    │
+301 │     spec call_false { requires b < 255; ensures false; }
+    │                                         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_calls.move:300: call_false
+    =     at tests/sources/functional/opaque_spec_var_calls.move:301: call_false (spec)
+    =     at tests/sources/functional/opaque_spec_var_calls.move:300: call_false
+    =     at tests/sources/functional/opaque_spec_var_calls.move:295: reset_inc (spec)
+    =     at tests/sources/functional/opaque_spec_var_calls.move:301: call_false (spec)

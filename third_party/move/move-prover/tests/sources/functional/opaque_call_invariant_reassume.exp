@@ -1,0 +1,461 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `d2::set_big` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:17:5
+   │
+17 │ ╭     spec set_big {
+18 │ │         pragma opaque;
+19 │ │         pragma delegate_invariants_to_caller;
+20 │ │         aborts_if !exists<R>(@0x42);
+21 │ │         ensures exists<R>(@0x42);
+22 │ │         ensures global<R>(@0x42).n == 100;
+23 │ │     }
+   │ ╰─────^
+
+warning: opaque call to `d4r::reset` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:57:5
+   │
+57 │ ╭     spec reset {
+58 │ │         pragma opaque;
+59 │ │         pragma delegate_invariants_to_caller;
+60 │ │         aborts_if !exists<R>(@0x42);
+61 │ │         ensures exists<R>(@0x42);
+62 │ │         ensures global<R>(@0x42).n == 0;
+63 │ │     }
+   │ ╰─────^
+
+warning: opaque call to `d5r::set_big` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:77:5
+   │
+77 │ ╭     spec set_big {
+78 │ │         pragma opaque;
+79 │ │         aborts_if !exists<R>(@0x42);
+80 │ │         ensures exists<R>(@0x42);
+81 │ │         ensures global<R>(@0x42).n == 100;
+82 │ │     }
+   │ ╰─────^
+
+warning: opaque call to `r1::inc` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:98:5
+    │
+ 98 │ ╭     spec inc {
+ 99 │ │         pragma opaque;
+100 │ │         aborts_if !exists<R>(@0x42);
+101 │ │         aborts_if global<R>(@0x42).n + 1 > MAX_U64;
+102 │ │         update g = 0;
+103 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `r2::inc` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:123:5
+    │
+123 │ ╭     spec inc {
+124 │ │         pragma opaque;
+125 │ │         pragma disable_invariants_in_body;
+126 │ │         aborts_if !exists<R>(@0x42);
+    · │
+130 │ │         ensures global<R>(@0x42).n == old(global<R>(@0x42).n) + 1;
+131 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c1::f` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:147:5
+    │
+147 │ ╭     spec f {
+148 │ │         pragma opaque;
+149 │ │         aborts_if !exists<R>(@0x42);
+150 │ │         ensures exists<R>(@0x42);
+151 │ │         ensures global<R>(@0x42).n == 100;
+152 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c2::set` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:172:5
+    │
+172 │ ╭     spec set {
+173 │ │         pragma opaque;
+174 │ │         pragma delegate_invariants_to_caller;
+175 │ │         aborts_if !exists<R>(@0x42);
+176 │ │         ensures exists<R>(@0x42);
+177 │ │         ensures global<R>(@0x42).n == v;
+178 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c3::set_big` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:197:5
+    │
+197 │ ╭     spec set_big {
+198 │ │         pragma opaque;
+199 │ │         pragma delegate_invariants_to_caller;
+200 │ │         aborts_if !exists<R>(@0x42);
+201 │ │         ensures exists<R>(@0x42);
+202 │ │         ensures global<R>(@0x42).n == 100;
+203 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c3::mid` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:206:5
+    │
+206 │ ╭     spec mid {
+207 │ │         pragma opaque;
+208 │ │         pragma delegate_invariants_to_caller;
+209 │ │         aborts_if !exists<R>(@0x42);
+210 │ │         ensures exists<R>(@0x42);
+211 │ │         ensures global<R>(@0x42).n == 100;
+212 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c4::set_big` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:228:5
+    │
+228 │     spec set_big { pragma opaque; pragma delegate_invariants_to_caller; aborts_if !exists<R>(@0x42); }
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: opaque call to `c5::set_big` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:243:5
+    │
+243 │ ╭     spec set_big {
+244 │ │         pragma opaque;
+245 │ │         pragma delegate_invariants_to_caller;
+246 │ │         aborts_if !exists<R<T>>(@0x42);
+247 │ │         ensures exists<R<T>>(@0x42);
+248 │ │         ensures global<R<T>>(@0x42).n == 100;
+249 │ │     }
+    │ ╰─────^
+
+warning: opaque call to `c6::add` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:267:5
+    │
+267 │ ╭     spec add {
+268 │ │         pragma opaque;
+269 │ │         pragma delegate_invariants_to_caller;
+270 │ │         aborts_if !exists<R>(@0x42);
+    · │
+273 │ │         ensures global<R>(@0x42).n == old(global<R>(@0x42).n) + v;
+274 │ │     }
+    │ ╰─────^
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:14:5
+   │
+14 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:26: call_set_big
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:14
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:14:5
+   │
+14 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:28: call_set_big_false
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:14
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:35:5
+   │
+35 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:48: call_set_big
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:35
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:68:29
+   │
+68 │     spec call_reset_false { ensures false; }
+   │                             ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:67: call_reset_false
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:54
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:68: call_reset_false (spec)
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:74:5
+   │
+74 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:76: set_big
+   =     at tests/sources/functional/opaque_call_invariant_reassume.move:74
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:109:27
+    │
+109 │     spec call_inc_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:108: call_inc_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:102: inc (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:108: call_inc_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:102: inc (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:109: call_inc_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:137:27
+    │
+137 │     spec call_inc_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:136: call_inc_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:128: inc (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:136: call_inc_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:128: inc (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:137: call_inc_false (spec)
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:144:5
+    │
+144 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:155: e
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:144
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:144:5
+    │
+144 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:159: c
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:144
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:144:5
+    │
+144 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:161: c_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:144
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:169:5
+    │
+169 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:184: broken
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:169
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:188:60
+    │
+188 │     spec repair_false { pragma disable_invariants_in_body; ensures false; }
+    │                                                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:187: repair_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:188: repair_false (spec)
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:194:5
+    │
+194 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:215: top
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:194
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:194:5
+    │
+194 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:217: top_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:194
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:224:5
+    │
+224 │     invariant exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:227: set_big
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:224
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:234:23
+    │
+234 │     spec call_false { ensures false; }
+    │                       ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:233: call_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:234: call_false (spec)
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:240:5
+    │
+240 │     invariant<T> [suspendable] exists<R<T>>(@0x42) ==> global<R<T>>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:257: call_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:240
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:240:5
+    │
+240 │     invariant<T> [suspendable] exists<R<T>>(@0x42) ==> global<R<T>>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:255: call_gen
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:240
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:240:5
+    │
+240 │     invariant<T> [suspendable] exists<R<T>>(@0x42) ==> global<R<T>>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:252: call_u8
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:240
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:284: branch
+    =         b = <redacted>
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:285: branch
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:279: looped
+    =         k = <redacted>
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:280: looped
+    =         i = <redacted>
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:281: looped
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:279: looped
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:281: looped
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:281: looped
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:277: twice
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:277: twice
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:277: twice
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:288: twice_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:264:5
+    │
+264 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= 10;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:288: twice_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:288: twice_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:264
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:326:28
+    │
+326 │     spec call_jump_false { ensures false; }
+    │                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:325: call_jump_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:323: jump (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:326: call_jump_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:329:28
+    │
+329 │     spec call_jump_small { ensures g <= 10; }
+    │                            ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:328: call_jump_small
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:323: jump (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:329: call_jump_small (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:344:32
+    │
+344 │     spec call_jump_one_false { ensures false; }
+    │                                ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:343: call_jump_one_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:338: jump (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:344: call_jump_one_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:359:28
+    │
+359 │     spec call_zero_false { ensures false; }
+    │                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:358: call_zero_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:353: zero (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:359: call_zero_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:374:27
+    │
+374 │     spec call_one_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:373: call_one_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:368: one_native (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:374: call_one_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:389:27
+    │
+389 │     spec call_dec_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:388: call_dec_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:384: dec_native (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:389: call_dec_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:403:27
+    │
+403 │     spec call_inc_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:402: call_inc_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:398: inc_native (spec)
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:403: call_inc_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_call_invariant_reassume.move:426:25
+    │
+426 │     spec call_w_false { ensures false; }
+    │                         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:425: call_w_false
+    =     at tests/sources/functional/opaque_call_invariant_reassume.move:426: call_w_false (spec)
