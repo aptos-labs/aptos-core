@@ -56,8 +56,7 @@ pub enum LoaderError {
     #[error("Failed to lower function: {reason}")]
     LoweringSkipped { reason: &'static str },
 
-    /// The layout of a resource type read outside lowered code could not be
-    /// derived.
+    /// Layout discovery for a resource read outside lowered code produced no type record.
     #[error("Resource type layout is not derivable")]
     ResourceLayoutNotDerivable,
 

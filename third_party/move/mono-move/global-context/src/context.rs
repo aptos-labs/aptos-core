@@ -55,8 +55,9 @@ use dashmap::DashMap;
 use mono_move_alloc::{GlobalArenaPool, GlobalArenaPtr, GlobalArenaShard, MemoryRegion};
 use mono_move_core::{
     reserved_layout_id, reserved_layouts, DescriptorId, DescriptorProvider, FrameOffset,
-    FrameworkSymbols, FunctionRef, Interner, LayoutId, LayoutProvider, ModuleId, ObjectDescriptor,
-    TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID, TRIVIAL_DESCRIPTOR_ID,
+    FrameworkSymbols, FunctionRef, Interner, LayoutId, LayoutProvider, ModuleId, NoLayout,
+    ObjectDescriptor, TooLarge, TypeSubstitutionError, ValueLayout, POINTER_VEC_DESCRIPTOR_ID,
+    TRIVIAL_DESCRIPTOR_ID,
 };
 use move_binary_format::{file_format::SignatureToken, CompiledModule};
 use shared_dsa::UnorderedMap;
@@ -244,14 +245,14 @@ fn initial_descriptors() -> boxcar::Vec<ObjectDescriptor> {
 ///
 /// # Invariants
 ///
-/// - Layouts can be obtained by indexing the table with [`LayoutId`] index.
-///   By construction, these indices always have to be in bounds.
-/// - First few slots are reserved for primitives, references, etc. These IDs
-///   do not have the mapping from type to ID. For all other types, the mapping
-///   from type to ID exists where ID can be used to index type's layout.
+/// - Every published [`LayoutId`] indexes an entry in the table.
+/// - Primitives and other types with reserved IDs bypass `by_ty`. For other
+///   published types, `Ok` holds the ID of the table entry and `Err(TooLarge)`
+///   records that no value layout fits.
+/// - The first record for a type is retained until reset.
 struct Layouts {
-    /// Type to layout ID mapping. Types are concrete.
-    by_ty: DashMap<InternedType, LayoutId, ahash::RandomState>,
+    /// Layout records for concrete types without reserved IDs.
+    by_ty: DashMap<InternedType, Result<LayoutId, TooLarge>, ahash::RandomState>,
     /// Enum type to the layout IDs of its per-variant bodies. Variant bodies
     /// may not have a Move type of their own, so they are keyed in this map.
     enum_variants_by_type: DashMap<InternedType, Box<[LayoutId]>, ahash::RandomState>,
@@ -273,8 +274,7 @@ impl Default for Layouts {
 }
 
 impl Layouts {
-    /// Creates a fresh table seeded with the reserved layouts and an empty
-    /// type-to-ID map.
+    /// Creates a table with the reserved layouts and empty type maps.
     fn new() -> Self {
         Self {
             by_ty: DashMap::default(),
@@ -284,8 +284,7 @@ impl Layouts {
         }
     }
 
-    /// Resets layout table and type to layout ID mappings. Reserved layouts
-    /// are added back to the layout table.
+    /// Clears the type maps and restores the reserved layout entries.
     fn reset(&mut self) {
         let Self {
             by_ty,
@@ -790,33 +789,32 @@ impl<'ctx> ExecutionGuard<'ctx> {
             })
     }
 
-    /// Returns the layout ID for the given type, or [`None`] if no layout has
-    /// been published yet.
-    pub fn layout_id_for(&self, ty: InternedType) -> Option<LayoutId> {
-        if let Some(id) = reserved_layout_id(view_type(ty)) {
-            return Some(id);
-        }
-        self.ctx.layouts.by_ty.get(&ty).map(|r| *r)
-    }
-
-    /// Publishes the layout for the type it was built for and returns its
-    /// assigned [`LayoutId`]. Idempotent on the type.
-    ///
-    /// Expects a layout that carries its type: a struct, a vector or a frozen
-    /// enum. Returns [`None`] for a layout without one, which never belongs in
-    /// the by-type table: references and functions have reserved ids, and
-    /// enum variant bodies go through [`Self::publish_variant_layouts`].
+    /// Publishes the layout for its type or returns the existing [`LayoutId`].
+    /// Returns [`None`] if the layout has no type or its type is recorded as oversized.
+    /// References and functions use reserved IDs. Enum variant bodies use
+    /// [`Self::publish_variant_layouts`].
     pub fn publish_layout(&self, layout: ValueLayout) -> Option<LayoutId> {
         let ty = layout.ty?;
-        if let Some(id) = self.ctx.layouts.by_ty.get(&ty) {
-            return Some(*id);
+        // A read lock suffices for an existing record.
+        if let Some(record) = self.ctx.layouts.by_ty.get(&ty) {
+            return record.ok();
         }
 
         // TODO(perf): consider if we should append to the table without holding the shard lock.
-        Some(*self.ctx.layouts.by_ty.entry(ty).or_insert_with(|| {
+        let record = *self.ctx.layouts.by_ty.entry(ty).or_insert_with(|| {
             let idx = self.ctx.layouts.table.push(layout);
-            LayoutId::from_usize(idx)
-        }))
+            Ok(LayoutId::from_usize(idx))
+        });
+        record.ok()
+    }
+
+    /// Records a closed `ty` as too large. Preserves any existing record.
+    pub fn publish_too_large(&self, ty: InternedType) {
+        // A read lock suffices for an existing record.
+        if self.ctx.layouts.by_ty.contains_key(&ty) {
+            return;
+        }
+        self.ctx.layouts.by_ty.entry(ty).or_insert(Err(TooLarge));
     }
 
     /// Publishes the variant-body layouts of enum and returns their [`LayoutId`]s.
@@ -885,8 +883,14 @@ impl<'ctx> LayoutProvider for ExecutionGuard<'ctx> {
         self.ctx.layouts.table.get(id.as_usize())
     }
 
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
-        self.layout_id_for(ty)
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
+        if let Some(id) = reserved_layout_id(view_type(ty)) {
+            return Ok(id);
+        }
+        match self.ctx.layouts.by_ty.get(&ty) {
+            Some(record) => record.map_err(NoLayout::from),
+            None => Err(NoLayout::NotPublished),
+        }
     }
 
     fn interner(&self) -> Option<&dyn Interner> {

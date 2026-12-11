@@ -2302,24 +2302,20 @@ pub const CAPTURED_DATA_TAG_MATERIALIZED_RAW: u8 = 2;
 /// is 8-aligned and pointer-bearing types are ≥ 8-aligned, so natural alignment
 /// keeps every captured pointer 8-aligned for the GC.
 ///
-/// Single source of truth for the captured-data layout: all producers and
-/// consumers must use it so written offsets, pointer offsets, and read offsets
-/// agree.
+/// Closure construction, GC tracing, and capture reads must agree on these offsets.
 pub fn next_captured_value_offset(cursor: usize, size: usize, align: usize) -> (usize, usize) {
     let offset = align_up(cursor, align);
     (offset, offset + size)
 }
 
-/// Total byte width of a captured-data values region holding `slots` (each a
-/// `(size, align)` pair) laid out via [`next_captured_value_offset`]. The
-/// size-only companion to that helper, for callers that need the region size
-/// without the per-value offsets.
-pub fn captured_values_size(slots: impl IntoIterator<Item = (u32, u32)>) -> u32 {
+/// Returns the end offset after placing each `(size, align)` pair with
+/// [`next_captured_value_offset`]. The result may exceed `u32::MAX`.
+pub fn captured_values_size(slots: impl IntoIterator<Item = (u32, u32)>) -> usize {
     let mut cursor = 0usize;
     for (size, align) in slots {
         (_, cursor) = next_captured_value_offset(cursor, size as usize, align as usize);
     }
-    cursor as u32
+    cursor
 }
 
 impl MicroOp {

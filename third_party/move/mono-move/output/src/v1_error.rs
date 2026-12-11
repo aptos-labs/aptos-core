@@ -27,8 +27,8 @@
 //! equality and would report the divergence as a mismatch.
 
 use mono_move_core::{
-    BytecodeOffset, CallFrame, ErrorLocation, ExecutionErrorKind, IntTy, MeteringError,
-    VMInternalError,
+    BytecodeOffset, CallFrame, ErrorLocation, ExecutionErrorKind, IntTy, LayoutLimitError,
+    MeteringError, ResourceProviderError, VMInternalError,
 };
 use mono_move_loader::LoaderError;
 use mono_move_runtime::{ArithOp, GlobalStorageOp, ReportedIntValue, RuntimeError};
@@ -285,8 +285,8 @@ fn v1_execution_state(stack_trace: &[CallFrame]) -> ExecutionState {
     )
 }
 
-/// Whether to attach a stack trace when mapping `err` to V1.
-/// Returns false for stack overflow and loader errors, and true otherwise.
+/// Returns `false` for stack overflow, loader errors, and layout limit errors,
+/// including oversized types encountered during storage reads.
 ///
 /// V1 also omits traces for other call setup failures, such as closure argument
 /// mismatches and gas exhaustion. This check cannot identify those cases.
@@ -295,20 +295,31 @@ fn v1_records_execution_state(err: &VMInternalError) -> bool {
         err.downcast_ref::<RuntimeError>(),
         Some(RuntimeError::StackOverflow)
     );
+    let layout_limit = match err.downcast_ref::<LayoutLimitError>() {
+        Some(LayoutLimitError::FrameTooLarge | LayoutLimitError::TypeTooLarge) => true,
+        None => false,
+    };
+    let storage_type_limit = matches!(
+        err.downcast_ref::<RuntimeError>(),
+        Some(RuntimeError::ResourceProvider(
+            ResourceProviderError::TypeTooLarge
+        ))
+    );
     let code_loading = err.downcast_ref::<LoaderError>().is_some();
-    !(stack_overflow || code_loading)
+    !(stack_overflow || layout_limit || storage_type_limit || code_loading)
 }
 
 /// Maps `err` to its V1 equivalent.
 ///
-/// Only the three types matched below have one. That is intentional: the loader
-/// runs V1's verification before specializing, so any error after that point is
-/// an invariant violation on a module V1 would have run. Mapping those to a V1
-/// status would hide MonoMove bugs behind a plausible V1 failure.
+/// The loader runs V1 verification before specialization. Unmapped specialization
+/// failures keep their unknown status so compatibility checks can detect them.
 ///
-/// The other two variants fall back to a status derived from
-/// [`mono_move_core::ExecutionErrorKind`] in production. Tests must not count
-/// either as agreeing with V1.
+/// MonoMove's `u32` layout limits map to `CALL_STACK_OVERFLOW` for frames and
+/// `MEMORY_LIMIT_EXCEEDED` for types, including types read from storage. V1 can
+/// succeed in these cases.
+///
+/// Use the original `NoV1Failure` and `V1StatusUnknown` results when checking V1
+/// compatibility. Production callers can use [`describe_or_fallback`].
 pub fn describe(err: &VMInternalError) -> V1Equivalent {
     if let Some(err) = err.downcast_ref::<RuntimeError>() {
         return describe_runtime_error(err);
@@ -328,7 +339,20 @@ pub fn describe(err: &VMInternalError) -> V1Equivalent {
             MeteringError::Interrupted => {},
         }
     }
+    if let Some(err) = err.downcast_ref::<LayoutLimitError>() {
+        return V1Equivalent::Described(match err {
+            LayoutLimitError::FrameTooLarge => {
+                V1ErrorInfo::with_no_message(StatusCode::CALL_STACK_OVERFLOW)
+            },
+            LayoutLimitError::TypeTooLarge => type_too_large(),
+        });
+    }
     V1Equivalent::V1StatusUnknown
+}
+
+/// V1 mapping for an oversized type in lowering, execution, or a storage read.
+fn type_too_large() -> V1ErrorInfo {
+    V1ErrorInfo::with_no_message(StatusCode::MEMORY_LIMIT_EXCEEDED)
 }
 
 /// [`describe`] with a fallback when no V1 equivalent is available.
@@ -491,9 +515,11 @@ pub fn describe_runtime_error(err: &RuntimeError) -> V1Equivalent {
         // An agreed divergence: V1 orders function values, MonoMove refuses to.
         E::FunctionValuesNotOrdered => return V1Equivalent::V1StatusUnknown,
 
-        E::InvariantViolation(_) | E::ResourceProvider(_) => {
-            V1ErrorInfo::with_mono_message(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR, err)
-        },
+        E::ResourceProvider(ResourceProviderError::TypeTooLarge) => type_too_large(),
+        E::InvariantViolation(_)
+        | E::ResourceProvider(
+            ResourceProviderError::InvariantViolation(_) | ResourceProviderError::Interrupted,
+        ) => V1ErrorInfo::with_mono_message(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR, err),
     })
 }
 
@@ -903,12 +929,21 @@ mod tests {
         );
     }
 
-    /// Stack overflow and loader errors omit execution state; heap exhaustion
-    /// includes it.
+    /// Heap exhaustion retains the execution state that layout limits, stack overflow,
+    /// and loader errors omit.
     #[test]
     fn call_setup_failures_have_no_execution_state() {
         assert!(!v1_records_execution_state(&VMInternalError::new(
             RuntimeError::StackOverflow
+        )));
+        assert!(!v1_records_execution_state(&VMInternalError::new(
+            LayoutLimitError::FrameTooLarge
+        )));
+        assert!(!v1_records_execution_state(&VMInternalError::new(
+            LayoutLimitError::TypeTooLarge
+        )));
+        assert!(!v1_records_execution_state(&VMInternalError::new(
+            RuntimeError::ResourceProvider(ResourceProviderError::TypeTooLarge)
         )));
         assert!(!v1_records_execution_state(&VMInternalError::new(
             LoaderError::ModuleNotFound {
@@ -1112,6 +1147,41 @@ mod tests {
             panic!("loader errors are mapped");
         };
         assert_eq!(loader.status, StatusCode::LINKER_ERROR);
+
+        for (err, expected_status) in [
+            (
+                VMInternalError::new(LayoutLimitError::FrameTooLarge),
+                StatusCode::CALL_STACK_OVERFLOW,
+            ),
+            (
+                VMInternalError::new(LayoutLimitError::TypeTooLarge),
+                StatusCode::MEMORY_LIMIT_EXCEEDED,
+            ),
+            (
+                VMInternalError::new(RuntimeError::ResourceProvider(
+                    ResourceProviderError::TypeTooLarge,
+                )),
+                StatusCode::MEMORY_LIMIT_EXCEEDED,
+            ),
+        ] {
+            let V1Equivalent::Described(limit) = describe(&err) else {
+                panic!("layout limit errors are mapped");
+            };
+            assert_eq!(limit.status, expected_status);
+            assert_eq!(limit.sub_status, V1SubStatus::Absent);
+            assert_eq!(limit.message, V1Message::Absent);
+        }
+
+        let provider = VMInternalError::new(RuntimeError::ResourceProvider(
+            ResourceProviderError::InvariantViolation("bad".to_string()),
+        ));
+        let V1Equivalent::Described(provider) = describe(&provider) else {
+            panic!("provider errors are mapped");
+        };
+        assert_eq!(
+            provider.status,
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
     }
 
     fn module() -> ModuleId {

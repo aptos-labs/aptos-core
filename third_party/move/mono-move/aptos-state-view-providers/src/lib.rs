@@ -205,12 +205,13 @@ impl<S: StateView> ResourceProvider for StateViewResourceProvider<'_, '_, S> {
 
         // Materialize the value (BCS → flat) into the provider's arena.
         let ty = key.value_ty();
-        let layout = self
-            .guard
-            .layout_by_ty(ty)
-            .ok_or_else(|| internal(format!("no layout for the value at {:?}", key.address())))?;
-        // Lowering publishes a descriptor for every resource a global-storage
-        // instruction reaches, so the read that got here has one already.
+        let layout = self.guard.layout_by_ty(ty).map_err(|no_layout| {
+            ResourceProviderError::no_layout(
+                no_layout,
+                format!("no layout for the value at {:?}", key.address()),
+            )
+        })?;
+        // The GC descriptor lets the collector trace the materialized resource.
         let descriptor = self
             .guard
             .struct_descriptor(ty)
@@ -222,9 +223,9 @@ impl<S: StateView> ResourceProvider for StateViewResourceProvider<'_, '_, S> {
             let obj = heap
                 .alloc_object(OBJECT_HEADER_SIZE + layout.size as usize, descriptor)
                 .ok_or_else(|| internal("resource arena is full".to_string()))?;
-            // SAFETY: `obj` is a freshly reserved object sized for the value's
-            // layout; `deserialize_into` writes the flat value there.
-            unsafe { deserialize_into(self.guard, heap, ty, &blob, obj.as_ptr()) }
+            // SAFETY: The guard supplied `layout` for `ty`. The fresh object has
+            // an aligned, writable payload of `layout.size` bytes.
+            unsafe { deserialize_into(self.guard, heap, layout, &blob, obj.as_ptr()) }
                 .map_err(|e| internal(format!("stored value failed to deserialize: {e}")))?;
             Ok(obj)
         })?;

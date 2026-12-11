@@ -6,8 +6,8 @@
 
 use crate::{
     error::{
-        ArithOp, ReportedIntValue, RuntimeError, RuntimeInvariantViolation, RuntimeStatus,
-        Signedness, VecOp,
+        no_value_layout, ArithOp, ReportedIntValue, RuntimeError, RuntimeInvariantViolation,
+        RuntimeStatus, Signedness, VecOp,
     },
     global_storage::{EntryPtr, ResourceReadWriteSet},
     heap::{
@@ -405,9 +405,7 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
         let guard = self.interp.loader.guard();
         // SAFETY: `dst` and `ty` come from the function's own signature, so
         // the slot is writable for the type's in-memory size.
-        unsafe {
-            write_value(guard, &mut self.interp.heap, ty, value, dst).map_err(VMInternalError::new)
-        }
+        unsafe { write_value(guard, &mut self.interp.heap, ty, value, dst) }
     }
 
     /// Places a BCS-encoded argument.
@@ -417,9 +415,12 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
     pub fn arg_bcs(&mut self, bytes: &[u8]) -> VMResult<()> {
         let (dst, ty) = self.next_value_slot()?;
         let guard = self.interp.loader.guard();
-        // SAFETY: `dst` and `ty` come from the function's own signature, so
-        // the slot is writable for the type's in-memory size.
-        unsafe { value_conv::bcs::deserialize_into(guard, &mut self.interp.heap, ty, bytes, dst) }
+        let layout = guard.layout_by_ty(ty).map_err(no_value_layout)?;
+        // SAFETY: `next_value_slot` supplies a writable slot sized and aligned for
+        // parameter `ty`. The guard supplies the matching non-reference layout.
+        unsafe {
+            value_conv::bcs::deserialize_into(guard, &mut self.interp.heap, layout, bytes, dst)
+        }
     }
 
     /// Places a BCS-encoded argument from an untrusted source, refusing the
@@ -436,6 +437,7 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
         // context.
         let guard = self.interp.loader.guard();
         let object_core = guard.framework_symbols().object_core;
+        let layout = guard.layout_by_ty(ty).map_err(no_value_layout)?;
 
         // Set up the hooks required for validating certain value types, deserialized from
         // untrusted bytes.
@@ -476,16 +478,13 @@ impl<'a, 'guard> CallBuilder<'a, 'guard> {
             }
         }
 
-        // Deserialize in untrusted mode, performing validation for certain
-        // framework types.
-        //
-        // SAFETY: `dst` and `ty` come from the function's own signature, so
-        // the slot is writable for the type's in-memory size.
+        // SAFETY: `next_slot` supplies a writable parameter slot sized and aligned
+        // for `ty`. The guard supplies the layout for that same type.
         unsafe {
             value_conv::bcs::deserialize_untrusted(
                 guard,
                 &mut self.interp.heap,
-                ty,
+                layout,
                 bytes,
                 dst,
                 &mut hooks,
@@ -3146,15 +3145,18 @@ impl InterpreterContext<'_> {
         // SAFETY: `regs.func` points to the live, currently-executing function.
         let module_id = unsafe { regs.func.as_ref() }.module_id();
         let (ty, bytes) = self.load_constant(module_id, idx)?;
+        let guard = self.loader.guard();
+        let layout = guard.layout_by_ty(ty).map_err(no_value_layout)?;
 
-        // SAFETY: `dst` is a verified 8-byte frame slot for a vector pointer
-        // and is writable (no aliasing to the heap).
+        // SAFETY: The guard supplies the constant's vector layout. The verified
+        // stack slot is aligned and writable for the vector pointer, and the
+        // constant-pool bytes live outside the GC heap.
         unsafe {
             let dst = regs.fp.add(usize::from(dst));
             deserialize_or_gc(
                 &mut self.heap,
-                self.loader.guard(),
-                ty,
+                guard,
+                layout,
                 bytes,
                 dst,
                 &mut self.read_write_set,
@@ -3709,9 +3711,11 @@ impl InterpreterContext<'_> {
             if (mask >> param_idx) & 1 == 0 {
                 continue;
             }
-            let Some(param_id) = guard.layout_id(param_ty) else {
-                invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
-            };
+            let param_id = guard.layout_id(param_ty).map_err(|no_layout| {
+                no_layout.into_error(RuntimeError::InvariantViolation(
+                    RuntimeInvariantViolation::ClosureCaptureLayoutMissing { capture_idx },
+                ))
+            })?;
             // Equal ids mean equal layouts, so equal sizes and alignments.
             let packed_id = packed[capture_idx].id;
             if packed_id != param_id {
@@ -3764,9 +3768,11 @@ impl InterpreterContext<'_> {
             .enumerate()
         {
             let ty = callee.param_tys[param_idx];
-            let Some(layout_id) = guard.layout_id(ty) else {
-                invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
-            };
+            let layout_id = guard.layout_id(ty).map_err(|no_layout| {
+                no_layout.into_error(RuntimeError::InvariantViolation(
+                    RuntimeInvariantViolation::ClosureCaptureLayoutMissing { capture_idx },
+                ))
+            })?;
             let Some(layout) = guard.layout(layout_id) else {
                 invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
             };
@@ -3781,8 +3787,11 @@ impl InterpreterContext<'_> {
             }
             let (offset, next) =
                 next_captured_value_offset(values_size, pslot.size as usize, pslot.align as usize);
+            let offset = u32::try_from(offset).map_err(|_| {
+                VMInternalError::new(RuntimeError::AllocationTooLarge { requested: next })
+            })?;
             if guard
-                .push_pointer_offsets(layout_id, offset as u32, &mut pointer_offsets)
+                .push_pointer_offsets(layout_id, offset, &mut pointer_offsets)
                 .is_none()
             {
                 invariant_violation!(ClosureCaptureLayoutMissing { capture_idx });
