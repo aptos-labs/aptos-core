@@ -100,6 +100,7 @@ triomphe = { workspace = true }
 [dev-dependencies]
 ahash = { workspace = true }
 aptos-crypto = { workspace = true, features = ["fuzzing", "testing"] }
+aptos-mldsa-native = { workspace = true }
 aptos-proptest-helpers = { workspace = true }
 async-trait = { workspace = true }
 ciborium = { workspace = true }
