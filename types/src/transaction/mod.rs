@@ -25,6 +25,7 @@ use anyhow::{ensure, format_err, Context, Error, Result};
 use aptos_crypto::{
     ed25519::*,
     hash::CryptoHash,
+    ml_dsa_44,
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
     secp256k1_ecdsa, slh_dsa_sha2_128s,
     traits::{signing_message, SigningKey},
@@ -641,6 +642,21 @@ impl RawTransaction {
         let signature = private_key.sign(&self)?;
         Ok(SignatureCheckedTransaction(
             SignedTransaction::new_slh_dsa_sha2_128s(self, public_key, signature),
+        ))
+    }
+
+    /// Signs the given `RawTransaction` using ML-DSA-44. Note that this consumes the `RawTransaction` and turns it
+    /// into a `SignatureCheckedTransaction`.
+    ///
+    /// For a transaction that has just been signed, its signature is expected to be valid.
+    pub fn sign_ml_dsa_44(
+        self,
+        private_key: &ml_dsa_44::PrivateKey,
+        public_key: ml_dsa_44::PublicKey,
+    ) -> Result<SignatureCheckedTransaction> {
+        let signature = private_key.sign(&self)?;
+        Ok(SignatureCheckedTransaction(
+            SignedTransaction::new_ml_dsa_44(self, public_key, signature),
         ))
     }
 
@@ -1460,6 +1476,18 @@ impl SignedTransaction {
         let authenticator = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
             AnyPublicKey::slh_dsa_sha2_128s(public_key),
             AnySignature::slh_dsa_sha2_128s(signature),
+        ));
+        Self::new_single_sender(raw_txn, authenticator)
+    }
+
+    pub fn new_ml_dsa_44(
+        raw_txn: RawTransaction,
+        public_key: ml_dsa_44::PublicKey,
+        signature: ml_dsa_44::Signature,
+    ) -> SignedTransaction {
+        let authenticator = AccountAuthenticator::single_key(SingleKeyAuthenticator::new(
+            AnyPublicKey::ml_dsa_44(public_key),
+            AnySignature::ml_dsa_44(signature),
         ));
         Self::new_single_sender(raw_txn, authenticator)
     }

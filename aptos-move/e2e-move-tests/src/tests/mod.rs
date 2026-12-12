@@ -83,6 +83,7 @@ mod reflect;
 mod remote_state;
 mod resource_groups;
 mod rotate_auth_key;
+mod rotate_auth_key_pq;
 mod scripts;
 mod serialize_effects_determinism;
 mod sessions_with_delayed_fields;

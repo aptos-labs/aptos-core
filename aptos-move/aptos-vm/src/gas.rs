@@ -7,7 +7,8 @@ use aptos_gas_meter::{StandardGasAlgebra, StandardGasMeter};
 use aptos_gas_schedule::{
     gas_feature_versions::{RELEASE_V1_13, RELEASE_V1_45},
     gas_params::txn::{
-        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, SLH_DSA_SHA2_128S_BASE_COST,
+        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, ML_DSA_44_BASE_COST,
+        SLH_DSA_SHA2_128S_BASE_COST,
     },
     AptosGasParameters, VMGasParameters,
 };
@@ -160,6 +161,11 @@ pub(crate) fn check_gas(
     } else {
         InternalGas::zero()
     };
+    let ml_dsa_44 = if txn_metadata.is_ml_dsa_44() {
+        ML_DSA_44_BASE_COST.evaluate(gas_feature_version, &gas_params.vm)
+    } else {
+        InternalGas::zero()
+    };
     let encrypted_txn_cost =
         if txn_metadata.is_encrypted_txn() && gas_feature_version >= RELEASE_V1_45 {
             // Encrypted txns must meet a higher minimum gas unit price (priority pricing).
@@ -190,8 +196,9 @@ pub(crate) fn check_gas(
     let intrinsic_gas = txn_gas_params
         .calculate_intrinsic_gas(txn_bytes_len)
         .evaluate(gas_feature_version, &gas_params.vm);
-    let total_rounded: Gas = (intrinsic_gas + keyless + slh_dsa_sha2_128s + encrypted_txn_cost)
-        .to_unit_round_up_with_params(txn_gas_params);
+    let total_rounded: Gas =
+        (intrinsic_gas + keyless + slh_dsa_sha2_128s + ml_dsa_44 + encrypted_txn_cost)
+            .to_unit_round_up_with_params(txn_gas_params);
     if txn_metadata.max_gas_amount() < total_rounded {
         speculative_warn!(
             log_context,

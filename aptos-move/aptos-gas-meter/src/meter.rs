@@ -705,6 +705,16 @@ where
             .map_err(|e| e.finish(Location::Undefined))
     }
 
+    fn charge_ml_dsa_44(&mut self) -> VMResult<()> {
+        if self.feature_version() < RELEASE_V1_51 {
+            return Ok(());
+        }
+
+        self.algebra
+            .charge_execution(ML_DSA_44_BASE_COST)
+            .map_err(|e| e.finish(Location::Undefined))
+    }
+
     fn charge_encrypted_txn_decryption(&mut self) -> VMResult<()> {
         if self.feature_version() < RELEASE_V1_45 {
             return Ok(());

@@ -10,6 +10,7 @@ mod events_test;
 mod function_value_test;
 mod index_test;
 mod invalid_post_request_test;
+mod ml_dsa_44;
 mod modules;
 mod multisig_transactions_test;
 mod nested_values_test;

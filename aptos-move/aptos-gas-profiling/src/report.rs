@@ -239,6 +239,18 @@ impl TransactionGasLog {
             );
         }
 
+        // ML-DSA-44 cost (execution category)
+        if !self.exec_io.ml_dsa_44_cost.is_zero() {
+            data.insert(
+                "ml_dsa_44".to_string(),
+                json!(fmt_gas(self.exec_io.ml_dsa_44_cost)),
+            );
+            data.insert(
+                "ml_dsa_44-percentage".to_string(),
+                json!(exec_percentage(self.exec_io.ml_dsa_44_cost)),
+            );
+        }
+
         // Encrypted transaction decryption cost (execution category)
         if !self.exec_io.encrypted_txn_decryption_cost.is_zero() {
             data.insert(

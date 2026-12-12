@@ -448,7 +448,8 @@ impl AptosVM {
         let slh_dsa_enabled = self
             .features()
             .is_enabled(FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE);
-        if !webauthn_enabled || !slh_dsa_enabled {
+        let ml_dsa_44_enabled = self.features().is_enabled(FeatureFlag::ML_DSA_44_SIGNATURE);
+        if !webauthn_enabled || !slh_dsa_enabled || !ml_dsa_44_enabled {
             let sk_authenticators = authenticator
                 .to_single_key_authenticators()
                 .map_err(|_| VMStatus::error(StatusCode::INVALID_SIGNATURE, None))?;
@@ -459,6 +460,9 @@ impl AptosVM {
                 if !slh_dsa_enabled
                     && matches!(auth.signature(), AnySignature::SlhDsa_Sha2_128s { .. })
                 {
+                    return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
+                }
+                if !ml_dsa_44_enabled && matches!(auth.signature(), AnySignature::MlDsa44 { .. }) {
                     return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
                 }
             }
@@ -1102,6 +1106,9 @@ impl AptosVM {
         }
         if txn_data.is_slh_dsa_sha2_128s() {
             gas_meter.charge_slh_dsa_sha2_128s()?;
+        }
+        if txn_data.is_ml_dsa_44() {
+            gas_meter.charge_ml_dsa_44()?;
         }
         if txn_data.is_encrypted_txn() {
             gas_meter.charge_encrypted_txn_decryption()?;

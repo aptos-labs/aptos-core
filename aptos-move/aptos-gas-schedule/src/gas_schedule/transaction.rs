@@ -8,7 +8,7 @@ use crate::{
     gas_schedule::VMGasParameters,
     ver::gas_feature_versions::{
         RELEASE_V1_10, RELEASE_V1_11, RELEASE_V1_12, RELEASE_V1_13, RELEASE_V1_15, RELEASE_V1_26,
-        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50,
+        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50, RELEASE_V1_51,
     },
 };
 use aptos_gas_algebra::{
@@ -311,6 +311,17 @@ crate::gas_schedule::macros::define_gas_parameters!(
             min_module_bytecode_version: BytecodeVersion,
             { RELEASE_V1_50.. => "min_module_bytecode_version" },
             8, // VERSION_MAX (10) - 2
+        ],
+        // Flat surcharge for transactions with at least one ML-DSA-44 signature.
+        // TODO(gas): provisional. One Ed25519 transaction's worth of base gas
+        // (`min_transaction_gas_units`; the same yardstick as SLH-DSA's 5x): ML-DSA-44 verification
+        // with mldsa-native's portable C measured ~0.97x Ed25519 on Apple Silicon (~25.6us vs.
+        // ~26.5us), i.e. about 1x. Must be calibrated on the x86 validator hardware before the
+        // feature is enabled on mainnet.
+        [
+            ml_dsa_44_base_cost: InternalGas,
+            { RELEASE_V1_51.. => "ml_dsa_44.base" },
+            27_600_000,
         ],
     ]
 );

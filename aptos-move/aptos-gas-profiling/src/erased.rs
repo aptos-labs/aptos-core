@@ -217,6 +217,7 @@ impl ExecutionAndIOCosts {
             Node::new("intrinsic", self.intrinsic_cost),
             Node::new("keyless", self.keyless_cost),
             Node::new("slh_dsa_sha2_128s", self.slh_dsa_sha2_128s_cost),
+            Node::new("ml_dsa_44", self.ml_dsa_44_cost),
             Node::new(
                 "encrypted_txn_decryption",
                 self.encrypted_txn_decryption_cost,

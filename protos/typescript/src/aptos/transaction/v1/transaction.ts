@@ -650,6 +650,7 @@ export interface TransactionPayload {
   scriptPayload?: ScriptPayload | undefined;
   writeSetPayload?: WriteSetPayload | undefined;
   multisigPayload?: MultisigPayload | undefined;
+  encryptedTransactionPayload?: EncryptedTransactionPayload | undefined;
   extraConfigV1?: ExtraConfigV1 | undefined;
 }
 
@@ -659,6 +660,7 @@ export enum TransactionPayload_Type {
   TYPE_SCRIPT_PAYLOAD = 2,
   TYPE_WRITE_SET_PAYLOAD = 4,
   TYPE_MULTISIG_PAYLOAD = 5,
+  TYPE_ENCRYPTED_TRANSACTION_PAYLOAD = 6,
   UNRECOGNIZED = -1,
 }
 
@@ -679,6 +681,9 @@ export function transactionPayload_TypeFromJSON(object: any): TransactionPayload
     case 5:
     case "TYPE_MULTISIG_PAYLOAD":
       return TransactionPayload_Type.TYPE_MULTISIG_PAYLOAD;
+    case 6:
+    case "TYPE_ENCRYPTED_TRANSACTION_PAYLOAD":
+      return TransactionPayload_Type.TYPE_ENCRYPTED_TRANSACTION_PAYLOAD;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -698,6 +703,8 @@ export function transactionPayload_TypeToJSON(object: TransactionPayload_Type): 
       return "TYPE_WRITE_SET_PAYLOAD";
     case TransactionPayload_Type.TYPE_MULTISIG_PAYLOAD:
       return "TYPE_MULTISIG_PAYLOAD";
+    case TransactionPayload_Type.TYPE_ENCRYPTED_TRANSACTION_PAYLOAD:
+      return "TYPE_ENCRYPTED_TRANSACTION_PAYLOAD";
     case TransactionPayload_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -707,6 +714,20 @@ export function transactionPayload_TypeToJSON(object: TransactionPayload_Type): 
 export interface ExtraConfigV1 {
   multisigAddress?: string | undefined;
   replayProtectionNonce?: bigint | undefined;
+}
+
+export interface EncryptedTransactionPayload {
+  failedDecryption?: FailedDecryptionPayloadState | undefined;
+  decrypted?: DecryptedPayloadState | undefined;
+}
+
+export interface FailedDecryptionPayloadState {
+}
+
+export interface DecryptedPayloadState {
+  entryFunctionPayload?: EntryFunctionPayload | undefined;
+  scriptPayload?: ScriptPayload | undefined;
+  multisigPayload?: MultisigPayload | undefined;
 }
 
 export interface EntryFunctionPayload {
@@ -735,11 +756,13 @@ export interface MultisigPayload {
 export interface MultisigTransactionPayload {
   type?: MultisigTransactionPayload_Type | undefined;
   entryFunctionPayload?: EntryFunctionPayload | undefined;
+  scriptPayload?: ScriptPayload | undefined;
 }
 
 export enum MultisigTransactionPayload_Type {
   TYPE_UNSPECIFIED = 0,
   TYPE_ENTRY_FUNCTION_PAYLOAD = 1,
+  TYPE_SCRIPT_PAYLOAD = 2,
   UNRECOGNIZED = -1,
 }
 
@@ -751,6 +774,9 @@ export function multisigTransactionPayload_TypeFromJSON(object: any): MultisigTr
     case 1:
     case "TYPE_ENTRY_FUNCTION_PAYLOAD":
       return MultisigTransactionPayload_Type.TYPE_ENTRY_FUNCTION_PAYLOAD;
+    case 2:
+    case "TYPE_SCRIPT_PAYLOAD":
+      return MultisigTransactionPayload_Type.TYPE_SCRIPT_PAYLOAD;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -764,6 +790,8 @@ export function multisigTransactionPayload_TypeToJSON(object: MultisigTransactio
       return "TYPE_UNSPECIFIED";
     case MultisigTransactionPayload_Type.TYPE_ENTRY_FUNCTION_PAYLOAD:
       return "TYPE_ENTRY_FUNCTION_PAYLOAD";
+    case MultisigTransactionPayload_Type.TYPE_SCRIPT_PAYLOAD:
+      return "TYPE_SCRIPT_PAYLOAD";
     case MultisigTransactionPayload_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -1010,6 +1038,7 @@ export enum AnyPublicKey_Type {
   TYPE_KEYLESS = 4,
   TYPE_FEDERATED_KEYLESS = 5,
   TYPE_SLH_DSA_SHA2_128S = 6,
+  TYPE_ML_DSA_44 = 7,
   UNRECOGNIZED = -1,
 }
 
@@ -1036,6 +1065,9 @@ export function anyPublicKey_TypeFromJSON(object: any): AnyPublicKey_Type {
     case 6:
     case "TYPE_SLH_DSA_SHA2_128S":
       return AnyPublicKey_Type.TYPE_SLH_DSA_SHA2_128S;
+    case 7:
+    case "TYPE_ML_DSA_44":
+      return AnyPublicKey_Type.TYPE_ML_DSA_44;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -1059,6 +1091,8 @@ export function anyPublicKey_TypeToJSON(object: AnyPublicKey_Type): string {
       return "TYPE_FEDERATED_KEYLESS";
     case AnyPublicKey_Type.TYPE_SLH_DSA_SHA2_128S:
       return "TYPE_SLH_DSA_SHA2_128S";
+    case AnyPublicKey_Type.TYPE_ML_DSA_44:
+      return "TYPE_ML_DSA_44";
     case AnyPublicKey_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -1081,6 +1115,7 @@ export interface AnySignature {
   webauthn?: WebAuthn | undefined;
   keyless?: Keyless | undefined;
   slhDsaSha2128s?: SlhDsaSha2128s | undefined;
+  mlDsa44?: MlDsa44 | undefined;
 }
 
 export enum AnySignature_Type {
@@ -1090,6 +1125,7 @@ export enum AnySignature_Type {
   TYPE_WEBAUTHN = 3,
   TYPE_KEYLESS = 4,
   TYPE_SLH_DSA_SHA2_128S = 5,
+  TYPE_ML_DSA_44 = 6,
   UNRECOGNIZED = -1,
 }
 
@@ -1113,6 +1149,9 @@ export function anySignature_TypeFromJSON(object: any): AnySignature_Type {
     case 5:
     case "TYPE_SLH_DSA_SHA2_128S":
       return AnySignature_Type.TYPE_SLH_DSA_SHA2_128S;
+    case 6:
+    case "TYPE_ML_DSA_44":
+      return AnySignature_Type.TYPE_ML_DSA_44;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -1134,6 +1173,8 @@ export function anySignature_TypeToJSON(object: AnySignature_Type): string {
       return "TYPE_KEYLESS";
     case AnySignature_Type.TYPE_SLH_DSA_SHA2_128S:
       return "TYPE_SLH_DSA_SHA2_128S";
+    case AnySignature_Type.TYPE_ML_DSA_44:
+      return "TYPE_ML_DSA_44";
     case AnySignature_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -1157,6 +1198,10 @@ export interface Keyless {
 }
 
 export interface SlhDsaSha2128s {
+  signature?: Uint8Array | undefined;
+}
+
+export interface MlDsa44 {
   signature?: Uint8Array | undefined;
 }
 
@@ -6115,6 +6160,7 @@ function createBaseTransactionPayload(): TransactionPayload {
     scriptPayload: undefined,
     writeSetPayload: undefined,
     multisigPayload: undefined,
+    encryptedTransactionPayload: undefined,
     extraConfigV1: undefined,
   };
 }
@@ -6135,6 +6181,9 @@ export const TransactionPayload = {
     }
     if (message.multisigPayload !== undefined) {
       MultisigPayload.encode(message.multisigPayload, writer.uint32(50).fork()).ldelim();
+    }
+    if (message.encryptedTransactionPayload !== undefined) {
+      EncryptedTransactionPayload.encode(message.encryptedTransactionPayload, writer.uint32(66).fork()).ldelim();
     }
     if (message.extraConfigV1 !== undefined) {
       ExtraConfigV1.encode(message.extraConfigV1, writer.uint32(58).fork()).ldelim();
@@ -6183,6 +6232,13 @@ export const TransactionPayload = {
           }
 
           message.multisigPayload = MultisigPayload.decode(reader, reader.uint32());
+          continue;
+        case 8:
+          if (tag !== 66) {
+            break;
+          }
+
+          message.encryptedTransactionPayload = EncryptedTransactionPayload.decode(reader, reader.uint32());
           continue;
         case 7:
           if (tag !== 58) {
@@ -6243,6 +6299,9 @@ export const TransactionPayload = {
       scriptPayload: isSet(object.scriptPayload) ? ScriptPayload.fromJSON(object.scriptPayload) : undefined,
       writeSetPayload: isSet(object.writeSetPayload) ? WriteSetPayload.fromJSON(object.writeSetPayload) : undefined,
       multisigPayload: isSet(object.multisigPayload) ? MultisigPayload.fromJSON(object.multisigPayload) : undefined,
+      encryptedTransactionPayload: isSet(object.encryptedTransactionPayload)
+        ? EncryptedTransactionPayload.fromJSON(object.encryptedTransactionPayload)
+        : undefined,
       extraConfigV1: isSet(object.extraConfigV1) ? ExtraConfigV1.fromJSON(object.extraConfigV1) : undefined,
     };
   },
@@ -6263,6 +6322,9 @@ export const TransactionPayload = {
     }
     if (message.multisigPayload !== undefined) {
       obj.multisigPayload = MultisigPayload.toJSON(message.multisigPayload);
+    }
+    if (message.encryptedTransactionPayload !== undefined) {
+      obj.encryptedTransactionPayload = EncryptedTransactionPayload.toJSON(message.encryptedTransactionPayload);
     }
     if (message.extraConfigV1 !== undefined) {
       obj.extraConfigV1 = ExtraConfigV1.toJSON(message.extraConfigV1);
@@ -6288,6 +6350,10 @@ export const TransactionPayload = {
     message.multisigPayload = (object.multisigPayload !== undefined && object.multisigPayload !== null)
       ? MultisigPayload.fromPartial(object.multisigPayload)
       : undefined;
+    message.encryptedTransactionPayload =
+      (object.encryptedTransactionPayload !== undefined && object.encryptedTransactionPayload !== null)
+        ? EncryptedTransactionPayload.fromPartial(object.encryptedTransactionPayload)
+        : undefined;
     message.extraConfigV1 = (object.extraConfigV1 !== undefined && object.extraConfigV1 !== null)
       ? ExtraConfigV1.fromPartial(object.extraConfigV1)
       : undefined;
@@ -6400,6 +6466,328 @@ export const ExtraConfigV1 = {
     const message = createBaseExtraConfigV1();
     message.multisigAddress = object.multisigAddress ?? undefined;
     message.replayProtectionNonce = object.replayProtectionNonce ?? undefined;
+    return message;
+  },
+};
+
+function createBaseEncryptedTransactionPayload(): EncryptedTransactionPayload {
+  return { failedDecryption: undefined, decrypted: undefined };
+}
+
+export const EncryptedTransactionPayload = {
+  encode(message: EncryptedTransactionPayload, writer: _m0.Writer = _m0.Writer.create()): _m0.Writer {
+    if (message.failedDecryption !== undefined) {
+      FailedDecryptionPayloadState.encode(message.failedDecryption, writer.uint32(10).fork()).ldelim();
+    }
+    if (message.decrypted !== undefined) {
+      DecryptedPayloadState.encode(message.decrypted, writer.uint32(18).fork()).ldelim();
+    }
+    return writer;
+  },
+
+  decode(input: _m0.Reader | Uint8Array, length?: number): EncryptedTransactionPayload {
+    const reader = input instanceof _m0.Reader ? input : _m0.Reader.create(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseEncryptedTransactionPayload();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1:
+          if (tag !== 10) {
+            break;
+          }
+
+          message.failedDecryption = FailedDecryptionPayloadState.decode(reader, reader.uint32());
+          continue;
+        case 2:
+          if (tag !== 18) {
+            break;
+          }
+
+          message.decrypted = DecryptedPayloadState.decode(reader, reader.uint32());
+          continue;
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skipType(tag & 7);
+    }
+    return message;
+  },
+
+  // encodeTransform encodes a source of message objects.
+  // Transform<EncryptedTransactionPayload, Uint8Array>
+  async *encodeTransform(
+    source:
+      | AsyncIterable<EncryptedTransactionPayload | EncryptedTransactionPayload[]>
+      | Iterable<EncryptedTransactionPayload | EncryptedTransactionPayload[]>,
+  ): AsyncIterable<Uint8Array> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [EncryptedTransactionPayload.encode(p).finish()];
+        }
+      } else {
+        yield* [EncryptedTransactionPayload.encode(pkt as any).finish()];
+      }
+    }
+  },
+
+  // decodeTransform decodes a source of encoded messages.
+  // Transform<Uint8Array, EncryptedTransactionPayload>
+  async *decodeTransform(
+    source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>,
+  ): AsyncIterable<EncryptedTransactionPayload> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [EncryptedTransactionPayload.decode(p)];
+        }
+      } else {
+        yield* [EncryptedTransactionPayload.decode(pkt as any)];
+      }
+    }
+  },
+
+  fromJSON(object: any): EncryptedTransactionPayload {
+    return {
+      failedDecryption: isSet(object.failedDecryption)
+        ? FailedDecryptionPayloadState.fromJSON(object.failedDecryption)
+        : undefined,
+      decrypted: isSet(object.decrypted) ? DecryptedPayloadState.fromJSON(object.decrypted) : undefined,
+    };
+  },
+
+  toJSON(message: EncryptedTransactionPayload): unknown {
+    const obj: any = {};
+    if (message.failedDecryption !== undefined) {
+      obj.failedDecryption = FailedDecryptionPayloadState.toJSON(message.failedDecryption);
+    }
+    if (message.decrypted !== undefined) {
+      obj.decrypted = DecryptedPayloadState.toJSON(message.decrypted);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<EncryptedTransactionPayload>): EncryptedTransactionPayload {
+    return EncryptedTransactionPayload.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<EncryptedTransactionPayload>): EncryptedTransactionPayload {
+    const message = createBaseEncryptedTransactionPayload();
+    message.failedDecryption = (object.failedDecryption !== undefined && object.failedDecryption !== null)
+      ? FailedDecryptionPayloadState.fromPartial(object.failedDecryption)
+      : undefined;
+    message.decrypted = (object.decrypted !== undefined && object.decrypted !== null)
+      ? DecryptedPayloadState.fromPartial(object.decrypted)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseFailedDecryptionPayloadState(): FailedDecryptionPayloadState {
+  return {};
+}
+
+export const FailedDecryptionPayloadState = {
+  encode(_: FailedDecryptionPayloadState, writer: _m0.Writer = _m0.Writer.create()): _m0.Writer {
+    return writer;
+  },
+
+  decode(input: _m0.Reader | Uint8Array, length?: number): FailedDecryptionPayloadState {
+    const reader = input instanceof _m0.Reader ? input : _m0.Reader.create(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseFailedDecryptionPayloadState();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skipType(tag & 7);
+    }
+    return message;
+  },
+
+  // encodeTransform encodes a source of message objects.
+  // Transform<FailedDecryptionPayloadState, Uint8Array>
+  async *encodeTransform(
+    source:
+      | AsyncIterable<FailedDecryptionPayloadState | FailedDecryptionPayloadState[]>
+      | Iterable<FailedDecryptionPayloadState | FailedDecryptionPayloadState[]>,
+  ): AsyncIterable<Uint8Array> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [FailedDecryptionPayloadState.encode(p).finish()];
+        }
+      } else {
+        yield* [FailedDecryptionPayloadState.encode(pkt as any).finish()];
+      }
+    }
+  },
+
+  // decodeTransform decodes a source of encoded messages.
+  // Transform<Uint8Array, FailedDecryptionPayloadState>
+  async *decodeTransform(
+    source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>,
+  ): AsyncIterable<FailedDecryptionPayloadState> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [FailedDecryptionPayloadState.decode(p)];
+        }
+      } else {
+        yield* [FailedDecryptionPayloadState.decode(pkt as any)];
+      }
+    }
+  },
+
+  fromJSON(_: any): FailedDecryptionPayloadState {
+    return {};
+  },
+
+  toJSON(_: FailedDecryptionPayloadState): unknown {
+    const obj: any = {};
+    return obj;
+  },
+
+  create(base?: DeepPartial<FailedDecryptionPayloadState>): FailedDecryptionPayloadState {
+    return FailedDecryptionPayloadState.fromPartial(base ?? {});
+  },
+  fromPartial(_: DeepPartial<FailedDecryptionPayloadState>): FailedDecryptionPayloadState {
+    const message = createBaseFailedDecryptionPayloadState();
+    return message;
+  },
+};
+
+function createBaseDecryptedPayloadState(): DecryptedPayloadState {
+  return { entryFunctionPayload: undefined, scriptPayload: undefined, multisigPayload: undefined };
+}
+
+export const DecryptedPayloadState = {
+  encode(message: DecryptedPayloadState, writer: _m0.Writer = _m0.Writer.create()): _m0.Writer {
+    if (message.entryFunctionPayload !== undefined) {
+      EntryFunctionPayload.encode(message.entryFunctionPayload, writer.uint32(10).fork()).ldelim();
+    }
+    if (message.scriptPayload !== undefined) {
+      ScriptPayload.encode(message.scriptPayload, writer.uint32(18).fork()).ldelim();
+    }
+    if (message.multisigPayload !== undefined) {
+      MultisigPayload.encode(message.multisigPayload, writer.uint32(26).fork()).ldelim();
+    }
+    return writer;
+  },
+
+  decode(input: _m0.Reader | Uint8Array, length?: number): DecryptedPayloadState {
+    const reader = input instanceof _m0.Reader ? input : _m0.Reader.create(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseDecryptedPayloadState();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1:
+          if (tag !== 10) {
+            break;
+          }
+
+          message.entryFunctionPayload = EntryFunctionPayload.decode(reader, reader.uint32());
+          continue;
+        case 2:
+          if (tag !== 18) {
+            break;
+          }
+
+          message.scriptPayload = ScriptPayload.decode(reader, reader.uint32());
+          continue;
+        case 3:
+          if (tag !== 26) {
+            break;
+          }
+
+          message.multisigPayload = MultisigPayload.decode(reader, reader.uint32());
+          continue;
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skipType(tag & 7);
+    }
+    return message;
+  },
+
+  // encodeTransform encodes a source of message objects.
+  // Transform<DecryptedPayloadState, Uint8Array>
+  async *encodeTransform(
+    source:
+      | AsyncIterable<DecryptedPayloadState | DecryptedPayloadState[]>
+      | Iterable<DecryptedPayloadState | DecryptedPayloadState[]>,
+  ): AsyncIterable<Uint8Array> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [DecryptedPayloadState.encode(p).finish()];
+        }
+      } else {
+        yield* [DecryptedPayloadState.encode(pkt as any).finish()];
+      }
+    }
+  },
+
+  // decodeTransform decodes a source of encoded messages.
+  // Transform<Uint8Array, DecryptedPayloadState>
+  async *decodeTransform(
+    source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>,
+  ): AsyncIterable<DecryptedPayloadState> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [DecryptedPayloadState.decode(p)];
+        }
+      } else {
+        yield* [DecryptedPayloadState.decode(pkt as any)];
+      }
+    }
+  },
+
+  fromJSON(object: any): DecryptedPayloadState {
+    return {
+      entryFunctionPayload: isSet(object.entryFunctionPayload)
+        ? EntryFunctionPayload.fromJSON(object.entryFunctionPayload)
+        : undefined,
+      scriptPayload: isSet(object.scriptPayload) ? ScriptPayload.fromJSON(object.scriptPayload) : undefined,
+      multisigPayload: isSet(object.multisigPayload) ? MultisigPayload.fromJSON(object.multisigPayload) : undefined,
+    };
+  },
+
+  toJSON(message: DecryptedPayloadState): unknown {
+    const obj: any = {};
+    if (message.entryFunctionPayload !== undefined) {
+      obj.entryFunctionPayload = EntryFunctionPayload.toJSON(message.entryFunctionPayload);
+    }
+    if (message.scriptPayload !== undefined) {
+      obj.scriptPayload = ScriptPayload.toJSON(message.scriptPayload);
+    }
+    if (message.multisigPayload !== undefined) {
+      obj.multisigPayload = MultisigPayload.toJSON(message.multisigPayload);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<DecryptedPayloadState>): DecryptedPayloadState {
+    return DecryptedPayloadState.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<DecryptedPayloadState>): DecryptedPayloadState {
+    const message = createBaseDecryptedPayloadState();
+    message.entryFunctionPayload = (object.entryFunctionPayload !== undefined && object.entryFunctionPayload !== null)
+      ? EntryFunctionPayload.fromPartial(object.entryFunctionPayload)
+      : undefined;
+    message.scriptPayload = (object.scriptPayload !== undefined && object.scriptPayload !== null)
+      ? ScriptPayload.fromPartial(object.scriptPayload)
+      : undefined;
+    message.multisigPayload = (object.multisigPayload !== undefined && object.multisigPayload !== null)
+      ? MultisigPayload.fromPartial(object.multisigPayload)
+      : undefined;
     return message;
   },
 };
@@ -6902,7 +7290,7 @@ export const MultisigPayload = {
 };
 
 function createBaseMultisigTransactionPayload(): MultisigTransactionPayload {
-  return { type: 0, entryFunctionPayload: undefined };
+  return { type: 0, entryFunctionPayload: undefined, scriptPayload: undefined };
 }
 
 export const MultisigTransactionPayload = {
@@ -6912,6 +7300,9 @@ export const MultisigTransactionPayload = {
     }
     if (message.entryFunctionPayload !== undefined) {
       EntryFunctionPayload.encode(message.entryFunctionPayload, writer.uint32(18).fork()).ldelim();
+    }
+    if (message.scriptPayload !== undefined) {
+      ScriptPayload.encode(message.scriptPayload, writer.uint32(26).fork()).ldelim();
     }
     return writer;
   },
@@ -6936,6 +7327,13 @@ export const MultisigTransactionPayload = {
           }
 
           message.entryFunctionPayload = EntryFunctionPayload.decode(reader, reader.uint32());
+          continue;
+        case 3:
+          if (tag !== 26) {
+            break;
+          }
+
+          message.scriptPayload = ScriptPayload.decode(reader, reader.uint32());
           continue;
       }
       if ((tag & 7) === 4 || tag === 0) {
@@ -6986,6 +7384,7 @@ export const MultisigTransactionPayload = {
       entryFunctionPayload: isSet(object.entryFunctionPayload)
         ? EntryFunctionPayload.fromJSON(object.entryFunctionPayload)
         : undefined,
+      scriptPayload: isSet(object.scriptPayload) ? ScriptPayload.fromJSON(object.scriptPayload) : undefined,
     };
   },
 
@@ -6996,6 +7395,9 @@ export const MultisigTransactionPayload = {
     }
     if (message.entryFunctionPayload !== undefined) {
       obj.entryFunctionPayload = EntryFunctionPayload.toJSON(message.entryFunctionPayload);
+    }
+    if (message.scriptPayload !== undefined) {
+      obj.scriptPayload = ScriptPayload.toJSON(message.scriptPayload);
     }
     return obj;
   },
@@ -7008,6 +7410,9 @@ export const MultisigTransactionPayload = {
     message.type = object.type ?? 0;
     message.entryFunctionPayload = (object.entryFunctionPayload !== undefined && object.entryFunctionPayload !== null)
       ? EntryFunctionPayload.fromPartial(object.entryFunctionPayload)
+      : undefined;
+    message.scriptPayload = (object.scriptPayload !== undefined && object.scriptPayload !== null)
+      ? ScriptPayload.fromPartial(object.scriptPayload)
       : undefined;
     return message;
   },
@@ -9740,6 +10145,7 @@ function createBaseAnySignature(): AnySignature {
     webauthn: undefined,
     keyless: undefined,
     slhDsaSha2128s: undefined,
+    mlDsa44: undefined,
   };
 }
 
@@ -9765,6 +10171,9 @@ export const AnySignature = {
     }
     if (message.slhDsaSha2128s !== undefined) {
       SlhDsaSha2128s.encode(message.slhDsaSha2128s, writer.uint32(58).fork()).ldelim();
+    }
+    if (message.mlDsa44 !== undefined) {
+      MlDsa44.encode(message.mlDsa44, writer.uint32(66).fork()).ldelim();
     }
     return writer;
   },
@@ -9825,6 +10234,13 @@ export const AnySignature = {
 
           message.slhDsaSha2128s = SlhDsaSha2128s.decode(reader, reader.uint32());
           continue;
+        case 8:
+          if (tag !== 66) {
+            break;
+          }
+
+          message.mlDsa44 = MlDsa44.decode(reader, reader.uint32());
+          continue;
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -9875,6 +10291,7 @@ export const AnySignature = {
       webauthn: isSet(object.webauthn) ? WebAuthn.fromJSON(object.webauthn) : undefined,
       keyless: isSet(object.keyless) ? Keyless.fromJSON(object.keyless) : undefined,
       slhDsaSha2128s: isSet(object.slhDsaSha2128s) ? SlhDsaSha2128s.fromJSON(object.slhDsaSha2128s) : undefined,
+      mlDsa44: isSet(object.mlDsa44) ? MlDsa44.fromJSON(object.mlDsa44) : undefined,
     };
   },
 
@@ -9901,6 +10318,9 @@ export const AnySignature = {
     if (message.slhDsaSha2128s !== undefined) {
       obj.slhDsaSha2128s = SlhDsaSha2128s.toJSON(message.slhDsaSha2128s);
     }
+    if (message.mlDsa44 !== undefined) {
+      obj.mlDsa44 = MlDsa44.toJSON(message.mlDsa44);
+    }
     return obj;
   },
 
@@ -9925,6 +10345,9 @@ export const AnySignature = {
       : undefined;
     message.slhDsaSha2128s = (object.slhDsaSha2128s !== undefined && object.slhDsaSha2128s !== null)
       ? SlhDsaSha2128s.fromPartial(object.slhDsaSha2128s)
+      : undefined;
+    message.mlDsa44 = (object.mlDsa44 !== undefined && object.mlDsa44 !== null)
+      ? MlDsa44.fromPartial(object.mlDsa44)
       : undefined;
     return message;
   },
@@ -10370,6 +10793,95 @@ export const SlhDsaSha2128s = {
   },
   fromPartial(object: DeepPartial<SlhDsaSha2128s>): SlhDsaSha2128s {
     const message = createBaseSlhDsaSha2128s();
+    message.signature = object.signature ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBaseMlDsa44(): MlDsa44 {
+  return { signature: new Uint8Array(0) };
+}
+
+export const MlDsa44 = {
+  encode(message: MlDsa44, writer: _m0.Writer = _m0.Writer.create()): _m0.Writer {
+    if (message.signature !== undefined && message.signature.length !== 0) {
+      writer.uint32(10).bytes(message.signature);
+    }
+    return writer;
+  },
+
+  decode(input: _m0.Reader | Uint8Array, length?: number): MlDsa44 {
+    const reader = input instanceof _m0.Reader ? input : _m0.Reader.create(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseMlDsa44();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1:
+          if (tag !== 10) {
+            break;
+          }
+
+          message.signature = reader.bytes();
+          continue;
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skipType(tag & 7);
+    }
+    return message;
+  },
+
+  // encodeTransform encodes a source of message objects.
+  // Transform<MlDsa44, Uint8Array>
+  async *encodeTransform(
+    source: AsyncIterable<MlDsa44 | MlDsa44[]> | Iterable<MlDsa44 | MlDsa44[]>,
+  ): AsyncIterable<Uint8Array> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [MlDsa44.encode(p).finish()];
+        }
+      } else {
+        yield* [MlDsa44.encode(pkt as any).finish()];
+      }
+    }
+  },
+
+  // decodeTransform decodes a source of encoded messages.
+  // Transform<Uint8Array, MlDsa44>
+  async *decodeTransform(
+    source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>,
+  ): AsyncIterable<MlDsa44> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [MlDsa44.decode(p)];
+        }
+      } else {
+        yield* [MlDsa44.decode(pkt as any)];
+      }
+    }
+  },
+
+  fromJSON(object: any): MlDsa44 {
+    return { signature: isSet(object.signature) ? bytesFromBase64(object.signature) : new Uint8Array(0) };
+  },
+
+  toJSON(message: MlDsa44): unknown {
+    const obj: any = {};
+    if (message.signature !== undefined && message.signature.length !== 0) {
+      obj.signature = base64FromBytes(message.signature);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<MlDsa44>): MlDsa44 {
+    return MlDsa44.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<MlDsa44>): MlDsa44 {
+    const message = createBaseMlDsa44();
     message.signature = object.signature ?? new Uint8Array(0);
     return message;
   },

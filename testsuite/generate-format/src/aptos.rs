@@ -5,6 +5,7 @@ use aptos_crypto::{
     bls12381,
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
     hash::{CryptoHasher as _, TestOnlyHasher},
+    ml_dsa_44,
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
     secp256k1_ecdsa, secp256r1_ecdsa, slh_dsa_sha2_128s,
     traits::{SigningKey, Uniform},
@@ -87,6 +88,13 @@ fn trace_crypto_values(tracer: &mut Tracer, samples: &mut Samples) -> Result<()>
     tracer.trace_value(samples, &slh_dsa_sha2_128s_private_key)?;
     tracer.trace_value(samples, &slh_dsa_sha2_128s_public_key)?;
     tracer.trace_value(samples, &slh_dsa_sha2_128s_signature)?;
+
+    let ml_dsa_44_private_key = ml_dsa_44::PrivateKey::generate(&mut rng);
+    let ml_dsa_44_public_key = ml_dsa_44::PublicKey::from(&ml_dsa_44_private_key);
+    let ml_dsa_44_signature = ml_dsa_44_private_key.sign(&message).unwrap();
+    tracer.trace_value(samples, &ml_dsa_44_private_key)?;
+    tracer.trace_value(samples, &ml_dsa_44_public_key)?;
+    tracer.trace_value(samples, &ml_dsa_44_signature)?;
 
     crate::trace_keyless_structs(tracer, samples, public_key, signature)?;
     crate::trace_encrypted_txn_structs(tracer, samples)?;

@@ -84,6 +84,7 @@ impl ExecutionAndIOCosts {
             intrinsic_cost: self.intrinsic_cost + other.intrinsic_cost,
             keyless_cost: self.keyless_cost + other.keyless_cost,
             slh_dsa_sha2_128s_cost: self.slh_dsa_sha2_128s_cost + other.slh_dsa_sha2_128s_cost,
+            ml_dsa_44_cost: self.ml_dsa_44_cost + other.ml_dsa_44_cost,
             encrypted_txn_decryption_cost: self.encrypted_txn_decryption_cost
                 + other.encrypted_txn_decryption_cost,
             dependencies: dependencies

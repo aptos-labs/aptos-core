@@ -716,6 +716,8 @@ where
 
         fn charge_slh_dsa_sha2_128s(&mut self) -> VMResult<()>;
 
+        fn charge_ml_dsa_44(&mut self) -> VMResult<()>;
+
         fn charge_encrypted_txn_decryption(&mut self) -> VMResult<()>;
     }
 }
