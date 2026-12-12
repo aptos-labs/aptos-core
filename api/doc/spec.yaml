@@ -14042,6 +14042,13 @@ components:
       properties:
         value:
           $ref: '#/components/schemas/HexEncodedBytes'
+    MlDsa44:
+      type: object
+      required:
+      - value
+      properties:
+        value:
+          $ref: '#/components/schemas/HexEncodedBytes'
     MoveAbility:
       type: string
     MoveFunction:
@@ -14558,6 +14565,7 @@ components:
       - $ref: '#/components/schemas/PublicKey_Keyless'
       - $ref: '#/components/schemas/PublicKey_FederatedKeyless'
       - $ref: '#/components/schemas/PublicKey_SlhDsa_Sha2_128s'
+      - $ref: '#/components/schemas/PublicKey_MlDsa44'
       discriminator:
         propertyName: type
         mapping:
@@ -14567,6 +14575,7 @@ components:
           keyless: '#/components/schemas/PublicKey_Keyless'
           federated_keyless: '#/components/schemas/PublicKey_FederatedKeyless'
           slh_dsa__sha2_128s: '#/components/schemas/PublicKey_SlhDsa_Sha2_128s'
+          ml_dsa44: '#/components/schemas/PublicKey_MlDsa44'
     PublicKey_Ed25519:
       allOf:
       - type: object
@@ -14603,6 +14612,18 @@ components:
             - keyless
             example: keyless
       - $ref: '#/components/schemas/Keyless'
+    PublicKey_MlDsa44:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - ml_dsa44
+            example: ml_dsa44
+      - $ref: '#/components/schemas/MlDsa44'
     PublicKey_Secp256k1Ecdsa:
       allOf:
       - type: object
@@ -14760,6 +14781,7 @@ components:
       - $ref: '#/components/schemas/Signature_WebAuthn'
       - $ref: '#/components/schemas/Signature_Keyless'
       - $ref: '#/components/schemas/Signature_SlhDsa_Sha2_128s'
+      - $ref: '#/components/schemas/Signature_MlDsa44'
       discriminator:
         propertyName: type
         mapping:
@@ -14768,6 +14790,7 @@ components:
           web_authn: '#/components/schemas/Signature_WebAuthn'
           keyless: '#/components/schemas/Signature_Keyless'
           slh_dsa__sha2_128s: '#/components/schemas/Signature_SlhDsa_Sha2_128s'
+          ml_dsa44: '#/components/schemas/Signature_MlDsa44'
     Signature_Ed25519:
       allOf:
       - type: object
@@ -14792,6 +14815,18 @@ components:
             - keyless
             example: keyless
       - $ref: '#/components/schemas/Keyless'
+    Signature_MlDsa44:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - ml_dsa44
+            example: ml_dsa44
+      - $ref: '#/components/schemas/MlDsa44'
     Signature_Secp256k1Ecdsa:
       allOf:
       - type: object

@@ -16,6 +16,7 @@ use anyhow::{bail, ensure, Error, Result};
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature},
     hash::CryptoHash,
+    ml_dsa_44,
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
     secp256k1_ecdsa, secp256r1_ecdsa, signing_message, slh_dsa_sha2_128s,
     traits::Signature,
@@ -1390,6 +1391,11 @@ pub enum AnySignature {
     SlhDsa_Sha2_128s {
         signature: Box<slh_dsa_sha2_128s::Signature>,
     },
+    /// NOTE: Unlike `SlhDsa_Sha2_128s`, this is not wrapped in a `Box`: `ml_dsa_44::Signature`
+    /// already stores its 2,420 bytes on the heap, so this variant is pointer-sized.
+    MlDsa44 {
+        signature: ml_dsa_44::Signature,
+    },
 }
 
 impl AnySignature {
@@ -1407,6 +1413,10 @@ impl AnySignature {
         }
     }
 
+    pub fn ml_dsa_44(signature: ml_dsa_44::Signature) -> Self {
+        Self::MlDsa44 { signature }
+    }
+
     pub fn webauthn(signature: PartialAuthenticatorAssertionResponse) -> Self {
         Self::WebAuthn { signature }
     }
@@ -1420,6 +1430,7 @@ impl AnySignature {
             Self::Ed25519 { .. } => "Ed25519",
             Self::Secp256k1Ecdsa { .. } => "Secp256k1Ecdsa",
             Self::SlhDsa_Sha2_128s { .. } => "SlhDsaSha2_128s",
+            Self::MlDsa44 { .. } => "MlDsa44",
             Self::WebAuthn { .. } => "WebAuthn",
             Self::Keyless { .. } => "Keyless",
         }
@@ -1441,6 +1452,9 @@ impl AnySignature {
                 Self::SlhDsa_Sha2_128s { signature },
                 AnyPublicKey::SlhDsa_Sha2_128s { public_key },
             ) => signature.verify(message, public_key),
+            (Self::MlDsa44 { signature }, AnyPublicKey::MlDsa44 { public_key }) => {
+                signature.verify(message, public_key)
+            },
             (Self::WebAuthn { signature }, _) => signature.verify(message, public_key),
             (Self::Keyless { signature }, AnyPublicKey::Keyless { public_key: _ }) => {
                 Self::verify_keyless_ephemeral_signature(message, signature)
@@ -1517,6 +1531,9 @@ pub enum AnyPublicKey {
     SlhDsa_Sha2_128s {
         public_key: slh_dsa_sha2_128s::PublicKey,
     },
+    MlDsa44 {
+        public_key: ml_dsa_44::PublicKey,
+    },
 }
 
 impl AnyPublicKey {
@@ -1536,6 +1553,10 @@ impl AnyPublicKey {
         Self::SlhDsa_Sha2_128s { public_key }
     }
 
+    pub fn ml_dsa_44(public_key: ml_dsa_44::PublicKey) -> Self {
+        Self::MlDsa44 { public_key }
+    }
+
     pub fn keyless(public_key: KeylessPublicKey) -> Self {
         Self::Keyless { public_key }
     }
@@ -1549,7 +1570,8 @@ impl AnyPublicKey {
             Self::Ed25519 { .. }
             | Self::Secp256k1Ecdsa { .. }
             | Self::Secp256r1Ecdsa { .. }
-            | Self::SlhDsa_Sha2_128s { .. } => true,
+            | Self::SlhDsa_Sha2_128s { .. }
+            | Self::MlDsa44 { .. } => true,
             Self::Keyless { .. } | Self::FederatedKeyless { .. } => false,
         }
     }
@@ -1874,6 +1896,40 @@ mod tests {
         let sk_auth = SingleKeyAuthenticator::new(
             AnyPublicKey::secp256k1_ecdsa(sender_pub),
             AnySignature::secp256k1_ecdsa(signature),
+        );
+        let account_auth = AccountAuthenticator::single_key(sk_auth);
+        let signed_txn = SignedTransaction::new_single_sender(raw_txn, account_auth);
+        signed_txn.verify_signature().unwrap();
+    }
+
+    #[test]
+    fn verify_ml_dsa_44_single_key_auth() {
+        let fake_sender = Ed25519PrivateKey::generate_for_testing();
+        let fake_sender_pub = fake_sender.public_key();
+
+        let sender = ml_dsa_44::PrivateKey::generate_for_testing();
+        let sender_pub = sender.public_key();
+
+        let single_sender_auth =
+            AuthenticationKey::any_key(AnyPublicKey::ml_dsa_44(sender_pub.clone()));
+        let single_sender_addr = single_sender_auth.account_address();
+
+        let raw_txn = crate::test_helpers::transaction_test_helpers::get_test_signed_transaction(
+            single_sender_addr,
+            0,
+            &fake_sender,
+            fake_sender_pub.clone(),
+            None,
+            0,
+            0,
+            None,
+        )
+        .into_raw_transaction();
+
+        let signature = sender.sign(&raw_txn).unwrap();
+        let sk_auth = SingleKeyAuthenticator::new(
+            AnyPublicKey::ml_dsa_44(sender_pub),
+            AnySignature::ml_dsa_44(signature),
         );
         let account_auth = AccountAuthenticator::single_key(sk_auth);
         let signed_txn = SignedTransaction::new_single_sender(raw_txn, account_auth);
