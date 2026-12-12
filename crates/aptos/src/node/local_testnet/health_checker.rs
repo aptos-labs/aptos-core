@@ -7,8 +7,10 @@ use aptos_indexer_processor_sdk::{
     aptos_indexer_transaction_stream::{transaction_stream::get_chain_id, TransactionStreamConfig},
     postgres::processor_metadata_schema::processor_metadata::processor_status,
 };
+use aptos_retrier::{retry_async, ExponentWithLimitDelay};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{pg::AsyncPgConnection, AsyncConnection, RunQueryDsl};
+use futures::FutureExt;
 use reqwest::Url;
 use serde::Serialize;
 use std::time::Duration;
@@ -57,29 +59,28 @@ impl HealthChecker {
                 Ok(())
             },
             HealthChecker::DataServiceGrpc(url) => {
-                let backoff = backoff::ExponentialBackoff {
-                    max_elapsed_time: Some(Duration::from_secs(5)),
-                    ..Default::default()
-                };
-                backoff::future::retry(backoff, || async {
-                    let transaction_stream_config = TransactionStreamConfig {
-                        indexer_grpc_data_service_address: url.clone(),
-                        auth_token: Some("notused".to_string()),
-                        starting_version: Some(0),
-                        request_ending_version: None,
-                        request_name_header: "notused".to_string(),
-                        additional_headers: Default::default(),
-                        indexer_grpc_http2_ping_interval_secs: Default::default(),
-                        indexer_grpc_http2_ping_timeout_secs: 60,
-                        indexer_grpc_response_item_timeout_secs: 60,
-                        reconnection_config: Default::default(),
-                        transaction_filter: None,
-                        backup_endpoints: Default::default(),
-                    };
-                    get_chain_id(transaction_stream_config)
-                        .await
-                        .context("Failed to get chain id")?;
-                    Ok(())
+                let strategy = ExponentWithLimitDelay::new(500, 60_000, 5_000);
+                retry_async(strategy, || {
+                    async {
+                        let transaction_stream_config = TransactionStreamConfig {
+                            indexer_grpc_data_service_address: url.clone(),
+                            auth_token: Some("notused".to_string()),
+                            starting_version: Some(0),
+                            request_ending_version: None,
+                            request_name_header: "notused".to_string(),
+                            additional_headers: Default::default(),
+                            indexer_grpc_http2_ping_interval_secs: Default::default(),
+                            indexer_grpc_http2_ping_timeout_secs: 60,
+                            indexer_grpc_response_item_timeout_secs: 60,
+                            reconnection_config: Default::default(),
+                            transaction_filter: None,
+                            backup_endpoints: Default::default(),
+                        };
+                        get_chain_id(transaction_stream_config)
+                            .await
+                            .context("Failed to get chain id")
+                    }
+                    .boxed()
                 })
                 .await
                 .context("Failed to get a response from gRPC")?;
