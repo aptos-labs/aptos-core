@@ -627,6 +627,47 @@ fn verify_with_hot_state() {
     backup_and_restore(src_db, None, RocksdbOpt::default());
 }
 
+#[test]
+fn hot_state_restore_rejects_earlier_destination_before_loading_chunks() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let version = src_db.expect_synced_version();
+    let proof = src_db
+        .get_backup_handler()
+        .get_state_root_proof(version)
+        .unwrap();
+    let txn_info = proof.0.transaction_info();
+    assert_ne!(
+        txn_info.hot_state_checkpoint_hash().unwrap(),
+        *SPARSE_MERKLE_PLACEHOLDER_HASH
+    );
+
+    // Only the proof and manifest header should be needed to reject this destination.
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let manifest = serde_json::json!({
+        "version": version,
+        "epoch": proof.1.ledger_info().epoch(),
+        "root_hash": txn_info.ensure_state_checkpoint_hash().unwrap(),
+        "chunks": [],
+        "proof": "state.proof",
+    });
+    std::fs::write(
+        backup_dir.path().join("state.proof"),
+        bcs::to_bytes(&proof).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(backup_dir.path().join("manifest"), manifest.to_string()).unwrap();
+    let err = restore(
+        &backup_dir,
+        "manifest".into(),
+        0,
+        None,
+        RocksdbOpt::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("earlier version"), "{err}");
+}
+
 /// A snapshot whose transaction info commits no hot root comes with no hot
 /// state, so the restored DB starts with an empty one.
 #[test]

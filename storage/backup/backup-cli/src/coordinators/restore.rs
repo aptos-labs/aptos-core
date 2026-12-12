@@ -134,13 +134,10 @@ impl RestoreCoordinator {
         COORDINATOR_TARGET_VERSION.set(target_version as i64);
         let lhs = self.ledger_history_start_version();
 
-        let latest_tree_version = self
-            .global_opt
-            .run_mode
-            .get_state_snapshot_before(Version::MAX);
+        let latest_tree_version = self.global_opt.run_mode.get_restore_tree_version()?;
         let tree_completed = {
             match latest_tree_version {
-                Some((ver, _)) => self
+                Some(ver) => self
                     .global_opt
                     .run_mode
                     .get_state_snapshot_before(ver)
@@ -180,15 +177,14 @@ impl RestoreCoordinator {
             },
         };
 
-        let tree_snapshot = if let Some((latest_tree_version, _)) = latest_tree_version {
-            let snapshot = metadata_view.select_state_snapshot(latest_tree_version)?;
-
+        let tree_snapshot = if let Some(version) = latest_tree_version {
             ensure!(
-                snapshot.is_some() && snapshot.as_ref().unwrap().version == latest_tree_version,
-                "cannot find tree snapshot {}",
-                latest_tree_version
+                version <= target_version,
+                "Cannot resume tree snapshot at version {} with target version {}.",
+                version,
+                target_version,
             );
-            snapshot.unwrap()
+            metadata_view.expect_state_snapshot(version)?
         } else {
             metadata_view
                 .select_state_snapshot(target_version)?
