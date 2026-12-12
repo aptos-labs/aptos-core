@@ -8,11 +8,11 @@ use aptos_types::{
     state_store::{hot_state::THotStateSlot, state_key::StateKey, state_slot::StateSlot},
     transaction::Version,
 };
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) struct HotStateLRU<'a> {
-    /// Max total number of items in the cache.
-    capacity: NonZeroUsize,
+    /// Max total number of items in the cache. Zero evicts everything.
+    capacity: usize,
     /// Max of `total_bytes()`.
     max_bytes: usize,
     /// The entire committed hot state. While this contains all the shards, this struct is supposed
@@ -34,7 +34,7 @@ pub(crate) struct HotStateLRU<'a> {
 
 impl<'a> HotStateLRU<'a> {
     pub fn new(
-        capacity: NonZeroUsize,
+        capacity: usize,
         max_bytes: usize,
         committed: Arc<dyn HotStateView>,
         overlay: &'a LayeredMap<HashValue, StateSlot>,
@@ -54,7 +54,7 @@ impl<'a> HotStateLRU<'a> {
     }
 
     /// Takes effect at the next `maybe_evict`.
-    pub fn set_limits(&mut self, capacity: NonZeroUsize, max_bytes: usize) {
+    pub fn set_limits(&mut self, capacity: usize, max_bytes: usize) {
         self.capacity = capacity;
         self.max_bytes = max_bytes;
     }
@@ -129,7 +129,7 @@ impl<'a> HotStateLRU<'a> {
         let mut evicted = Vec::new();
         // n.b. If the newest entry alone exceeds `max_bytes`, it gets evicted too, leaving the
         // cache empty.
-        while self.num_items > self.capacity.get() || self.total_bytes() > self.max_bytes {
+        while self.num_items > self.capacity || self.total_bytes() > self.max_bytes {
             let tail = self
                 .tail
                 .expect("There must be entries to evict when current size is above limit.");
@@ -290,7 +290,6 @@ mod tests {
     };
     use std::{
         collections::HashMap,
-        num::NonZeroUsize,
         sync::{Arc, Mutex},
     };
 
@@ -400,7 +399,7 @@ mod tests {
     /// `naive_lru` oracle. Returns `into_updates()` so the caller can commit or stack the result
     /// per its own model.
     fn run_block(
-        capacity: NonZeroUsize,
+        capacity: usize,
         max_bytes: usize,
         committed: Arc<dyn HotStateView>,
         overlay: &LayeredMap<HashValue, StateSlot>,
@@ -423,7 +422,7 @@ mod tests {
         let actual_evicted = lru.maybe_evict(0);
         let mut expected_evicted = Vec::new();
         let mut naive_value_bytes: usize = naive_lru.iter().map(|(_, s)| s.size()).sum();
-        while naive_lru.len() > capacity.get()
+        while naive_lru.len() > capacity
             || naive_lru.len() * HashValue::LENGTH + naive_value_bytes > max_bytes
         {
             let (key_hash, slot) = naive_lru.pop_lru().unwrap();
@@ -549,7 +548,7 @@ mod tests {
             HashMap::from([(a, slot_a), (b, slot_b), (c, slot_c)]);
 
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(3).unwrap(),
+            3,
             usize::MAX,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
@@ -608,7 +607,7 @@ mod tests {
     fn evict_by_bytes(max_bytes: usize, kinds: Vec<StateSlotKind>) -> (Vec<usize>, Vec<usize>) {
         let test_obj = LRUTest::new_empty();
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(100).unwrap(),
+            100,
             max_bytes,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
@@ -687,10 +686,53 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_capacity_evicts_everything() {
+        let test_obj = LRUTest::new_empty();
+        let committed = || Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>;
+        let key_a = StateKey::raw(b"a");
+        let key_b = StateKey::raw(b"b");
+        let [a, b] = [&key_a, &key_b].map(|k| *k.crypto_hash_ref());
+
+        let mut lru = HotStateLRU::new(
+            2,
+            usize::MAX,
+            committed(),
+            &test_obj.overlay,
+            HotStateMetadata::default(),
+        );
+        lru.insert(&key_a, StateSlot::new(key_a.clone(), hot_occupied(10)));
+        lru.insert(&key_b, StateSlot::new(key_b.clone(), hot_vacant()));
+        assert!(lru.maybe_evict(0).is_empty());
+        let (updates, metadata) = lru.into_updates();
+        test_obj.commit_updates(updates, 2);
+
+        // Lowering the capacity to zero empties what's already there.
+        let mut lru = HotStateLRU::new(2, usize::MAX, committed(), &test_obj.overlay, metadata);
+        lru.set_limits(0, usize::MAX);
+        let evicted: Vec<_> = lru.maybe_evict(1).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(evicted, vec![a, b]);
+        lru.validate();
+        let (updates, metadata) = lru.into_updates();
+        assert!(updates.values().all(StateSlot::is_cold));
+        assert_eq!(metadata.latest, None);
+        assert_eq!(metadata.oldest, None);
+        assert_eq!(metadata.num_items, 0);
+        assert_eq!(metadata.total_value_bytes, 0);
+        test_obj.commit_updates(updates, 0);
+
+        // Nothing inserted afterwards stays either.
+        let mut lru = HotStateLRU::new(0, usize::MAX, committed(), &test_obj.overlay, metadata);
+        lru.insert(&key_a, StateSlot::new(key_a.clone(), hot_occupied(10)));
+        assert_eq!(lru.maybe_evict(2).len(), 1);
+        lru.validate();
+        assert_eq!(lru.into_updates().1.num_items, 0);
+    }
+
+    #[test]
     fn test_evict_behind_cold_at_eviction_version() {
         let test_obj = LRUTest::new_empty();
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(1).unwrap(),
+            1,
             usize::MAX,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
@@ -731,7 +773,7 @@ mod tests {
                     }
                     blocks
                 }),
-            capacity in (1..10usize).prop_map(|n| NonZeroUsize::new(n).unwrap()),
+            capacity in 0..10usize,
             max_bytes in arb_max_bytes(),
         ) {
             let test_obj = LRUTest::new_empty();
@@ -771,7 +813,7 @@ mod tests {
                         .collect();
                     (blocks, vec(any::<bool>(), num_blocks))
                 }),
-            capacity in (1..10usize).prop_map(|n| NonZeroUsize::new(n).unwrap()),
+            capacity in 0..10usize,
             max_bytes in arb_max_bytes(),
         ) {
             let (blocks, flushes) = blocks_and_flushes;
