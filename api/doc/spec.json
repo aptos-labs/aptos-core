@@ -18915,6 +18915,17 @@
           }
         }
       },
+      "MlDsa44": {
+        "type": "object",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "value": {
+            "$ref": "#/components/schemas/HexEncodedBytes"
+          }
+        }
+      },
       "MoveAbility": {
         "type": "string"
       },
@@ -19540,6 +19551,9 @@
           },
           {
             "$ref": "#/components/schemas/PublicKey_SlhDsa_Sha2_128s"
+          },
+          {
+            "$ref": "#/components/schemas/PublicKey_MlDsa44"
           }
         ],
         "discriminator": {
@@ -19550,7 +19564,8 @@
             "secp256r1_ecdsa": "#/components/schemas/PublicKey_Secp256r1Ecdsa",
             "keyless": "#/components/schemas/PublicKey_Keyless",
             "federated_keyless": "#/components/schemas/PublicKey_FederatedKeyless",
-            "slh_dsa__sha2_128s": "#/components/schemas/PublicKey_SlhDsa_Sha2_128s"
+            "slh_dsa__sha2_128s": "#/components/schemas/PublicKey_SlhDsa_Sha2_128s",
+            "ml_dsa44": "#/components/schemas/PublicKey_MlDsa44"
           }
         }
       },
@@ -19617,6 +19632,28 @@
           },
           {
             "$ref": "#/components/schemas/Keyless"
+          }
+        ]
+      },
+      "PublicKey_MlDsa44": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ml_dsa44"
+                ],
+                "example": "ml_dsa44"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/MlDsa44"
           }
         ]
       },
@@ -19869,6 +19906,9 @@
           },
           {
             "$ref": "#/components/schemas/Signature_SlhDsa_Sha2_128s"
+          },
+          {
+            "$ref": "#/components/schemas/Signature_MlDsa44"
           }
         ],
         "discriminator": {
@@ -19878,7 +19918,8 @@
             "secp256k1_ecdsa": "#/components/schemas/Signature_Secp256k1Ecdsa",
             "web_authn": "#/components/schemas/Signature_WebAuthn",
             "keyless": "#/components/schemas/Signature_Keyless",
-            "slh_dsa__sha2_128s": "#/components/schemas/Signature_SlhDsa_Sha2_128s"
+            "slh_dsa__sha2_128s": "#/components/schemas/Signature_SlhDsa_Sha2_128s",
+            "ml_dsa44": "#/components/schemas/Signature_MlDsa44"
           }
         }
       },
@@ -19923,6 +19964,28 @@
           },
           {
             "$ref": "#/components/schemas/Keyless"
+          }
+        ]
+      },
+      "Signature_MlDsa44": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ml_dsa44"
+                ],
+                "example": "ml_dsa44"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/MlDsa44"
           }
         ]
       },
