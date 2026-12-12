@@ -83,6 +83,7 @@ pub mod options;
 mod process_group;
 mod prover_task_runner;
 mod spec_translator;
+pub mod split_outcomes;
 mod timeout_analysis;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]

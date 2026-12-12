@@ -32,3 +32,6 @@ regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 tera = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
