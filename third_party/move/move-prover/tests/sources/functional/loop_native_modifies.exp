@@ -1,0 +1,69 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/loop_native_modifies.move:27:9
+   │
+27 │         ensures global<Book>(a).n == old(global<Book>(a).n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/loop_native_modifies.move:18: loop_native_fails
+   =         a = <redacted>
+   =     at tests/sources/functional/loop_native_modifies.move:19: loop_native_fails
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_native_modifies.move:20: loop_native_fails
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_native_modifies.move:27: loop_native_fails (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/loop_native_modifies.move:36:9
+   │
+36 │         ensures global<Book>(a).n == old(global<Book>(a).n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/loop_native_modifies.move:31: native_once_fails
+   =         a = <redacted>
+   =     at tests/sources/functional/loop_native_modifies.move:32: native_once_fails
+   =     at tests/sources/functional/loop_native_modifies.move:36: native_once_fails (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_native_modifies.move:103:9
+    │
+103 │         ensures global<Book>(a).n == old(global<Book>(a).n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_native_modifies.move:94: loop_native_fun_param_fails
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:95: loop_native_fun_param_fails
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:96: loop_native_fun_param_fails
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:103: loop_native_fun_param_fails (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_native_modifies.move:112:9
+    │
+112 │         ensures global<Book>(a).n == old(global<Book>(a).n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_native_modifies.move:107: native_fun_param_once_fails
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:108: native_fun_param_once_fails
+    =     at tests/sources/functional/loop_native_modifies.move:112: native_fun_param_once_fails (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_native_modifies.move:134:9
+    │
+134 │         ensures global<Book>(a).n == old(global<Book>(a).n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_native_modifies.move:124: loop_native_closure_fails
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:125: loop_native_closure_fails
+    =         f = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:126: loop_native_closure_fails
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:127: loop_native_closure_fails
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_native_modifies.move:134: loop_native_closure_fails (spec)
