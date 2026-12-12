@@ -5125,6 +5125,7 @@ dependencies = [
  "aptos-crypto-derive",
  "aptos-dkg",
  "aptos-infallible",
+ "aptos-mldsa-native",
  "aptos-proptest-helpers",
  "arbitrary",
  "ark-bls12-381 0.5.0",
