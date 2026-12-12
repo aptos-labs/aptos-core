@@ -1038,6 +1038,7 @@ export enum AnyPublicKey_Type {
   TYPE_KEYLESS = 4,
   TYPE_FEDERATED_KEYLESS = 5,
   TYPE_SLH_DSA_SHA2_128S = 6,
+  TYPE_ML_DSA_44 = 7,
   UNRECOGNIZED = -1,
 }
 
@@ -1064,6 +1065,9 @@ export function anyPublicKey_TypeFromJSON(object: any): AnyPublicKey_Type {
     case 6:
     case "TYPE_SLH_DSA_SHA2_128S":
       return AnyPublicKey_Type.TYPE_SLH_DSA_SHA2_128S;
+    case 7:
+    case "TYPE_ML_DSA_44":
+      return AnyPublicKey_Type.TYPE_ML_DSA_44;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -1087,6 +1091,8 @@ export function anyPublicKey_TypeToJSON(object: AnyPublicKey_Type): string {
       return "TYPE_FEDERATED_KEYLESS";
     case AnyPublicKey_Type.TYPE_SLH_DSA_SHA2_128S:
       return "TYPE_SLH_DSA_SHA2_128S";
+    case AnyPublicKey_Type.TYPE_ML_DSA_44:
+      return "TYPE_ML_DSA_44";
     case AnyPublicKey_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -1109,6 +1115,7 @@ export interface AnySignature {
   webauthn?: WebAuthn | undefined;
   keyless?: Keyless | undefined;
   slhDsaSha2128s?: SlhDsaSha2128s | undefined;
+  mlDsa44?: MlDsa44 | undefined;
 }
 
 export enum AnySignature_Type {
@@ -1118,6 +1125,7 @@ export enum AnySignature_Type {
   TYPE_WEBAUTHN = 3,
   TYPE_KEYLESS = 4,
   TYPE_SLH_DSA_SHA2_128S = 5,
+  TYPE_ML_DSA_44 = 6,
   UNRECOGNIZED = -1,
 }
 
@@ -1141,6 +1149,9 @@ export function anySignature_TypeFromJSON(object: any): AnySignature_Type {
     case 5:
     case "TYPE_SLH_DSA_SHA2_128S":
       return AnySignature_Type.TYPE_SLH_DSA_SHA2_128S;
+    case 6:
+    case "TYPE_ML_DSA_44":
+      return AnySignature_Type.TYPE_ML_DSA_44;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -1162,6 +1173,8 @@ export function anySignature_TypeToJSON(object: AnySignature_Type): string {
       return "TYPE_KEYLESS";
     case AnySignature_Type.TYPE_SLH_DSA_SHA2_128S:
       return "TYPE_SLH_DSA_SHA2_128S";
+    case AnySignature_Type.TYPE_ML_DSA_44:
+      return "TYPE_ML_DSA_44";
     case AnySignature_Type.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
@@ -1185,6 +1198,10 @@ export interface Keyless {
 }
 
 export interface SlhDsaSha2128s {
+  signature?: Uint8Array | undefined;
+}
+
+export interface MlDsa44 {
   signature?: Uint8Array | undefined;
 }
 
@@ -10128,6 +10145,7 @@ function createBaseAnySignature(): AnySignature {
     webauthn: undefined,
     keyless: undefined,
     slhDsaSha2128s: undefined,
+    mlDsa44: undefined,
   };
 }
 
@@ -10153,6 +10171,9 @@ export const AnySignature = {
     }
     if (message.slhDsaSha2128s !== undefined) {
       SlhDsaSha2128s.encode(message.slhDsaSha2128s, writer.uint32(58).fork()).ldelim();
+    }
+    if (message.mlDsa44 !== undefined) {
+      MlDsa44.encode(message.mlDsa44, writer.uint32(66).fork()).ldelim();
     }
     return writer;
   },
@@ -10213,6 +10234,13 @@ export const AnySignature = {
 
           message.slhDsaSha2128s = SlhDsaSha2128s.decode(reader, reader.uint32());
           continue;
+        case 8:
+          if (tag !== 66) {
+            break;
+          }
+
+          message.mlDsa44 = MlDsa44.decode(reader, reader.uint32());
+          continue;
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -10263,6 +10291,7 @@ export const AnySignature = {
       webauthn: isSet(object.webauthn) ? WebAuthn.fromJSON(object.webauthn) : undefined,
       keyless: isSet(object.keyless) ? Keyless.fromJSON(object.keyless) : undefined,
       slhDsaSha2128s: isSet(object.slhDsaSha2128s) ? SlhDsaSha2128s.fromJSON(object.slhDsaSha2128s) : undefined,
+      mlDsa44: isSet(object.mlDsa44) ? MlDsa44.fromJSON(object.mlDsa44) : undefined,
     };
   },
 
@@ -10289,6 +10318,9 @@ export const AnySignature = {
     if (message.slhDsaSha2128s !== undefined) {
       obj.slhDsaSha2128s = SlhDsaSha2128s.toJSON(message.slhDsaSha2128s);
     }
+    if (message.mlDsa44 !== undefined) {
+      obj.mlDsa44 = MlDsa44.toJSON(message.mlDsa44);
+    }
     return obj;
   },
 
@@ -10313,6 +10345,9 @@ export const AnySignature = {
       : undefined;
     message.slhDsaSha2128s = (object.slhDsaSha2128s !== undefined && object.slhDsaSha2128s !== null)
       ? SlhDsaSha2128s.fromPartial(object.slhDsaSha2128s)
+      : undefined;
+    message.mlDsa44 = (object.mlDsa44 !== undefined && object.mlDsa44 !== null)
+      ? MlDsa44.fromPartial(object.mlDsa44)
       : undefined;
     return message;
   },
@@ -10758,6 +10793,95 @@ export const SlhDsaSha2128s = {
   },
   fromPartial(object: DeepPartial<SlhDsaSha2128s>): SlhDsaSha2128s {
     const message = createBaseSlhDsaSha2128s();
+    message.signature = object.signature ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBaseMlDsa44(): MlDsa44 {
+  return { signature: new Uint8Array(0) };
+}
+
+export const MlDsa44 = {
+  encode(message: MlDsa44, writer: _m0.Writer = _m0.Writer.create()): _m0.Writer {
+    if (message.signature !== undefined && message.signature.length !== 0) {
+      writer.uint32(10).bytes(message.signature);
+    }
+    return writer;
+  },
+
+  decode(input: _m0.Reader | Uint8Array, length?: number): MlDsa44 {
+    const reader = input instanceof _m0.Reader ? input : _m0.Reader.create(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseMlDsa44();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1:
+          if (tag !== 10) {
+            break;
+          }
+
+          message.signature = reader.bytes();
+          continue;
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skipType(tag & 7);
+    }
+    return message;
+  },
+
+  // encodeTransform encodes a source of message objects.
+  // Transform<MlDsa44, Uint8Array>
+  async *encodeTransform(
+    source: AsyncIterable<MlDsa44 | MlDsa44[]> | Iterable<MlDsa44 | MlDsa44[]>,
+  ): AsyncIterable<Uint8Array> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [MlDsa44.encode(p).finish()];
+        }
+      } else {
+        yield* [MlDsa44.encode(pkt as any).finish()];
+      }
+    }
+  },
+
+  // decodeTransform decodes a source of encoded messages.
+  // Transform<Uint8Array, MlDsa44>
+  async *decodeTransform(
+    source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>,
+  ): AsyncIterable<MlDsa44> {
+    for await (const pkt of source) {
+      if (globalThis.Array.isArray(pkt)) {
+        for (const p of (pkt as any)) {
+          yield* [MlDsa44.decode(p)];
+        }
+      } else {
+        yield* [MlDsa44.decode(pkt as any)];
+      }
+    }
+  },
+
+  fromJSON(object: any): MlDsa44 {
+    return { signature: isSet(object.signature) ? bytesFromBase64(object.signature) : new Uint8Array(0) };
+  },
+
+  toJSON(message: MlDsa44): unknown {
+    const obj: any = {};
+    if (message.signature !== undefined && message.signature.length !== 0) {
+      obj.signature = base64FromBytes(message.signature);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<MlDsa44>): MlDsa44 {
+    return MlDsa44.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<MlDsa44>): MlDsa44 {
+    const message = createBaseMlDsa44();
     message.signature = object.signature ?? new Uint8Array(0);
     return message;
   },
