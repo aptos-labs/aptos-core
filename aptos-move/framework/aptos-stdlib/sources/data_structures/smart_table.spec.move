@@ -3,6 +3,7 @@ spec aptos_std::smart_table {
         pragma intrinsic = map,
             map_new = new,
             map_destroy_empty = destroy_empty,
+            map_destroy_unchecked = destroy,
             map_len = length,
             map_has_key = contains,
             map_add_no_override = add,
@@ -24,8 +25,7 @@ spec aptos_std::smart_table {
     }
 
     spec destroy<K: drop, V: drop>(self: SmartTable<K, V>) {
-        pragma verify = false;
-        pragma opaque;
+        pragma intrinsic;
     }
 
     spec clear<K: drop, V: drop>(self: &mut SmartTable<K, V>) {

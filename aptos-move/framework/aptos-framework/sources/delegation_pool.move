@@ -1555,7 +1555,14 @@ module aptos_framework::delegation_pool {
             delegator_address,
             amount,
         );
+        spec {
+            update ghost_source_total = pool.active_shares.total_coins;
+            update ghost_destination_total = table::spec_get(pool.inactive_shares, pool.observed_lockup_cycle).total_coins;
+        };
         amount = redeem_active_shares(pool, delegator_address, amount);
+        spec {
+            update ghost_moved_amount = amount;
+        };
 
         stake::unlock(&retrieve_stake_pool_owner(pool), amount);
 
@@ -1594,7 +1601,14 @@ module aptos_framework::delegation_pool {
             amount,
         );
         let observed_lockup_cycle = pool.observed_lockup_cycle;
+        spec {
+            update ghost_source_total = table::spec_get(pool.inactive_shares, observed_lockup_cycle).total_coins;
+            update ghost_destination_total = pool.active_shares.total_coins;
+        };
         amount = redeem_inactive_shares(pool, delegator_address, amount, observed_lockup_cycle);
+        spec {
+            update ghost_moved_amount = amount;
+        };
 
         stake::reactivate_stake(&retrieve_stake_pool_owner(pool), amount);
 

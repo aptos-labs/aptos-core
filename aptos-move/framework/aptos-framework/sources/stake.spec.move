@@ -286,6 +286,7 @@ spec aptos_framework::stake {
 
     spec withdraw(owner: &signer, withdraw_amount: u64) {
         use aptos_framework::fungible_asset;
+        pragma opaque;
         pragma aborts_if_is_partial;
         // Partial: the abort conditions of `coin::deposit` beyond its summary are not specified.
         let owner_address = signer::address_of(owner);
@@ -304,10 +305,45 @@ spec aptos_framework::stake {
             amount: stake_pool.inactive.value + stake_pool.pending_inactive.value
                 - post_stake_pool.inactive.value - post_stake_pool.pending_inactive.value
         };
+        include OwnerStakeFrame { owner_address, pool_address: owner_cap.pool_address };
+        // Of the state a dispatch hook cannot write, only the stake pool and the coin state of the deposit change.
+        modifies global<StakePool>(owner_cap.pool_address);
+        include coin::DepositModifies<AptosCoin>;
+    }
+
+    /// Among the stake pools, only the one at `pool_address` changes, and it keeps its lockup, operator and voter;
+    /// an existing pairing of APT with its fungible asset never changes.
+    spec schema OwnerStakeFrame {
+        owner_address: address;
+        pool_address: address;
+        let paired = coin::spec_paired_metadata(aptos_std::type_info::type_of<AptosCoin>());
+        let post post_paired = coin::spec_paired_metadata(aptos_std::type_info::type_of<AptosCoin>());
+        ensures option::is_some(paired) ==> post_paired == paired;
+        let stake_pool = global<StakePool>(pool_address);
+        let post post_stake_pool = global<StakePool>(pool_address);
+        ensures exists<StakePool>(pool_address);
+        ensures post_stake_pool.locked_until_secs == stake_pool.locked_until_secs;
+        ensures post_stake_pool.operator_address == stake_pool.operator_address;
+        ensures post_stake_pool.delegated_voter == stake_pool.delegated_voter;
+        ensures forall addr: address {exists<StakePool>(addr)}: addr != pool_address ==>
+            exists<StakePool>(addr) == old(exists<StakePool>(addr));
+        ensures forall addr: address {global<StakePool>(addr)}: addr != pool_address ==>
+            global<StakePool>(addr) == old(global<StakePool>(addr));
+    }
+
+    /// Only the stake pool of the owner's capability is written.
+    spec unlock(owner: &signer, amount: u64) {
+        modifies global<StakePool>(global<OwnerCapability>(signer::address_of(owner)).pool_address);
+    }
+
+    /// Only the stake pool of the owner's capability is written.
+    spec reactivate_stake(owner: &signer, amount: u64) {
+        modifies global<StakePool>(global<OwnerCapability>(signer::address_of(owner)).pool_address);
     }
 
     spec withdraw_with_cap(owner_cap: &OwnerCapability, withdraw_amount: u64): Coin<AptosCoin> {
         include WithdrawWithCapAbortsIfAndEnsures;
+        modifies global<StakePool>(owner_cap.pool_address);
         let pool_address = owner_cap.pool_address;
         let stake_pool = global<StakePool>(pool_address);
         let post post_stake_pool = global<StakePool>(pool_address);
@@ -909,6 +945,43 @@ spec aptos_framework::stake {
             == len(post_active_validators) + len(post_pending_inactive_validators);
     }
 
+    spec get_stake(pool_address: address): (u64, u64, u64, u64) {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        let stake_pool = global<StakePool>(pool_address);
+        ensures result_1 == stake_pool.active.value;
+        ensures result_2 == stake_pool.inactive.value;
+        ensures result_3 == stake_pool.pending_active.value;
+        ensures result_4 == stake_pool.pending_inactive.value;
+    }
+
+    spec get_lockup_secs(pool_address: address): u64 {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).locked_until_secs;
+    }
+
+    spec get_remaining_lockup_secs(pool_address: address): u64 {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        let lockup_time = global<StakePool>(pool_address).locked_until_secs;
+        aborts_if !exists<timestamp::CurrentTimeMicroseconds>(@aptos_framework);
+        ensures result == if (lockup_time <= timestamp::spec_now_seconds()) { 0 }
+            else { lockup_time - timestamp::spec_now_seconds() };
+    }
+
+    spec get_operator(pool_address: address): address {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).operator_address;
+    }
+
+    spec get_delegated_voter(pool_address: address): address {
+        pragma opaque;
+        aborts_if !spec_has_stake_pool(pool_address);
+        ensures result == global<StakePool>(pool_address).delegated_voter;
+    }
+
     spec is_current_epoch_validator {
         pragma opaque;
         aborts_if !spec_has_stake_pool(pool_address);
@@ -973,6 +1046,7 @@ spec aptos_framework::stake {
             == stake_pool.pending_active.value + if (current) { amount } else { 0 };
         ensures post_stake_pool.inactive == stake_pool.inactive;
         ensures post_stake_pool.pending_inactive == stake_pool.pending_inactive;
+        include OwnerStakeFrame { owner_address, pool_address };
     }
 
     spec initialize_stake_owner(

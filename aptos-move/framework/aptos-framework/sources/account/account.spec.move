@@ -174,6 +174,7 @@ spec aptos_framework::account {
         ensures signer::address_of(result) == new_address;
         /// [high-level-req-2]
         ensures !feature_on ==> exists<Account>(new_address);
+        modifies global<Account>(new_address);
     }
 
     /// Check if the bytes of the new address is 32.

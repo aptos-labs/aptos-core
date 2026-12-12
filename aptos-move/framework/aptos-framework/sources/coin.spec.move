@@ -352,6 +352,46 @@ spec aptos_framework::coin {
         if (option::is_some(paired)) { option::borrow(paired).inner } else { spec_new_pairing_address(name) }
     }
 
+    /// The resources a new pairing of `CoinType` writes: the conversion map and the new metadata object.
+    spec schema PairingModifies<CoinType> {
+        modifies global<CoinConversionMap>(@aptos_framework);
+        modifies global<object::ObjectCore>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<Metadata>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<fungible_asset::Supply>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<fungible_asset::ConcurrentSupply>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<primary_fungible_store::DeriveRefPod>(
+            spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<PairedCoinType>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<PairedFungibleAssetRefs>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+    }
+
+    spec ensure_paired_metadata<CoinType>(): Object<Metadata> {
+        include PairingModifies<CoinType>;
+    }
+
+    /// The resources written when a coin of `CoinType` is converted to its paired fungible asset: the pairing if
+    /// it is new, the coin supply and the supply of the fungible asset.
+    spec schema CoinToFungibleAssetModifies<CoinType> {
+        include PairingModifies<CoinType>;
+        modifies global<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
+        modifies global<fungible_asset::Supply>(
+            spec_pairing_address(type_info::type_of<CoinType>(), type_info::type_name<CoinType>().bytes));
+        modifies global<fungible_asset::ConcurrentSupply>(
+            spec_pairing_address(type_info::type_of<CoinType>(), type_info::type_name<CoinType>().bytes));
+    }
+
+    /// The state of this module and of `primary_fungible_store` written when a coin of `CoinType` is deposited: the
+    /// pairing if it is new, and the coin supply. The deposit may run a dispatch hook of the fungible asset, so
+    /// nothing is declared for the resources such a hook can write.
+    spec schema DepositModifies<CoinType> {
+        modifies global<CoinConversionMap>(@aptos_framework);
+        modifies global<PairedCoinType>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<PairedFungibleAssetRefs>(spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<primary_fungible_store::DeriveRefPod>(
+            spec_new_pairing_address(type_info::type_name<CoinType>().bytes));
+        modifies global<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
+    }
+
     /// Aborts of looking up the pairing of `CoinType`, creating it if missing; APT is paired only if `allow_apt`.
     spec schema PairingAbortsIf<CoinType> {
         allow_apt: bool;
@@ -690,6 +730,7 @@ spec aptos_framework::coin {
 
     /// The coin is converted and deposited into the paired primary store of `account_addr`, which is not frozen.
     spec deposit<CoinType>(account_addr: address, coin: Coin<CoinType>) {
+        include DepositModifies<CoinType>;
         // Partial: the abort conditions of creating the pairing or the store, of the supply updates and of a
         // deposit hook are not specified.
         let paired = spec_paired_metadata(type_info::type_of<CoinType>());
@@ -749,6 +790,7 @@ spec aptos_framework::coin {
     /// Burns the coin and mints the same amount of the paired fungible asset, pairing `CoinType` if needed.
     spec coin_to_fungible_asset<CoinType>(coin: Coin<CoinType>): FungibleAsset {
         pragma aborts_if_is_partial = false;
+        include CoinToFungibleAssetModifies<CoinType>;
         let metadata = spec_paired_metadata(type_info::type_of<CoinType>());
         let fa_addr = option::borrow(metadata).inner;
         let post post_metadata = spec_paired_metadata(type_info::type_of<CoinType>());
