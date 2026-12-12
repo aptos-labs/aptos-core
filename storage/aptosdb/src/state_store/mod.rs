@@ -8,7 +8,7 @@ use crate::{
     metrics::{OTHER_TIMERS_SECONDS, STATE_ITEMS, TOTAL_STATE_BYTES},
     pruner::{
         leaked_stale_node_cleaner, ColdStateKv, EpochSnapshot, HotEpochSnapshot, HotStateKv,
-        HotStateMerkle, StateKvPrunerManager, StateMerkle, StateMerklePrunerManager,
+        HotStateMerkle, PrunerManager, StateKvPrunerManager, StateMerkle, StateMerklePrunerManager,
     },
     schema::{
         db_metadata::{DbMetadataKey, DbMetadataSchema, DbMetadataValue},
@@ -161,6 +161,40 @@ impl StatePruner {
             epoch_snapshot_pruner,
             state_kv_pruner,
         }
+    }
+
+    /// The KV pruners follow the committed version.
+    pub fn wake_kv_pruners(&self, version: Version) {
+        self.state_kv_pruner
+            .maybe_set_pruner_target_db_version(version);
+        self.hot_state_kv_pruner
+            .maybe_set_pruner_target_db_version(version);
+    }
+
+    /// The merkle pruners follow the latest persisted snapshot.
+    pub fn wake_merkle_pruners(&self, version: Version) {
+        self.state_merkle_pruner
+            .maybe_set_pruner_target_db_version(version);
+        self.epoch_snapshot_pruner
+            .maybe_set_pruner_target_db_version(version);
+        self.hot_state_merkle_pruner
+            .maybe_set_pruner_target_db_version(version);
+        self.hot_epoch_snapshot_pruner
+            .maybe_set_pruner_target_db_version(version);
+    }
+
+    /// For a snapshot restored at `version`, which has no history before it.
+    pub fn save_min_readable_version(&self, version: Version) -> Result<()> {
+        self.state_merkle_pruner
+            .save_min_readable_version(version)?;
+        self.epoch_snapshot_pruner
+            .save_min_readable_version(version)?;
+        self.state_kv_pruner.save_min_readable_version(version)?;
+        self.hot_state_merkle_pruner
+            .save_min_readable_version(version)?;
+        self.hot_epoch_snapshot_pruner
+            .save_min_readable_version(version)?;
+        self.hot_state_kv_pruner.save_min_readable_version(version)
     }
 }
 
