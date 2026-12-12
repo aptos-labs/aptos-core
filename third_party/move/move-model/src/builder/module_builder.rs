@@ -30,7 +30,7 @@ use crate::{
     pragmas::{
         is_pragma_valid_for_block, is_property_valid_for_condition, valid_pragmas_for_block,
         CONDITION_DEACTIVATED_PROP, CONDITION_EXPORT_PROP, CONDITION_INJECTED_PROP,
-        INTRINSIC_PRAGMA, WEIGHT_PROP,
+        INTRINSIC_PRAGMA, SPLIT_VCS_BY_ASSERT_PRAGMA, WEIGHT_PROP,
     },
     symbol::{Symbol, SymbolPool},
     ty::{
@@ -2942,6 +2942,15 @@ impl ModuleBuilder<'_, '_> {
                 _ => PropertyValue::QualifiedSymbol(self.module_access_to_qualified(ema)),
             },
         };
+        if prop_str == SPLIT_VCS_BY_ASSERT_PRAGMA
+            && !matches!(value, PropertyValue::Value(Value::Bool(_)))
+        {
+            self.parent.error(
+                &self.parent.to_loc(&prop.loc),
+                &format!("the value of `{}` must be `true` or `false`", prop_str),
+            );
+            return;
+        }
 
         if bag.insert(name, value).is_some() {
             self.parent.error(

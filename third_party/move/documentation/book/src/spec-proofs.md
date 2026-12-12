@@ -281,6 +281,34 @@ Practical notes:
 - Multiple `split` statements multiply the number of verification variants, so they should be used sparingly.
 - `split` is most useful when the function body already branches on the same condition or enum and the solver is failing to connect the cases.
 
+### Checking Conditions One at a Time
+
+This section is about the Boogie backend, which the prover uses by default and which acts on the pragma. With `--lean`, the prover does not split, but it still checks the pragma's value and placement. The Boogie backend checks the conditions of a function together, as one verification condition. A condition is each check of an `ensures`, `aborts_if` or `assert`, the two checks of a loop invariant (when the loop is entered, and on each path that returns to the start of the loop), and also each check the prover adds itself, such as abort coverage and global invariants; a function can have many more conditions than written clauses. When a function has many conditions that are each easy, that one check can still be slow, or time out with some random seeds. `pragma split_vcs_by_assert` checks each condition as a verification condition of its own (searching for counterexamples can still take more than one solver query):
+
+```move
+spec drain {
+    pragma split_vcs_by_assert;
+    // many simple conditions
+    ensures ...;
+}
+```
+
+Each condition is checked assuming the conditions before it (in program order), unless Boogie's `/subsumption` option is set to a value other than its default. What must be proved does not change.
+
+`proof { split e; }` divides the inputs into cases and checks all conditions for each case. The pragma divides the conditions. The two can be combined.
+
+Use it when a function verifies slowly or unreliably and has many conditions. It does not help when a single condition is hard. Do not use it on a function that verifies reliably without it.
+
+The timeout applies to each condition, so a function can take longer in total. Each Boogie process also has its own time limit, counted from the start of that process. By default it is four times the timeout, and at least 180 seconds. A process that reaches it is stopped, and only that process loses its results. By default, a second process with another random seed starts about two thirds of the timeout after the first, once a process slot is free; with a single slot, it starts only after the first exits. It has its own limit, and it can still verify the function. The cases of a `proof { split }`, the type instances of a generic function and the inconsistency check run as separate jobs, each with its own processes and limits. A timeout of 0 (`--timeout 0` for the prover, `--vc-timeout 0` in the Aptos CLI) turns the default process limit off for the functions that are verified, when no `pragma timeout` applies to the function. A function with a positive `pragma verify_duration_estimate` is then not verified at all. A tool that embeds the prover can set another limit, or a deadline for the whole package. When Boogie's report can be read, a condition that runs out of time is reported as a timeout at that condition. Otherwise, Boogie's output is read as without the pragma.
+
+When the checks complete, the first false condition on a path is always reported. A later one may not be: by default it is checked assuming the ones before it, so it passes when no input satisfies them. This is not specific to the pragma; without it, Boogie also assumes a failure it already reported when it searches for more. A later condition that is false for some input satisfying the ones before it is reported too. Without the pragma, at most five failures are reported by default for each Boogie procedure. The cases of a `proof { split }` are separate procedures, so a function can report more than five in total.
+
+A condition can fail when it is checked alone although it verifies together with the others: the solver sometimes finds a proof only when the other conditions are in the same call, because they lead it to the right facts. The report then looks like that of any other failed condition. To compare, set `pragma split_vcs_by_assert = false;` and run again; removing the pragma is not enough under `--split-vcs-by-assert`. If the condition then verifies, it holds and needed the other conditions; keep the function that way or add a `proof` hint. If it fails with a counterexample, the condition does not follow from the specification as written, including the contracts of the functions it calls and any abstractions; that does not always mean the code is wrong. The solver's "incomplete quantifiers" answer is also printed as a failure with a counterexample, so a counterexample can also mean that the solver gave up. If the condition times out or is inconclusive both ways, that says nothing about it.
+
+The command-line option `--split-vcs-by-assert` checks every function and lemma this way. `pragma split_vcs_by_assert = false;` turns it off for one of them. The pragma is valid in a function specification and in a lemma.
+
+With `--check-inconsistency`, the inconsistency check of a function with the pragma is also checked one condition at a time. As without the pragma, a solver timeout of the inconsistency check is not reported when the prover can match it to Boogie's report. This needs the execution trace that Boogie prints with a failure. With no trace (for example when a tool turns error traces off), or with a missing or unreadable report, a check of the inconsistency job that ran out of time can show as a failed condition. The inconsistency check is a separate job; if the process limit stops every attempt of it, the run reports that Boogie exceeded its hard timeout.
+
 ### Lemma Declarations
 
 A lemma is a reusable theorem declared with `spec lemma`. It has a name, typed parameters, specification conditions (`requires`/`ensures`), and an optional proof body. Lemmas are specification-only declarations: they are not executable Move functions, and their result type is implicitly `()`. Without a proof body, the lemma is discharged as a verification condition — the prover must prove it holds for all inputs satisfying the preconditions. With a proof body, the proof block provides hints to guide the solver.

@@ -51,8 +51,8 @@ use move_model::{
         QualifiedInstId, StructEnv, StructId,
     },
     pragmas::{
-        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA, TIMEOUT_PRAGMA,
-        VERIFY_DURATION_ESTIMATE_PRAGMA,
+        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA,
+        SPLIT_VCS_BY_ASSERT_PRAGMA, TIMEOUT_PRAGMA, VERIFY_DURATION_ESTIMATE_PRAGMA,
     },
     spec_derivation,
     spec_translator::wrap_mut_ref_spec_fun_inputs_deep,
@@ -6726,6 +6726,16 @@ impl FunctionTranslator<'_> {
         emitln!(self.parent.writer);
     }
 
+    /// The value of `pragma split_vcs_by_assert` of this function, if given. It overrides the
+    /// command-line option, which splits every procedure, on all the function's verification
+    /// procedures, including the inconsistency check.
+    fn split_pragma(&self) -> Option<bool> {
+        self.fun_target.global_env().is_property_true(
+            &self.fun_target.func_env.get_spec().properties,
+            SPLIT_VCS_BY_ASSERT_PRAGMA,
+        )
+    }
+
     /// Return a string for a boogie procedure header. Use inline attribute and name
     /// suffix as indicated by `entry_point`.
     fn generate_function_sig(&self) {
@@ -6772,8 +6782,11 @@ impl FunctionTranslator<'_> {
                         format!("$verify_{}", flavor)
                     },
                 };
-                // The command-line option splits every procedure of the Boogie file.
-                if options.split_vcs_by_assert {
+                let pragma = self.split_pragma();
+                if let Some(split) = pragma {
+                    attribs.push(format!("{{:vcs_split_on_every_assert {}}} ", split));
+                }
+                if pragma.unwrap_or(options.split_vcs_by_assert) {
                     self.parent.split_procedures.borrow_mut().insert(
                         format!(
                             "{}{}",
