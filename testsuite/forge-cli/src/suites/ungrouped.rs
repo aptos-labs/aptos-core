@@ -89,6 +89,8 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
         "pq_slim_egress_bls_2" => Some(pq_slim_cadence_test(false)),
+        "pq_slim_max_load_falcon_2" => Some(pq_slim_max_load_test(true)),
+        "pq_slim_max_load_bls_2" => Some(pq_slim_max_load_test(false)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -434,6 +436,47 @@ fn pq_slim_buffer_test(rounds: u64, paced: bool) -> ForgeConfig {
 
 fn pq_slim_cadence_test(paced: bool) -> ForgeConfig {
     pq_slim_buffer_test(2, paced).add_network_test(ReportConsensusEgressAndCadence { paced })
+}
+
+fn pq_slim_max_load_test(paced: bool) -> ForgeConfig {
+    let suite = pq_slim_cadence_test(paced);
+    let max_load = suite.get_emit_job().clone().mode(EmitJobMode::MaxLoad {
+        mempool_backlog: 10_000,
+    });
+    suite
+        .with_emit_job(max_load)
+        .add_network_test(ReportConsensusRoundAdvances)
+}
+
+struct ReportConsensusRoundAdvances;
+
+impl Test for ReportConsensusRoundAdvances {
+    fn name(&self) -> &'static str {
+        "network::consensus-round-advances"
+    }
+}
+
+#[async_trait]
+impl NetworkTest for ReportConsensusRoundAdvances {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query = r#"sum by (counter) (label_replace({__name__=~"aptos_consensus_(qc_rounds_count|timeout_rounds_count|timeout_count)",role="validator"},"counter","$1","__name__","aptos_consensus_(.*)"))"#;
+        let metrics = swarm.read().await.query_metrics(query, None, None).await?;
+        let counters: std::collections::BTreeMap<_, _> = metrics
+            .as_instant()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|sample| {
+                let name = sample.metric().get("counter")?;
+                Some((name.as_str(), sample.sample().value()))
+            })
+            .collect();
+        let report = format!("Validator consensus counters since swarm launch: {counters:?}");
+        println!("{report}");
+        ctx.report_text(report).await;
+        anyhow::ensure!(counters.len() == 3, "Incomplete consensus counters");
+        Ok(())
+    }
 }
 
 struct ReportConsensusEgressAndCadence {
