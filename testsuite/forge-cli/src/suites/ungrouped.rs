@@ -89,7 +89,8 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
         "pq_slim_egress_bls_2" => Some(pq_slim_cadence_test(false)),
-        "pq_slim_max_load_2" => Some(pq_slim_max_load_test()),
+        "pq_slim_max_load_2" => Some(pq_slim_max_load_test(false)),
+        "pq_slim_paced_max_load_falcon_2" => Some(pq_slim_max_load_test(true)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -437,8 +438,8 @@ fn pq_slim_cadence_test(paced: bool) -> ForgeConfig {
     pq_slim_buffer_test(2, paced).add_network_test(ReportConsensusEgressAndCadence { paced })
 }
 
-fn pq_slim_max_load_test() -> ForgeConfig {
-    let mut suite = pq_slim_cadence_test(false);
+fn pq_slim_max_load_test(paced: bool) -> ForgeConfig {
+    let mut suite = pq_slim_cadence_test(paced);
     let validator_config = suite.validator_override_node_config_fn.take();
     let max_load = suite.get_emit_job().clone().mode(EmitJobMode::MaxLoad {
         mempool_backlog: 40_000,
