@@ -22,7 +22,7 @@ use aptos_block_executor::{
     Materializer,
 };
 use aptos_gas_schedule::LATEST_GAS_FEATURE_VERSION;
-use aptos_mvhashmap::types::TxnIndex;
+use aptos_mvhashmap::types::{FastHashSet, TxnIndex};
 use aptos_types::{
     block_executor::{
         config::BlockExecutorConfig, transaction_slice_metadata::TransactionSliceMetadata,
@@ -229,8 +229,8 @@ impl TxnOutput for TestOutput {
         0
     }
 
-    fn get_write_summary(&self) -> HashSet<InputOutputKey<StateKey, StructTag>> {
-        HashSet::new()
+    fn get_write_summary(&self) -> FastHashSet<InputOutputKey<StateKey, StructTag>> {
+        FastHashSet::default()
     }
 
     fn storage_keys_read(&self) -> impl Iterator<Item = &StateKey> {
