@@ -37,6 +37,28 @@ $B compare --corpus corpus --out results.jsonl
 $B replay --corpus corpus --versions <version> --vm both
 ```
 
+### Large ranges
+
+`scripts/dump_batches.sh` captures a range in resumable chunks and compresses each million
+versions into `batch-<first>-<last>.tar.zst`; with no range it takes the latest complete million.
+A contiguous range captures at about 150 transactions per second on 8 cores (each state key is
+read from the node about once per run), so a million versions takes about two hours. The API key
+is read from `X_API_KEY`.
+
+```bash
+X_API_KEY=<KEY> third_party/move/mono-move/replay/scripts/dump_batches.sh --root dumps
+```
+
+`scripts/compare_batches.sh` then runs `compare` over those archives and keeps the verdicts and an
+`aggregate` report under `dumps/compare-sample1/`. Comparing costs about 0.25 CPU seconds a record,
+several times the capture, so by default it compares one shard (1000 records) from the middle of
+each chunk; `--shards-per-chunk N` compares N (into `compare-sample<N>/`), and 0 everything (into
+`compare-all/`). `--follow` keeps it comparing new archives while a dump runs.
+
+```bash
+nice -n 19 third_party/move/mono-move/replay/scripts/compare_batches.sh --root dumps --follow
+```
+
 ## Commands
 
 | Command | Does |

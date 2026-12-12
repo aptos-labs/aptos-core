@@ -13,6 +13,7 @@
 //! - `survey` and `import` read dumps written by `aptos-e2e-comparison-testing`.
 
 use anyhow::{Context, Result};
+use aptos_rest_client::AptosBaseUrl;
 use clap::{Parser, Subcommand, ValueEnum};
 use mono_move_replay::{
     aggregate, capture, comparison,
@@ -135,6 +136,14 @@ struct CaptureArgs {
         help = "Network to capture from: mainnet, testnet, devnet, or a custom REST endpoint URL"
     )]
     network: String,
+    #[clap(
+        long,
+        help = "URL of an archive node to read versions the network's node has pruned from, or \
+                `none`. Default: the archive node of mainnet and testnet, none otherwise. Only the \
+                shards the node no longer holds are read from it, as archive nodes rate-limit \
+                harder. Capture checks that it serves the same chain as --network"
+    )]
+    archive_url: Option<String>,
     #[clap(long, help = "Optional API key to raise the request-rate quota")]
     api_key: Option<String>,
     #[clap(long, help = "First transaction version to capture (inclusive)")]
@@ -153,6 +162,12 @@ struct CaptureArgs {
     out: PathBuf,
     #[clap(long, help = "Id of the new corpus, e.g. mainnet-2026-10-05")]
     corpus_id: String,
+    #[clap(
+        long,
+        help = "File to write each skipped version to, one JSON line `{\"version\", \"reason\"}` \
+                each, the reason as counted in the report's `skipped`"
+    )]
+    skipped_out: Option<PathBuf>,
     #[clap(long, default_value_t = 500, help = "Records per shard")]
     shard_size: usize,
     #[clap(
@@ -314,7 +329,8 @@ struct ImportArgs {
         long,
         default_value = "mainnet",
         help = "Network the dump was taken from: mainnet, testnet, devnet, or a custom REST \
-                endpoint URL"
+                endpoint URL. Mainnet and testnet are read from their archive nodes, since a dump's \
+                versions are usually older than public fullnodes keep"
     )]
     network: String,
     #[clap(long, help = "Optional API key to raise the request-rate quota")]
@@ -445,8 +461,20 @@ fn capture(args: CaptureArgs) -> Result<()> {
         ),
     };
     let network: Network = args.network.parse().map_err(anyhow::Error::msg)?;
+    let archive_url = match args.archive_url.as_deref() {
+        None => network.archive(),
+        Some("none") => None,
+        // A network name here would mean that network's public fullnode, not an archive node.
+        Some(url) => match url.parse::<Network>().map_err(anyhow::Error::msg)? {
+            Network::Custom(url) => Some(AptosBaseUrl::Custom(url)),
+            Network::Mainnet | Network::Testnet | Network::Devnet => {
+                anyhow::bail!("--archive-url takes a URL or `none`, not a network name: {url}")
+            },
+        },
+    };
     let (manifest, report) = capture::run(capture::CaptureConfig {
         base_url: network.into(),
+        archive_url,
         api_key: args.api_key,
         versions,
         out: args.out.clone(),
@@ -457,6 +485,16 @@ fn capture(args: CaptureArgs) -> Result<()> {
         complete: args.complete,
         limits: args.limits.limits()?,
     })?;
+    if let Some(path) = &args.skipped_out {
+        let mut out = BufWriter::new(
+            File::create(path).with_context(|| format!("failed to create {}", path.display()))?,
+        );
+        for skipped in &report.skipped_versions {
+            serde_json::to_writer(&mut out, skipped)?;
+            writeln!(out)?;
+        }
+        out.flush()?;
+    }
     print_written(&manifest, &args.out, &report)
 }
 
@@ -470,7 +508,7 @@ fn import(args: ImportArgs) -> Result<()> {
     } else {
         let network: Network = args.network.parse().map_err(anyhow::Error::msg)?;
         Some(RestChainSource::new(
-            network.into(),
+            network.archive().unwrap_or_else(|| network.into()),
             args.api_key.clone(),
             args.concurrency,
         )?)

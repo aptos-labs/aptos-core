@@ -15,6 +15,7 @@ use crate::{
     },
     isolated::{self, V2Limits},
     overrides::OverrideConfig,
+    range_state::{RangeState, ShardState},
     txn::{is_replayed, txn_kind},
     v1::{self, hit_metering_limit_on_chain},
 };
@@ -50,6 +51,8 @@ use std::{
 
 pub struct CaptureConfig {
     pub base_url: AptosBaseUrl,
+    /// An archive node for the shards whose state `base_url`'s node has pruned, if any.
+    pub archive_url: Option<AptosBaseUrl>,
     pub api_key: Option<String>,
     pub versions: Vec<Version>,
     pub out: PathBuf,
@@ -78,24 +81,99 @@ pub struct CaptureReport {
     /// is wall-clock: one that only a loaded host caused may finish in the comparison, and read keys
     /// the record lacks (`incomplete`).
     pub v2_crashes: usize,
+    /// Shards read from the archive node, because the network's node had pruned their state.
+    pub archive_shards: usize,
+    /// Each version left out and why (the reasons counted in `skipped`), in the order skipped.
+    /// Not printed with the report: `--skipped-out` writes it.
+    #[serde(skip)]
+    pub skipped_versions: Vec<SkippedVersion>,
+}
+
+/// A version capture left out, and the reason, as counted in [`CaptureReport::skipped`].
+#[derive(Debug, Serialize)]
+pub struct SkippedVersion {
+    pub version: Version,
+    pub reason: String,
+}
+
+/// How far past a fullnode's oldest version a shard must start to be read from it rather than the
+/// archive node: a public fullnode prunes about 15M versions a day, so this leaves hours for the
+/// shard's reads before its state is pruned.
+const PRUNE_MARGIN: Version = 5_000_000;
+
+/// A node to capture from: its committed transactions and frameworks (`chain`), and state reads
+/// (`interface`).
+struct Endpoint {
+    chain: RestChainSource,
+    interface: Arc<RestDebuggerInterface>,
+}
+
+impl Endpoint {
+    fn new(base_url: AptosBaseUrl, api_key: Option<String>, concurrency: usize) -> Result<Self> {
+        let client = rest_client(base_url, api_key)?;
+        Ok(Self {
+            chain: RestChainSource::from_client(client.clone(), concurrency)?.with_write_sets(),
+            interface: Arc::new(RestDebuggerInterface::new(client)),
+        })
+    }
+}
+
+/// The endpoint to read the shard starting at `first` from: the network's node while it still holds
+/// the shard's state (with [`PRUNE_MARGIN`] to spare), the archive node otherwise. Archive nodes
+/// rate-limit harder, so they read only what the network's node no longer has.
+fn endpoint_for<'a>(
+    node: &'a Endpoint,
+    archive: Option<&'a Endpoint>,
+    first: Version,
+) -> Result<(&'a Endpoint, bool)> {
+    let Some(archive) = archive else {
+        return Ok((node, false));
+    };
+    if needs_archive(first, node.chain.oldest_version()?) {
+        Ok((archive, true))
+    } else {
+        Ok((node, false))
+    }
+}
+
+/// Whether a shard starting at `first` must be read from the archive node, when the network's node
+/// holds state from version `oldest` on: unless its state (after `first - 1`) is at least
+/// [`PRUNE_MARGIN`] past `oldest`.
+fn needs_archive(first: Version, oldest: Version) -> bool {
+    first.saturating_sub(1) < oldest.saturating_add(PRUNE_MARGIN)
 }
 
 /// Captures `config.versions` into a new corpus.
 pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
     aptos_logger::Logger::new().init();
     let mut report = CaptureReport::default();
-    let mut skip = |reason: String| *report.skipped.entry(reason).or_default() += 1;
+    let mut skip = |version: Version, reason: String| {
+        *report.skipped.entry(reason.clone()).or_default() += 1;
+        report
+            .skipped_versions
+            .push(SkippedVersion { version, reason });
+    };
 
     let mut versions = config.versions.clone();
     versions.sort_unstable();
     versions.dedup();
-    let client = rest_client(config.base_url, config.api_key)?;
-    let chain = RestChainSource::from_client(client.clone(), config.concurrency)?;
+    let node = Endpoint::new(config.base_url, config.api_key.clone(), config.concurrency)?;
+    let archive = config
+        .archive_url
+        .map(|url| Endpoint::new(url, config.api_key, config.concurrency))
+        .transpose()?;
+    // Records read from an archive of another chain would be silently wrong.
+    if let Some(archive) = &archive {
+        let (node_chain, archive_chain) = (node.chain.chain_id()?, archive.chain.chain_id()?);
+        anyhow::ensure!(
+            node_chain == archive_chain,
+            "the archive node serves chain {archive_chain}, the network's node chain {node_chain}"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to build tokio runtime")?;
-    let interface = Arc::new(RestDebuggerInterface::new(client));
     let mut writer = CorpusWriter::create(
         &config.out,
         &config.corpus_id,
@@ -106,15 +184,29 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
     // Each release is fetched and added as a framework set once, rather than module by module for
     // every version.
     let mut frameworks = Frameworks::default();
+    // State shared by the transactions of contiguous shards, so each key is read from the node
+    // about once per run rather than once per transaction.
+    let mut range_state = RangeState::default();
     let complete = config.complete;
     let limits = config.limits;
     // A shard at a time, so that memory holds one shard's transactions however long the run.
     for chunk in versions.chunks(config.shard_size.max(1)) {
+        let (endpoint, from_archive) = or_stop!(
+            writer,
+            endpoint_for(&node, archive.as_ref(), chunk[0]),
+            "choosing the node to read from"
+        );
+        if from_archive {
+            report.archive_shards += 1;
+        }
+        let chain = &endpoint.chain;
+        let interface = &endpoint.interface;
         let mut committed = or_stop!(
             writer,
-            fetch_committed(&chain, &Cache::none(), chunk),
+            fetch_committed(chain, &Cache::none(), chunk),
             "fetching the committed transactions"
         );
+        let shard_state = range_state.begin_shard(chunk, &committed);
         // The shard's framework releases, resolved together: a shard rarely spans an upgrade, so
         // this usually reads the registries twice; each release is fetched once per run.
         let state_versions: Vec<Version> = chunk
@@ -122,32 +214,32 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
             .filter_map(|version| committed.get(version))
             .filter_map(|committed| capture_state_version(committed).ok())
             .collect();
-        let releases = frameworks.releases(&chain, &Cache::none(), &state_versions);
+        let releases = frameworks.releases(chain, &Cache::none(), &state_versions);
         let mut releases: HashMap<Version, _> = state_versions.into_iter().zip(releases).collect();
         let mut jobs = vec![];
         for version in chunk {
             let Some(committed) = committed.remove(version) else {
-                skip("not on chain".to_string());
+                skip(*version, "not on chain".to_string());
                 continue;
             };
             let state_version = match capture_state_version(&committed) {
                 Ok(state_version) => state_version,
                 Err(reason) => {
-                    skip(reason);
+                    skip(*version, reason);
                     continue;
                 },
             };
             let (release, modules) = match releases.remove(&state_version) {
                 Some(Ok(Some(found))) => found,
                 Some(Ok(None)) | None => {
-                    skip("no 0x1 package registry".to_string());
+                    skip(*version, "no 0x1 package registry".to_string());
                     continue;
                 },
                 // A version whose release cannot be looked up (its state pruned, say) is skipped
                 // like any other that cannot be captured.
                 Some(Err(err)) => {
                     eprintln!("version {}: skip: {:#}", version, err);
-                    skip("framework release lookup failed".to_string());
+                    skip(*version, "framework release lookup failed".to_string());
                     continue;
                 },
             };
@@ -162,6 +254,7 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
                         interface: interface.clone(),
                         runtime: runtime.handle().clone(),
                         version: committed.version,
+                        shard: shard_state.clone(),
                     };
                     async move {
                         let txn = committed.txn.clone();
@@ -180,6 +273,8 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
                 .collect(),
         );
         captured.sort_by_key(|(committed, ..)| committed.version);
+        // Every read of the shard is done: release it, so the next shard can roll its base forward.
+        drop(shard_state);
         for (committed, release, modules, read_set) in captured {
             let (mut state, absent, completion) = match read_set {
                 Ok(captured) => captured,
@@ -190,7 +285,10 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
                 },
                 Err(err) => {
                     eprintln!("version {}: skip: {err:#}", committed.version);
-                    skip(v1::MeteringStop::skip_reason(&err, "capture failed").to_string());
+                    skip(
+                        committed.version,
+                        v1::MeteringStop::skip_reason(&err, "capture failed").to_string(),
+                    );
                     continue;
                 },
             };
@@ -205,7 +303,10 @@ pub fn run(config: CaptureConfig) -> Result<(Manifest, CaptureReport)> {
                     "version {}: skip: read a framework module its release lacks",
                     committed.version
                 );
-                skip("framework module outside its release".to_string());
+                skip(
+                    committed.version,
+                    "framework module outside its release".to_string(),
+                );
                 continue;
             }
             state.retain(|key, _| !key.is_aptos_code());
@@ -344,10 +445,23 @@ fn capturing_view<'s, S: StateView>(
 /// REST. Each read is retried like every other read from the node: a rate limit or a node behind
 /// costs a wait rather than the transaction, while a request the node rejects for good (a pruned
 /// version) fails at once. Reads block on `runtime`, so the view is used off its worker threads.
+/// In a contiguous shard, reads come from the shard's state (`shard`), which reads each key from
+/// the node once and applies the shard's write sets: the same values, with far fewer requests.
 struct ChainStateView {
     interface: Arc<RestDebuggerInterface>,
     runtime: tokio::runtime::Handle,
     version: Version,
+    shard: Option<Arc<ShardState>>,
+}
+
+impl ChainStateView {
+    /// The value of `state_key` after `version`, read from the node.
+    fn fetch(&self, state_key: &StateKey, version: Version) -> Result<Option<StateValue>> {
+        self.runtime.block_on(retrying_async(|| {
+            self.interface
+                .get_state_value_by_version(state_key, version)
+        }))
+    }
 }
 
 impl TStateView for ChainStateView {
@@ -362,10 +476,12 @@ impl TStateView for ChainStateView {
             .version
             .checked_sub(1)
             .ok_or_else(|| StateViewError::Other("genesis has no state before it".to_string()))?;
-        let value = self.runtime.block_on(retrying_async(|| {
-            self.interface
-                .get_state_value_by_version(state_key, version)
-        }))?;
+        let value = match &self.shard {
+            Some(shard) if shard.covers(self.version) => {
+                shard.read(state_key, self.version, |key, at| self.fetch(key, at))?
+            },
+            _ => self.fetch(state_key, version)?,
+        };
         Ok(match value {
             Some(value) => StateSlot::new(state_key.clone(), StateSlotKind::ColdOccupied {
                 value_version: version,
@@ -382,5 +498,24 @@ impl TStateView for ChainStateView {
     /// The version the view's state is the input of: the transaction's.
     fn next_version(&self) -> Version {
         self.version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_shards_near_or_past_the_pruning_horizon_read_from_the_archive() {
+        let oldest = 100_000_000;
+        // Well inside what the node holds.
+        assert!(!needs_archive(oldest + PRUNE_MARGIN + 1, oldest));
+        // Within the margin: pruning could reach the shard while it is read.
+        assert!(needs_archive(oldest + PRUNE_MARGIN, oldest));
+        assert!(needs_archive(oldest + 1, oldest));
+        // Already pruned.
+        assert!(needs_archive(oldest - 1, oldest));
+        // A node that prunes nothing serves everything past the margin.
+        assert!(!needs_archive(PRUNE_MARGIN + 1, 0));
     }
 }

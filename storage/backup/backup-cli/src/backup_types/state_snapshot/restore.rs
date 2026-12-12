@@ -167,8 +167,7 @@ impl StateSnapshotRestoreController {
                 receiver,
                 manifest.chunks,
                 SnapshotKind::State,
-                self.validate_modules
-                    .then_some(Self::validate_modules as fn(&[_])),
+                self.validate_modules.then_some(Self::validate_modules),
             )
             .await?;
 
