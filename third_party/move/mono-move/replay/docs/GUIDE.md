@@ -49,6 +49,12 @@ cargo build --release -p mono-move-replay
 B=target/release/mono-move-replay
 ```
 
+Build the binary on its own, as above. A `cargo test --release` that also names
+`mono-move-replay-common` rebuilds `target/release/mono-move-replay` with that crate's test
+dependencies, which turn on `move-vm-runtime/disable_verifier_cache`: V1 then re-verifies every
+module on every transaction, and capture runs about twice as slow. The results are the same; run
+the build command again afterwards.
+
 Everything below is run from the repository root. Network access is needed only for `targets`,
 `capture` and `import`. `compare`, `replay` and `aggregate` work offline on a corpus.
 
@@ -129,8 +135,16 @@ Rules worth knowing:
   records captured so far are kept in `<out>.partial`, with a `STOPPED` file saying why, and `--out`
   stays free for a rerun. A process that is killed (Ctrl-C, an out-of-memory kill) keeps nothing
   usable: remove its `--out` and run again.
-- **Network.** `--network` defaults to mainnet; `testnet`, `devnet` or a REST URL also work. Add
-  `--api-key <KEY>` to avoid the anonymous rate limit.
+- **Network.** `--network` defaults to mainnet; `testnet`, `devnet` or a REST URL also work.
+  Any version can be captured: public fullnodes keep only about the last ten days of mainnet, so
+  for mainnet and testnet a shard whose state the fullnode has pruned (or is within 5M versions of
+  pruning) is read from the network's archive node (`archive.<network>.aptoslabs.com`) instead.
+  Archive nodes rate-limit harder (on mainnet, about a quarter of the fullnode's capture rate), so
+  they read only what the fullnode no longer holds; the report counts those shards
+  (`archive_shards`). `--archive-url` sets another archive node by URL, or `none` to read only
+  from `--network`; capture checks at startup that both nodes serve the same chain. Add
+  `--api-key <KEY>` to avoid the anonymous rate limit. `--skipped-out <file>` lists each version
+  left out and its reason, one JSON line each.
 
 ### 3.3 Compare (`compare`)
 
@@ -481,7 +495,7 @@ The `era` says which framework the dump ran against:
 
 ```console
 $ $B import --legacy-dump mainnet-1-2m-new/ --out corpus-legacy --corpus-id legacy-sample \
-    --network https://archive.mainnet.aptoslabs.com --cache-dir import-cache --limit 50
+    --cache-dir import-cache --limit 50
 wrote corpus "legacy-sample" to "corpus-legacy": 50 records in 1 shards, 70 modules, 1 frameworks
 {
   "imported": 50,
@@ -497,8 +511,8 @@ wrote corpus "legacy-sample" to "corpus-legacy": 50 records in 1 shards, 70 modu
 ```
 
 A dump lacks the framework modules, the reads that found nothing, the on-chain status and the
-auxiliary info. `import` fetches all of them from an archive node: public fullnodes prune old
-history. It also always drops the dump's recorded feature flags, which the dump tool may have
+auxiliary info. `import` fetches all of them from the network's archive node (for mainnet and
+testnet; a custom `--network` URL is used as given): public fullnodes prune old history. It also always drops the dump's recorded feature flags, which the dump tool may have
 overridden, and fetches the chain's own. That is why `completed_values` (or, for a chain with no
 flags yet, `completed_absent`) is not 0 here.
 
@@ -535,21 +549,30 @@ the on-chain status, so a record the newer prologue changes is `not_candidate`.
 
 ## 9. Practical notes
 
-**Time.** Measured on 2026-10-09 at the default `--concurrency 32`, with no API key:
+**Time.** Measured at the default `--concurrency 32` (`import` and `compare` on 2026-10-09;
+`capture` on 2026-12-10, on an 8-core machine, with an API key):
 
 | Step | Time |
 |---|---|
 | `targets` | seconds |
-| `capture`, contiguous range | about 0.37 s per transaction (0.23 s at `--concurrency 64` with an API key) |
+| `capture`, contiguous range | about 150 transactions per second (50,000 versions in 312 s), bound by CPU |
 | `capture`, targeted versions | about 0.8 s per transaction (0.52 s at `--concurrency 64` with an API key); more distinct modules and state each |
 | `import` | about 0.5 s per record |
 | `compare` | about 0.1 s per record |
 
-Most of capture's time is network round trips: V1's state reads, and fetching each record's module
-closure. The framework releases are resolved a shard at a time, for all its transactions together
+A contiguous range is fast because capture reads each state key from the node about once per run,
+not once per transaction: the state a transaction at version `v` runs on is the state before the
+range's first version with the write sets of the versions before `v` applied, and capture downloads
+those write sets with the transactions anyway (`range_state.rs`). On recent mainnet that cuts the
+reads from about 140 per transaction to about 7, so a range is bound by V1's execution, not the
+node's rate limit, and `--concurrency` past 32 gains nothing. Targeted versions are scattered, so
+their reads still go to the node one transaction at a time: their time is network round trips.
+The framework releases are resolved a shard at a time, for all its transactions together
 (normally two registry lookups), and each distinct release is fetched once per run.
 `--complete` adds a replay of both VMs per record. Check
-`wc -l versions.txt` before a large capture. To speed it up:
+`wc -l versions.txt` before a large capture. For a large range (a million versions and more),
+`replay/scripts/dump_batches.sh` captures it in resumable chunks and compresses each million
+versions into one archive. To speed up a targeted capture:
 - `--concurrency` sets how many transactions are captured at once. Every read from the node is
   retried, with growing waits, when it is rate limited (`429 Too Many Requests`), the node is
   unavailable, or behind. A transaction's own state read still failing after about 14 s skips the

@@ -29,6 +29,7 @@ pub mod import;
 pub mod isolated;
 pub mod legacy;
 pub mod overrides;
+pub mod range_state;
 pub mod replay;
 pub mod targets;
 pub mod txn;

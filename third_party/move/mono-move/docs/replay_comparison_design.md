@@ -275,7 +275,19 @@ so nothing is judged on guessed state, and it can be recaptured with `--complete
 - **What runs.** Only V1, on the chain state at the transaction's version, through a view that
   records every read (state completion is opt-in, §7.2). Those reads, and the module closure's, are
   retried like every other read from the node, so a rate limit costs a wait, not the transaction. `--concurrency` (default 32) transactions
-  are captured at once. A transaction that stopped at a metering limit on chain is skipped: with
+  are captured at once.
+- **Shared state over a contiguous range.** When a shard's versions are contiguous, its reads are
+  served from the shard's state rather than read from the node per transaction
+  (`replay/src/range_state.rs`). The state a transaction at `v` runs on is the state after the
+  shard's first version minus one (its base) with the write sets of the shard's versions before `v`
+  applied, and the committed transactions capture fetches carry those write sets. So a read returns
+  the shard's last write to the key before `v`, if any, and otherwise the base value, fetched from
+  the node once per key. That is exactly the value the node returns for the key after `v - 1`, so
+  the records are the same: a recapture of a range captured before this was byte-identical. Between
+  contiguous shards the base rolls forward (the previous base with the previous shard's writes
+  applied), so a key is fetched about once per run. Scattered versions are served as before, since
+  the writes between them are unknown. On recent mainnet the shared state cuts the reads from about
+  140 per transaction to about 7. A transaction that stopped at a metering limit on chain is skipped: with
   gas zeroed, a loop that gas bounded on chain would never end.
 - **Framework.** A release is identified by the `code::PackageRegistry` values of `0x1`, `0x3` and
   `0x4`. A registry changes only by an upgrade, which adds a package or raises a package's
