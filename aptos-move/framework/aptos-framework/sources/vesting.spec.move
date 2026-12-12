@@ -357,6 +357,33 @@ spec aptos_framework::vesting {
         ensures post_vesting_contract.staking.commission_percentage == commission_percentage;
     }
 
+    /// Switches the operator and keeps the commission percentage.
+    spec update_operator_with_same_commission(
+        admin: &signer,
+        contract_address: address,
+        new_operator: address,
+    ) {
+        pragma aborts_if_is_partial;
+        // Partial: the aborts of the distribution loop and of paying the commission are not specified.
+        include VerifyAdminAbortsIf;
+
+        let vesting_contract = global<VestingContract>(contract_address);
+        let acc = vesting_contract.signer_cap.account;
+        let old_operator = vesting_contract.staking.operator;
+        let commission_percentage = vesting_contract.staking.commission_percentage;
+        include staking_contract::ContractExistsAbortsIf { staker: acc, operator: old_operator };
+        aborts_if commission_percentage > 100;
+        let staking_contracts = global<staking_contract::Store>(acc).staking_contracts;
+        aborts_if simple_map::spec_contains_key(staking_contracts, new_operator);
+
+        let staking_contract = simple_map::spec_get(staking_contracts, old_operator);
+        include staking_contract::DistributeInternalAbortsIf { staker: acc, operator: old_operator, staking_contract };
+
+        let post post_vesting_contract = global<VestingContract>(contract_address);
+        ensures post_vesting_contract.staking.operator == new_operator;
+        ensures post_vesting_contract.staking.commission_percentage == commission_percentage;
+    }
+
     spec update_commission_percentage(
         admin: &signer,
         contract_address: address,
