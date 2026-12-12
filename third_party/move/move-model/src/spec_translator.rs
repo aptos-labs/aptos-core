@@ -870,6 +870,17 @@ impl<'a, 'b, T: ExpGenerator<'a>> SpecTranslator<'a, 'b, T> {
     fn translate_proof(&mut self, proof: &Proof, path_cond: Option<Exp>) {
         match proof {
             Proof::Let(loc, sym, exp) => {
+                if exp
+                    .as_ref()
+                    .any(&mut |e| matches!(e, ExpData::Quant(_, kind, ..) if kind.is_choice()))
+                {
+                    self.builder.global_env().error(
+                        loc,
+                        "`choose` is not supported in a proof `let` binding; \
+                         move the choice into a `spec fun` instead",
+                    );
+                    return;
+                }
                 let exp = self.translate_exp(exp, false);
                 let ty = self.builder.global_env().get_node_type(exp.node_id());
                 let temp = self.builder.add_local(ty.skip_reference().clone());
