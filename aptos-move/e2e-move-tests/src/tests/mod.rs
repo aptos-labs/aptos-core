@@ -82,6 +82,7 @@ mod read_side_layout_dag;
 mod remote_state;
 mod resource_groups;
 mod rotate_auth_key;
+mod rotate_auth_key_ml_dsa_44;
 mod scripts;
 mod serialize_effects_determinism;
 mod sessions_with_delayed_fields;
