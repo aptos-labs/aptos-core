@@ -14,6 +14,7 @@ use crate::{
     state_restore::{
         StateSnapshotRestore, StateSnapshotRestoreMode, StateValueBatch, StateValueWriter,
     },
+    utils::truncation_helper::get_state_kv_commit_progress,
 };
 use aptos_crypto::HashValue;
 use aptos_db_indexer_schemas::metadata::StateSnapshotProgress;
@@ -107,8 +108,14 @@ impl StateValueWriter<StateKey, HotStateValue> for HotStateValueWriter {
             .commit(version, Some(metadata_batch), sharded_batches)
     }
 
-    fn kv_finish(&self, _version: Version, _usage: StateStorageUsage) -> Result<()> {
-        // Hot state usage is recomputed from the KV rows when they are loaded.
+    fn kv_finish(&self, version: Version, _usage: StateStorageUsage) -> Result<()> {
+        // A crash between writing snapshot progress and KV commit progress can leave
+        // the latter missing. A retry skips already restored rows, possibly all of them.
+        if get_state_kv_commit_progress(&self.hot_state_kv_db)?.is_none_or(|v| v < version)
+            && self.get_progress(version)?.is_some()
+        {
+            self.hot_state_kv_db.write_progress(version)?;
+        }
         Ok(())
     }
 
