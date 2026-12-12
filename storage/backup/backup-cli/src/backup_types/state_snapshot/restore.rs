@@ -131,9 +131,8 @@ impl StateSnapshotRestoreController {
         let (txn_info_with_proof, li): (TransactionInfoWithProof, LedgerInfoWithSignatures) =
             self.storage.load_bcs_file(&manifest.proof).await?;
         txn_info_with_proof.verify(li.ledger_info(), manifest.version)?;
-        let state_root_hash = txn_info_with_proof
-            .transaction_info()
-            .ensure_state_checkpoint_hash()?;
+        let txn_info = txn_info_with_proof.transaction_info();
+        let state_root_hash = txn_info.ensure_state_checkpoint_hash()?;
         ensure!(
             state_root_hash == manifest.root_hash,
             "Root hash mismatch with that in proof. root hash: {}, expected: {}",
@@ -142,6 +141,20 @@ impl StateSnapshotRestoreController {
         );
         if let Some(epoch_history) = self.epoch_history.as_ref() {
             epoch_history.verify_ledger_info(&li)?;
+        }
+
+        let hot_root = txn_info
+            .hot_state_checkpoint_hash()
+            .filter(|root| *root != *SPARSE_MERKLE_PLACEHOLDER_HASH);
+        // Hot entries retain their authenticated hot_since_version. Loading an earlier
+        // version would silently skip entries newer than the destination.
+        if self.restore_mode != StateSnapshotRestoreMode::KvOnly && hot_root.is_some() {
+            ensure!(
+                self.version >= manifest.version,
+                "Cannot restore hot state from version {} into earlier version {}.",
+                manifest.version,
+                self.version,
+            );
         }
 
         let receiver = self.run_mode.get_state_restore_receiver(
@@ -162,7 +175,6 @@ impl StateSnapshotRestoreController {
         // The native trees and the hot state land before the main tree is
         // finished: a resumed run skips the snapshot once its tree root
         // exists, so the tree root must be the last thing written.
-        let txn_info = txn_info_with_proof.transaction_info();
         for (kind, committed_root, section) in [
             (
                 SnapshotKind::Position,
@@ -192,8 +204,7 @@ impl StateSnapshotRestoreController {
             self.run_mode
                 .reset_native_store(kind, self.version, root_hash)?;
         }
-        self.restore_hot_state(txn_info.hot_state_checkpoint_hash(), manifest.hot_state)
-            .await?;
+        self.restore_hot_state(hot_root, manifest.hot_state).await?;
 
         tokio::task::spawn_blocking(move || receiver.finish()).await??;
         Ok(self.run_mode.finish()?)
@@ -239,9 +250,7 @@ impl StateSnapshotRestoreController {
         }
         // TODO(HotState): overlay the hot state on the usage at the snapshot's version, like
         // fast sync does, once writes to hot items can skip cold.
-        let Some(committed_root) =
-            committed_root.filter(|root| *root != *SPARSE_MERKLE_PLACEHOLDER_HASH)
-        else {
+        let Some(committed_root) = committed_root else {
             // Later hot state commits still need a root to build on.
             return Ok(self.run_mode.write_empty_hot_state(self.version)?);
         };

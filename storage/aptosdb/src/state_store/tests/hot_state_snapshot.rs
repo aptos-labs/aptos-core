@@ -8,9 +8,11 @@ use crate::{
     get_restore_handler::GetRestoreHandler,
     pruner::PrunerManager,
     schema::{
+        db_metadata::{DbMetadataKey, DbMetadataSchema},
         hot_state_value_by_key_hash::HotStateEntry,
         state_value_by_key_hash::StateValueByKeyHashSchema,
     },
+    state_restore::StateSnapshotRestoreMode,
     state_store::StateStore,
     utils::truncation_helper::get_state_kv_commit_progress,
     AptosDB,
@@ -26,7 +28,7 @@ use aptos_crypto::{
 use aptos_jellyfish_merkle::{
     mock_tree_store::MockTreeStore, restore::JellyfishMerkleRestore, JellyfishMerkleTree,
 };
-use aptos_schemadb::batch::WriteBatch;
+use aptos_schemadb::batch::{SchemaBatch, WriteBatch};
 use aptos_storage_interface::{
     DbReader, DbWriter, Result as DbResult, StateKind, StateSnapshotReceiver,
 };
@@ -791,6 +793,16 @@ fn test_hot_state_restore_from_backup() {
     dst.state_kv_db.commit(version, None, batches).unwrap();
     assert!(cold_versions.values().any(|v| *v < version));
 
+    // An interruption after one hot chunk pins the snapshot even without a main tree root.
+    let handler = dst.get_restore_handler();
+    let first = &chunks[0];
+    handler
+        .get_hot_state_restore_receiver(version, root_hash)
+        .unwrap()
+        .add_chunk(first.raw_values.clone(), first.proof.clone())
+        .unwrap();
+    assert_eq!(handler.get_restore_tree_version().unwrap(), Some(version));
+
     restore(&dst).unwrap();
     assert_eq!(collect_paged(&dst, version, usize::MAX), expected);
     for (key, hot_value) in &expected {
@@ -816,6 +828,72 @@ fn test_hot_state_restore_from_backup() {
     // A resumed restore gets here again.
     restore(&dst).unwrap();
     assert_eq!(collect_paged(&dst, version, usize::MAX), expected);
+}
+
+/// The first hot chunk can be interrupted after writing any one shard, before recording
+/// either snapshot progress or overall KV commit progress.
+#[test]
+fn test_hot_state_restore_pins_tree_version_from_first_shard() {
+    let tmp = TempPath::new();
+    let db = Arc::new(open_persistent_hot_state_db(&tmp));
+    let handler = db.get_restore_handler();
+    assert_eq!(handler.get_restore_tree_version().unwrap(), None);
+
+    let version = 42;
+    db.hot_state_kv_db
+        .commit_single_shard(version, 7, SchemaBatch::new())
+        .unwrap();
+    assert_eq!(handler.get_restore_tree_version().unwrap(), Some(version));
+    for mode in [
+        StateSnapshotRestoreMode::Default,
+        StateSnapshotRestoreMode::TreeOnly,
+    ] {
+        assert!(handler
+            .get_state_restore_receiver(version + 1, HashValue::random(), mode)
+            .is_err());
+    }
+}
+
+#[test]
+fn test_hot_state_restore_repairs_missing_commit_progress() {
+    let tmp_src = TempPath::new();
+    let src = AptosDB::new_for_test(&tmp_src);
+    let version = commit_blocks(&src, vec![vec![], vec![(key("a"), Some(val(b"a1")))]]);
+    let chunk = collect_chunks_with_proof(&src, version, usize::MAX)
+        .pop()
+        .unwrap();
+    let tmp_dst = TempPath::new();
+    let dst = Arc::new(open_persistent_hot_state_db(&tmp_dst));
+    restore_cold_state(&src, &dst, version);
+    let handler = dst.get_restore_handler();
+    let receiver = || {
+        handler
+            .get_hot_state_restore_receiver(version, chunk.root_hash)
+            .unwrap()
+    };
+
+    // Simulate a crash after recording the last key but before recording KV commit progress.
+    receiver()
+        .add_chunk(chunk.raw_values.clone(), chunk.proof.clone())
+        .unwrap();
+    let hot_db = &dst.hot_state_kv_db;
+    hot_db
+        .metadata_db()
+        .delete::<DbMetadataSchema>(&DbMetadataKey::StateKvCommitProgress)
+        .unwrap();
+    let mut retry = receiver();
+    retry.add_chunk(chunk.raw_values, chunk.proof).unwrap();
+    assert_eq!(get_state_kv_commit_progress(hot_db).unwrap(), None);
+    retry.finish().unwrap();
+    assert_eq!(get_state_kv_commit_progress(hot_db).unwrap(), Some(version));
+
+    // Repeating finalization after replay has advanced must preserve the newer progress.
+    hot_db.write_progress(version + 1).unwrap();
+    receiver().finish().unwrap();
+    assert_eq!(
+        get_state_kv_commit_progress(hot_db).unwrap(),
+        Some(version + 1)
+    );
 }
 
 /// A state snapshot without hot state leaves an empty one for later commits to build on.

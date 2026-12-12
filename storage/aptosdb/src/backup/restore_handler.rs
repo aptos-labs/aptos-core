@@ -9,7 +9,7 @@ use crate::{
     schema::db_metadata::{DbMetadataKey, DbMetadataSchema},
     state_restore::{StateSnapshotRestore, StateSnapshotRestoreMode},
     state_store::StateStore,
-    utils::truncation_helper::get_state_kv_commit_progress,
+    utils::{get_progress, truncation_helper::get_state_kv_commit_progress},
     AptosDB,
 };
 use aptos_crypto::HashValue;
@@ -47,6 +47,16 @@ impl RestoreHandler {
         expected_root_hash: HashValue,
         restore_mode: StateSnapshotRestoreMode,
     ) -> Result<StateSnapshotRestore<StateKey, StateValue>> {
+        if restore_mode != StateSnapshotRestoreMode::KvOnly
+            && let Some(started) = self.get_restore_tree_version()?
+        {
+            ensure!(
+                started == version,
+                "Cannot restore snapshot at version {} into a DB restoring version {}.",
+                version,
+                started,
+            );
+        }
         StateSnapshotRestore::new(
             Arc::clone(&self.state_store.state_merkle_db),
             Arc::clone(&self.state_store),
@@ -266,6 +276,30 @@ impl RestoreHandler {
         version: Version,
     ) -> Result<Option<(Version, HashValue)>> {
         self.aptosdb.get_state_snapshot_before(version)
+    }
+
+    /// The tree snapshot to resume, including a restore interrupted before the main root
+    /// was written. Only the tree phase writes hot KV rows. Switching snapshots after that
+    /// point would leave rows for keys that the newer snapshot no longer contains.
+    pub fn get_restore_tree_version(&self) -> Result<Option<Version>> {
+        if let Some((version, _)) = self.get_state_snapshot_before(Version::MAX)? {
+            return Ok(Some(version));
+        }
+        let hot_db = &self.state_store.hot_state_kv_db;
+        if let Some(version) = get_state_kv_commit_progress(hot_db)? {
+            return Ok(Some(version));
+        }
+        // A crash during the first chunk can leave just a subset of shards written.
+        // Each shard records its version in the same batch as its rows.
+        for shard_id in 0..hot_db.num_shards() {
+            if let Some(version) = get_progress(
+                hot_db.db_shard(shard_id),
+                &DbMetadataKey::StateKvShardCommitProgress(shard_id),
+            )? {
+                return Ok(Some(version));
+            }
+        }
+        Ok(None)
     }
 
     pub fn get_in_progress_state_kv_snapshot_version(&self) -> Result<Option<Version>> {
