@@ -1292,6 +1292,29 @@ mod tests {
         assert_eq!((items, bytes), (0, 0));
     }
 
+    #[test]
+    fn test_usage_delta_old_slot_in_overlay() {
+        // The key was created in the speculative chain after the cached read, then evicted.
+        let k = key("a");
+        let cold = StateSlot::new(k.clone(), StateSlotKind::ColdOccupied {
+            value_version: 1,
+            value: val(b"x"),
+        });
+        let (base, top) = layers(&[(khash(&k), cold)]);
+        let overlay = top.view_layers_after(&base);
+        let cache = StateCacheShard::new();
+        cache_vacant(&cache, &k);
+
+        let op = BaseStateOp::Modification(val(b"yyyy"));
+        let mut updates = HashMap::new();
+        updates.insert(&k, upd(2, &op));
+
+        // The overlay is newer than the cache, so this is an overwrite.
+        let (items, bytes) = empty_updater(&overlay, &cache).usage_delta(&updates);
+        assert_eq!(items, 0);
+        assert_eq!(bytes, val(b"yyyy").size() as i64 - val(b"x").size() as i64);
+    }
+
     // ===== State / LedgerState accessors and invariants =====
 
     #[test]
@@ -1369,9 +1392,21 @@ mod tests {
         max_bytes: u64,
         refresh_interval_versions: Version,
     ) -> BaseStateOp {
+        on_chain_config_op_per_shard(
+            vec![max_items; NUM_STATE_SHARDS],
+            vec![max_bytes; NUM_STATE_SHARDS],
+            refresh_interval_versions,
+        )
+    }
+
+    fn on_chain_config_op_per_shard(
+        max_items_per_shard: Vec<u64>,
+        max_bytes_per_shard: Vec<u64>,
+        refresh_interval_versions: Version,
+    ) -> BaseStateOp {
         let config = OnChainHotStateConfig::V1(HotStateConfigV1 {
-            max_items_per_shard: vec![max_items; NUM_STATE_SHARDS],
-            max_bytes_per_shard: vec![max_bytes; NUM_STATE_SHARDS],
+            max_items_per_shard,
+            max_bytes_per_shard,
             refresh_interval_versions,
             max_promotion_bytes_per_block: 0,
             defer_cold_writes_to_eviction: false,
@@ -1457,6 +1492,51 @@ mod tests {
     }
 
     #[test]
+    fn test_on_chain_config_limits_are_per_shard() {
+        // 4 keys in each shard.
+        let keys = (0..NUM_STATE_SHARDS)
+            .flat_map(|shard_id| {
+                (0..)
+                    .map(|i| key(&format!("k{i}")))
+                    .filter(move |k| k.get_shard_id() == shard_id)
+                    .take(4)
+            })
+            .collect_vec();
+        let config_shard = ON_CHAIN_CONFIG_KEY.get_shard_id();
+
+        // Each of `keys` takes 33 bytes (key hash and a 1-byte value), so either cap keeps
+        // `shard_id % 5` items in a shard.
+        let num_kept = |shard_id: usize| shard_id % 5;
+        let item_caps = (0..NUM_STATE_SHARDS)
+            .map(|i| num_kept(i) as u64)
+            .collect_vec();
+        let byte_caps = (0..NUM_STATE_SHARDS)
+            .map(|i| 33 * num_kept(i) as u64)
+            .collect_vec();
+        for (max_items, max_bytes, capped_by_bytes) in [
+            (item_caps, vec![u64::MAX; NUM_STATE_SHARDS], false),
+            (vec![100; NUM_STATE_SHARDS], byte_caps, true),
+        ] {
+            let empty = LedgerState::new_empty(TEST_CONFIG);
+            let write_sets = [creations(&keys), vec![(
+                ON_CHAIN_CONFIG_KEY.clone(),
+                on_chain_config_op_per_shard(max_items, max_bytes, 100),
+            )]];
+            let (state, ..) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1]);
+
+            for shard_id in 0..NUM_STATE_SHARDS {
+                // The config is the newest in its shard, and alone exceeds any of the byte caps.
+                let num_hot = if capped_by_bytes && shard_id == config_shard {
+                    0
+                } else {
+                    num_kept(shard_id)
+                };
+                assert_eq!(state.num_hot_items(shard_id), num_hot);
+            }
+        }
+    }
+
+    #[test]
     fn test_on_chain_config_change_applies_to_later_updates() {
         let empty = LedgerState::new_empty(TEST_CONFIG);
         let k = key("a");
@@ -1530,6 +1610,37 @@ mod tests {
         assert!((0..NUM_STATE_SHARDS).all(|i| one_batch.last_checkpoint().num_hot_items(i) <= 2));
     }
 
+    #[test]
+    fn test_on_chain_config_changes_twice_in_batch() {
+        // Away from the config key's shard, so only these keys count.
+        let shard_id = (ON_CHAIN_CONFIG_KEY.get_shard_id() + 1) % NUM_STATE_SHARDS;
+        let keys = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == shard_id)
+            .take(4)
+            .collect_vec();
+        let config_change = |max_items| {
+            vec![(
+                ON_CHAIN_CONFIG_KEY.clone(),
+                on_chain_config_op(max_items, u64::MAX, 100),
+            )]
+        };
+        let empty = LedgerState::new_empty(TEST_CONFIG);
+        // One block per version, like replaying across two reconfigs.
+        let write_sets = [creations(&keys), config_change(2), config_change(1)];
+        let (state, updates, _) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 1, 2]);
+
+        // Each change evicts at its own checkpoint.
+        let num_evictions = updates.shards[shard_id]
+            .iter()
+            .map(|block| block.evictions.len())
+            .collect_vec();
+        assert_eq!(num_evictions, vec![0, 2, 1]);
+        assert_eq!(state.num_hot_items(shard_id), 1);
+        // The last one stays in effect.
+        assert_eq!(state.hot_state_config.max_items(shard_id), 1);
+    }
+
     // ===== hot state updates per block =====
 
     #[test]
@@ -1580,6 +1691,53 @@ mod tests {
         assert_eq!(insertion(2, &a), (2, None));
         assert_eq!(blocks[2].evictions.len(), 1);
         assert_eq!(eviction(2, &b), (2, Some(1)));
+    }
+
+    #[test]
+    fn test_hot_state_updates_merged_within_block() {
+        let [a, b, c] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(3)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 1,
+            ..TEST_CONFIG
+        });
+        let modify = |k: &StateKey, v: &[u8]| (k.clone(), BaseStateOp::Modification(val(v)));
+        // Blocks [v0], [v1, v2] and [v3, v4].
+        let write_sets = [
+            creations(std::slice::from_ref(&a)),
+            vec![modify(&a, b"a1")],
+            vec![modify(&a, b"a2")],
+            creations(std::slice::from_ref(&b)),
+            creations(std::slice::from_ref(&c)),
+        ];
+        let (_state, updates, _) = apply_write_sets(&empty, &empty, &write_sets, vec![0, 2, 4]);
+
+        let blocks = &updates.shards[0];
+        let insertion = |block: usize, k: &StateKey| {
+            let op = &blocks[block].insertions[&khash(k)];
+            (op.value.hot_since_version(), op.superseded_version)
+        };
+        let eviction = |block: usize, k: &StateKey| {
+            let op = &blocks[block].evictions[&khash(k)];
+            (op.eviction_version, op.superseded_version)
+        };
+
+        // The hot KV only has the row from block 0 for the two writes to supersede.
+        assert_eq!(blocks[1].insertions.len(), 1);
+        assert_eq!(insertion(1, &a), (2, Some(0)));
+        assert!(blocks[1].evictions.is_empty());
+
+        // `b` is written and evicted in the same block, so it never gets a row to supersede.
+        assert_eq!(blocks[2].insertions.len(), 1);
+        assert_eq!(insertion(2, &c), (4, None));
+        assert_eq!(blocks[2].evictions.len(), 2);
+        assert_eq!(eviction(2, &a), (4, Some(2)));
+        assert_eq!(eviction(2, &b), (4, None));
     }
 
     #[test]
@@ -1675,5 +1833,71 @@ mod tests {
                 assert!(blocks.iter().all(Vec::is_empty));
             }
         }
+    }
+
+    // ===== on top of earlier batches =====
+
+    #[test]
+    fn test_usage_with_old_values_in_overlay() {
+        let empty = LedgerState::new_empty(TEST_CONFIG);
+        let [a, b] = [key("a"), key("b")];
+        let write_sets = [creations(&[a.clone(), b.clone()])];
+        let (state, ..) = apply_write_sets(&empty, &empty, &write_sets, vec![0]);
+        assert_eq!(state.usage().items(), 2);
+        assert_eq!(
+            state.usage().bytes(),
+            a.size() + b.size() + 2 * val(b"v").size()
+        );
+
+        // Nothing is persisted or read for these writes, so only the overlay has the old values.
+        let write_sets = [vec![
+            (a.clone(), BaseStateOp::Modification(val(b"longer"))),
+            (b.clone(), WriteOp::legacy_deletion().into_base_op()),
+        ]];
+        let (state, ..) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        assert_eq!(state.usage().items(), 1);
+        assert_eq!(state.usage().bytes(), a.size() + val(b"longer").size());
+    }
+
+    #[test]
+    fn test_evicted_key_is_cold_in_later_batches() {
+        let [a, b] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(2)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 1,
+            ..TEST_CONFIG
+        });
+        let write_sets = [creations(std::slice::from_ref(&a))];
+        let (state, ..) = apply_write_sets(&empty, &empty, &write_sets, vec![0]);
+        // Writing `b` evicts `a`.
+        let write_sets = [creations(std::slice::from_ref(&b))];
+        let (state, hot, _) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        assert_eq!(hot.shards[0][0].evictions[&khash(&a)].eviction_version, 1);
+
+        // A promotion brings `a` back with the value written at v0, superseding no hot row.
+        let write_sets = [vec![(a.clone(), BaseStateOp::MakeHot)]];
+        let (promoted, hot, cold) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        let op = &hot.shards[0][0].insertions[&khash(&a)];
+        assert_eq!(op.value, HotStateValue::new(Some(val(b"v")), 2));
+        assert_eq!(op.value_version, Some(0));
+        assert_eq!(op.superseded_version, None);
+        assert!(cold.shards[0][0].is_empty());
+        assert_eq!(promoted.latest_hot_key(0), Some(khash(&a)));
+
+        // A write instead supersedes the cold row at v0.
+        let write_sets = [vec![(a.clone(), BaseStateOp::Modification(val(b"a2")))]];
+        let (_state, hot, cold) = apply_write_sets(&empty, &state, &write_sets, vec![0]);
+        let op = &hot.shards[0][0].insertions[&khash(&a)];
+        assert_eq!(op.superseded_version, None);
+        assert_eq!(cold_writes_summary(&cold.shards[0][0]), vec![(
+            2,
+            Some(val(b"a2")),
+            Some(0)
+        )]);
     }
 }
