@@ -89,8 +89,11 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
         "pq_slim_egress_bls_2" => Some(pq_slim_cadence_test(false)),
-        "pq_slim_max_load_2" => Some(pq_slim_max_load_test(false)),
-        "pq_slim_paced_max_load_falcon_2" => Some(pq_slim_max_load_test(true)),
+        "pq_slim_max_load_2" => Some(pq_slim_max_load_test(false, None)),
+        "pq_slim_paced_max_load_falcon_2" => Some(pq_slim_max_load_test(true, None)),
+        "pq_slim_paced_max_load_falcon_2_block_6000" => {
+            Some(pq_slim_max_load_test(true, Some(6_000)))
+        },
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -438,7 +441,7 @@ fn pq_slim_cadence_test(paced: bool) -> ForgeConfig {
     pq_slim_buffer_test(2, paced).add_network_test(ReportConsensusEgressAndCadence { paced })
 }
 
-fn pq_slim_max_load_test(paced: bool) -> ForgeConfig {
+fn pq_slim_max_load_test(paced: bool, max_block_txns_after_filtering: Option<u64>) -> ForgeConfig {
     let mut suite = pq_slim_cadence_test(paced);
     let validator_config = suite.validator_override_node_config_fn.take();
     let max_load = suite.get_emit_job().clone().mode(EmitJobMode::MaxLoad {
@@ -458,6 +461,20 @@ fn pq_slim_max_load_test(paced: bool) -> ForgeConfig {
             consensus.quorum_store.sender_max_batch_txns = base.quorum_store.sender_max_batch_txns;
             consensus.quorum_store.receiver_max_batch_txns =
                 base.quorum_store.receiver_max_batch_txns;
+            if let Some(max_txns) = max_block_txns_after_filtering {
+                // Allow room for duplicate transactions across batches before filtering.
+                consensus.max_sending_block_txns = 2 * max_txns;
+                consensus.max_receiving_block_txns = 2 * consensus.max_sending_block_txns;
+                consensus.max_sending_block_txns_after_filtering = max_txns;
+                consensus.max_sending_opt_block_txns_after_filtering = max_txns;
+                consensus.max_sending_inline_txns = max_txns;
+                for backpressure in &mut consensus.pipeline_backpressure {
+                    backpressure.max_sending_block_txns_after_filtering_override = max_txns;
+                }
+                if let Some(backpressure) = &mut consensus.execution_backpressure {
+                    backpressure.txn_limit = None;
+                }
+            }
         }))
         .add_network_test(ReportConsensusRoundAdvances)
 }
@@ -544,6 +561,8 @@ impl NetworkTest for ReportConsensusEgressAndCadence {
             .sequence_number;
         let mut next = state.oldest_block_height.max(1); // Skip the genesis event.
         let mut timestamps = Vec::new();
+        let mut previous_version = None;
+        let mut block_version_deltas = Vec::new();
         while next <= last {
             let limit = (last - next + 1).min(1000) as u16;
             let events = client
@@ -557,6 +576,10 @@ impl NetworkTest for ReportConsensusEgressAndCadence {
                     "Missing block event at sequence {next}"
                 );
                 timestamps.push(block.event.proposed_time());
+                if let Some(previous) = previous_version {
+                    block_version_deltas.push(block.version - previous);
+                }
+                previous_version = Some(block.version);
                 next += 1;
             }
         }
@@ -586,6 +609,18 @@ impl NetworkTest for ReportConsensusEgressAndCadence {
             "Committed block cadence blocks={} elapsed_secs={:.3} avg_blocks_per_sec={average:.3} peak_rolling_blocks_per_sec={peak_blocks}",
             timestamps.len(),
             elapsed_usecs as f64 / 1_000_000.0,
+        ))
+        .await;
+        let mean_block_version_delta =
+            block_version_deltas.iter().sum::<u64>() as f64 / block_version_deltas.len() as f64;
+        let max_block_version_delta = block_version_deltas.iter().copied().max().unwrap_or(0);
+        let blocks_above_5000 = block_version_deltas
+            .iter()
+            .filter(|&&size| size > 5_000)
+            .count();
+        ctx.report_text(format!(
+            "Committed block ledger transactions blocks={} avg={mean_block_version_delta:.2} max={max_block_version_delta} above_5000={blocks_above_5000}",
+            block_version_deltas.len(),
         ))
         .await;
         anyhow::ensure!(
