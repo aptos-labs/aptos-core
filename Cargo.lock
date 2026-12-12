@@ -798,7 +798,7 @@ dependencies = [
  "criterion",
  "crossbeam",
  "dashmap 7.0.0-rc2",
- "derivative",
+ "educe 0.8.2",
  "fail",
  "hashbrown 0.17.2",
  "itertools 0.15.0",
@@ -1175,7 +1175,6 @@ dependencies = [
  "aptos-short-hex-str",
  "aptos-types",
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
- "derivative",
  "fail",
  "futures",
  "itertools 0.15.0",
@@ -1738,7 +1737,7 @@ dependencies = [
  "chrono",
  "clap 4.6.7",
  "dashmap 7.0.0-rc2",
- "derivative",
+ "educe 0.8.2",
  "futures",
  "hyper 0.14.28",
  "indicatif",
@@ -4921,8 +4920,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aptos-protos 1.3.1",
- "derivative",
  "derive_builder",
+ "educe 0.8.2",
  "lz4",
  "memchr",
  "once_cell",
@@ -5139,7 +5138,7 @@ dependencies = [
  "criterion",
  "crossbeam-utils",
  "dashmap 7.0.0-rc2",
- "derivative",
+ "educe 0.8.2",
  "fail",
  "fixed",
  "fxhash",
@@ -5425,7 +5424,7 @@ dependencies = [
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
  "bytes",
  "claims",
- "derivative",
+ "educe 0.8.2",
  "either",
  "move-binary-format",
  "move-core-types",
@@ -5635,7 +5634,7 @@ dependencies = [
  "ark-poly 0.5.0",
  "ark-serialize 0.5.0",
  "ark-std 0.5.0",
- "educe",
+ "educe 0.6.0",
  "fnv",
  "hashbrown 0.15.3",
  "itertools 0.13.0",
@@ -5677,7 +5676,7 @@ dependencies = [
  "ark-std 0.5.0",
  "arrayvec 0.7.8",
  "digest 0.10.7",
- "educe",
+ "educe 0.6.0",
  "itertools 0.13.0",
  "num-bigint 0.4.4",
  "num-traits",
@@ -5768,7 +5767,7 @@ dependencies = [
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
  "ark-std 0.5.0",
- "educe",
+ "educe 0.6.0",
  "fnv",
  "hashbrown 0.15.3",
  "rayon",
@@ -9159,6 +9158,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "educe"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a00371d2607edea062396ef1ce6ade65c8e915ac7a1277daa198208420f682c6"
+dependencies = [
+ "enum-ordinalize",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9233,22 +9244,22 @@ dependencies = [
 
 [[package]]
 name = "enum-ordinalize"
-version = "4.3.0"
+version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fea0dcfa4e54eeb516fe454635a95753ddd39acda650ce703031c6973e315dd5"
+checksum = "89dd01549b09589510cf0647475075d12071456586d70f5c75c98ae2a5537677"
 dependencies = [
  "enum-ordinalize-derive",
 ]
 
 [[package]]
 name = "enum-ordinalize-derive"
-version = "4.3.1"
+version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d28318a75d4aead5c4db25382e8ef717932d0346600cacae6357eb5941bc5ff"
+checksum = "a65863d15a4ce2888bd2f0f543cc963d3879c3a022c8ee43f6141d479a3ac815"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -14436,7 +14447,7 @@ dependencies = [
  "criterion",
  "crossbeam",
  "dashmap 7.0.0-rc2",
- "derivative",
+ "educe 0.8.2",
  "hashbrown 0.17.2",
  "itertools 0.15.0",
  "mockall 0.15.0",
