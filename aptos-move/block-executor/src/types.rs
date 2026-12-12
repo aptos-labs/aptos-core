@@ -1,6 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+use aptos_mvhashmap::types::FastHashSet;
 use move_vm_types::delayed_values::delayed_field_id::DelayedFieldID;
 use std::{
     collections::HashSet,
@@ -16,14 +17,14 @@ pub enum InputOutputKey<K, T> {
 }
 
 pub struct ReadWriteSummary<K, T> {
-    pub reads: HashSet<InputOutputKey<K, T>>,
-    pub writes: HashSet<InputOutputKey<K, T>>,
+    pub reads: FastHashSet<InputOutputKey<K, T>>,
+    pub writes: FastHashSet<InputOutputKey<K, T>>,
 }
 
 impl<K: Eq + Hash, T: Eq + Hash> ReadWriteSummary<K, T> {
     pub fn new(
-        reads: HashSet<InputOutputKey<K, T>>,
-        writes: HashSet<InputOutputKey<K, T>>,
+        reads: FastHashSet<InputOutputKey<K, T>>,
+        writes: FastHashSet<InputOutputKey<K, T>>,
     ) -> Self {
         Self { reads, writes }
     }
