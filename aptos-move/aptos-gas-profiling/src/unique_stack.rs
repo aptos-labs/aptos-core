@@ -48,6 +48,8 @@ impl TransactionGasLog {
     pub fn combine(&self, other: &TransactionGasLog) -> TransactionGasLog {
         TransactionGasLog {
             exec_io: self.exec_io.combine(&other.exec_io),
+            authentication_surcharge: self.authentication_surcharge
+                + other.authentication_surcharge,
             storage: self.storage.combine(&other.storage),
             num_txns: self.num_txns + other.num_txns,
             peak_memory_usage: self.peak_memory_usage.max(other.peak_memory_usage),

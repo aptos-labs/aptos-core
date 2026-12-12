@@ -614,6 +614,7 @@ impl AptosVM {
         gas_meter: &impl AptosGasMeter,
         storage_fee_refund: u64,
     ) -> FeeStatement {
+        // Authentication surcharges are included in gas_used through the gas balance.
         let gas_used = Self::gas_used(txn_data.max_gas_amount(), gas_meter);
         FeeStatement::builder()
             .total_charge_gas_units(gas_used)

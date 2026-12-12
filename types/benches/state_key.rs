@@ -11,7 +11,7 @@ use aptos_types::{
     state_store::state_key::{inner::StateKeyInner, registry::StateKeyRegistry, StateKey},
 };
 use criterion::{criterion_group, criterion_main, Criterion};
-use derivative::Derivative;
+use educe::Educe;
 use fxhash::FxHasher;
 use move_core_types::{
     account_address::AccountAddress, language_storage::StructTag, move_resource::MoveStructType,
@@ -23,16 +23,13 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-#[derive(Clone, Derivative, Eq)]
-#[derivative(Hash, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Educe, Eq)]
+#[educe(Hash, PartialEq, PartialOrd, Ord)]
 pub struct UnCached {
     inner: StateKeyInner,
-    #[derivative(
-        Hash = "ignore",
-        Ord = "ignore",
-        PartialEq = "ignore",
-        PartialOrd = "ignore"
-    )]
+    #[educe(Hash(ignore), Ord(ignore), PartialEq(ignore), PartialOrd(ignore))]
+    // Set at construction, never read.
+    #[allow(dead_code)]
     hash: OnceCell<HashValue>,
 }
 

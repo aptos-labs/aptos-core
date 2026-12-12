@@ -162,6 +162,8 @@ pub struct StorageFees {
 #[derive(Debug, Clone)]
 pub struct TransactionGasLog {
     pub exec_io: ExecutionAndIOCosts,
+    /// Billed authentication surcharge in internal gas units.
+    pub authentication_surcharge: InternalGas,
     pub storage: StorageFees,
     pub num_txns: usize,
     pub peak_memory_usage: AbstractValueSize,

@@ -21,7 +21,7 @@ use aptos_types::{
     contract_event::ContractEvent,
     ledger_info::LedgerInfoWithSignatures,
     proof::{SparseMerkleRangeProof, TransactionAccumulatorRangeProof, TransactionInfoWithProof},
-    state_store::{state_key::StateKey, state_value::StateValue},
+    state_store::{hot_state::HotStateValue, state_key::StateKey, state_value::StateValue},
     transaction::{PersistedAuxiliaryInfo, Transaction, TransactionInfo, Version},
     write_set::WriteSet,
 };
@@ -212,6 +212,33 @@ impl BackupHandler {
     ) -> Result<SparseMerkleRangeProof> {
         self.state_store
             .get_value_range_proof(rightmost_key, version)
+    }
+
+    /// Gets the number of hot state items in the snapshot at `version`.
+    pub fn get_hot_state_item_count(&self, version: Version) -> Result<usize> {
+        self.state_store.get_hot_state_item_count(version)
+    }
+
+    /// Iterate through hot state items in the snapshot at `version`.
+    pub fn get_hot_state_item_iter(
+        &self,
+        version: Version,
+        start_idx: usize,
+        limit: usize,
+    ) -> Result<impl Iterator<Item = Result<(StateKey, HotStateValue)>> + Send + use<>> {
+        self.state_store
+            .get_hot_state_value_chunk_iter(version, start_idx, limit)
+    }
+
+    /// Gets the proof that proves a range of hot state items.
+    pub fn get_hot_state_range_proof(
+        &self,
+        rightmost_key: HashValue,
+        version: Version,
+    ) -> Result<SparseMerkleRangeProof> {
+        self.state_store
+            .hot_state_merkle_db
+            .get_range_proof(rightmost_key, version)
     }
 
     fn position(&self) -> Result<&Arc<PositionBundle>> {

@@ -129,6 +129,7 @@ pub struct StateUpdateRefs<'kv> {
 }
 
 impl<'kv> StateUpdateRefs<'kv> {
+    #[cfg(test)]
     pub(crate) fn all_checkpoint_versions(&self) -> &[Version] {
         &self.all_checkpoint_versions
     }
@@ -201,6 +202,22 @@ impl<'kv> StateUpdateRefs<'kv> {
             .map(|_| self.per_version.num_versions - 1)
     }
 
+    /// The updates in the shard, split into blocks, each with the checkpoint version it ends at.
+    /// Covers all the updates, since the last version is a checkpoint.
+    pub(crate) fn blocks(
+        &self,
+        shard_id: usize,
+    ) -> impl Iterator<Item = (Version, &[(&'kv StateKey, StateUpdateRef<'kv>)])> {
+        let mut rest = self.per_version.shards[shard_id].as_slice();
+        self.all_checkpoint_versions.iter().map(move |&checkpoint| {
+            // Sorted by version.
+            let (block, tail) =
+                rest.split_at(rest.partition_point(|(_k, u)| u.version <= checkpoint));
+            rest = tail;
+            (checkpoint, block)
+        })
+    }
+
     fn batch_updates(
         per_version_updates: &PerVersionStateUpdateRefs<'kv>,
     ) -> BatchedStateUpdateRefs<'kv> {
@@ -224,11 +241,11 @@ impl<'kv> StateUpdateRefs<'kv> {
                         continue;
                     }
 
-                    // A hotness op must not overwrite an earlier value write to the same key, which
-                    // already makes it hot. This is expected: the block epilogue promotes keys it
-                    // reads, even if written earlier in the block (e.g. `CurrentTimeMicroseconds`).
-                    // TODO(HotState): also double check this logic for state sync later. For now
-                    // we do not output hotness ops for state sync.
+                    // A hotness op after a value write to the same key is expected: the block
+                    // epilogue promotes keys it reads, even if written earlier in the block (e.g.
+                    // `CurrentTimeMicroseconds`), and a later block in the chunk can promote a key
+                    // that an earlier one wrote. Keep the write, as the batch is for the latest
+                    // value of each key. Hotness and evictions come from the per-version updates.
                     match dedupped.entry(k) {
                         Entry::Occupied(mut entry) => {
                             if entry.get().state_op.is_value_write_op() {
@@ -251,11 +268,12 @@ impl<'kv> StateUpdateRefs<'kv> {
 mod tests {
     use super::{BatchedStateUpdateRefs, StateUpdateRefs};
     use aptos_types::{
-        state_store::{state_key::StateKey, state_value::StateValueMetadata},
+        state_store::{state_key::StateKey, state_value::StateValueMetadata, NUM_STATE_SHARDS},
         transaction::Version,
         write_set::{WriteOp, WriteSet, WriteSetMut},
     };
     use bytes::Bytes;
+    use itertools::Itertools;
 
     fn write_set(kvs: &[(&str, &str)]) -> WriteSet {
         WriteSetMut::from_iter(kvs.iter().map(|(key, value)| {
@@ -321,6 +339,48 @@ mod tests {
         verify_batching(for_last_checkpoint, "A", 12, "A2");
         verify_batching(for_last_checkpoint, "B", 13, "B3");
         verify_batching(for_last_checkpoint, "C", 13, "C3");
+    }
+
+    #[test]
+    fn test_blocks() {
+        let v0 = write_set(&[("A", "A0"), ("B", "B0")]);
+        let v1 = write_set(&[("A", "A1")]);
+        let v2 = write_set(&[]);
+        let v3 = write_set(&[("B", "B3"), ("C", "C3")]);
+        // At versions 10 to 13, in blocks [v0, v1], [v2] and [v3].
+        let ret = StateUpdateRefs::index_write_sets(10, vec![&v0, &v1, &v2, &v3], 4, vec![1, 2, 3]);
+        let expected_blocks = [vec![(10, "A"), (10, "B"), (11, "A")], vec![], vec![
+            (13, "B"),
+            (13, "C"),
+        ]];
+
+        for shard_id in 0..NUM_STATE_SHARDS {
+            let blocks = ret
+                .blocks(shard_id)
+                .map(|(checkpoint, updates)| {
+                    let updates = updates
+                        .iter()
+                        .map(|(k, u)| (u.version, *k.crypto_hash_ref()))
+                        .collect_vec();
+                    (checkpoint, updates)
+                })
+                .collect_vec();
+            let expected = [11, 12, 13]
+                .into_iter()
+                .zip(&expected_blocks)
+                .map(|(checkpoint, updates)| {
+                    let updates = updates
+                        .iter()
+                        .map(|(v, k)| (*v, StateKey::raw(k.as_bytes())))
+                        .filter(|(_v, k)| k.get_shard_id() == shard_id)
+                        .map(|(v, k)| (v, *k.crypto_hash_ref()))
+                        .sorted()
+                        .collect_vec();
+                    (checkpoint, updates)
+                })
+                .collect_vec();
+            assert_eq!(blocks, expected);
+        }
     }
 
     #[test]
