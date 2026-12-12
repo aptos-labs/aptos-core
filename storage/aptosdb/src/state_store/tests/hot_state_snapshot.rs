@@ -4,8 +4,16 @@
 //! Tests for the hot state snapshot APIs used by fast sync to serve and restore hot state.
 
 use crate::{
-    db::test_helper::arb_blocks_to_commit_with_params, pruner::PrunerManager,
-    state_store::StateStore, AptosDB,
+    db::test_helper::arb_blocks_to_commit_with_params,
+    get_restore_handler::GetRestoreHandler,
+    pruner::PrunerManager,
+    schema::{
+        hot_state_value_by_key_hash::HotStateEntry,
+        state_value_by_key_hash::StateValueByKeyHashSchema,
+    },
+    state_store::StateStore,
+    utils::truncation_helper::get_state_kv_commit_progress,
+    AptosDB,
 };
 use aptos_config::config::{
     HotStateConfig, RocksdbConfigs, StorageDirPaths, BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
@@ -18,7 +26,10 @@ use aptos_crypto::{
 use aptos_jellyfish_merkle::{
     mock_tree_store::MockTreeStore, restore::JellyfishMerkleRestore, JellyfishMerkleTree,
 };
-use aptos_storage_interface::{DbReader, DbWriter, Result as DbResult, StateKind};
+use aptos_schemadb::batch::WriteBatch;
+use aptos_storage_interface::{
+    DbReader, DbWriter, Result as DbResult, StateKind, StateSnapshotReceiver,
+};
 use aptos_temppath::TempPath;
 use aptos_types::{
     aggregate_signature::AggregateSignature,
@@ -723,6 +734,113 @@ fn test_hot_state_restore() {
     drop(dst);
     let reopened = open_persistent_hot_state_db(&tmp_dst);
     assert_hot_state_activated(&reopened, &expected_final, expected_root);
+}
+
+/// A restore from backups can leave the cold values at the versions they were written at, which
+/// the restored hot entries then have to point at.
+#[test]
+fn test_hot_state_restore_from_backup() {
+    let tmp_src = TempPath::new();
+    let src = AptosDB::new_for_test(&tmp_src);
+    let version = commit_blocks(&src, vec![
+        vec![(key("a"), Some(val(b"a0"))), (key("b"), Some(val(b"b0")))],
+        vec![(key("c"), Some(val(b"c1"))), (key("b"), None)],
+        vec![(key("d"), Some(val(b"d2")))],
+    ]);
+    let root_hash = src
+        .state_store
+        .hot_state_merkle_db
+        .get_root_hash(version)
+        .unwrap();
+    let expected = collect_paged(&src, version, usize::MAX);
+    let chunks = collect_chunks_with_proof(&src, version, 2);
+    let restore = |dst: &Arc<AptosDB>| {
+        let mut receiver = dst
+            .get_restore_handler()
+            .get_hot_state_restore_receiver(version, root_hash)?;
+        for chunk in &chunks {
+            receiver.add_chunk(chunk.raw_values.clone(), chunk.proof.clone())?;
+        }
+        receiver.finish()
+    };
+
+    // Without the cold values, the hot ones can't be in sync with them.
+    let tmp_dst = TempPath::new();
+    let dst = Arc::new(open_persistent_hot_state_db(&tmp_dst));
+    restore(&dst).unwrap_err();
+    drop(dst);
+
+    let tmp_dst = TempPath::new();
+    let dst = Arc::new(open_persistent_hot_state_db(&tmp_dst));
+    let mut cold_versions = HashMap::new();
+    let mut batches = dst.state_kv_db.new_sharded_native_batches();
+    for (key, hot_value) in &expected {
+        if hot_value.value_opt().is_none() {
+            continue;
+        }
+        let (cold_version, cold_value) = src
+            .state_kv_db
+            .get_state_value_row_by_version(key, version)
+            .unwrap()
+            .unwrap();
+        batches[key.get_shard_id()]
+            .put::<StateValueByKeyHashSchema>(&(key.hash(), cold_version), &cold_value)
+            .unwrap();
+        cold_versions.insert(key.clone(), cold_version);
+    }
+    dst.state_kv_db.commit(version, None, batches).unwrap();
+    assert!(cold_versions.values().any(|v| *v < version));
+
+    restore(&dst).unwrap();
+    assert_eq!(collect_paged(&dst, version, usize::MAX), expected);
+    for (key, hot_value) in &expected {
+        let (hot_since_version, entry) = dst
+            .hot_state_kv_db
+            .get_hot_state_entry_by_version(key.hash(), version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hot_since_version, hot_value.hot_since_version());
+        match entry.unwrap() {
+            HotStateEntry::Occupied {
+                value,
+                value_version,
+                ..
+            } => {
+                assert_eq!(Some(&value), hot_value.value_opt());
+                assert_eq!(value_version, cold_versions[key]);
+            },
+            HotStateEntry::Vacant { .. } => assert!(hot_value.value_opt().is_none()),
+        }
+    }
+
+    // A resumed restore gets here again.
+    restore(&dst).unwrap();
+    assert_eq!(collect_paged(&dst, version, usize::MAX), expected);
+}
+
+/// A state snapshot without hot state leaves an empty one for later commits to build on.
+#[test]
+fn test_restore_handler_writes_empty_hot_state() {
+    let tmp = TempPath::new();
+    let db = Arc::new(open_persistent_hot_state_db(&tmp));
+    let handler = db.get_restore_handler();
+    let version = 5;
+    handler.write_empty_hot_state(version).unwrap();
+    assert_eq!(
+        db.state_store
+            .hot_state_merkle_db
+            .get_root_hash(version)
+            .unwrap(),
+        *SPARSE_MERKLE_PLACEHOLDER_HASH
+    );
+    assert_eq!(db.get_hot_state_item_count(version).unwrap(), 0);
+    let kv_commit_progress = || get_state_kv_commit_progress(&db.hot_state_kv_db).unwrap();
+    assert_eq!(kv_commit_progress(), Some(version));
+
+    // A resumed restore gets here again, after replaying past the snapshot.
+    db.hot_state_kv_db.write_progress(version + 3).unwrap();
+    handler.write_empty_hot_state(version).unwrap();
+    assert_eq!(kv_commit_progress(), Some(version + 3));
 }
 
 #[test]
