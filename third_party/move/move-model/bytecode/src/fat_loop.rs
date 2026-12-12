@@ -26,7 +26,7 @@ use move_binary_format::file_format::CodeOffset;
 use move_model::{
     ast,
     ast::TempIndex,
-    model::{FunId, Parameter, QualifiedId, QualifiedInstId, StructId},
+    model::{FunId, FunctionEnv, GlobalEnv, Parameter, QualifiedId, QualifiedInstId, StructId},
     pragmas::UNROLL_PRAGMA,
     ty::Type,
 };
@@ -517,7 +517,8 @@ impl FatLoopBuilder<'_> {
 
     /// Collect global memories that may be modified during loop execution:
     /// directly through resource operations and write-backs to global roots,
-    /// or transitively through called functions (per their usage analysis).
+    /// or transitively through called functions (per their usage analysis, or
+    /// for natives and intrinsics, per their declared frames).
     /// Intrinsic memory is skipped — it is not modeled as regular global
     /// memory. Requires the targets holder; returns empty without one.
     fn collect_loop_memory(
@@ -598,7 +599,30 @@ impl FatLoopBuilder<'_> {
                     },
                     Operation::Function(mid, fid, inst) => {
                         let callee = env.get_function(mid.qualified(*fid));
-                        if callee.is_native() || callee.is_intrinsic() || callee.is_struct_api() {
+                        if callee.is_struct_api() {
+                            continue;
+                        }
+                        if callee.is_native_or_intrinsic() {
+                            // The usage summary of a native or intrinsic omits
+                            // what its contract declares it writes: take its
+                            // frames, and what the closures passed to it write.
+                            let (writes, wildcard) = native_frame_writes(env, &callee, inst);
+                            for mem in writes {
+                                add(mem);
+                            }
+                            for closure in srcs.iter().filter_map(|src| closures.get(src)) {
+                                for mem in &closure.writes {
+                                    add(mem.clone());
+                                }
+                            }
+                            // A wildcard frame is resolved against the enclosing
+                            // function's own accessed footprint, as for invokes.
+                            if wildcard {
+                                let self_usage = usage_analysis::get_memory_usage(func_target);
+                                for mem in self_usage.accessed.all.iter() {
+                                    add(mem.clone());
+                                }
+                            }
                             continue;
                         }
                         // The callee's `invoke_frame` carries `modifies_of`
@@ -761,10 +785,20 @@ impl FatLoopBuilder<'_> {
                                         continue;
                                     }
                                     let callee = env.get_function(mid.qualified(*fid));
-                                    if callee.is_native()
-                                        || callee.is_intrinsic()
-                                        || callee.is_struct_api()
-                                    {
+                                    if callee.is_struct_api() {
+                                        continue;
+                                    }
+                                    if callee.is_native_or_intrinsic() {
+                                        let (writes, wildcard) =
+                                            native_frame_writes(env, &callee, inst);
+                                        closure_widen |= wildcard;
+                                        for mem in writes {
+                                            if creator_is_current || mem_is_closed(&mem) {
+                                                closure_mems.push(mem);
+                                            } else {
+                                                closure_widen = true;
+                                            }
+                                        }
                                         continue;
                                     }
                                     let callee_id = callee.get_qualified_id();
@@ -925,4 +959,37 @@ impl FatLoopBuilder<'_> {
         }
         results
     }
+}
+
+/// The memory a call to the native or intrinsic `callee` at `inst` may write by its
+/// contract: its `modifies` frame, and the `modifies_of` frames of its function-typed
+/// parameters, as the function values passed for them may run during the call. The
+/// flag is set when one of these frames is a wildcard.
+fn native_frame_writes(
+    env: &GlobalEnv,
+    callee: &FunctionEnv,
+    inst: &[Type],
+) -> (Vec<QualifiedInstId<StructId>>, bool) {
+    let mut writes = vec![];
+    let mut wildcard = false;
+    if let Some(frame) = callee.get_frame_spec() {
+        wildcard |= frame.modifies_all;
+        for target in &frame.modifies_targets {
+            if let Type::Struct(mid, sid, targs) =
+                env.get_node_type(target.node_id()).skip_reference()
+            {
+                writes.push(mid.qualified_inst(*sid, targs.clone()).instantiate(inst));
+            }
+        }
+    }
+    for access in callee.get_fun_param_access_of() {
+        wildcard |= access.frame_spec.modifies_all;
+        writes.extend(
+            access
+                .old_memory
+                .iter()
+                .map(|mem| mem.instantiate_ref(inst)),
+        );
+    }
+    (writes, wildcard)
 }
