@@ -24,6 +24,7 @@ testing = []
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
 aptos-crypto-derive = { workspace = true }
+aptos-mldsa-native = { workspace = true }
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 ark-bls12-381 = { workspace = true }
 ark-bn254 = { workspace = true }
@@ -80,6 +81,7 @@ thiserror = { workspace = true }
 tiny-keccak = { workspace = true }
 typenum = { workspace = true }
 x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
@@ -140,6 +142,10 @@ harness = false
 
 [[bench]]
 name = "hash_pair"
+harness = false
+
+[[bench]]
+name = "ml_dsa_44"
 harness = false
 
 [[bench]]
