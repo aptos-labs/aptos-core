@@ -93,7 +93,7 @@ fn resolve_fun_value_ctor(env: &GlobalEnv, ctor: &str) -> Option<FunValueSource>
     }
     for fields in info.fun_struct_field_infos.values() {
         for field in fields {
-            if boogie_struct_field_name(env, &field.struct_id, field.field_sym) == ctor {
+            if boogie_struct_field_name(env, field) == ctor {
                 return Some(FunValueSource::StructField(
                     field.struct_id.clone(),
                     field.field_sym,

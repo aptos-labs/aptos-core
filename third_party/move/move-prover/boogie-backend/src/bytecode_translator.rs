@@ -155,34 +155,21 @@ pub struct StructTranslator<'env> {
 /// `!aborts_of<f>(..) ==> result_of<f>(..) <= y`) translates to the right
 /// bool-returning / int-returning Boogie functions for each call.
 struct BpAxiomCtx<'a> {
-    struct_id: &'a QualifiedInstId<StructId>,
-    field_sym: Symbol,
+    info: &'a StructFieldInfo,
 }
 
 impl BpAxiomCtx<'_> {
     /// The type instantiation to apply to node types read from the invariant
     /// body: the declaring struct's instantiation.
     fn struct_inst(&self) -> &[Type] {
-        &self.struct_id.inst
+        &self.info.struct_id.inst
     }
 
     fn bp_fun_name(&self, env: &GlobalEnv, kind: BehaviorKind) -> String {
         if kind == BehaviorKind::ResultOf {
-            boogie_struct_field_result_fun_name(
-                env,
-                self.struct_id,
-                self.field_sym,
-                &self.struct_id.inst,
-                false,
-            )
+            boogie_struct_field_result_fun_name(env, self.info, &self.info.struct_id.inst, false)
         } else {
-            boogie_struct_field_spec_fun_name(
-                env,
-                self.struct_id,
-                self.field_sym,
-                kind,
-                &self.struct_id.inst,
-            )
+            boogie_struct_field_spec_fun_name(env, self.info, kind, &self.info.struct_id.inst)
         }
     }
 }
@@ -957,7 +944,7 @@ impl<'env> BoogieTranslator<'env> {
             emitln!(
                 self.writer,
                 "{}(n: int){}",
-                boogie_struct_field_name(self.env, &info.struct_id, info.field_sym),
+                boogie_struct_field_name(self.env, info),
                 if is_last { "" } else { "," }
             );
         }
@@ -1005,14 +992,15 @@ impl<'env> BoogieTranslator<'env> {
         // Parameters and struct fields have no known identity: two of them, or one and a
         // closure, may hold the same function value although their constructors differ.
         let suffix = boogie_type_suffix(self.env, fun_type, false);
-        let unknown_variants: Vec<String> =
-            fun_param_infos
-                .iter()
-                .map(|info| boogie_fun_param_name(self.env, &info.fun, info.param_sym))
-                .chain(struct_field_infos.iter().map(|info| {
-                    boogie_struct_field_name(self.env, &info.struct_id, info.field_sym)
-                }))
-                .collect();
+        let unknown_variants: Vec<String> = fun_param_infos
+            .iter()
+            .map(|info| boogie_fun_param_name(self.env, &info.fun, info.param_sym))
+            .chain(
+                struct_field_infos
+                    .iter()
+                    .map(|info| boogie_struct_field_name(self.env, info)),
+            )
+            .collect();
         let may_be_equal = if unknown_variants.is_empty() {
             String::new()
         } else {
@@ -1091,7 +1079,7 @@ impl<'env> BoogieTranslator<'env> {
                 clauses.push(format!("(v1 is {} && v2 is {})", name, name));
             }
             for info in struct_field_infos.iter() {
-                let name = boogie_struct_field_name(self.env, &info.struct_id, info.field_sym);
+                let name = boogie_struct_field_name(self.env, info);
                 clauses.push(format!(
                     "(v1 is {} && v2 is {} && v1->n == v2->n)",
                     name, name
@@ -1465,7 +1453,7 @@ impl<'env> BoogieTranslator<'env> {
         for (idx, info) in struct_field_infos.iter().enumerate() {
             let is_last = closure_count + param_count + idx == total_variants - 1;
             let is_only = total_variants == 1;
-            let ctor_name = boogie_struct_field_name(self.env, &info.struct_id, info.field_sym);
+            let ctor_name = boogie_struct_field_name(self.env, info);
             if is_only {
                 // Single variant: emit body directly without any block
             } else if is_last {
@@ -1502,32 +1490,20 @@ impl<'env> BoogieTranslator<'env> {
 
             let aborts_name = boogie_struct_field_spec_fun_name(
                 self.env,
-                &info.struct_id,
-                info.field_sym,
+                info,
                 BehaviorKind::AbortsOf,
                 &info.struct_id.inst,
             );
             let ensures_name = boogie_struct_field_spec_fun_name(
                 self.env,
-                &info.struct_id,
-                info.field_sym,
+                info,
                 BehaviorKind::EnsuresOf,
                 &info.struct_id.inst,
             );
-            let result_fun_name = boogie_struct_field_result_fun_name(
-                self.env,
-                &info.struct_id,
-                info.field_sym,
-                &info.struct_id.inst,
-                false,
-            );
-            let multi_result_fun_name = boogie_struct_field_result_fun_name(
-                self.env,
-                &info.struct_id,
-                info.field_sym,
-                &info.struct_id.inst,
-                true,
-            );
+            let result_fun_name =
+                boogie_struct_field_result_fun_name(self.env, info, &info.struct_id.inst, false);
+            let multi_result_fun_name =
+                boogie_struct_field_result_fun_name(self.env, info, &info.struct_id.inst, true);
             let explicit_results = results.clone().flatten();
 
             self.emit_behavioral_predicate_body(
@@ -2594,14 +2570,8 @@ impl<'env> BoogieTranslator<'env> {
         kind: BehaviorKind,
     ) {
         let env = self.env;
-        let ctor_name = boogie_struct_field_name(env, &info.struct_id, info.field_sym);
-        let bp_name = boogie_struct_field_spec_fun_name(
-            env,
-            &info.struct_id,
-            info.field_sym,
-            kind,
-            &info.struct_id.inst,
-        );
+        let ctor_name = boogie_struct_field_name(env, info);
+        let bp_name = boogie_struct_field_spec_fun_name(env, info, kind, &info.struct_id.inst);
         let struct_env_for_field = env.get_struct_qid(info.struct_id.to_qualified_id());
         let field_access = struct_env_for_field.get_field_access_of();
         let access_decl = field_access.iter().find(|a| a.fun_param == info.field_sym);
@@ -3023,14 +2993,13 @@ impl<'env> BoogieTranslator<'env> {
                 "{}({})",
                 boogie_struct_field_result_fun_name(
                     env,
-                    &info.struct_id,
-                    info.field_sym,
+                    info,
                     &info.struct_id.inst,
                     result_is_tuple,
                 ),
                 rhs_args.join(", ")
             );
-            let ctor = boogie_struct_field_name(env, &info.struct_id, info.field_sym);
+            let ctor = boogie_struct_field_name(env, info);
             emitln!(
                 self.writer,
                 "axiom (forall {} :: {{{}}} (f is {}) ==> {} == {});",
@@ -4985,13 +4954,8 @@ impl<'env> BoogieTranslator<'env> {
 
             // For requires_of and aborts_of: generate uninterpreted predicates
             for kind in [BehaviorKind::RequiresOf, BehaviorKind::AbortsOf] {
-                let fun_name = boogie_struct_field_spec_fun_name(
-                    self.env,
-                    &info.struct_id,
-                    info.field_sym,
-                    kind,
-                    &info.struct_id.inst,
-                );
+                let fun_name =
+                    boogie_struct_field_spec_fun_name(self.env, info, kind, &info.struct_id.inst);
                 emitln!(
                     self.writer,
                     "function {}({}): bool;",
@@ -5014,8 +4978,7 @@ impl<'env> BoogieTranslator<'env> {
             let input_args_str = input_args.join(", ");
             let ensures_fun_name = boogie_struct_field_spec_fun_name(
                 self.env,
-                &info.struct_id,
-                info.field_sym,
+                info,
                 BehaviorKind::EnsuresOf,
                 &info.struct_id.inst,
             );
@@ -5028,8 +4991,7 @@ impl<'env> BoogieTranslator<'env> {
             if all_result_types.len() == 1 {
                 let result_fun_name = boogie_struct_field_result_fun_name(
                     self.env,
-                    &info.struct_id,
-                    info.field_sym,
+                    info,
                     &info.struct_id.inst,
                     false,
                 );
@@ -5052,10 +5014,7 @@ impl<'env> BoogieTranslator<'env> {
                 // invariant's own BP-call occurrences, so no single trigger
                 // application is passed in.
                 {
-                    let sf_ctx = BpAxiomCtx {
-                        struct_id: &info.struct_id,
-                        field_sym: info.field_sym,
-                    };
+                    let sf_ctx = BpAxiomCtx { info };
                     for kind in [
                         BehaviorKind::EnsuresOf,
                         BehaviorKind::ResultOf,
@@ -5092,13 +5051,8 @@ impl<'env> BoogieTranslator<'env> {
                     body
                 );
             } else if all_result_types.len() >= 2 {
-                let result_fun_name = boogie_struct_field_result_fun_name(
-                    self.env,
-                    &info.struct_id,
-                    info.field_sym,
-                    &info.struct_id.inst,
-                    true,
-                );
+                let result_fun_name =
+                    boogie_struct_field_result_fun_name(self.env, info, &info.struct_id.inst, true);
                 let tuple_element_types = Self::deref_output_types(&all_result_type_refs);
                 let tuple_type =
                     boogie_type(self.env, &Type::Tuple(tuple_element_types.clone()), false);
@@ -5918,12 +5872,12 @@ impl StructTranslator<'_> {
                     .collect(),
             );
             if let Some(field_infos) = mono_info.fun_struct_field_infos.get(&normalized) {
-                let has_entry = field_infos
-                    .iter()
-                    .any(|info| info.struct_id == struct_qid && info.field_sym == field.get_name());
-                if has_entry {
+                let entry = field_infos.iter().find(|info| {
+                    info.struct_id == struct_qid && info.field_sym == field.get_name()
+                });
+                if let Some(info) = entry {
                     let sel = format!("s->{}", boogie_field_sel(field));
-                    let ctor_name = boogie_struct_field_name(env, &struct_qid, field.get_name());
+                    let ctor_name = boogie_struct_field_name(env, info);
                     return Some(format!("{}{} is {}", sep, sel, ctor_name));
                 }
             }
@@ -9715,13 +9669,12 @@ impl FunctionTranslator<'_> {
                 );
                 // Check if this field has a StructFieldInfo entry
                 if let Some(field_infos) = mono_info.fun_struct_field_infos.get(&normalized) {
-                    let has_entry = field_infos.iter().any(|info| {
+                    let entry = field_infos.iter().find(|info| {
                         info.struct_id == struct_qid && info.field_sym == field.get_name()
                     });
-                    if has_entry {
+                    if let Some(info) = entry {
                         let field_sel = boogie_field_sel(field);
-                        let ctor_name =
-                            boogie_struct_field_name(env, &struct_qid, field.get_name());
+                        let ctor_name = boogie_struct_field_name(env, info);
                         emitln!(
                             writer,
                             "assume {}->{} is {};",
