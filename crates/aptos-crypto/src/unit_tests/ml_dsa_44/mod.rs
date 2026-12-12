@@ -4,6 +4,8 @@
 //! Tests of `crate::ml_dsa_44`.
 
 mod aptos_vector;
+mod degenerate;
+mod mutation;
 mod private_key;
 mod public_key;
 mod signature;
