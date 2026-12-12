@@ -89,8 +89,7 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
         "pq_slim_egress_bls_2" => Some(pq_slim_cadence_test(false)),
-        "pq_slim_max_load_falcon_2" => Some(pq_slim_max_load_test(true)),
-        "pq_slim_max_load_bls_2" => Some(pq_slim_max_load_test(false)),
+        "pq_slim_max_load_2" => Some(pq_slim_max_load_test()),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -438,13 +437,27 @@ fn pq_slim_cadence_test(paced: bool) -> ForgeConfig {
     pq_slim_buffer_test(2, paced).add_network_test(ReportConsensusEgressAndCadence { paced })
 }
 
-fn pq_slim_max_load_test(paced: bool) -> ForgeConfig {
-    let suite = pq_slim_cadence_test(paced);
+fn pq_slim_max_load_test() -> ForgeConfig {
+    let mut suite = pq_slim_cadence_test(false);
+    let validator_config = suite.validator_override_node_config_fn.take();
     let max_load = suite.get_emit_job().clone().mode(EmitJobMode::MaxLoad {
-        mempool_backlog: 10_000,
+        mempool_backlog: 40_000,
     });
     suite
         .with_emit_job(max_load)
+        .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
+            if let Some(configure) = &validator_config {
+                configure(config, base_config);
+            }
+            // Use the standard payload limits for the throughput comparison.
+            let consensus = &mut config.consensus;
+            let base = &base_config.consensus;
+            consensus.max_sending_block_txns = base.max_sending_block_txns;
+            consensus.max_receiving_block_txns = base.max_receiving_block_txns;
+            consensus.quorum_store.sender_max_batch_txns = base.quorum_store.sender_max_batch_txns;
+            consensus.quorum_store.receiver_max_batch_txns =
+                base.quorum_store.receiver_max_batch_txns;
+        }))
         .add_network_test(ReportConsensusRoundAdvances)
 }
 
