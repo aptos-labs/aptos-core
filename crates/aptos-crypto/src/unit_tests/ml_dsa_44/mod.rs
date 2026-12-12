@@ -3,6 +3,7 @@
 
 //! Tests of `crate::ml_dsa_44`.
 
+mod aptos_vector;
 mod private_key;
 mod public_key;
 mod signature;
