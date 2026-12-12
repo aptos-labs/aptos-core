@@ -713,10 +713,10 @@ impl FatLoopBuilder<'_> {
                         for module_env in env.get_modules() {
                             for struct_env in module_env.get_structs() {
                                 for access in struct_env.get_field_access_of() {
-                                    let field_may_match = struct_env
-                                        .find_field(access.fun_param)
-                                        .map(|f| type_may_match(&f.get_type()))
-                                        .unwrap_or(true);
+                                    let mut named =
+                                        struct_env.fields_named(access.fun_param).peekable();
+                                    let field_may_match = named.peek().is_none()
+                                        || named.any(|f| type_may_match(&f.get_type()));
                                     if !field_may_match {
                                         continue;
                                     }
@@ -795,6 +795,13 @@ impl FatLoopBuilder<'_> {
                                         } else {
                                             closure_widen = true;
                                         }
+                                    }
+                                    // A `modifies_of<f> *` reached in the closed-over
+                                    // callee is not in its `invoke_frame`; as for a
+                                    // static call above, it widens to this function's
+                                    // accessed footprint.
+                                    if callee_usage.invoke_frame_wildcard {
+                                        closure_widen = true;
                                     }
                                 }
                             };

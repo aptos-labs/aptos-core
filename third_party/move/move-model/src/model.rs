@@ -4718,6 +4718,12 @@ impl<'env> StructEnv<'env> {
         })
     }
 
+    /// Get the fields with the given name, across all variants. Unlike `find_field`,
+    /// this also finds fields of enum variants.
+    pub fn fields_named(&'env self, name: Symbol) -> impl Iterator<Item = FieldEnv<'env>> {
+        self.get_fields().filter(move |f| f.get_name() == name)
+    }
+
     /// Gets a field by its offset.
     pub fn get_field_by_offset(&'env self, offset: usize) -> FieldEnv<'env> {
         self.get_field_by_offset_optional_variant(None, offset)

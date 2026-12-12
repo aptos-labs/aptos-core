@@ -414,8 +414,8 @@ impl MemoryUsageAnalysis<'_> {
             for struct_env in module_env.get_structs() {
                 for access in struct_env.get_field_access_of() {
                     if !struct_env
-                        .find_field(access.fun_param)
-                        .is_some_and(|f| matches!(f.get_type().skip_reference(), Type::Fun(..)))
+                        .fields_named(access.fun_param)
+                        .any(|f| matches!(f.get_type().skip_reference(), Type::Fun(..)))
                     {
                         continue;
                     }
