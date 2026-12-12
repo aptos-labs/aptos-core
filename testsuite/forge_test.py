@@ -801,7 +801,7 @@ class ForgeMainTests(unittest.TestCase, AssertFixtureMixin):
             stack.enter_context(
                 patch.object(
                     forge,
-                    "S3ForgeConfigBackend",
+                    "GcsForgeConfigBackend",
                     lambda *_: FakeConfigBackend(
                         {
                             "enabled_clusters": ["aptos-forge-big-1"],
@@ -1082,7 +1082,7 @@ class ForgeConfigTests(unittest.TestCase):
         runner = CliRunner()
         shell = SpyShell(
             [
-                FakeCommand("aws s3 mb s3://forge-wrapper-config", RunResult(0, b"")),
+                FakeCommand("gcloud storage buckets create gs://aptos-forge-wrapper-config", RunResult(0, b"")),
             ]
         )
         with patch.object(forge, "LocalShell", lambda: shell):
@@ -1179,18 +1179,15 @@ class ForgeConfigTests(unittest.TestCase):
         shell = SpyShell(
             [
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp1",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp1",
                     RunResult(0, json.dumps(helm_before).encode("utf-8")),
                 ),
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp2",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp2",
                     RunResult(0, json.dumps(helm_after_missing).encode("utf-8")),
                 ),
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp3",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp3",
                     RunResult(0, json.dumps(helm_after_complete).encode("utf-8")),
                 ),
             ]
@@ -1260,13 +1257,11 @@ class ForgeConfigTests(unittest.TestCase):
         shell = SpyShell(
             [
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp1",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp1",
                     RunResult(0, b""),
                 ),
                 FakeCommand(
-                    "aws s3api put-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json --body temp2",
+                    "gcloud storage cp temp2 gs://aptos-forge-wrapper-config/forge-wrapper-config.json",
                     RunResult(0, b""),
                 ),
             ]
@@ -1286,11 +1281,11 @@ class ForgeConfigTests(unittest.TestCase):
         }
         filesystem = SpyFilesystem(
             {
-                # new config which merges old config and new helm config written to temp file before pushing to s3
+                # new config which merges old config and new helm config written to temp file before uploading to GCS
                 "temp2": json.dumps(config_after).encode(),
             },
             {
-                # read old config that has been written by s3 CLI
+                # read old config that has been written by gcloud
                 "temp1": json.dumps(config_before).encode(),
                 # read the new *helm* config from disk
                 "temp2": json.dumps(
@@ -1317,13 +1312,11 @@ class ForgeConfigTests(unittest.TestCase):
         shell = SpyShell(
             [
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp1",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp1",
                     RunResult(0, b""),
                 ),
                 FakeCommand(
-                    "aws s3api put-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json --body temp2",
+                    "gcloud storage cp temp2 gs://aptos-forge-wrapper-config/forge-wrapper-config.json",
                     RunResult(0, b""),
                 ),
             ]
@@ -1341,11 +1334,11 @@ class ForgeConfigTests(unittest.TestCase):
         }
         filesystem = SpyFilesystem(
             {
-                # new config which merges old config and new helm config written to temp file before pushing to s3
+                # new config which merges old config and new helm config written to temp file before uploading to GCS
                 "temp2": json.dumps(config_after).encode(),
             },
             {
-                # read old config that has been written by s3 CLI
+                # read old config that has been written by gcloud
                 "temp1": json.dumps(config_before).encode(),
                 # read the new *helm* config from disk
                 "temp2": json.dumps(
@@ -1372,13 +1365,11 @@ class ForgeConfigTests(unittest.TestCase):
         shell = SpyShell(
             [
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp1",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp1",
                     RunResult(0, b""),
                 ),
                 FakeCommand(
-                    "aws s3api put-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json --body temp2",
+                    "gcloud storage cp temp2 gs://aptos-forge-wrapper-config/forge-wrapper-config.json",
                     RunResult(0, b""),
                 ),
             ]
@@ -1398,7 +1389,7 @@ class ForgeConfigTests(unittest.TestCase):
         filesystem = SpyFilesystem(
             {},
             {
-                # read old config that has been written by s3 CLI
+                # read old config that has been written by gcloud
                 "temp1": config_fixture_before.read_bytes(),
                 # read the new *helm* config from disk
                 "temp2": json.dumps(config_applied).encode(),
@@ -1439,13 +1430,11 @@ class ForgeConfigTests(unittest.TestCase):
         shell = SpyShell(
             [
                 FakeCommand(
-                    "aws s3api get-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json temp1",
+                    "gcloud storage cp gs://aptos-forge-wrapper-config/forge-wrapper-config.json temp1",
                     RunResult(0, b""),
                 ),
                 FakeCommand(
-                    "aws s3api put-object --bucket forge-wrapper-config --key "
-                    "forge-wrapper-config.json --body temp2",
+                    "gcloud storage cp temp2 gs://aptos-forge-wrapper-config/forge-wrapper-config.json",
                     RunResult(0, b""),
                 ),
             ]
