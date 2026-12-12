@@ -6860,7 +6860,7 @@ impl ExpTranslator<'_, '_, '_> {
             }
             rranges.push((rpat, rdomain_exp.into_exp()));
         }
-        let rtriggers = triggers
+        let rtriggers: Vec<Vec<Exp>> = triggers
             .iter()
             .map(|trigger| {
                 trigger
@@ -6875,6 +6875,13 @@ impl ExpTranslator<'_, '_, '_> {
             .map(|cond| self.translate_exp(cond, &BOOL_TYPE).into_exp());
         // Validate that state-domain quantified variables are used as state labels in the body.
         self.validate_state_domain_usage(&rranges, &rbody);
+        let triggers_exps = rtriggers.iter().flatten().map(|e: &Exp| e.as_ref());
+        self.reject_rebound_state_labels(
+            &rranges,
+            std::iter::once(&rbody)
+                .chain(rcondition.as_ref().map(|c| c.as_ref()))
+                .chain(triggers_exps),
+        );
         self.exit_scope();
         let quant_ty = if rkind.is_choice() {
             self.env().get_node_type(rranges[0].0.node_id())
@@ -6887,6 +6894,54 @@ impl ExpTranslator<'_, '_, '_> {
             self.env().set_quant_weight(id, w);
         }
         ExpData::Quant(id, rkind, rranges, rtriggers, rcondition, rbody.into_exp())
+    }
+
+    /// Rejects a state-domain quantifier nested anywhere in `exps` (the body, the `where`
+    /// condition and the triggers of a quantifier over `rranges`) that binds a state name this
+    /// quantifier binds. A state label is one per name in a spec block, so the nested binder
+    /// would bind this quantifier's state as well.
+    fn reject_rebound_state_labels<'e>(
+        &self,
+        rranges: &[(Pattern, Exp)],
+        exps: impl Iterator<Item = &'e ExpData>,
+    ) {
+        let bound: Vec<Symbol> = rranges
+            .iter()
+            .filter(|(_, range)| {
+                matches!(self.env().get_node_type(range.node_id()), Type::StateDomain)
+            })
+            .filter_map(|(pat, _)| match pat {
+                Pattern::Var(_, sym) => Some(*sym),
+                _ => None,
+            })
+            .collect();
+        if bound.is_empty() {
+            return;
+        }
+        for exp in exps {
+            exp.visit_pre_order(&mut |e| {
+                if let ExpData::Quant(_, _, ranges, ..) = e {
+                    for (pat, range) in ranges {
+                        let Pattern::Var(id, sym) = pat else {
+                            continue;
+                        };
+                        if matches!(self.env().get_node_type(range.node_id()), Type::StateDomain)
+                            && bound.contains(sym)
+                        {
+                            self.error(
+                                &self.env().get_node_loc(*id),
+                                &format!(
+                                    "state label `{}` is already bound by an enclosing \
+                                     quantifier; use a different name",
+                                    self.symbol_pool().string(*sym)
+                                ),
+                            );
+                        }
+                    }
+                }
+                true
+            });
+        }
     }
 
     /// Validates that each state-domain quantifier variable is used as a state label

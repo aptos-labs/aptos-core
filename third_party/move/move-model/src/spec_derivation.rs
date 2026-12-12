@@ -1500,6 +1500,23 @@ pub fn behavioral_target_memory(
     memory
 }
 
+/// The memory a state label of a behavioral predicate over a closure of `fun` holds:
+/// [`behavioral_target_memory`] and [`behavioral_old_memory_instantiated`]. The backend
+/// declares a label's snapshots from this set, and a call site that saves a label for such a
+/// closure saves exactly this set.
+pub fn behavioral_label_memory(
+    env: &GlobalEnv,
+    fun: QualifiedId<FunId>,
+    type_inst: &[Type],
+) -> BTreeSet<QualifiedInstId<StructId>> {
+    let mut memory = behavioral_target_memory(env, fun, type_inst);
+    memory.extend(behavioral_old_memory_instantiated(
+        &env.get_function(fun),
+        type_inst,
+    ));
+    memory
+}
+
 /// The exact abort behavior of a function's own body, as a disjunction of
 /// abort conditions phrased over the function's parameter temporaries —
 /// the form a source-level `aborts_if` of that function takes.

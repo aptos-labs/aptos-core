@@ -28,7 +28,7 @@ use crate::{
         normalized_inst_id, EmittedEntities, TypeIdentToken,
     },
     options::BoogieOptions,
-    spec_translator::{LabelInfo, SpecTranslator},
+    spec_translator::{resolve_label_memory_pairs, LabelInfo, SpecTranslator},
 };
 use codespan::LineIndex;
 use codespan_reporting::diagnostic::Severity;
@@ -67,7 +67,9 @@ use move_prover_bytecode_pipeline::{
         NumOperation::{Bitwise, Bottom},
     },
     options::ProverOptions,
-    spec_instrumentation::{defined_state_labels, state_label_defining_fragment, CallLabelWrites},
+    spec_instrumentation::{
+        defined_state_labels, state_label_defining_fragment, CallEntrySavePoints, CallLabelWrites,
+    },
 };
 use move_stackless_bytecode::{
     function_target::FunctionTarget,
@@ -6956,8 +6958,11 @@ impl FunctionTranslator<'_> {
             })
             .collect::<BTreeSet<_>>();
         let mut declared_mem_names: BTreeSet<String> = BTreeSet::new();
+        let mut saved_at: BTreeMap<MemoryLabel, BTreeSet<QualifiedInstId<StructId>>> =
+            BTreeMap::new();
         for (lab, mem) in &labels {
             let mem = (*mem).clone().instantiate(self.type_inst);
+            saved_at.entry(**lab).or_default().insert(mem.clone());
             let name = boogie_resource_memory_name(env, &mem, &Some(**lab));
             if declared_mem_names.insert(name.clone()) {
                 emitln!(
@@ -6972,17 +6977,54 @@ impl FunctionTranslator<'_> {
                 );
             }
         }
+        // The state at a call under the entry labels of predicates over the callee's
+        // function-typed parameters is saved at a marker the instrumentation placed; all memory
+        // read at those labels is saved there (below), whichever closures are passed.
+        let entry_save_points: BTreeMap<AttrId, BTreeSet<MemoryLabel>> =
+            match env.get_extension::<CallEntrySavePoints>() {
+                Some(points) => {
+                    let fun_id = fun_target.func_env.get_qualified_id();
+                    code.iter()
+                        .filter_map(|bc| match bc {
+                            Bytecode::Nop(attr) => points
+                                .0
+                                .get(&(fun_id, *attr))
+                                .map(|labels| (*attr, labels.clone())),
+                            _ => None,
+                        })
+                        .collect()
+                },
+                None => BTreeMap::new(),
+            };
+        for label in entry_save_points.values().flatten() {
+            saved_at.entry(*label).or_default();
+        }
 
         // Generate var declarations for behavior state labels and collect frame info.
         // These are logical variables used in behavioral predicates (ensures_of, etc.)
         // with state labels connecting sequential calls.
-        let label_info = self.declare_behavior_state_labels(
+        let (label_info, label_memory) = self.declare_behavior_state_labels(
             fun_target,
             code,
             env,
             writer,
             &mut declared_mem_names,
+            &saved_at,
         );
+
+        // A label under which the code saves memory is a snapshot of the state at
+        // that point. The instrumentation saves the memory it knows is read there;
+        // predicates over function values also read, through the evaluator of the
+        // value's type, the memory of every variant of that type, which is known
+        // only here. That memory is saved below, where a run of saves under the
+        // label ends.
+        let mut snapshot_rest: BTreeMap<MemoryLabel, Vec<QualifiedInstId<StructId>>> =
+            BTreeMap::new();
+        for (lab, mem) in &label_memory {
+            if saved_at.get(lab).is_some_and(|saved| !saved.contains(mem)) {
+                snapshot_rest.entry(*lab).or_default().push(mem.clone());
+            }
+        }
 
         // Pass label info to the spec translator so it can resolve memory references
         // at labeled states back through the pre-state chain for non-modified types.
@@ -7010,8 +7052,29 @@ impl FunctionTranslator<'_> {
         // Generate bytecode
         emitln!(writer, "\n// bytecode translation starts here");
         let mut last_tracked_loc = None;
-        for bytecode in code.iter() {
+        for (offset, bytecode) in code.iter().enumerate() {
+            // A save point is no code of the function: it saves the state under its labels and
+            // is not a step of the execution trace.
+            if let Bytecode::Nop(attr) = bytecode {
+                if let Some(labels) = entry_save_points.get(attr) {
+                    for (lab, mem) in label_memory.iter().filter(|(lab, _)| labels.contains(lab)) {
+                        emit_save_mem(writer, env, *lab, mem);
+                    }
+                    continue;
+                }
+            }
             self.translate_bytecode(&mut last_tracked_loc, bytecode);
+            if let Bytecode::SaveMem(_, lab, _) = bytecode {
+                let run_goes_on = matches!(
+                    code.get(offset + 1),
+                    Some(Bytecode::SaveMem(_, next, _)) if next == lab
+                );
+                if !run_goes_on {
+                    for mem in snapshot_rest.get(lab).into_iter().flatten() {
+                        emit_save_mem(writer, env, *lab, mem);
+                    }
+                }
+            }
         }
 
         writer.unindent();
@@ -7050,24 +7113,24 @@ impl FunctionTranslator<'_> {
                             _ => None,
                         };
                     if let Some((inst, mid, fid)) = closure_info {
-                        let closure_fun_env = env.get_function(mid.qualified(fid));
-                        for memory in spec_derivation::behavioral_target_memory(
-                            env,
-                            mid.qualified(fid),
-                            &inst,
-                        ) {
+                        for memory in
+                            spec_derivation::behavioral_label_memory(env, mid.qualified(fid), &inst)
+                        {
                             for label in range.labels() {
                                 result.insert((label, memory.clone()));
                             }
                         }
-                        for memory in behavioral_old_memory_instantiated(&closure_fun_env, &inst) {
-                            for label in range.labels() {
-                                result.insert((label, memory.clone()));
-                            }
-                        }
-                    } else if let Some(fun_arg) = args.first() {
-                        // Runtime function value (LocalVar, field access, etc.):
-                        // use the evaluator memory union from MonoInfo.
+                    }
+                    // Only a closure written in the expression is translated with
+                    // its own predicate functions. Every other function value,
+                    // also a temporary bound to a known closure, goes through the
+                    // evaluator of its type, which reads the memory of every
+                    // variant of that type.
+                    let syntactic_closure = matches!(
+                        args.first().map(|a| a.as_ref()),
+                        Some(ExpData::Call(_, AstOperation::Closure(..), _))
+                    );
+                    if let Some(fun_arg) = args.first().filter(|_| !syntactic_closure) {
                         let fun_type = env.get_node_type(fun_arg.node_id());
                         let fun_type = fun_type.instantiate(self.type_inst);
                         let (used, old) = compute_evaluator_memory_union(env, &fun_type);
@@ -7151,7 +7214,9 @@ impl FunctionTranslator<'_> {
     /// Compute label info (pre-state chain and modified types) for each state label
     /// found in spec expressions. This is used to resolve which resource types are
     /// actually modified at each label so that non-modified types can be resolved
-    /// back through the chain to the correct memory state.
+    /// back through the chain to the correct memory state. A range whose post label is its
+    /// pre label (`MemoryRange::defined_label`) defines no state: that label is a saved
+    /// snapshot and resolves as itself.
     fn compute_label_info(
         &self,
         all_exps: &[Exp],
@@ -7170,7 +7235,7 @@ impl FunctionTranslator<'_> {
                         AstOperation::SpecPublish(range)
                         | AstOperation::SpecRemove(range)
                         | AstOperation::SpecUpdate(range) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 let node_inst = env.get_node_instantiation(*node_id);
                                 let node_inst = Type::instantiate_slice(&node_inst, self.type_inst);
                                 let (mid, sid, inst) = node_inst[0].require_struct();
@@ -7184,7 +7249,7 @@ impl FunctionTranslator<'_> {
                             BehaviorKind::EnsuresOf | BehaviorKind::ResultOf,
                             range,
                         ) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 // Resolve closure to get callee's modifies
                                 let closure_info: Option<(
                                     Vec<Type>,
@@ -7257,7 +7322,7 @@ impl FunctionTranslator<'_> {
                             }
                         },
                         AstOperation::SpecFunction(mid, fid, range) => {
-                            if let Some(post_label) = range.post {
+                            if let Some(post_label) = range.defined_label() {
                                 let inst = env.get_node_instantiation(*node_id);
                                 let inst = Type::instantiate_slice(&inst, self.type_inst);
                                 let module = env.get_module(*mid);
@@ -7303,7 +7368,11 @@ impl FunctionTranslator<'_> {
         env: &GlobalEnv,
         writer: &CodeWriter,
         declared_names: &mut BTreeSet<String>,
-    ) -> BTreeMap<MemoryLabel, LabelInfo> {
+        saved_at: &BTreeMap<MemoryLabel, BTreeSet<QualifiedInstId<StructId>>>,
+    ) -> (
+        BTreeMap<MemoryLabel, LabelInfo>,
+        BTreeSet<(MemoryLabel, QualifiedInstId<StructId>)>,
+    ) {
         let spec = fun_target.func_env.get_spec();
         let mut all_exps: Vec<_> = spec
             .conditions
@@ -7327,6 +7396,14 @@ impl FunctionTranslator<'_> {
                 behavior_labels.insert((*lab, mem.clone()));
             }
         }
+        // A reference resolves along the label chain to the variable it reads. Where that is a
+        // state the code saves (the entry of a call, say), the procedure holds the variable and
+        // the save of it is completed below. A state a quantifier binds is bound there, and any
+        // other label gets nothing here, so that no variable is left unassigned.
+        let saved_reads = resolve_label_memory_pairs(&label_info, &behavior_labels)
+            .filter(|(to, _)| saved_at.contains_key(to))
+            .collect_vec();
+        behavior_labels.extend(saved_reads);
 
         // Emit declarations for all (label, type) pairs referenced by any
         // expression. The label resolution chain (label_info) determines which
@@ -7344,7 +7421,7 @@ impl FunctionTranslator<'_> {
                 boogie_struct_name(&env.get_struct_qid(mem.to_qualified_id()), &mem.inst, false)
             );
         }
-        label_info
+        (label_info, behavior_labels)
     }
 
     fn get_mutable_parameters(&self) -> Vec<(TempIndex, Type)> {
@@ -7487,10 +7564,8 @@ impl FunctionTranslator<'_> {
         // Translate the bytecode instruction.
         match bytecode {
             SaveMem(_, label, mem) => {
-                let mem = &mem.to_owned().instantiate(self.type_inst);
-                let snapshot = boogie_resource_memory_name(env, mem, &Some(*label));
-                let current = boogie_resource_memory_name(env, mem, &None);
-                emitln!(writer, "{} := {};", snapshot, current);
+                let mem = mem.to_owned().instantiate(self.type_inst);
+                emit_save_mem(writer, env, *label, &mem);
             },
             SaveSpecVar(_, _label, _var) => {
                 panic!("spec var snapshot NYI")
@@ -9809,6 +9884,21 @@ fn evaluator_write_bound(
         }
     }
     Some(writes)
+}
+
+/// Saves the current memory `mem`, already instantiated, under `label`.
+fn emit_save_mem(
+    writer: &CodeWriter,
+    env: &GlobalEnv,
+    label: MemoryLabel,
+    mem: &QualifiedInstId<StructId>,
+) {
+    emitln!(
+        writer,
+        "{} := {};",
+        boogie_resource_memory_name(env, mem, &Some(label)),
+        boogie_resource_memory_name(env, mem, &None)
+    );
 }
 
 /// Look backwards through bytecode to find the Closure operation that assigns to
