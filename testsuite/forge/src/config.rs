@@ -333,14 +333,21 @@ impl ForgeConfig {
             helm_values["validator"]["config"]["consensus"]["enable_optimistic_proposal_tx"] =
                 true.into();
 
+            let execution_backpressure =
+                &mut helm_values["validator"]["config"]["consensus"]["execution_backpressure"];
             let mut txn_limit_backpressure = ExecutionBackpressureTxnLimitConfig::default();
             txn_limit_backpressure.lookback_config.target_block_time_ms = 63;
+            if let Some(min_txns) =
+                execution_backpressure["txn_limit"]["min_calibrated_txns_per_block"].as_u64()
+            {
+                txn_limit_backpressure.min_calibrated_txns_per_block = min_txns;
+            }
             let mut gas_limit_backpressure = ExecutionBackpressureGasLimitConfig::default();
             gas_limit_backpressure.lookback_config.target_block_time_ms = 63;
-            helm_values["validator"]["config"]["consensus"]["execution_backpressure"]
-                ["txn_limit"] = serde_yaml::to_value(&txn_limit_backpressure).unwrap();
-            helm_values["validator"]["config"]["consensus"]["execution_backpressure"]
-                ["gas_limit"] = serde_yaml::to_value(&gas_limit_backpressure).unwrap();
+            execution_backpressure["txn_limit"] =
+                serde_yaml::to_value(&txn_limit_backpressure).unwrap();
+            execution_backpressure["gas_limit"] =
+                serde_yaml::to_value(&gas_limit_backpressure).unwrap();
 
             if let Some(url) = &digest_key_blob_url {
                 helm_values["trustedSetup"]["digestKeyUrl"] = url.clone().into();

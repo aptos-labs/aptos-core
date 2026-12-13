@@ -471,8 +471,12 @@ fn pq_slim_max_load_test(paced: bool, max_block_txns_after_filtering: Option<u64
                 for backpressure in &mut consensus.pipeline_backpressure {
                     backpressure.max_sending_block_txns_after_filtering_override = max_txns;
                 }
-                if let Some(backpressure) = &mut consensus.execution_backpressure {
-                    backpressure.txn_limit = None;
+                if let Some(txn_limit) = consensus
+                    .execution_backpressure
+                    .as_mut()
+                    .and_then(|backpressure| backpressure.txn_limit.as_mut())
+                {
+                    txn_limit.min_calibrated_txns_per_block = max_txns;
                 }
             }
         }))
@@ -1577,5 +1581,37 @@ pub(crate) async fn gather_metrics_to_file(url: Url, outpath: PathBuf) {
         Err(err) => {
             info!("bad metrics GET: {}", err);
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_falcon_large_block_helm_config() {
+        let suite = get_ungrouped_test(
+            "pq_slim_paced_max_load_falcon_2_block_6000",
+            Duration::from_secs(390),
+        )
+        .unwrap();
+        let mut values = serde_yaml::Value::Mapping(Default::default());
+        suite.build_node_helm_config_fn(false).unwrap()(&mut values);
+        let consensus = &values["validator"]["config"]["consensus"];
+        assert_eq!(consensus["max_sending_block_txns"].as_u64(), Some(12_000));
+        assert_eq!(consensus["max_receiving_block_txns"].as_u64(), Some(24_000));
+        assert_eq!(
+            consensus["max_sending_block_txns_after_filtering"].as_u64(),
+            Some(6_000)
+        );
+        assert_eq!(
+            consensus["max_sending_opt_block_txns_after_filtering"].as_u64(),
+            Some(6_000)
+        );
+        assert_eq!(
+            consensus["execution_backpressure"]["txn_limit"]["min_calibrated_txns_per_block"]
+                .as_u64(),
+            Some(6_000)
+        );
     }
 }
