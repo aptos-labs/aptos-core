@@ -184,6 +184,7 @@ pub enum FeatureFlag {
     CheckPhantomParamsBehindReferences,
     CheckBorrowFieldHandleShape,
     MlDsa44Signature,
+    MlDsa44Natives,
 }
 
 fn generate_features_blob(writer: &CodeWriter, data: &[u64]) {
@@ -483,6 +484,7 @@ impl From<FeatureFlag> for AptosFeatureFlag {
                 AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE
             },
             FeatureFlag::MlDsa44Signature => AptosFeatureFlag::ML_DSA_44_SIGNATURE,
+            FeatureFlag::MlDsa44Natives => AptosFeatureFlag::ML_DSA_44_NATIVES,
         }
     }
 }
@@ -709,6 +711,7 @@ impl From<AptosFeatureFlag> for FeatureFlag {
                 FeatureFlag::CheckBorrowFieldHandleShape
             },
             AptosFeatureFlag::ML_DSA_44_SIGNATURE => FeatureFlag::MlDsa44Signature,
+            AptosFeatureFlag::ML_DSA_44_NATIVES => FeatureFlag::MlDsa44Natives,
         }
     }
 }

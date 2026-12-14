@@ -61,6 +61,9 @@ fn compatibility_test_features() -> Features {
     // TODO: remove once `ML_DSA_44_SIGNATURE` is on the newest
     // `aptos-release-v*` branch.
     features.disable(FeatureFlag::ML_DSA_44_SIGNATURE);
+    // TODO: remove once `ML_DSA_44_NATIVES` is on the newest
+    // `aptos-release-v*` branch.
+    features.disable(FeatureFlag::ML_DSA_44_NATIVES);
     features
 }
 
