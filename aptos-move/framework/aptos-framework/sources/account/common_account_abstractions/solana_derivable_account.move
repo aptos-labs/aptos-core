@@ -260,4 +260,22 @@ module aptos_framework::solana_derivable_account {
         let entry_function_name = b"0x1::aptos_account::transfer";
         authenticate_auth_data(auth_data, &entry_function_name);
     }
+
+    #[test_only]
+    use std::features;
+
+    #[test(framework = @0x1, account = @0xcafe)]
+    #[expected_failure(abort_code = 0x30002, location = aptos_framework::common_account_abstractions_utils)]
+    fun test_authenticate_aborts_when_elliptic_curve_signatures_disabled(
+        framework: &signer,
+        account: signer
+    ) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()],
+            vector[]
+        );
+        let auth_data = create_derivable_auth_data(vector[], vector[], vector[]);
+        authenticate(account, auth_data);
+    }
 }

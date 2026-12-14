@@ -247,7 +247,9 @@ pub enum FeatureFlag {
     CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
     /// When enabled, transactions are rejected if any of their account authenticators (sender,
     /// secondary signers or fee payer) carries an elliptic-curve signature: Ed25519,
-    /// MultiEd25519, or a single-key/multi-key Ed25519 or Secp256k1 ECDSA signature.
+    /// MultiEd25519, or a single-key/multi-key Ed25519 or Secp256k1 ECDSA signature. The
+    /// Ethereum, Solana and Sui derivable account abstractions (which verify EC signatures in
+    /// Move) abort as well.
     ///
     /// Passkey (WebAuthn) and keyless signatures remain allowed, even though they rely on
     /// elliptic curves internally, as do non-EC schemes (e.g., SLH-DSA) and account abstraction.

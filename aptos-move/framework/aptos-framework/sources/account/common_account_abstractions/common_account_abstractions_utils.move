@@ -1,6 +1,8 @@
 module aptos_framework::common_account_abstractions_utils {
     use aptos_framework::auth_data::AbstractionAuthData;
     use std::chain_id;
+    use std::error;
+    use std::features;
     use std::string_utils;
     use std::transaction_context::{Self, EntryFunctionPayload};
 
@@ -10,6 +12,9 @@ module aptos_framework::common_account_abstractions_utils {
 
     /// Entry function payload is missing.
     const EMISSING_ENTRY_FUNCTION_PAYLOAD: u64 = 1;
+    /// Elliptic-curve account signatures are disabled via the
+    /// `DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES` feature flag.
+    const EELLIPTIC_CURVE_SIGNATURES_DISABLED: u64 = 2;
 
     public(friend) fun network_name(): vector<u8> {
         let chain_id = chain_id::get();
@@ -74,11 +79,24 @@ module aptos_framework::common_account_abstractions_utils {
         *message
     }
 
+    /// Aborts if elliptic-curve account signatures are disabled. Not inlined, so the abort is
+    /// attributed to this module rather than to the calling DAA module.
+    public(friend) fun assert_elliptic_curve_signatures_enabled() {
+        assert!(
+            !features::is_elliptic_curve_account_signatures_disabled(),
+            error::invalid_state(EELLIPTIC_CURVE_SIGNATURES_DISABLED)
+        );
+    }
+
     public(friend) inline fun daa_authenticate(
         account: signer,
         aa_auth_data: AbstractionAuthData,
         auth_fn: |AbstractionAuthData, &vector<u8>|,
     ): signer {
+        // All derivable account abstractions (Ethereum, Solana, Sui) verify elliptic-curve
+        // signatures, so they are disabled together with the VM's elliptic-curve signatures.
+        assert_elliptic_curve_signatures_enabled();
+
         let maybe_entry_function_payload = transaction_context::entry_function_payload();
         if (maybe_entry_function_payload.is_some()) {
             let entry_function_payload = maybe_entry_function_payload.destroy_some();
@@ -94,6 +112,27 @@ module aptos_framework::common_account_abstractions_utils {
 
     #[test_only]
     use std::string::utf8;
+
+    #[test(framework = @0x1)]
+    fun test_elliptic_curve_signatures_enabled_by_default(framework: &signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[],
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()]
+        );
+        assert_elliptic_curve_signatures_enabled();
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x30002, location = Self)]
+    fun test_elliptic_curve_signatures_disabled(framework: &signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()],
+            vector[]
+        );
+        assert_elliptic_curve_signatures_enabled();
+    }
 
     #[test(framework = @0x1)]
     fun test_network_name_mainnet(framework: &signer) {
