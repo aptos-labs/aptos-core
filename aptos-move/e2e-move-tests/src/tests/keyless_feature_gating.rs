@@ -212,6 +212,31 @@ fn test_feature_gating_with_zk_on() {
     test_feature_gating(&mut h, &recipient, get_sample_openid_sig_and_pk, false);
 }
 
+/// Keyless accounts must keep working when elliptic-curve account signatures are disabled, even
+/// though their ephemeral signature (Ed25519 here) and ZK proof (BN254) use elliptic curves.
+#[test]
+fn test_keyless_allowed_when_elliptic_curve_signatures_disabled() {
+    let (mut h, recipient, _) = init_feature_gating(
+        vec![
+            FeatureFlag::CRYPTOGRAPHY_ALGEBRA_NATIVES,
+            FeatureFlag::BN254_STRUCTURES,
+            FeatureFlag::KEYLESS_ACCOUNTS,
+            FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS,
+        ],
+        vec![],
+    );
+    // Enabled only after setup, since the setup scripts are signed with Ed25519.
+    h.enable_features(
+        vec![FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES],
+        vec![],
+    );
+
+    // Groth16-based sig => success
+    test_feature_gating(&mut h, &recipient, get_sample_groth16_sig_and_pk, true);
+    // OIDC-based sig => success
+    test_feature_gating(&mut h, &recipient, get_sample_openid_sig_and_pk, true);
+}
+
 #[test]
 fn test_feature_gating_with_zk_off() {
     //

@@ -245,6 +245,14 @@ pub enum FeatureFlag {
     /// `INVALID_STRUCT_API_CODE`. Gated because it changes the recorded status of
     /// transactions that fail either way.
     CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
+    /// When enabled, transactions are rejected if any of their account authenticators (sender,
+    /// secondary signers or fee payer) carries an elliptic-curve signature: Ed25519,
+    /// MultiEd25519, or a single-key/multi-key Ed25519 or Secp256k1 ECDSA signature.
+    ///
+    /// Passkey (WebAuthn) and keyless signatures remain allowed, even though they rely on
+    /// elliptic curves internally, as do non-EC schemes (e.g., SLH-DSA) and account abstraction.
+    /// Intended as an emergency switch (e.g., against a quantum adversary). Off by default.
+    DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES = 133,
 }
 
 /// Environment variable that adds [`FeatureFlag::ENABLE_MONO_MOVE`] to the default
