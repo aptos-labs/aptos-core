@@ -65,6 +65,7 @@ pub fn all_natives(
     add_natives_from_module!("crypto_algebra", cryptography::algebra::make_all(builder));
     add_natives_from_module!("genesis", create_signer::make_all(builder));
     add_natives_from_module!("multi_ed25519", multi_ed25519::make_all(builder));
+    add_natives_from_module!("ml_dsa_44", cryptography::ml_dsa_44::make_all(builder));
     add_natives_from_module!("bls12381", cryptography::bls12381::make_all(builder));
     add_natives_from_module!("secp256k1", cryptography::secp256k1::make_all(builder));
     add_natives_from_module!("aptos_hash", hash::make_all(builder));

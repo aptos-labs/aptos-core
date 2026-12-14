@@ -195,6 +195,12 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [ed25519_per_msg_hashing_base: InternalGasPerArg, "signature.per_msg_hashing_base", 119100],
         [ed25519_per_msg_byte_hashing: InternalGasPerByte, "signature.per_msg_byte_hashing", 2200],
 
+        // Ed25519 strict-verify gas above, scaled by the measured time ratio of the two natives
+        // (0.754x fixed, 1.185x per byte) on an AMD EPYC 7B13 (GCP t2d-standard-60, aptos-core's
+        // validator instance type).
+        [ml_dsa_44_base: InternalGas, { RELEASE_V1_51.. => "ml_dsa_44.base" }, 8_570_000],
+        [ml_dsa_44_per_msg_byte_hashing: InternalGasPerByte, { RELEASE_V1_51.. => "ml_dsa_44.per_msg_byte_hashing" }, 2_610],
+
         [secp256k1_base: InternalGas, "secp256k1.base", 5510],
         [secp256k1_ecdsa_recover: InternalGasPerArg, "secp256k1.ecdsa_recover", 59183600],
 
