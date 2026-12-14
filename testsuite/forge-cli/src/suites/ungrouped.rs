@@ -31,7 +31,7 @@ use aptos_logger::info;
 use aptos_rest_client::Client as RestClient;
 use aptos_sdk::{
     move_types::account_address::AccountAddress,
-    types::on_chain_config::{OnChainConsensusConfig, OnChainExecutionConfig},
+    types::on_chain_config::{BlockGasLimitType, OnChainConsensusConfig, OnChainExecutionConfig},
 };
 use aptos_testcases::{
     self,
@@ -96,6 +96,9 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         },
         "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms" => {
             Some(pq_slim_delayed_proof_test())
+        },
+        "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms_no_execution_limits" => {
+            Some(pq_slim_no_execution_limits_test())
         },
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
@@ -497,6 +500,63 @@ fn pq_slim_delayed_proof_test() -> ForgeConfig {
             config.consensus.quorum_store.proof_broadcast_delay_ms = 500;
         }))
         .add_network_test(ReportDelayedProofs)
+        .add_network_test(ReportBlockTransactions)
+}
+
+fn pq_slim_no_execution_limits_test() -> ForgeConfig {
+    let mut suite = pq_slim_delayed_proof_test();
+    let configure_genesis = suite.genesis_helm_config_fn.take().unwrap();
+    suite
+        .without_execution_backpressure()
+        .with_genesis_helm_config_fn(Arc::new(move |values| {
+            configure_genesis(values);
+            let execution_config = &mut values["chain"]["on_chain_execution_config"];
+            let config = serde_yaml::from_value(execution_config.clone())
+                .expect("valid genesis execution config");
+            let OnChainExecutionConfig::V7(mut config) = config else {
+                panic!("Expected V7 genesis execution config");
+            };
+            config.block_gas_limit_type = BlockGasLimitType::NoLimit;
+            config.enable_per_block_gas_limit = false;
+            *execution_config = serde_yaml::to_value(OnChainExecutionConfig::V7(config))
+                .expect("serialize genesis execution config");
+        }))
+}
+
+struct ReportBlockTransactions;
+
+impl Test for ReportBlockTransactions {
+    fn name(&self) -> &'static str {
+        "network::block-transaction-counts"
+    }
+}
+
+#[async_trait]
+impl NetworkTest for ReportBlockTransactions {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query = r#"sum by (stat, type, reason, pull_kind) (label_replace({__name__=~"(txns_in_block|aptos_consensus_txns_cut_by_block_preparer|aptos_execution_block_txns_cut_by_limit|aptos_proposer_max_block_txns_to_execute|quorum_store_consensus_pull_num_unique_txns)_(sum|count)",role="validator"},"stat","$1","__name__","(.*)"))"#;
+        let report = match swarm.read().await.query_metrics(query, None, None).await {
+            Ok(metrics) => {
+                let mut samples: Vec<_> = metrics
+                    .as_instant()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|sample| {
+                        let labels: std::collections::BTreeMap<_, _> =
+                            sample.metric().iter().collect();
+                        (labels, sample.sample().value())
+                    })
+                    .collect();
+                samples.sort_by(|(left, _), (right, _)| left.cmp(right));
+                format!("Block transaction metrics since swarm launch (validator observations): {samples:?}")
+            },
+            Err(error) => format!("Block transaction metrics unavailable: {error}"),
+        };
+        println!("{report}");
+        ctx.report_text(report).await;
+        Ok(())
+    }
 }
 
 struct ReportDelayedProofs;
@@ -1637,6 +1697,63 @@ pub(crate) async fn gather_metrics_to_file(url: Url, outpath: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falcon_execution_limits_are_disabled_only_for_treatment() {
+        let control = pq_slim_delayed_proof_test();
+        let treatment = pq_slim_no_execution_limits_test();
+        let mut control_genesis = serde_yaml::Value::Mapping(Default::default());
+        let mut treatment_genesis = control_genesis.clone();
+        control.genesis_helm_config_fn.as_ref().unwrap()(&mut control_genesis);
+        treatment.genesis_helm_config_fn.as_ref().unwrap()(&mut treatment_genesis);
+        let execution = |values: &serde_yaml::Value| -> OnChainExecutionConfig {
+            serde_yaml::from_value(values["chain"]["on_chain_execution_config"].clone()).unwrap()
+        };
+        let control_execution = execution(&control_genesis);
+        let treatment_execution = execution(&treatment_genesis);
+        assert!(control_execution.enable_per_block_gas_limit());
+        assert!(!treatment_execution.enable_per_block_gas_limit());
+        assert!(matches!(
+            treatment_execution.block_gas_limit_type(),
+            BlockGasLimitType::NoLimit
+        ));
+        let OnChainExecutionConfig::V7(mut expected_execution) = control_execution else {
+            panic!("Expected V7 genesis execution config");
+        };
+        expected_execution.block_gas_limit_type = BlockGasLimitType::NoLimit;
+        expected_execution.enable_per_block_gas_limit = false;
+        control_genesis["chain"]["on_chain_execution_config"] =
+            serde_yaml::to_value(OnChainExecutionConfig::V7(expected_execution)).unwrap();
+        assert_eq!(control_genesis, treatment_genesis);
+
+        let mut control_values = serde_yaml::Value::Mapping(Default::default());
+        let mut treatment_values = control_values.clone();
+        control.build_node_helm_config_fn(false).unwrap()(&mut control_values);
+        treatment.build_node_helm_config_fn(false).unwrap()(&mut treatment_values);
+        let consensus = &mut control_values["validator"]["config"]["consensus"];
+        assert!(consensus["execution_backpressure"]["gas_limit"].is_mapping());
+        assert!(consensus["execution_backpressure"]["txn_limit"].is_mapping());
+        consensus["execution_backpressure"] = serde_yaml::Value::Mapping(Default::default());
+        assert_eq!(control_values, treatment_values);
+
+        let config: ConsensusConfig =
+            serde_yaml::from_value(treatment_values["validator"]["config"]["consensus"].clone())
+                .unwrap();
+        let backpressure = config.execution_backpressure.unwrap();
+        assert!(backpressure.gas_limit.is_none());
+        assert!(backpressure.txn_limit.is_none());
+        // A proposal gets a truncation limit only if its effective transaction
+        // budget falls below this floor. All enabled proposal-budget paths stay above it.
+        let floor = config.min_max_txns_in_block_after_filtering_from_backpressure;
+        assert!(floor >= config.quorum_store.receiver_max_batch_txns as u64);
+        assert!(config.chain_health_backoff.is_empty());
+        assert!(config.max_sending_block_txns_after_filtering >= floor);
+        assert!(config.max_sending_opt_block_txns_after_filtering >= floor);
+        assert!(config
+            .pipeline_backpressure
+            .iter()
+            .all(|backoff| backoff.max_sending_block_txns_after_filtering_override >= floor));
+    }
 
     #[test]
     fn paced_falcon_proof_delay_changes_only_validator_proof_delay() {

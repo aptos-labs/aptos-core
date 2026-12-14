@@ -22,6 +22,7 @@ pub struct PfnDeployment {
 
 pub struct ForgeConfig {
     suite_name: Option<String>,
+    disable_execution_backpressure: bool,
 
     pub aptos_tests: Vec<Box<dyn AptosTest>>,
     pub admin_tests: Vec<Box<dyn AdminTest>>,
@@ -95,6 +96,11 @@ impl ForgeConfig {
 
     pub fn with_suite_name(mut self, suite_name: String) -> Self {
         self.suite_name = Some(suite_name);
+        self
+    }
+
+    pub fn without_execution_backpressure(mut self) -> Self {
+        self.disable_execution_backpressure = true;
         self
     }
 
@@ -253,6 +259,7 @@ impl ForgeConfig {
         let fullnode_resource_override = self.fullnode_resource_override;
         let digest_key_blob_url = self.digest_key_blob_url.clone();
         let public_parameters_blob_url = self.public_parameters_blob_url.clone();
+        let disable_execution_backpressure = self.disable_execution_backpressure;
 
         // Override specific helm values. See reference: terraform/helm/aptos-node/values.yaml
         Some(Arc::new(move |helm_values: &mut serde_yaml::Value| {
@@ -335,19 +342,25 @@ impl ForgeConfig {
 
             let execution_backpressure =
                 &mut helm_values["validator"]["config"]["consensus"]["execution_backpressure"];
-            let mut txn_limit_backpressure = ExecutionBackpressureTxnLimitConfig::default();
-            txn_limit_backpressure.lookback_config.target_block_time_ms = 63;
-            if let Some(min_txns) =
-                execution_backpressure["txn_limit"]["min_calibrated_txns_per_block"].as_u64()
-            {
-                txn_limit_backpressure.min_calibrated_txns_per_block = min_txns;
+            if disable_execution_backpressure {
+                // An explicit empty config disables both calibrators. Omitting the
+                // field would enable them through ConsensusConfig's defaults.
+                *execution_backpressure = serde_yaml::Value::Mapping(Default::default());
+            } else {
+                let mut txn_limit_backpressure = ExecutionBackpressureTxnLimitConfig::default();
+                txn_limit_backpressure.lookback_config.target_block_time_ms = 63;
+                if let Some(min_txns) =
+                    execution_backpressure["txn_limit"]["min_calibrated_txns_per_block"].as_u64()
+                {
+                    txn_limit_backpressure.min_calibrated_txns_per_block = min_txns;
+                }
+                let mut gas_limit_backpressure = ExecutionBackpressureGasLimitConfig::default();
+                gas_limit_backpressure.lookback_config.target_block_time_ms = 63;
+                execution_backpressure["txn_limit"] =
+                    serde_yaml::to_value(&txn_limit_backpressure).unwrap();
+                execution_backpressure["gas_limit"] =
+                    serde_yaml::to_value(&gas_limit_backpressure).unwrap();
             }
-            let mut gas_limit_backpressure = ExecutionBackpressureGasLimitConfig::default();
-            gas_limit_backpressure.lookback_config.target_block_time_ms = 63;
-            execution_backpressure["txn_limit"] =
-                serde_yaml::to_value(&txn_limit_backpressure).unwrap();
-            execution_backpressure["gas_limit"] =
-                serde_yaml::to_value(&gas_limit_backpressure).unwrap();
 
             if let Some(url) = &digest_key_blob_url {
                 helm_values["trustedSetup"]["digestKeyUrl"] = url.clone().into();
@@ -435,6 +448,7 @@ impl Default for ForgeConfig {
         };
         Self {
             suite_name: None,
+            disable_execution_backpressure: false,
             aptos_tests: vec![],
             admin_tests: vec![],
             network_tests: vec![],
