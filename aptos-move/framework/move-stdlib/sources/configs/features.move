@@ -836,6 +836,18 @@ module std::features {
         is_enabled(SLH_DSA_SHA2_128S_SIGNATURE)
     }
 
+    /// Whether ML-DSA-44 (FIPS 204) signature scheme is enabled for transaction authentication.
+    /// Lifetime: transient
+    const ML_DSA_44_SIGNATURE: u64 = 133;
+
+    public fun get_ml_dsa_44_signature_feature(): u64 {
+        ML_DSA_44_SIGNATURE
+    }
+
+    public fun ml_dsa_44_signature_enabled(): bool {
+        is_enabled(ML_DSA_44_SIGNATURE)
+    }
+
     /// Whether the encrypted mempool feature is enabled.
     const ENCRYPTED_TRANSACTIONS: u64 = 108;
 
