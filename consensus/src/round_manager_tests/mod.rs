@@ -418,7 +418,7 @@ impl NodeSetup {
             window_size,
             Arc::new(Mutex::new(PendingBlocks::new())),
             None,
-            None,
+            local_consensus_config.skip_sync_small_gap_rounds,
         ));
         let block_store_clone = Arc::clone(&block_store);
         let callback = Box::new(
@@ -742,7 +742,7 @@ impl TQuorumStoreCommitNotifier for MockQuorumStoreCommitNotifier {
 struct MockBatchReader;
 
 impl BatchReader for MockBatchReader {
-    fn exists(&self, _digest: &HashValue) -> Option<PeerId> {
+    fn get_batch_info(&self, _digest: &HashValue) -> Option<BatchInfo> {
         None
     }
 

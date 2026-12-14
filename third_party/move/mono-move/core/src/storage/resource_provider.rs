@@ -101,12 +101,6 @@ impl InMemoryStorageKey {
     }
 }
 
-impl From<&InMemoryStorageKey> for InMemoryStorageKey {
-    fn from(key: &InMemoryStorageKey) -> Self {
-        key.clone()
-    }
-}
-
 /// The struct tag of a nominal type, for storage keys.
 //
 // TODO(perf): should be a cached method on the context, which would also let the

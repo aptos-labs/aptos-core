@@ -18,7 +18,7 @@ use aptos_aggregator::{
     delayed_change::{DelayedApplyChange, DelayedChange},
     delta_change_set::{DeltaOp, DeltaWithMax},
 };
-use aptos_mvhashmap::types::TxnIndex;
+use aptos_mvhashmap::types::{FastHashSet, TxnIndex};
 use aptos_types::{
     block_executor::{output::CommittedTransactionOutput, value::ValueWithLayout},
     contract_event::TransactionEvent,
@@ -826,9 +826,9 @@ where
         0
     }
 
-    fn get_write_summary(&self) -> HashSet<crate::types::InputOutputKey<K, u32>> {
+    fn get_write_summary(&self) -> FastHashSet<crate::types::InputOutputKey<K, u32>> {
         _ = self.called_write_summary.set(());
-        HashSet::new()
+        FastHashSet::default()
     }
 
     fn storage_keys_read(&self) -> impl Iterator<Item = &K> {

@@ -2530,6 +2530,7 @@ impl GlobalEnv {
             def: Some(def),
             called_funs: Some(called_funs),
             used_funs: Some(used_funs),
+            used_structs: None,
         };
         assert!(self
             .module_data
@@ -2604,6 +2605,7 @@ impl GlobalEnv {
             def: Some(def),
             called_funs: Some(called_funs),
             used_funs: Some(used_funs),
+            used_structs: None,
         }
     }
 
@@ -3813,8 +3815,10 @@ impl<'env> ModuleEnv<'env> {
         deps
     }
 
-    /// Returns true if functions in the current module can call a public(package) function in the given module.
-    pub(crate) fn can_call_package_fun_in(&self, other: &Self) -> bool {
+    /// Returns true if functions in the current module can call a public(package) function,
+    /// or reach into a public(package) struct, in the given module. A reader of an
+    /// intermediate representation checks the same rule before its friends are declared.
+    pub fn can_call_package_fun_in(&self, other: &Self) -> bool {
         !self.is_script_module()
             && !other.is_script_module()
             // TODO(#13745): fix this when we have a way to check if
@@ -5291,6 +5295,12 @@ pub struct FunctionData {
     /// The set of functions called or with values taken from this function's body.
     /// Local to this function — recomputed from `def` on `set_function_def`.
     pub(crate) used_funs: Option<BTreeSet<QualifiedId<FunId>>>,
+
+    /// The set of structs and enums this function's body reaches into, where
+    /// its body is not an AST the usage can be read from: an XIR function's
+    /// (`ModelXirFunctionData::used_structs`). A function with a definition
+    /// leaves this `None`, and its usage is read from that definition.
+    pub(crate) used_structs: Option<BTreeSet<QualifiedId<StructId>>>,
 }
 
 /// Lazy caches for cross-function derivations over the call graph. The graph
@@ -5394,6 +5404,7 @@ impl FunctionData {
             def: None,
             called_funs: None,
             used_funs: None,
+            used_structs: None,
         }
     }
 
@@ -6699,6 +6710,17 @@ impl<'env> FunctionEnv<'env> {
     }
 
     /// Get used structs/enums including ones obtained by transitively traversing used inline functions
+    /// The structs and enums recorded for a function whose body is no AST,
+    /// such as an XIR function's; `None` for one with a definition, whose
+    /// usage is read from it.
+    pub fn get_used_structs(&self) -> Option<&BTreeSet<QualifiedId<StructId>>> {
+        self.module_env
+            .data
+            .function_data
+            .get(&self.get_id())
+            .and_then(|data| data.used_structs.as_ref())
+    }
+
     pub fn get_used_structs_with_transitive_inline(&self) -> BTreeSet<QualifiedId<StructId>> {
         let qid = self.get_qualified_id();
         let env = self.module_env.env;
@@ -6712,6 +6734,8 @@ impl<'env> FunctionEnv<'env> {
                 while let Some(fnc) = reachable_funcs.pop_front() {
                     if let Some(def) = fnc.get_def() {
                         set.extend(def.struct_usage(env, true));
+                    } else if let Some(used) = fnc.get_used_structs() {
+                        set.extend(used.iter().copied());
                     }
                     for callee in fnc.get_used_functions().expect("call info available") {
                         let f = env.get_function(*callee);

@@ -7,6 +7,7 @@
 //! sources.
 
 use anyhow::{bail, Result};
+use fs2::FileExt as _;
 use log::info;
 use move_model::model::{GlobalEnv, ModuleId, VerificationScope};
 use move_model_exchange::{
@@ -24,6 +25,7 @@ use std::{
 };
 
 const VEREX_MOVE_EXE_ENV: &str = "VEREX_MOVE_EXE";
+const VEREX_OPTIONS_ENV: &str = "VEREX_OPTIONS";
 const LAKE_EXE_ENV: &str = "LAKE";
 /// The verifier's executable within its built Lean package.
 const VEREX_MOVE_BINARY: &str = ".lake/build/bin/verex-move";
@@ -53,7 +55,9 @@ pub struct Runner {
     pub env: Vec<(String, String)>,
 }
 
-pub use move_model_exchange::roots::aptos_core_root_for_workspace;
+pub use move_model_exchange::{
+    overlay::resolve_expectation_baseline, roots::aptos_core_root_for_workspace,
+};
 
 /// The verifier's Lean package (`$VEREX_ROOT/verex-move`).
 pub fn package() -> Result<PathBuf> {
@@ -138,6 +142,7 @@ pub struct Snapshot {
 /// discard the copy and retry. This also detects concurrent builds that do not
 /// participate in a lock owned by this test harness.
 pub fn snapshot(package: &Path, into: &Path) -> Result<Snapshot> {
+    let _guard = SnapshotLock::acquire(package)?;
     for _ in 0..3 {
         let env = lake_environment(package)?;
         let mut roots = BTreeSet::from([package.to_path_buf()]);
@@ -181,6 +186,37 @@ pub fn snapshot(package: &Path, into: &Path) -> Result<Snapshot> {
 /// The content digest of each inventoried file. Metadata cannot replace it: a
 /// same-length rewrite within one timestamp tick keeps size, inode and times.
 type Inventory = BTreeMap<PathBuf, digest::Output<Sha256>>;
+
+/// One snapshot at a time: the snapshot builds the verifier in the shared
+/// Verex tree, and two takers building there invalidate each other's
+/// inventories (five lean-route groups starting together made every group
+/// after the first bail with "cannot snapshot"). The lock is an advisory
+/// exclusive lock on a file inside the package's `.lake`, which the
+/// snapshot's own inventory never counts (its suffix is not inventoried)
+/// and its copy never reads; a taker that holds `VEREX_MOVE_EXE` skips
+/// the snapshot entirely and never locks. The guard blocks until the
+/// holder's snapshot ends, and releases on drop on every path.
+struct SnapshotLock(std::fs::File);
+
+impl SnapshotLock {
+    fn acquire(package: &Path) -> Result<Self> {
+        let lake = package.join(".lake");
+        std::fs::create_dir_all(&lake)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lake.join("verex-snapshot.lock"))?;
+        file.lock_exclusive()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SnapshotLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 fn snapshot_inventory(roots: &BTreeSet<PathBuf>) -> Result<Inventory> {
     fn visit(dir: &Path, found: &mut Inventory) -> Result<()> {
@@ -331,6 +367,9 @@ pub struct Settings {
     /// Verify every function automatically, its authored proof and `pragma
     /// verify = manual` ignored: whether a proof is still needed.
     pub ignore_proofs: bool,
+    /// Run certified verification (`verex.certify=true`), overriding any
+    /// `verex.certify` entry in `VEREX_OPTIONS`.
+    pub certified: bool,
     /// When set, pass `APTOS_CORE_ROOT` to the child `verex-move` process so it
     /// resolves overlay proofs against this `aptos-core` checkout.
     pub aptos_core_root: Option<PathBuf>,
@@ -454,6 +493,21 @@ fn apply_scope(
     }
 }
 
+/// Returns a `VEREX_OPTIONS` value with `verex.certify=true` taking precedence
+/// over any `verex.certify=...` assignment already present in `inherited`.
+fn certified_verex_options(inherited: Option<&str>) -> String {
+    let mut entries: Vec<&str> = inherited
+        .unwrap_or_default()
+        .split(',')
+        .filter(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("verex.certify=")
+        })
+        .collect();
+    entries.push("verex.certify=true");
+    entries.join(",")
+}
+
 /// Verifies `source`, a Move file or package directory of `model`, with the
 /// Verex verifier: the modules of `source` (with `filter`, those whose file
 /// name contains it) and what verifying them reads are exported in the
@@ -520,6 +574,13 @@ pub fn verify(
     }
     if settings.ignore_proofs {
         command.arg("--ignore-proofs");
+    }
+    if settings.certified {
+        let inherited = std::env::var(VEREX_OPTIONS_ENV).ok();
+        command.env(
+            VEREX_OPTIONS_ENV,
+            certified_verex_options(inherited.as_deref()),
+        );
     }
     let export_duration = now.elapsed();
     let now = Instant::now();
@@ -764,5 +825,21 @@ esac
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn certified_verex_options_overrides_inherited_certify() {
+        assert_eq!(certified_verex_options(None), "verex.certify=true");
+        assert_eq!(certified_verex_options(Some("")), "verex.certify=true");
+        assert_eq!(
+            certified_verex_options(Some("verex.certify=false")),
+            "verex.certify=true"
+        );
+        assert_eq!(
+            certified_verex_options(Some(
+                "verex.stageLog=/tmp/stage.log,verex.certify=false,verex.jobs=2"
+            )),
+            "verex.stageLog=/tmp/stage.log,verex.jobs=2,verex.certify=true"
+        );
     }
 }

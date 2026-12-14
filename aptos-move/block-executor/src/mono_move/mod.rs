@@ -14,7 +14,7 @@ use crate::{
 };
 use aptos_aggregator::delayed_change::DelayedChange;
 use aptos_mvhashmap::{
-    types::{Incarnation, TxnIndex},
+    types::{FastHashSet, Incarnation, TxnIndex},
     versioned_data::VersionedData,
     versioned_delayed_fields::TVersionedDelayedFieldView,
     versioned_group_data::VersionedGroupData,
@@ -180,9 +180,9 @@ impl TxnInput for MonoReads {
         false
     }
 
-    fn get_read_summary(&self) -> HashSet<InputOutputKey<Self::Key, Self::Tag>> {
+    fn get_read_summary(&self) -> FastHashSet<InputOutputKey<Self::Key, Self::Tag>> {
         // TODO(completeness): add parallel MonoMove support.
-        HashSet::new()
+        FastHashSet::default()
     }
 }
 
@@ -357,9 +357,9 @@ impl TxnOutput for MonoTxnOutput {
         0
     }
 
-    fn get_write_summary(&self) -> HashSet<InputOutputKey<Self::Key, Self::Tag>> {
+    fn get_write_summary(&self) -> FastHashSet<InputOutputKey<Self::Key, Self::Tag>> {
         // TODO(completeness): support write summaries.
-        HashSet::new()
+        FastHashSet::default()
     }
 
     fn storage_keys_read(&self) -> impl Iterator<Item = &Self::Key> {

@@ -60,16 +60,16 @@ where
             if self.to_make_hot.remove(key) {
                 COUNTER.inc_with(&["promotion_removed_by_write"]);
             }
-            self.writes.get_or_insert_owned(key);
+            self.writes.get_or_insert_with(key, Key::clone);
         }
 
         for key in reads {
             if self.writes.contains(key) {
                 continue;
             }
-            // Most reads repeat keys seen in earlier transactions (e.g. framework modules),
+            // Most reads repeat keys seen in earlier transactions (e.g. on-chain configs),
             // so clone only when the key is new to the set.
-            self.to_make_hot.get_or_insert_owned(key);
+            self.to_make_hot.get_or_insert_with(key, Key::clone);
         }
     }
 

@@ -51,12 +51,10 @@ impl AptosDB {
     /// brings the store up once it has saved its transactions
     /// (`reset_order_store_to_ledger`).
     ///
-    /// Orders have no snapshot kind for state sync yet, so fast sync and
-    /// restore leave the order store as opened, and catch-up replays only
-    /// past a store that has committed before. A node whose store disagrees
-    /// with the order root the ledger tip commits refuses to open rather than
-    /// diverge at its next block. Nothing catches a ledger that carries orders
-    /// but no order root yet, so enable the storage before `NATIVE_ORDERBOOK`.
+    /// A node whose store disagrees with the order root the ledger tip
+    /// commits refuses to open rather than diverge at its next block. Nothing
+    /// catches a ledger that carries orders but no order root yet, so enable
+    /// the storage before `NATIVE_ORDERBOOK`.
     pub(crate) fn init_native_order(
         &mut self,
         db_paths: &StorageDirPaths,
@@ -185,6 +183,12 @@ impl AptosDB {
             .store
             .merkle_db
             .latest_snapshot_version_at_or_before(v_overall.unwrap_or(Version::MAX))?;
+        // With no snapshot the store is still as opened: empty, nothing
+        // restored into it.
+        if let Some(version) = snapshot_version {
+            let root_hash = bundle.store.merkle_db.get_root_hash(version)?;
+            self.reset_order_after_fast_sync(version, root_hash)?;
+        }
         if let Some((target_version, write_sets)) =
             bundle.store.catch_up(&self.ledger_db, snapshot_version)?
         {

@@ -157,6 +157,13 @@ pub struct ProverOptions {
     #[clap(long)]
     pub ignore_proofs: bool,
 
+    /// With `--lean`, run certified verification (`verex.certify=true`),
+    /// kernel-checking every proof and auditing its artifacts. Without this
+    /// flag, `--lean` runs in development mode unless `VEREX_OPTIONS` sets
+    /// `verex.certify=true`. Ignored by the Boogie backend.
+    #[clap(long)]
+    pub certified: bool,
+
     /// Internal: `APTOS_CORE_ROOT` passed to the child `verex-move` process by
     /// workspace tests so overlay proofs resolve against this checkout.
     #[clap(skip)]
@@ -260,6 +267,7 @@ impl ProverOptions {
         let settings = move_prover::verex::Settings {
             heartbeats: self.heartbeats,
             ignore_proofs: self.ignore_proofs,
+            certified: self.certified,
             aptos_core_root: self.aptos_core_root.clone(),
         };
         let mut options = self.convert_options(package_path)?;

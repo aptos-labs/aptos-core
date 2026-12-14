@@ -1,0 +1,29 @@
+{
+ "version": 9,
+ "schema": "move-xir-module",
+ "module": {
+  "name": "struct_library",
+  "dialect": "stackless",
+  "address": "0x42"
+ },
+ "structs": [
+  {
+   "name": "Item",
+   "visibility": "package",
+   "abilities": [
+    "drop"
+   ],
+   "type_parameters": [],
+   "fields": [
+    {
+     "name": "value",
+     "ty": "u64"
+    }
+   ],
+   "variants": null
+  }
+ ],
+ "functions": [],
+ "external_structs": [],
+ "external_functions": []
+}

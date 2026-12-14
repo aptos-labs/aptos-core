@@ -1,28 +1,33 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Overlay resolution for Verex `.lean_exp` baselines.
+//! Overlay resolution for Verex expectations.
 //!
-//! Expectations for Move sources inside `$APTOS_CORE_ROOT` live under
+//! Expectations for sources inside `$APTOS_CORE_ROOT` live under
 //! `$VEREX_ROOT/overlay/aptos-core/`, mirroring paths relative to
-//! `$APTOS_CORE_ROOT`.
+//! `$APTOS_CORE_ROOT`. Ordinary `.exp` expectations opt in individually when
+//! their mirrored file exists. Move Prover `.lean_exp` baselines use the
+//! directory rule below.
 //!
-//! Lookup rule (by directory):
+//! `.lean_exp` lookup rule (by directory):
 //! - Let `D` be the directory of the Move source relative to `$APTOS_CORE_ROOT`
 //!   (checked by canonicalized path components).
-//! - If `$VEREX_ROOT/overlay/aptos-core/D` exists as a directory, the overlay
-//!   is **authoritative** for `D`:
+//! - If `$VEREX_ROOT/overlay/aptos-core/D` is an **authoritative** overlay
+//!   directory (it exists as a directory and directly holds either `.overlay`
+//!   or a direct `.lean_exp` / `.proof.lean` companion file):
 //!   - a stale `<stem>.lean_exp` beside the source in `aptos-core` is an error
 //!     naming both the stale file and its overlay destination, never read;
 //!   - the baseline path is `$VEREX_ROOT/overlay/aptos-core/D/<stem>.lean_exp`
 //!     (missing means "expect no errors").
-//! - Otherwise (non-overlayed directory, or source outside `$APTOS_CORE_ROOT`),
-//!   reads use `<source_dir>/<stem>.lean_exp` beside the source as before.
+//! - Otherwise (non-overlayed directory, intermediate parent-only directory, or
+//!   source outside `$APTOS_CORE_ROOT`), reads use `<source_dir>/<stem>.lean_exp`
+//!   beside the source as before.
 //! - Every write (`UB=1` / `UPBL=1` / `UPDATE_BASELINE=1`) for a source inside
 //!   `$APTOS_CORE_ROOT` targets the overlay, creating the overlay directory
 //!   with its `.overlay` marker on first write and preserving `.overlay` when
 //!   removing a now-clean baseline.
 
+use crate::roots;
 use anyhow::{bail, Context, Result};
 use std::{
     fs::{self, OpenOptions},
@@ -38,6 +43,148 @@ pub const OVERLAY_MARKER: &str = ".overlay";
 
 /// Extension of Verex Move Prover baseline files.
 pub const LEAN_EXP_EXT: &str = "lean_exp";
+
+/// Resolves an ordinary `.exp` expectation path, using its file-by-file Verex
+/// shadow when `VEREX_ROOT` is set. An unset root retains the ordinary path
+/// without inspecting either checkout; a set but invalid root is an error.
+pub fn resolve_expectation_baseline(
+    ordinary_path: &Path,
+    aptos_core_root: &Path,
+) -> Result<PathBuf> {
+    let verex_root = if roots::verex_root_is_set() {
+        Some(roots::verex_root()?)
+    } else {
+        None
+    };
+    resolve_expectation_baseline_with_root(ordinary_path, aptos_core_root, verex_root.as_deref())
+}
+
+/// Pure form of [`resolve_expectation_baseline`]. Only a regular mirrored
+/// `.exp` file opts in; update mode deliberately has no role in this choice.
+fn resolve_expectation_baseline_with_root(
+    ordinary_path: &Path,
+    aptos_core_root: &Path,
+    verex_root: Option<&Path>,
+) -> Result<PathBuf> {
+    let Some(verex_root) = verex_root else {
+        return Ok(ordinary_path.to_path_buf());
+    };
+    let canonical_aptos_root = fs::canonicalize(aptos_core_root).with_context(|| {
+        format!(
+            "failed to canonicalize aptos-core root {}",
+            aptos_core_root.display()
+        )
+    })?;
+    let canonical_verex_root = fs::canonicalize(verex_root)
+        .with_context(|| format!("failed to canonicalize verex root {}", verex_root.display()))?;
+    let absolute_ordinary = if ordinary_path.exists() {
+        fs::canonicalize(ordinary_path).with_context(|| {
+            format!(
+                "failed to canonicalize expectation path {}",
+                ordinary_path.display()
+            )
+        })?
+    } else {
+        let raw_parent = match ordinary_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let file_name = ordinary_path.file_name().with_context(|| {
+            format!(
+                "expectation path {} has no file name",
+                ordinary_path.display()
+            )
+        })?;
+        fs::canonicalize(raw_parent)
+            .with_context(|| {
+                format!(
+                    "failed to canonicalize expectation directory {}",
+                    raw_parent.display()
+                )
+            })?
+            .join(file_name)
+    };
+
+    // Component-boundary check: an expectation outside this aptos-core
+    // checkout never acquires an overlay meaning.
+    let Ok(relative) = absolute_ordinary.strip_prefix(&canonical_aptos_root) else {
+        return Ok(ordinary_path.to_path_buf());
+    };
+    let overlay = canonical_verex_root
+        .join(OVERLAY_APTOS_CORE_REL)
+        .join(relative);
+    match fs::metadata(&overlay) {
+        Ok(meta) if meta.is_file() => Ok(overlay),
+        Ok(_) => Ok(ordinary_path.to_path_buf()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            Ok(ordinary_path.to_path_buf())
+        },
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect expectation shadow {}", overlay.display())),
+    }
+}
+
+/// Returns `Ok(true)` iff `overlay_dir` is an authoritative overlay directory:
+/// it exists as a directory and directly holds either `.overlay` or at least
+/// one companion file (`.lean_exp` or `.proof.lean`) as a regular file
+/// (following symlinks; FIFOs, directories, and dangling symlinks do not count).
+/// Missing overlay directories return `Ok(false)`; directory-inspection errors
+/// (e.g. list-denied permissions) are propagated rather than silently falling
+/// back beside the source.
+pub fn is_overlayed_dir(overlay_dir: &Path) -> Result<bool> {
+    let dir_meta = match fs::metadata(overlay_dir) {
+        Ok(meta) => meta,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            return Ok(false);
+        },
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect overlay directory {}",
+                    overlay_dir.display()
+                )
+            });
+        },
+    };
+    if !dir_meta.is_dir() {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(overlay_dir)
+        .with_context(|| format!("failed to read overlay directory {}", overlay_dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to enumerate overlay directory {}",
+                overlay_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name != OVERLAY_MARKER && !name.ends_with(".lean_exp") && !name.ends_with(".proof.lean")
+        {
+            continue;
+        }
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(true),
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect overlay entry {}", path.display())
+                });
+            },
+        }
+    }
+    Ok(false)
+}
 
 /// Resolved `.lean_exp` baseline target for a Move source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +210,10 @@ impl LeanBaseline {
         apply: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         let existed = self.path.exists();
-        let should_mark = self
-            .overlay_dir
-            .as_ref()
-            .is_some_and(|dir| !is_empty || existed || dir.is_dir());
+        let should_mark = match &self.overlay_dir {
+            Some(dir) => !is_empty || existed || is_overlayed_dir(dir)?,
+            None => false,
+        };
         apply(&self.path)?;
         if should_mark {
             if let Some(dir) = &self.overlay_dir {
@@ -145,7 +292,7 @@ pub fn resolve_lean_baseline(
     let overlay_file = overlay_dir.join(&baseline_name);
     let overlay_rel_file = overlay_rel_dir.join(&baseline_name);
 
-    if overlay_dir.is_dir() {
+    if is_overlayed_dir(&overlay_dir)? {
         if beside_source.symlink_metadata().is_ok() {
             bail!(
                 "stale lean baseline in aptos-core for overlayed directory: {} \
@@ -255,6 +402,84 @@ mod tests {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn expectation_shadow_is_file_scoped_and_shared_by_compare_ub_and_upbl() {
+        let fx = Fixture::new("expectation-shadow");
+        let rel = "third_party/move/move-compiler-v2/transactional-tests/tests/verex/closures.exp";
+        let aptos_exp = fx.write_aptos(rel, "aptos-copy\n");
+        let overlay_exp = fx.write_overlay(rel, "shadow\n");
+
+        for (index, update_mode) in [None, Some("UB"), Some("UPBL")].into_iter().enumerate() {
+            let resolved =
+                resolve_expectation_baseline_with_root(&aptos_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, overlay_exp, "mode={update_mode:?}");
+            if let Some(mode) = update_mode {
+                let updated = format!("updated by {mode}\n");
+                apply_baseline_write(&resolved, &updated).unwrap();
+                assert_eq!(fs::read_to_string(&overlay_exp).unwrap(), updated);
+            } else {
+                assert_eq!(fs::read_to_string(&resolved).unwrap(), "shadow\n");
+            }
+            assert_eq!(
+                fs::read_to_string(&aptos_exp).unwrap(),
+                "aptos-copy\n",
+                "aptos-core changed at control {index}"
+            );
+        }
+
+        // Neither UB nor UPBL opts in an unshadowed neighbor, including the
+        // framework's ordinary Boogie counter-model expectation.
+        let counter_rel = "aptos-move/framework/tests/counter_model/sources/counter_model.exp";
+        let counter_exp = fx.write_aptos(counter_rel, "counter-model\n");
+        for update_mode in [None, Some("UB"), Some("UPBL")] {
+            let resolved =
+                resolve_expectation_baseline_with_root(&counter_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, counter_exp, "mode={update_mode:?}");
+        }
+
+        // Just an update request cannot create a new shadow target.
+        let sibling_rel =
+            "third_party/move/move-compiler-v2/transactional-tests/tests/verex/calls.exp";
+        let sibling_exp = fx.write_aptos(sibling_rel, "sibling\n");
+        for update_mode in [Some("UB"), Some("UPBL")] {
+            let resolved =
+                resolve_expectation_baseline_with_root(&sibling_exp, &fx.aptos, Some(&fx.verex))
+                    .unwrap();
+            assert_eq!(resolved, sibling_exp, "mode={update_mode:?}");
+        }
+    }
+
+    #[test]
+    fn expectation_without_verex_root_keeps_ordinary_path() {
+        let fx = Fixture::new("expectation-no-root");
+        let rel = "aptos-move/framework/tests/move_prover_tests.exp";
+        let aptos_exp = fx.write_aptos(rel, "ordinary\n");
+        fx.write_overlay(rel, "unused shadow\n");
+        let missing_roots = fx.root.join("roots-need-not-exist-when-unset");
+
+        assert_eq!(
+            resolve_expectation_baseline_with_root(&aptos_exp, &missing_roots, None).unwrap(),
+            aptos_exp
+        );
+    }
+
+    #[test]
+    fn non_regular_expectation_shadow_does_not_opt_in() {
+        let fx = Fixture::new("expectation-non-regular");
+        let rel = "tests/verex/example.exp";
+        let aptos_exp = fx.write_aptos(rel, "ordinary\n");
+        let overlay_exp = fx.verex.join(OVERLAY_APTOS_CORE_REL).join(rel);
+        fs::create_dir_all(&overlay_exp).unwrap();
+
+        assert_eq!(
+            resolve_expectation_baseline_with_root(&aptos_exp, &fx.aptos, Some(&fx.verex),)
+                .unwrap(),
+            aptos_exp
+        );
     }
 
     #[test]
@@ -530,5 +755,103 @@ mod tests {
         let res_out = resolve_lean_baseline(&link_out, &fx.aptos, &fx.verex, false).unwrap();
         assert_eq!(res_out.path, outside_dir.join("link_out.lean_exp"));
         assert_eq!(res_out.overlay_dir, None);
+    }
+
+    #[test]
+    fn parent_only_overlay_dir_is_not_authoritative_while_marked_empty_and_companion_dirs_are() {
+        let fx = Fixture::new("parent-only");
+        // Overlay only a deep child directory (`tests/sources/functional/.overlay`),
+        // which creates intermediate parent directories (`tests/sources`, `tests`).
+        fx.write_overlay("tests/sources/functional/.overlay", "");
+        let parent_ov = fx.verex.join(OVERLAY_APTOS_CORE_REL).join("tests/sources");
+        let child_ov = parent_ov.join("functional");
+        assert!(parent_ov.is_dir());
+        assert!(!is_overlayed_dir(&parent_ov).unwrap());
+        assert!(is_overlayed_dir(&child_ov).unwrap());
+
+        // A source in the parent-only directory keeps its beside-source baseline
+        // (never flagged as stale, never redirected to the overlay).
+        let parent_src = fx.write_aptos("tests/sources/top.move", "module 0x1::top {}");
+        let parent_exp = fx.write_aptos("tests/sources/top.lean_exp", "beside source\n");
+        let parent_res = resolve_lean_baseline(&parent_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(parent_res.path, parent_exp);
+        assert_eq!(parent_res.overlay_dir, None);
+
+        // Clean update (`is_empty = true`) on an absent overlay baseline in a
+        // parent-only dir must NOT spuriously create `.overlay` there.
+        let clean_parent_src = fx.write_aptos("tests/sources/clean.move", "module 0x1::clean {}");
+        let clean_target =
+            resolve_lean_baseline(&clean_parent_src, &fx.aptos, &fx.verex, true).unwrap();
+        clean_target
+            .update_with(true, |p| apply_baseline_write(p, ""))
+            .unwrap();
+        assert!(!parent_ov.join(OVERLAY_MARKER).exists());
+
+        // Marked empty child directory stays authoritative (missing means missing,
+        // stale copy beside source is rejected).
+        let child_src = fx.write_aptos("tests/sources/functional/a.move", "module 0x1::a {}");
+        let child_res = resolve_lean_baseline(&child_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(child_res.path, child_ov.join("a.lean_exp"));
+        assert!(!child_res.path.exists());
+        assert_eq!(child_res.overlay_dir.as_deref(), Some(child_ov.as_path()));
+
+        // A directory holding only a direct `.proof.lean` companion (no `.overlay`)
+        // is also authoritative.
+        let companion_src =
+            fx.write_aptos("tests/sources/companion_only/b.move", "module 0x1::b {}");
+        fx.write_overlay("tests/sources/companion_only/b.proof.lean", "-- proof\n");
+        let companion_ov = parent_ov.join("companion_only");
+        assert!(is_overlayed_dir(&companion_ov).unwrap());
+        let companion_res =
+            resolve_lean_baseline(&companion_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(companion_res.path, companion_ov.join("b.lean_exp"));
+        assert!(!companion_res.path.exists());
+        assert_eq!(
+            companion_res.overlay_dir.as_deref(),
+            Some(companion_ov.as_path())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_marker_is_not_authoritative_and_list_denied_dir_propagates_error() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+
+        let fx = Fixture::new("fifo-and-denied");
+
+        // A directory holding only a FIFO named `.overlay` is NOT authoritative.
+        let fifo_src = fx.write_aptos("tests/sources/fifo_only/f.move", "module 0x1::f {}");
+        let fifo_exp = fx.write_aptos("tests/sources/fifo_only/f.lean_exp", "beside fifo\n");
+        let fifo_ov = fx
+            .verex
+            .join(OVERLAY_APTOS_CORE_REL)
+            .join("tests/sources/fifo_only");
+        fs::create_dir_all(&fifo_ov).unwrap();
+        let status = Command::new("mkfifo")
+            .arg(fifo_ov.join(OVERLAY_MARKER))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        assert!(!is_overlayed_dir(&fifo_ov).unwrap());
+        let fifo_res = resolve_lean_baseline(&fifo_src, &fx.aptos, &fx.verex, false).unwrap();
+        assert_eq!(fifo_res.path, fifo_exp);
+        assert_eq!(fifo_res.overlay_dir, None);
+
+        // A search-only (list-denied, mode 0o111) overlay directory propagates
+        // its read error instead of silently falling back beside source.
+        let denied_src = fx.write_aptos("tests/sources/list_denied/d.move", "module 0x1::d {}");
+        let _denied_exp = fx.write_aptos("tests/sources/list_denied/d.lean_exp", "beside\n");
+        fx.write_overlay("tests/sources/list_denied/.overlay", "");
+        let denied_ov = fx
+            .verex
+            .join(OVERLAY_APTOS_CORE_REL)
+            .join("tests/sources/list_denied");
+        fs::set_permissions(&denied_ov, fs::Permissions::from_mode(0o111)).unwrap();
+        let res = resolve_lean_baseline(&denied_src, &fx.aptos, &fx.verex, false);
+        fs::set_permissions(&denied_ov, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            res.is_err(),
+            "list-denied overlay dir must propagate error, got {res:?}"
+        );
     }
 }

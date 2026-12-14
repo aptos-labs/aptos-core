@@ -6,7 +6,7 @@ use crate::{
         order_rule::TOrderRule,
         types::{CertifiedNode, Extensions, Node, NodeCertificate, NodeMetadata},
     },
-    payload_manager::TPayloadManager,
+    payload_manager::{PayloadAvailabilityError, TPayloadManager},
 };
 use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
@@ -36,7 +36,7 @@ impl TPayloadManager for MockPayloadManager {
         Ok(())
     }
 
-    fn check_payload_availability(&self, _block: &Block) -> Result<(), BitVec> {
+    fn check_payload_availability(&self, _block: &Block) -> Result<(), PayloadAvailabilityError> {
         unimplemented!()
     }
 

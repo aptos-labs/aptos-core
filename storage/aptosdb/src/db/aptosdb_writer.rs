@@ -82,7 +82,10 @@ impl DbWriter for AptosDB {
 
             self.state_store.live()?.buffered_state().lock().update(
                 chunk.result_ledger_state_with_summary(),
-                chunk.hot_state_updates.clone(),
+                (
+                    chunk.hot_state_updates.clone(),
+                    chunk.cold_state_updates.clone(),
+                ),
                 chunk.estimated_total_state_updates(),
                 sync_commit || chunk.is_reconfig,
             )?;
@@ -424,27 +427,6 @@ impl DbWriter for AptosDB {
             self.ledger_pruner.save_min_readable_version(version)?;
             self.state_store
                 .state_pruner
-                .state_merkle_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .epoch_snapshot_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .state_kv_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_state_merkle_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_epoch_snapshot_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_state_kv_pruner
                 .save_min_readable_version(version)?;
 
             restore_utils::update_latest_ledger_info(self.ledger_db.metadata_db(), ledger_infos)?;
@@ -763,8 +745,7 @@ impl AptosDB {
 
         self.state_store.put_state_updates(
             chunk.state,
-            chunk.state_update_refs,
-            chunk.state_reads,
+            chunk.cold_state_updates,
             &mut ledger_metadata_batch,
             &mut sharded_state_kv_batches,
         )?;
@@ -1069,14 +1050,7 @@ impl AptosDB {
             // in their async thread.
             self.ledger_pruner
                 .maybe_set_pruner_target_db_version(version);
-            self.state_store
-                .state_pruner
-                .state_kv_pruner
-                .maybe_set_pruner_target_db_version(version);
-            self.state_store
-                .state_pruner
-                .hot_state_kv_pruner
-                .maybe_set_pruner_target_db_version(version);
+            self.state_store.state_pruner.wake_kv_pruners(version);
             // The native stores' value pruners too, at the same point as
             // `state_kv_pruner`.
             if let Some(bundle) = self.position.as_ref() {

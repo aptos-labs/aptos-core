@@ -91,8 +91,7 @@ spec aptos_framework::transaction_validation {
         aborts_if check_auth_key && option::is_some(txn_authentication_key)
             && option::borrow(txn_authentication_key) != account::spec_get_authentication_key(transaction_sender);
         aborts_if check_auth_key && option::is_none(txn_authentication_key)
-            && !features::spec_is_enabled(features::DERIVABLE_ACCOUNT_ABSTRACTION)
-            && !features::spec_is_enabled(features::ACCOUNT_ABSTRACTION);
+            && !spec_allow_missing_txn_authentication_key(transaction_sender);
 
         include (replay_protector is ReplayProtector::SequenceNumber) ==> CheckReplayProtectionRegularTxnAbortsIf {
             sender_address: transaction_sender,
@@ -129,8 +128,7 @@ spec aptos_framework::transaction_validation {
         is_simulation: bool,
         txn_limits_request: Option<UserTxnLimitsRequest>,
     ) {
-        // Partial: the aborts of the nonce history update, the transaction limits check and the account abstraction
-        // authenticator lookup are not specified.
+        // Partial: the aborts of the nonce history update and the transaction limits check are not specified.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf;
     }
@@ -226,15 +224,20 @@ spec aptos_framework::transaction_validation {
         );
     }
 
+    /// The value of `allow_missing_txn_authentication_key(addr)`.
+    spec fun spec_allow_missing_txn_authentication_key(addr: address): bool {
+        features::spec_is_enabled(features::DERIVABLE_ACCOUNT_ABSTRACTION)
+            || (features::spec_is_enabled(features::ACCOUNT_ABSTRACTION)
+                && account_abstraction::spec_using_dispatchable_authenticator(addr))
+    }
+
     /// The secondary signer's account exists and its authentication key matches, unless the check is skipped in
-    /// simulation or the key is missing and account abstraction is enabled. The dispatchable authenticator lookup
-    /// for a missing key is not modeled.
+    /// simulation or the key is missing and the account may authenticate through account abstraction.
     spec fun spec_secondary_signer_valid(addr: address, key: Option<vector<u8>>, is_simulation: bool): bool {
         account::spec_exists_at(addr) && (
             (is_simulation && (option::is_none(key) || len(option::borrow(key)) == 0))
                 || (option::is_some(key) && option::borrow(key) == account::spec_get_authentication_key(addr))
-                || (option::is_none(key) && (features::spec_is_enabled(features::DERIVABLE_ACCOUNT_ABSTRACTION)
-                    || features::spec_is_enabled(features::ACCOUNT_ABSTRACTION)))
+                || (option::is_none(key) && spec_allow_missing_txn_authentication_key(addr))
         )
     }
 
@@ -244,9 +247,6 @@ spec aptos_framework::transaction_validation {
         secondary_signer_public_key_hashes: vector<Option<vector<u8>>>,
         is_simulation: bool,
     ) {
-        // Partial: a missing key is accepted only for accounts using a dispatchable authenticator, which is not
-        // specified.
-        pragma aborts_if_is_partial;
         include MultiAgentPrologueCommonAbortsIf;
     }
 
@@ -350,8 +350,6 @@ spec aptos_framework::transaction_validation {
         gas_units_remaining: u64,
         is_simulation: bool,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf { gas_payer: signer::address_of(account) };
         include IncrementSequenceNumber { addr: signer::address_of(account) };
     }
@@ -363,8 +361,6 @@ spec aptos_framework::transaction_validation {
         txn_max_gas_units: u64,
         gas_units_remaining: u64,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf { gas_payer: signer::address_of(account), is_simulation: false };
         include IncrementSequenceNumber { addr: signer::address_of(account) };
     }
@@ -379,8 +375,6 @@ spec aptos_framework::transaction_validation {
         gas_units_remaining: u64,
         is_simulation: bool,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf;
         include IncrementSequenceNumber { addr: signer::address_of(account) };
     }
@@ -388,9 +382,7 @@ spec aptos_framework::transaction_validation {
     /// Checks the gas used, then burns the fee net of the storage refund from the APT store of `gas_payer`, or
     /// mints the excess refund into it.
     spec schema EpilogueGasChargeAbortsIf {
-        use aptos_framework::transaction_fee::{
-            AptosFABurnCapabilities, AptosFAMintCapabilities, AptosCoinMintCapability
-        };
+        use aptos_framework::transaction_fee::AptosFABurnCapabilities;
         gas_payer: address;
         storage_fee_refunded: u64;
         txn_gas_price: u64;
@@ -414,9 +406,9 @@ spec aptos_framework::transaction_validation {
         };
 
         let mints = pays_gas && transaction_fee_amount < storage_fee_refunded;
-        aborts_if mints && !exists<AptosCoinMintCapability>(@aptos_framework)
-            && !(features::spec_is_enabled(features::GAS_REFUND_FA_MINT)
-                && exists<AptosFAMintCapabilities>(@aptos_framework));
+        include mints ==> transaction_fee::MintAndRefundAbortsIf {
+            account: gas_payer, refund: storage_fee_refunded - transaction_fee_amount
+        };
     }
 
     spec schema IncrementSequenceNumber {
@@ -437,8 +429,6 @@ spec aptos_framework::transaction_validation {
         txn_max_gas_units: u64,
         gas_units_remaining: u64,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf { is_simulation: false };
         include IncrementSequenceNumber { addr: signer::address_of(account) };
     }
@@ -455,8 +445,6 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the account abstraction authenticator lookups are not specified.
-        pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: sender,
             replay_protector: ReplayProtector::SequenceNumber(txn_sequence_number),
@@ -479,8 +467,6 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the account abstraction authenticator lookups are not specified.
-        pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: fee_payer,
             replay_protector: ReplayProtector::SequenceNumber(txn_sequence_number),
@@ -499,8 +485,6 @@ spec aptos_framework::transaction_validation {
         gas_units_remaining: u64,
         is_simulation: bool,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf { gas_payer: signer::address_of(gas_payer) };
         include IncrementSequenceNumber { addr: signer::address_of(account) };
     }
@@ -517,8 +501,7 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the aborts of the nonce history update and the account abstraction authenticator lookups are
-        // not specified.
+        // Partial: the aborts of the nonce history update are not specified.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf { gas_payer: sender, txn_authentication_key: txn_sender_public_key };
         include MultiAgentPrologueCommonAbortsIf;
@@ -538,8 +521,7 @@ spec aptos_framework::transaction_validation {
         chain_id: u8,
         is_simulation: bool,
     ) {
-        // Partial: the aborts of the nonce history update and the account abstraction authenticator lookups are
-        // not specified.
+        // Partial: the aborts of the nonce history update are not specified.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf { gas_payer: fee_payer, txn_authentication_key: txn_sender_public_key };
         include MultiAgentPrologueCommonAbortsIf;
@@ -559,8 +541,7 @@ spec aptos_framework::transaction_validation {
         aborts_if check_auth_key && option::is_some(fee_payer_public_key_hash)
             && option::borrow(fee_payer_public_key_hash) != account::spec_get_authentication_key(fee_payer_address);
         aborts_if check_auth_key && option::is_none(fee_payer_public_key_hash)
-            && !features::spec_is_enabled(features::DERIVABLE_ACCOUNT_ABSTRACTION)
-            && !features::spec_is_enabled(features::ACCOUNT_ABSTRACTION);
+            && !spec_allow_missing_txn_authentication_key(fee_payer_address);
     }
 
     spec unified_epilogue_v2(
@@ -573,15 +554,13 @@ spec aptos_framework::transaction_validation {
         is_simulation: bool,
         is_orderless_txn: bool,
     ) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf { gas_payer: signer::address_of(gas_payer) };
         include !is_orderless_txn ==> IncrementSequenceNumber { addr: signer::address_of(account) };
     }
 
     spec versioned_prologue(sender: signer, fee_payer: signer, args: PrologueArgs) {
-        // Partial: the aborts of the nonce history update, the transaction limits check, the secondary signer
-        // checks and the account abstraction authenticator lookup are not specified.
+        // Partial: the aborts of the nonce history update, the transaction limits check and the secondary signer
+        // checks are not specified.
         pragma aborts_if_is_partial;
         include PrologueCommonAbortsIf {
             gas_payer: fee_payer,
@@ -601,8 +580,6 @@ spec aptos_framework::transaction_validation {
     }
 
     spec versioned_epilogue(sender: signer, fee_payer: signer, args: EpilogueArgs) {
-        // Partial: the aborts of minting the refund are not specified.
-        pragma aborts_if_is_partial;
         include EpilogueGasChargeAbortsIf {
             gas_payer: signer::address_of(fee_payer),
             storage_fee_refunded: args.fee_statement.storage_fee_refund_octas,

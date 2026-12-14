@@ -2,7 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    types::{TxnIndex, UnsyncGroupError},
+    types::{FastHashMap, TxnIndex, UnsyncGroupError},
     BlockStateStats,
 };
 use anyhow::anyhow;
@@ -23,7 +23,7 @@ use move_vm_types::code::{ModuleCache, ModuleCode, UnsyncModuleCache, UnsyncScri
 use serde::Serialize;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt::Debug,
     hash::Hash,
     sync::{
@@ -39,9 +39,9 @@ type ResourceGroupEntry = Option<BTreeMap<StructTag, Bytes>>;
 /// UnsyncMap is designed to mimic the functionality of MVHashMap for sequential execution.
 /// In this case only the latest recorded version is relevant, simplifying the implementation.
 pub struct UnsyncMap<K, T, V, I> {
-    resource_map: RefCell<HashMap<K, V>>,
-    group_cache: RefCell<HashMap<K, RefCell<(HashMap<T, V>, ResourceGroupSize)>>>,
-    delayed_field_map: RefCell<HashMap<I, DelayedFieldValue>>,
+    resource_map: RefCell<FastHashMap<K, V>>,
+    group_cache: RefCell<FastHashMap<K, RefCell<(FastHashMap<T, V>, ResourceGroupSize)>>>,
+    delayed_field_map: RefCell<FastHashMap<I, DelayedFieldValue>>,
 
     // Code caches for modules and scripts.
     module_cache:
@@ -63,7 +63,7 @@ pub struct UnsyncMap<K, T, V, I> {
     /// commits.
     // TODO(perf): consider using interned type and an unordered map here.
     // TODO(cleanup): unify with grpup cache used by V1 VM.
-    groups: RefCell<HashMap<StateKey, ResourceGroupEntry>>,
+    groups: RefCell<FastHashMap<StateKey, ResourceGroupEntry>>,
 }
 
 impl<K, T, V, I> UnsyncMap<K, T, V, I>
@@ -84,15 +84,15 @@ where
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            resource_map: RefCell::new(HashMap::new()),
+            resource_map: RefCell::new(FastHashMap::default()),
             module_cache: UnsyncModuleCache::empty(),
             script_cache: UnsyncScriptCache::empty(),
-            group_cache: RefCell::new(HashMap::new()),
-            delayed_field_map: RefCell::new(HashMap::new()),
+            group_cache: RefCell::new(FastHashMap::default()),
+            delayed_field_map: RefCell::new(FastHashMap::default()),
             total_base_resource_size: AtomicU64::new(0),
             total_base_delayed_field_size: AtomicU64::new(0),
             arena: None,
-            groups: RefCell::new(HashMap::new()),
+            groups: RefCell::new(FastHashMap::default()),
         }
     }
 
@@ -146,7 +146,7 @@ where
         group_key: K,
         base_values: impl IntoIterator<Item = (T, V)>,
     ) -> anyhow::Result<()> {
-        let base_map = base_values.into_iter().collect::<HashMap<_, _>>();
+        let base_map = base_values.into_iter().collect::<FastHashMap<_, _>>();
         let base_size = group_size_as_sum(
             base_map
                 .iter()
@@ -348,6 +348,7 @@ mod test {
     use super::*;
     use crate::types::test::{KeyType, TestValue};
     use claims::{assert_err, assert_err_eq, assert_none, assert_ok, assert_ok_eq, assert_some_eq};
+    use std::collections::HashMap;
 
     fn finalize_group_as_hashmap(
         map: &UnsyncMap<KeyType<Vec<u8>>, usize, TestValue, ()>,

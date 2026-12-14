@@ -354,6 +354,39 @@ fn valid_identifier(kind: &str, name: &str) -> Result<()> {
         .with_context(|| format!("invalid {kind} identifier `{name}`"))
 }
 
+/// The Move modules the XIR sources of a compilation name externally, by
+/// numeric address and name.
+///
+/// An XIR source is no Move input, so no Move abstract syntax reaches the
+/// modules it calls into and reads types of; they are given to the model
+/// builder as roots of its dependency closure, which is what keeps them in
+/// the model for `external_modules_available` to find. An address the module
+/// spells unparsably is left out: the loader reports it where it resolves the
+/// reference.
+pub fn external_module_roots(sources: &[XirSource]) -> BTreeSet<(AccountAddress, String)> {
+    let mut roots = BTreeSet::new();
+    for source in sources {
+        let named = source
+            .module
+            .external_functions
+            .iter()
+            .map(|reference| (&reference.address, &reference.module))
+            .chain(
+                source
+                    .module
+                    .external_structs
+                    .iter()
+                    .map(|reference| (&reference.address, &reference.module)),
+            );
+        for (address, module) in named {
+            if let Ok(address) = AccountAddress::from_hex_literal(address) {
+                roots.insert((address, module.clone()));
+            }
+        }
+    }
+    roots
+}
+
 pub fn import_sources(
     env: &mut GlobalEnv,
     sources: &[XirSource],
@@ -369,14 +402,36 @@ pub fn import_sources(
             (!imported[index] && external_modules_available(env, &source.module)).then_some(index)
         });
         let Some(index) = ready else {
-            let blocked = sources
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !imported[*index])
-                .map(|(_, source)| source.module.module.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!("unresolved or cyclic XIR module dependencies: {blocked}")
+            // The usual cause is a module an XIR source names externally that
+            // the compilation does not hold, which is reported as that: the
+            // module missing, and the XIR module that names it. A source
+            // whose external modules are all loaded and which is still not
+            // ready is on a cycle with another source, which keeps its own
+            // message.
+            let mut missing = Vec::new();
+            let mut blocked = Vec::new();
+            for (index, source) in sources.iter().enumerate() {
+                if imported[index] {
+                    continue;
+                }
+                match missing_external_module(env, &source.module) {
+                    Some(module) => {
+                        missing.push(format!("`{module}` of `{}`", source.module.module.name))
+                    },
+                    None => blocked.push(source.module.module.name.as_str()),
+                }
+            }
+            if !missing.is_empty() {
+                bail!(
+                    "external Move module(s) not loaded: {}; a module an XIR source names \
+                     externally has to be a dependency of this compilation",
+                    missing.join(", ")
+                )
+            }
+            bail!(
+                "unresolved or cyclic XIR module dependencies: {}",
+                blocked.join(", ")
+            )
         };
         let source = &sources[index];
         import_source(env, source, targets)
@@ -389,6 +444,12 @@ pub fn import_sources(
 }
 
 fn external_modules_available(env: &GlobalEnv, xir: &XirModule) -> bool {
+    missing_external_module(env, xir).is_none()
+}
+
+/// The first module this XIR module names externally that the model does not
+/// hold, spelled `<address>::<module>`.
+fn missing_external_module(env: &GlobalEnv, xir: &XirModule) -> Option<String> {
     let available = |address: &str, module: &str| {
         let Ok(address) = AccountAddress::from_hex_literal(address) else {
             return false;
@@ -398,11 +459,14 @@ fn external_modules_available(env: &GlobalEnv, xir: &XirModule) -> bool {
     };
     xir.external_functions
         .iter()
-        .all(|reference| available(&reference.address, &reference.module))
-        && xir
-            .external_structs
-            .iter()
-            .all(|reference| available(&reference.address, &reference.module))
+        .map(|reference| (&reference.address, &reference.module))
+        .chain(
+            xir.external_structs
+                .iter()
+                .map(|reference| (&reference.address, &reference.module)),
+        )
+        .find(|(address, module)| !available(address, module))
+        .map(|(address, module)| format!("{address}::{module}"))
 }
 
 /// Resolve the external struct table against the loaded modules, in table
@@ -703,6 +767,7 @@ fn import_source(
             fields,
             variants,
             visibility,
+            has_package_visibility: has_package_visibility(&decl.visibility),
             attributes,
         });
     }
@@ -744,10 +809,12 @@ fn import_source(
             .map(|id| struct_at(&struct_ids, *id, &decl.name))
             .collect::<Result<BTreeSet<_>>>()?;
         let (used, called) = used_functions(env, xir, decl, module_id, &function_ids)?;
+        let reached_structs = used_structs(decl, &scope)?;
         functions.push(ModelXirFunctionData {
             name: fun_id.symbol(),
             loc: function_loc.clone(),
             visibility: move_visibility(&decl.visibility),
+            has_package_visibility: has_package_visibility(&decl.visibility),
             is_native: decl.is_native,
             kind: if decl.is_entry {
                 FunctionKind::Entry
@@ -765,6 +832,7 @@ fn import_source(
             acquired_structs: acquired,
             used_funs: used,
             called_funs: called,
+            used_structs: reached_structs,
         });
     }
 
@@ -779,6 +847,7 @@ fn import_source(
         "model assigned an unexpected module id"
     );
     env.add_package_friends(module_id);
+    check_field_abilities(env, module_id)?;
     for (decl, fun_id) in xir.functions.iter().zip(&function_ids) {
         let qid = module_id.qualified(*fun_id);
         let data = translate_function(
@@ -875,6 +944,83 @@ fn parse_ability_set(abilities: &[String]) -> Result<AbilitySet> {
     Ok(result)
 }
 
+/// Every field type of the module's declarations has what the declaration's
+/// own abilities ask of a field: the ability itself, except that a resource's
+/// fields are asked for `store`, since global storage holds a resource's
+/// fields rather than resources. This is Move's rule, over the model's own
+/// ability computation, so what counts for a field of a type of another
+/// module are that declaration's real abilities.
+///
+/// A declared ability of a *generic* declaration is conditional, as Move's
+/// is: `struct Holder<T> has copy { value: T }` is a declaration, and the
+/// instantiation has `copy` where the argument does, which is checked where
+/// the type is instantiated (`check_type_arg_abilities`). The parameters are
+/// therefore taken here to have every ability, so that only what a field
+/// type says of itself is asked of the declaration.
+///
+/// It runs once the module is loaded, because a field type may name a
+/// declaration of the module itself. Without it the mismatch reaches the
+/// bytecode verifier, which reports it as a compiler bug and names no field.
+fn check_field_abilities(env: &GlobalEnv, module: ModuleId) -> Result<()> {
+    let module_env = env.get_module(module);
+    for struct_env in module_env.get_structs() {
+        let abilities = struct_env.get_abilities();
+        if abilities == AbilitySet::EMPTY {
+            continue;
+        }
+        let parameters = struct_env
+            .get_type_parameters()
+            .iter()
+            .map(|parameter| {
+                TypeParameter(
+                    parameter.0,
+                    TypeParameterKind {
+                        abilities: AbilitySet::ALL,
+                        is_phantom: parameter.1.is_phantom,
+                    },
+                    parameter.2.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for field in struct_env.get_fields() {
+            let field_type = field.get_type();
+            let have = env.type_abilities(&field_type, &parameters);
+            for ability in abilities.iter() {
+                // A resource holds its fields in global storage, which is
+                // what `store` is; every other ability asks a field for
+                // itself.
+                let asked = if ability == Ability::Key {
+                    Ability::Store
+                } else {
+                    ability
+                };
+                ensure!(
+                    have.has_ability(asked),
+                    "`{}` has the `{}` ability, but its field `{}` of type `{}` does not have \
+                     the `{}` ability",
+                    struct_env.get_full_name_str(),
+                    ability_name(ability),
+                    field.get_name().display(env.symbol_pool()),
+                    field_type.display(&env.get_type_display_ctx()),
+                    ability_name(asked)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The spelling of an ability, as Move writes it and as `parse_ability_set`
+/// reads it.
+fn ability_name(ability: Ability) -> &'static str {
+    match ability {
+        Ability::Copy => "copy",
+        Ability::Drop => "drop",
+        Ability::Store => "store",
+        Ability::Key => "key",
+    }
+}
+
 fn model_type_parameters(
     env: &GlobalEnv,
     loc: &Loc,
@@ -903,7 +1049,21 @@ fn move_visibility(visibility: &XirVisibility) -> MoveVisibility {
     match visibility {
         XirVisibility::Private => MoveVisibility::Private,
         XirVisibility::Public => MoveVisibility::Public,
-        XirVisibility::Friend => MoveVisibility::Friend,
+        // Move's `public(package)` is stored as `friend` with the flag that
+        // says where it came from, which is how the model holds a source
+        // `package` function (`model_builder.rs`): the backend sees `friend`,
+        // and the builder's own pass declares the calling modules of the
+        // package as friends of the declaring one.
+        XirVisibility::Friend | XirVisibility::Package => MoveVisibility::Friend,
+    }
+}
+
+/// Whether this is Move's `public(package)`, which the model carries beside
+/// the `friend` visibility it is stored as.
+fn has_package_visibility(visibility: &XirVisibility) -> bool {
+    match visibility {
+        XirVisibility::Package => true,
+        XirVisibility::Private | XirVisibility::Public | XirVisibility::Friend => false,
     }
 }
 
@@ -1032,6 +1192,61 @@ fn function_at(
             )
         })?;
     Ok(module.get_id().qualified(function.get_id()))
+}
+
+/// The structs and enums a declaration reaches into: the operations that pack
+/// or unpack one, select or borrow a field of one, and test a variant of one,
+/// which are the operations a module other than the declaring one reaches
+/// through that declaration's struct API. The model reads this of a function
+/// with an AST definition (`ExpData::struct_usage`), which an XIR function
+/// has none of, and declares the module a friend of the modules whose package
+/// declarations it names (`GlobalEnv::add_package_friends`).
+///
+/// A struct operation names its struct through the type of a local: the
+/// destination of a pack and the first source of every other, as the
+/// translation reads them.
+fn used_structs(
+    decl: &FunctionDecl,
+    scope: &StructScope,
+) -> Result<BTreeSet<QualifiedId<StructId>>> {
+    let mut used = BTreeSet::new();
+    for block in &decl.blocks {
+        for instr in &block.instrs {
+            let Instr::Call(dsts, oper, srcs) = instr else {
+                continue;
+            };
+            let local = match oper {
+                Oper::Pack
+                | Oper::PackInst(..)
+                | Oper::PackVariant(..)
+                | Oper::PackVariantInst(..) => dsts.first(),
+                Oper::Unpack
+                | Oper::UnpackInst(..)
+                | Oper::UnpackVariant(..)
+                | Oper::UnpackVariantInst(..)
+                | Oper::TestVariant(..)
+                | Oper::TestVariantInst(..)
+                | Oper::TestVariantRef(..)
+                | Oper::TestVariantRefInst(..)
+                | Oper::GetField(..)
+                | Oper::GetFieldInst(..)
+                | Oper::UpdateField(..)
+                | Oper::BorrowField(..)
+                | Oper::BorrowFieldInst(..)
+                | Oper::BorrowVariantField(..)
+                | Oper::BorrowVariantFieldInst(..) => srcs.first(),
+                _ => None,
+            };
+            let Some(local) = local else { continue };
+            let Some(ty) = decl.locals.get(*local) else {
+                continue;
+            };
+            if let Type::Struct(module, struct_, _) = model_type(ty, scope)?.skip_reference() {
+                used.insert(module.qualified(*struct_));
+            }
+        }
+    }
+    Ok(used)
 }
 
 /// The functions a declaration uses and, among them, those it calls; a
@@ -1580,8 +1795,8 @@ impl FunctionTranslator<'_> {
                     _ => vec![],
                 };
                 let operation = StacklessOperation::TestVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     args,
                 );
@@ -1616,12 +1831,11 @@ impl FunctionTranslator<'_> {
                         None,
                     )
                 })?;
-                let module_id = self.module_id;
                 self.emit(|attr| {
                     Bytecode::Call(
                         attr,
                         vec![field_ref],
-                        StacklessOperation::BorrowField(module_id, sid, args, *field),
+                        StacklessOperation::BorrowField(sid.module_id, sid.id, args, *field),
                         vec![struct_ref],
                         None,
                     )
@@ -1836,29 +2050,29 @@ impl FunctionTranslator<'_> {
             Oper::Pack => {
                 ensure!(dsts.len() == 1, "pack expects one destination");
                 let sid = self.struct_from_type(self.local(dsts[0])?)?;
-                StacklessOperation::Pack(self.module_id, sid, vec![])
+                StacklessOperation::Pack(sid.module_id, sid.id, vec![])
             },
             Oper::PackInst(args) => {
                 ensure!(dsts.len() == 1, "pack expects one destination");
                 let sid = self.struct_from_type(self.local(dsts[0])?)?;
-                StacklessOperation::Pack(self.module_id, sid, self.type_args(args)?)
+                StacklessOperation::Pack(sid.module_id, sid.id, self.type_args(args)?)
             },
             Oper::Unpack => {
                 ensure!(srcs.len() == 1, "unpack expects one source");
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
-                StacklessOperation::Unpack(self.module_id, sid, vec![])
+                StacklessOperation::Unpack(sid.module_id, sid.id, vec![])
             },
             Oper::UnpackInst(args) => {
                 ensure!(srcs.len() == 1, "unpack expects one source");
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
-                StacklessOperation::Unpack(self.module_id, sid, self.type_args(args)?)
+                StacklessOperation::Unpack(sid.module_id, sid.id, self.type_args(args)?)
             },
             Oper::PackVariant(variant) => {
                 ensure!(dsts.len() == 1, "pack_variant expects one destination");
                 let sid = self.struct_from_type(self.local(dsts[0])?)?;
                 StacklessOperation::PackVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     vec![],
                 )
@@ -1867,8 +2081,8 @@ impl FunctionTranslator<'_> {
                 ensure!(dsts.len() == 1, "pack_variant expects one destination");
                 let sid = self.struct_from_type(self.local(dsts[0])?)?;
                 StacklessOperation::PackVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     self.type_args(args)?,
                 )
@@ -1877,8 +2091,8 @@ impl FunctionTranslator<'_> {
                 ensure!(srcs.len() == 1, "unpack_variant expects one source");
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 StacklessOperation::UnpackVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     vec![],
                 )
@@ -1887,8 +2101,8 @@ impl FunctionTranslator<'_> {
                 ensure!(srcs.len() == 1, "unpack_variant expects one source");
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 StacklessOperation::UnpackVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     self.type_args(args)?,
                 )
@@ -1897,13 +2111,13 @@ impl FunctionTranslator<'_> {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 self.field(sid, *field)?;
-                StacklessOperation::GetField(self.module_id, sid, vec![], *field)
+                StacklessOperation::GetField(sid.module_id, sid.id, vec![], *field)
             },
             Oper::GetFieldInst(field, args) => {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 self.field(sid, *field)?;
-                StacklessOperation::GetField(self.module_id, sid, self.type_args(args)?, *field)
+                StacklessOperation::GetField(sid.module_id, sid.id, self.type_args(args)?, *field)
             },
             Oper::MoveTo(id) => {
                 arity(dsts, srcs, 0, 2, oper)?;
@@ -2027,13 +2241,18 @@ impl FunctionTranslator<'_> {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 self.field(sid, *field)?;
-                StacklessOperation::BorrowField(self.module_id, sid, vec![], *field)
+                StacklessOperation::BorrowField(sid.module_id, sid.id, vec![], *field)
             },
             Oper::BorrowFieldInst(field, args) => {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 self.field(sid, *field)?;
-                StacklessOperation::BorrowField(self.module_id, sid, self.type_args(args)?, *field)
+                StacklessOperation::BorrowField(
+                    sid.module_id,
+                    sid.id,
+                    self.type_args(args)?,
+                    *field,
+                )
             },
             Oper::BorrowVariantField(variants, field) => {
                 arity(dsts, srcs, 1, 1, oper)?;
@@ -2043,8 +2262,8 @@ impl FunctionTranslator<'_> {
                     .map(|variant| self.variant(sid, *variant))
                     .collect::<Result<Vec<_>>>()?;
                 StacklessOperation::BorrowVariantField(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     variants,
                     vec![],
                     *field,
@@ -2058,8 +2277,8 @@ impl FunctionTranslator<'_> {
                     .map(|variant| self.variant(sid, *variant))
                     .collect::<Result<Vec<_>>>()?;
                 StacklessOperation::BorrowVariantField(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     variants,
                     self.type_args(args)?,
                     *field,
@@ -2069,8 +2288,8 @@ impl FunctionTranslator<'_> {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 StacklessOperation::TestVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     vec![],
                 )
@@ -2079,8 +2298,8 @@ impl FunctionTranslator<'_> {
                 arity(dsts, srcs, 1, 1, oper)?;
                 let sid = self.struct_from_type(self.local(srcs[0])?)?;
                 StacklessOperation::TestVariant(
-                    self.module_id,
-                    sid,
+                    sid.module_id,
+                    sid.id,
                     self.variant(sid, *variant)?,
                     self.type_args(args)?,
                 )
@@ -2537,19 +2756,30 @@ impl FunctionTranslator<'_> {
         }
     }
 
-    fn struct_from_type(&self, ty: &Type) -> Result<StructId> {
+    /// The struct or enum a type names, of this module or of another. The
+    /// type checker has already admitted an operation on one of another
+    /// module (`check_foreign_struct`).
+    fn struct_from_type(&self, ty: &Type) -> Result<QualifiedId<StructId>> {
         match ty {
-            Type::Struct(mid, sid, _) if *mid == self.module_id => Ok(*sid),
+            Type::Struct(mid, sid, _) => Ok(mid.qualified(*sid)),
             Type::Reference(_, referent) => self.struct_from_type(referent),
-            other => bail!("expected a local struct type, got {other:?}"),
+            other => bail!("expected a struct type, got {other:?}"),
         }
     }
 
-    fn field(&self, sid: StructId, field: usize) -> Result<()> {
+    fn field(&self, sid: QualifiedId<StructId>, field: usize) -> Result<()> {
+        if sid.module_id != self.module_id {
+            self.env
+                .get_struct(sid)
+                .get_fields()
+                .nth(field)
+                .with_context(|| format!("field id {field} is out of range"))?;
+            return Ok(());
+        }
         let index = self
             .struct_ids
             .iter()
-            .position(|candidate| *candidate == sid)
+            .position(|candidate| *candidate == sid.id)
             .context("unknown local struct")?;
         self.xir.structs[index]
             .fields
@@ -2558,11 +2788,26 @@ impl FunctionTranslator<'_> {
         Ok(())
     }
 
-    fn variant(&self, sid: StructId, variant: usize) -> Result<move_model::symbol::Symbol> {
+    fn variant(
+        &self,
+        sid: QualifiedId<StructId>,
+        variant: usize,
+    ) -> Result<move_model::symbol::Symbol> {
+        if sid.module_id != self.module_id {
+            let declared = self.env.get_struct(sid);
+            ensure!(
+                declared.has_variants(),
+                "variant operation used with a non-enum type"
+            );
+            return declared
+                .get_variants()
+                .nth(variant)
+                .with_context(|| format!("variant id {variant} is out of range"));
+        }
         let index = self
             .struct_ids
             .iter()
-            .position(|candidate| *candidate == sid)
+            .position(|candidate| *candidate == sid.id)
             .context("unknown local enum")?;
         let variants = self.xir.structs[index]
             .variants
@@ -3997,6 +4242,135 @@ mod tests {
                     if format!("{error:#}").contains("key ability cannot have public") => {},
                 (_, result) => wrong.push(format!(
                     "struct {index} {visibility:?}: {:?}",
+                    result.map(|_| ())
+                )),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An operation of one module on a struct of another follows Move's own
+    /// rule for reaching into it: a public declaration is open, a package
+    /// declaration is reached from the same package, a private one from
+    /// nowhere, and a package declaration of a module at another address is
+    /// outside the package. The reader states the rule where the document
+    /// states the operation, since the struct API the backend reaches the
+    /// declaration through belongs to the declaring module, which refuses the
+    /// same operations (`check_cross_module_struct_access`).
+    #[test]
+    fn struct_operations_respect_the_declaring_module_visibility() {
+        // A module declaring one struct of each visibility, at `address`.
+        let declaring = |address: &str| {
+            let mut module = account_module();
+            module.module.name = "holder".to_owned();
+            module.module.address = address.to_owned();
+            module.functions = vec![];
+            module.structs = ["Open", "Shared", "Closed"]
+                .into_iter()
+                .zip([
+                    XirVisibility::Public,
+                    XirVisibility::Package,
+                    XirVisibility::Private,
+                ])
+                .map(|(name, visibility)| move_model_exchange::XirStruct {
+                    name: name.to_owned(),
+                    visibility,
+                    abilities: vec!["drop".to_owned()],
+                    type_parameters: vec![],
+                    fields: vec![move_model_exchange::Field {
+                        name: "value".to_owned(),
+                        ty: Ty::U64,
+                    }],
+                    variants: None,
+                    attributes: vec![],
+                })
+                .collect();
+            module
+        };
+        // A module of this package with one instruction on `holder::<name>`,
+        // which is its only external struct and so struct id 0.
+        let using = |address: &str, name: &str, oper: Oper, dsts: Vec<usize>, srcs: Vec<usize>| {
+            let mut module = account_module();
+            module.module.name = "user".to_owned();
+            module.structs = vec![];
+            module.external_structs = vec![move_model_exchange::XirExternalStruct {
+                address: address.to_owned(),
+                module: "holder".to_owned(),
+                name: name.to_owned(),
+            }];
+            module.functions.truncate(1);
+            let function = &mut module.functions[0];
+            function.name = "uses".to_owned();
+            function.params = 0;
+            function.acquires = vec![];
+            function.type_parameters = vec![];
+            function.local_names = vec![];
+            function.returns = vec![];
+            function.source_map = None;
+            function.entry = 0;
+            function.locals = vec![
+                Ty::U64,
+                Ty::Struct(0),
+                Ty::Ref(Box::new(Ty::Struct(0))),
+                Ty::Ref(Box::new(Ty::U64)),
+            ];
+            function.blocks = vec![Block {
+                instrs: vec![Instr::Call(dsts, oper, srcs)],
+                term: Term::Ret(vec![]),
+            }];
+            module
+        };
+        let imported = |modules: &[XirModule]| -> Result<()> {
+            let sources = modules
+                .iter()
+                .map(|module| {
+                    parse_source(
+                        PathBuf::from(format!("{}.xir.json", module.module.name)),
+                        String::new(),
+                        &serde_json::to_string(module).unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let mut env = GlobalEnv::new();
+            env.set_language_version(move_model::metadata::LanguageVersion::latest());
+            import_sources(&mut env, &sources, &mut FunctionTargetsHolder::default())
+        };
+        let mut wrong = vec![];
+        // Every operation kind on a package struct of this package.
+        let operations = [
+            ("pack", Oper::Pack, vec![1], vec![0]),
+            ("unpack", Oper::Unpack, vec![0], vec![1]),
+            ("get_field", Oper::GetField(0), vec![0], vec![1]),
+            ("borrow_field", Oper::BorrowField(0), vec![3], vec![2]),
+        ];
+        for (what, oper, dsts, srcs) in operations {
+            let result = imported(&[declaring("0x0"), using("0x0", "Shared", oper, dsts, srcs)]);
+            if let Err(error) = result {
+                wrong.push(format!("`{what}` on a package struct: {error:#}"));
+            }
+        }
+        // The visibility of the declaration, with one operation.
+        let cases = [
+            ("0x0", "Open", None),
+            ("0x0", "Shared", None),
+            ("0x0", "Closed", Some("is private to")),
+            (
+                "0x7",
+                "Shared",
+                Some("visible only to the package or the friends"),
+            ),
+        ];
+        for (address, name, expected) in cases {
+            let result = imported(&[
+                declaring(address),
+                using(address, name, Oper::Pack, vec![1], vec![0]),
+            ]);
+            match (expected, result) {
+                (None, Ok(())) => {},
+                (Some(fragment), Err(error)) if format!("{error:#}").contains(fragment) => {},
+                (_, result) => wrong.push(format!(
+                    "`{address}::holder::{name}`: {:?}",
                     result.map(|_| ())
                 )),
             }

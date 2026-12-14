@@ -5877,6 +5877,7 @@ impl ModuleBuilder<'_, '_> {
                 def,
                 called_funs,
                 used_funs,
+                used_structs: None,
             };
             function_data.insert(fun_id, data);
         }
@@ -5921,6 +5922,7 @@ impl ModuleBuilder<'_, '_> {
                 def: None,
                 called_funs: Some(Default::default()),
                 used_funs: Some(Default::default()),
+                used_structs: None,
             };
             function_data.insert(fun_id, data);
         }

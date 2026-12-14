@@ -424,16 +424,23 @@ module aptos_token_objects::collection {
     }
 
     spec increment_supply {
-        pragma aborts_if_is_partial;
         let collection_addr = collection.object_address();
         let supply = global<ConcurrentSupply>(collection_addr);
         let post supply_post = global<ConcurrentSupply>(collection_addr);
+        let fixed = global<FixedSupply>(collection_addr);
+        let unlimited = global<UnlimitedSupply>(collection_addr);
         aborts_if exists<ConcurrentSupply>(collection_addr) &&
             aggregator_v2::spec_get_value(supply.current_supply) + 1
                 > aggregator_v2::spec_get_max_value(supply.current_supply);
         aborts_if exists<ConcurrentSupply>(collection_addr) &&
             aggregator_v2::spec_get_value(supply.total_minted) + 1
                 > aggregator_v2::spec_get_max_value(supply.total_minted);
+        aborts_if !exists<ConcurrentSupply>(collection_addr) && exists<FixedSupply>(collection_addr) &&
+            (fixed.current_supply + 1 > MAX_U64 || fixed.total_minted + 1 > MAX_U64
+                || fixed.current_supply + 1 > fixed.max_supply);
+        aborts_if !exists<ConcurrentSupply>(collection_addr) && !exists<FixedSupply>(collection_addr)
+            && exists<UnlimitedSupply>(collection_addr) &&
+            (unlimited.current_supply + 1 > MAX_U64 || unlimited.total_minted + 1 > MAX_U64);
         ensures
             aggregator_v2::spec_get_max_value(supply.current_supply)
                 == aggregator_v2::spec_get_max_value(supply_post.current_supply);

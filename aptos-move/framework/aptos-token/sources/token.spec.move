@@ -1,7 +1,6 @@
 spec aptos_token::token {
     spec module {
         pragma verify = true;
-        pragma aborts_if_is_partial;
     }
 
     /// The length of the name is up to MAX_COLLECTION_NAME_LENGTH;
@@ -14,8 +13,6 @@ spec aptos_token::token {
         maximum: u64,
         mutate_setting: vector<bool>,
     ) {
-        // TODO: `create_collection` cannot cover all aborts.
-        pragma aborts_if_is_partial;
         include CreateCollectionAbortsIf;
     }
 
@@ -39,19 +36,19 @@ spec aptos_token::token {
         property_values: vector<vector<u8>>,
         property_types: vector<String>
     ) {
-        // TODO: Complex abort condition in "create_tokendata".
-        pragma aborts_if_is_partial;
         let addr = signer::address_of(account);
         let token_data_id = spec_create_tokendata(addr, collection, name);
-        let creator_addr = token_data_id.creator;
-        let all_token_data = global<Collections>(creator_addr).token_data;
-        let token_data = table::spec_get(all_token_data, token_data_id);
-        aborts_if token_data_id.creator != addr;
-        // aborts_if !table::spec_contains(all_token_data, token_data_id);
-        // aborts_if token_data.maximum > 0 && token_data.supply + balance > token_data.maximum;
-        aborts_if !exists<Collections>(creator_addr);
-        aborts_if balance <= 0;
         include CreateTokenMutabilityConfigAbortsIf;
+        include CreateTokendataAbortsIf;
+        // Minting into the token data just created, whose supply is still zero.
+        aborts_if balance <= 0;
+        aborts_if maximum > 0 && balance > maximum;
+        include InitializeTokenStore;
+        include exists<TokenStore>(addr) ==> DirectDepositAbortsIf {
+            account_addr: addr,
+            token_id: create_token_id(token_data_id, 0),
+            token_amount: balance,
+        };
     }
 
     spec fun spec_create_tokendata(
@@ -69,8 +66,6 @@ spec aptos_token::token {
         name: String,
         amount: u64,
     ) {
-        //TODO: Complex abort condition in mint_token.
-        pragma aborts_if_is_partial;
         let token_data_id = spec_create_token_data_id(
             token_data_address,
             collection,
@@ -106,7 +101,7 @@ spec aptos_token::token {
         values: vector<vector<u8>>,
         types: vector<String>,
     ) {
-        //TODO: Abort condition is complex in mutate_one_token function.
+        // Partial: loops over `mutate_one_token`, which is partial.
         pragma aborts_if_is_partial;
         let addr = signer::address_of(account);
         aborts_if addr != creator;
@@ -126,26 +121,18 @@ spec aptos_token::token {
         property_version: u64,
         amount: u64,
     ) {
-        // TODO: Unknown error message in direct_transfer function.
-        pragma aborts_if_is_partial;
         include CreateTokenDataIdAbortsIf{
             creator: creators_address,
             collection,
             name
         };
+        include DirectTransferAbortsIf {
+            token_id: spec_create_token_id_raw(creators_address, collection, name, property_version),
+        };
     }
 
     spec opt_in_direct_transfer(account: &signer, opt_in: bool) {
-        // TODO: Unknown abort condition.
-        pragma aborts_if_is_partial;
-        let addr = signer::address_of(account);
-        let account_addr = global<account::Account>(addr);
-        // aborts_if !exists<TokenStore>(addr) && !exists<account::Account>(addr);
-        // aborts_if !exists<TokenStore>(addr) && account_addr.guid_creation_num + 4 >= account::MAX_GUID_CREATION_NUM;
-        // aborts_if !exists<TokenStore>(addr) && account_addr.guid_creation_num + 4 > MAX_U64;
-        // aborts_if !exists<token_event_store::TokenEventStoreV1>(addr) && account_addr.guid_creation_num + 9 > account::MAX_GUID_CREATION_NUM;
-        // aborts_if !exists<token_event_store::TokenEventStoreV1>(addr) && account_addr.guid_creation_num + 9 > MAX_U64;
-        // aborts_if !exists<token_event_store::TokenEventStoreV1>(addr) && !exists<account::Account>(addr);
+        include InitializeTokenStore;
     }
 
     spec transfer_with_opt_in(
@@ -157,12 +144,13 @@ spec aptos_token::token {
         to: address,
         amount: u64,
     ) {
-        //TODO: Abort condition is complex because of transfer function.
-        pragma aborts_if_is_partial;
         include CreateTokenDataIdAbortsIf{
             creator,
             collection: collection_name,
             name: token_name
+        };
+        include TransferAbortsIf {
+            id: spec_create_token_id_raw(creator, collection_name, token_name, token_property_version),
         };
     }
 
@@ -174,21 +162,11 @@ spec aptos_token::token {
         property_version: u64,
         amount: u64,
     ) {
-        use aptos_std::simple_map;
-        //TODO: Abort condition is complex because of the read_bool in the property_map module.
-        pragma aborts_if_is_partial;
-        let creator_address = signer::address_of(creator);
-        let token_id = spec_create_token_id_raw(creator_address, collection, name, property_version);
-        let creator_addr = token_id.token_data_id.creator;
-        let collections = borrow_global_mut<Collections>(creator_address);
-        let token_data = table::spec_get(
-            collections.token_data,
-            token_id.token_data_id,
-        );
-        aborts_if amount <= 0;
-        aborts_if !exists<Collections>(creator_addr);
-        aborts_if !table::spec_contains(collections.token_data, token_id.token_data_id);
-        aborts_if !simple_map::spec_contains_key(token_data.default_properties.map, std::string::spec_utf8(BURNABLE_BY_CREATOR));
+        include BurnAbortsIf {
+            creator_addr: signer::address_of(creator),
+            owner_addr: owner,
+            burn_key: BURNABLE_BY_CREATOR,
+        };
     }
 
     /// The token_data_id should exist in token_data.
@@ -200,25 +178,52 @@ spec aptos_token::token {
         property_version: u64,
         amount: u64
     ) {
-        use aptos_std::simple_map;
-        //TODO: Abort condition is complex because of the read_bool in the property_map module.
-        pragma aborts_if_is_partial;
-        let token_id = spec_create_token_id_raw(creators_address, collection, name, property_version);
-        let creator_addr = token_id.token_data_id.creator;
-        let collections = borrow_global_mut<Collections>(creator_addr);
-        let token_data = table::spec_get(
-            collections.token_data,
-            token_id.token_data_id,
-        );
-        include CreateTokenDataIdAbortsIf {
-        creator: creators_address
+        include BurnAbortsIf {
+            creator_addr: creators_address,
+            owner_addr: signer::address_of(owner),
+            burn_key: BURNABLE_BY_OWNER,
         };
+    }
+
+    /// Burning needs the `burn_key` flag set in the default properties; when a tracked token
+    /// data's supply drops to zero it is removed and its collection's supply decremented.
+    spec schema BurnAbortsIf {
+        use aptos_std::simple_map;
+        use aptos_std::from_bcs;
+        creator_addr: address;
+        owner_addr: address;
+        collection: String;
+        name: String;
+        property_version: u64;
+        amount: u64;
+        burn_key: vector<u8>;
+
+        let token_id = spec_create_token_id_raw(creator_addr, collection, name, property_version);
+        let collections = global<Collections>(creator_addr);
+        let token_data = table::spec_get(collections.token_data, token_id.token_data_id);
+        let props = token_data.default_properties.map;
+        let key = string::spec_utf8(burn_key);
+        let prop = simple_map::spec_get(props, key);
         aborts_if amount <= 0;
+        include CreateTokenDataIdAbortsIf { creator: creator_addr };
         aborts_if !exists<Collections>(creator_addr);
         aborts_if !table::spec_contains(collections.token_data, token_id.token_data_id);
-        aborts_if !simple_map::spec_contains_key(token_data.default_properties.map, std::string::spec_utf8(BURNABLE_BY_OWNER));
-        aborts_if !string::spec_internal_check_utf8(BURNABLE_BY_OWNER);
-
+        aborts_if !string::spec_internal_check_utf8(burn_key);
+        aborts_if !simple_map::spec_contains_key(props, key);
+        aborts_if !string::spec_internal_check_utf8(b"bool");
+        aborts_if prop.type != string::spec_utf8(b"bool");
+        aborts_if !from_bcs::deserializable<bool>(prop.value);
+        aborts_if !from_bcs::deserialize<bool>(prop.value);
+        include WithdrawWithEventInternalAbortsIf { account_addr: owner_addr, id: token_id };
+        aborts_if token_data.maximum > 0 && token_data.supply < amount;
+        let token_data_gone = token_data.maximum > 0 && token_data.supply == amount;
+        let all_collection_data = collections.collection_data;
+        let collection_data = table::spec_get(all_collection_data, collection);
+        aborts_if token_data_gone && !table::spec_contains(all_collection_data, collection);
+        aborts_if token_data_gone && collection_data.maximum > 0 && collection_data.supply == 0;
+        // The emptied collection is removed under its stored name.
+        aborts_if token_data_gone && collection_data.maximum > 0 && collection_data.supply == 1
+            && !table::spec_contains(all_collection_data, collection_data.name);
     }
 
     spec fun spec_create_token_id_raw(
@@ -355,7 +360,7 @@ spec aptos_token::token {
         values: vector<vector<u8>>,
         types: vector<String>,
     ) {
-        // TODO: Can't handle abort in loop.
+        // Partial: adding a property aborts once the map is full, see `property_map::update_property_map`.
         pragma aborts_if_is_partial;
         let all_token_data = global<Collections>(token_data_id.creator).token_data;
         let token_data = table::spec_get(all_token_data, token_data_id);
@@ -363,6 +368,7 @@ spec aptos_token::token {
         aborts_if len(keys) != len(values);
         aborts_if len(keys) != len(types);
         aborts_if !token_data.mutability_config.properties;
+        aborts_if exists i in 0..len(keys): spec_has_reserved_prefix(keys[i]);
     }
 
     /// The signer is creator.
@@ -377,7 +383,7 @@ spec aptos_token::token {
         types: vector<String>,
     ): TokenId {
         use aptos_std::simple_map;
-        //TODO: Abort condition is complex because of the read_bool funtion in the property_map module.
+        // Partial: `property_map::update_property_map` is partial.
         pragma aborts_if_is_partial;
         let creator = token_id.token_data_id.creator;
         let addr = signer::address_of(account);
@@ -435,14 +441,8 @@ spec aptos_token::token {
         let sender_addr = signer::address_of(sender);
         let receiver_addr = signer::address_of(receiver);
         let stored = table::spec_get(global<TokenStore>(sender_addr).tokens, token_id);
-        // Withdrawing the whole entry moves the stored token, which carries its own id.
         let moved_id = if (stored.amount > amount) { token_id } else { stored.id };
-        include WithdrawWithEventInternalAbortsIf { account_addr: sender_addr, id: token_id };
-        include sender_addr != receiver_addr && exists<TokenStore>(receiver_addr) ==> DirectDepositAbortsIf {
-            account_addr: receiver_addr,
-            token_id: moved_id,
-            token_amount: amount,
-        };
+        include DirectTransferAbortsIf;
         ensures exists<TokenStore>(receiver_addr);
         ensures sender_addr != receiver_addr ==> spec_balance_of(sender_addr, token_id)
             == old(spec_balance_of(sender_addr, token_id)) - amount;
@@ -450,6 +450,28 @@ spec aptos_token::token {
             == old(spec_balance_of(receiver_addr, moved_id)) + amount;
         ensures sender_addr == receiver_addr && stored.id == token_id ==>
             spec_balance_of(sender_addr, token_id) == old(spec_balance_of(sender_addr, token_id));
+    }
+
+    spec schema DirectTransferAbortsIf {
+        sender: signer;
+        receiver: signer;
+        token_id: TokenId;
+        amount: u64;
+
+        let sender_addr = signer::address_of(sender);
+        let receiver_addr = signer::address_of(receiver);
+        let stored = table::spec_get(global<TokenStore>(sender_addr).tokens, token_id);
+        // Withdrawing the whole entry moves the stored token, which carries its own id.
+        let moved_id = if (stored.amount > amount) { token_id } else { stored.id };
+        include WithdrawWithEventInternalAbortsIf { account_addr: sender_addr, id: token_id };
+        include InitializeTokenStore { account: receiver };
+        // A self-transfer can only fail on deposit when the entry's id differs from its key.
+        include (sender_addr != receiver_addr || stored.id != token_id)
+            && exists<TokenStore>(receiver_addr) ==> DirectDepositAbortsIf {
+            account_addr: receiver_addr,
+            token_id: moved_id,
+            token_amount: amount,
+        };
     }
 
     spec initialize_token_store(account: &signer) {
@@ -488,12 +510,28 @@ spec aptos_token::token {
         to: address,
         amount: u64,
     ) {
-        let opt_in_transfer = global<TokenStore>(to).direct_transfer;
-        let account_addr = signer::address_of(from);
-        aborts_if !opt_in_transfer;
-        // TODO: Unable to get token value through spec fun.
-        pragma aborts_if_is_partial;
-        include WithdrawWithEventInternalAbortsIf;
+        include TransferAbortsIf;
+    }
+
+    spec schema TransferAbortsIf {
+        from: signer;
+        id: TokenId;
+        to: address;
+        amount: u64;
+
+        let from_addr = signer::address_of(from);
+        aborts_if !exists<TokenStore>(to);
+        aborts_if !global<TokenStore>(to).direct_transfer;
+        include WithdrawWithEventInternalAbortsIf { account_addr: from_addr };
+        let stored = table::spec_get(global<TokenStore>(from_addr).tokens, id);
+        // Withdrawing the whole entry moves the stored token, which carries its own id.
+        let moved_id = if (stored.amount > amount) { id } else { stored.id };
+        // A self-transfer can only fail on deposit when the entry's id differs from its key.
+        include from_addr != to || stored.id != id ==> DirectDepositAbortsIf {
+            account_addr: to,
+            token_id: moved_id,
+            token_amount: amount,
+        };
     }
 
     spec withdraw_with_capability(
@@ -545,14 +583,10 @@ spec aptos_token::token {
         maximum: u64,
         mutate_setting: vector<bool>
     ) {
-        // TODO: Complex abort condition.
-        pragma aborts_if_is_partial;
-        let account_addr = signer::address_of(creator);
-        aborts_if len(name.bytes) > 128;
-        aborts_if len(uri.bytes) > 512;
         include CreateCollectionAbortsIf;
     }
 
+    /// Creating a missing `Collections` creates three event handles.
     spec schema CreateCollectionAbortsIf {
         creator: signer;
         name: String;
@@ -562,17 +596,18 @@ spec aptos_token::token {
         mutate_setting: vector<bool>;
 
         let addr = signer::address_of(creator);
-        let account = global<account::Account>(addr);
-        let collection = global<Collections>(addr);
-        let b = !exists<Collections>(addr);
-        let collection_data = global<Collections>(addr).collection_data;
-        // TODO: The collection_data should not exist before you create it.
-        // aborts_if table::spec_contains(collection_data, name);
-        // aborts_if b && !exists<account::Account>(addr);
-        // aborts_if len(name.bytes) > MAX_COLLECTION_NAME_LENGTH;
-        // aborts_if len(uri.bytes) > MAX_URI_LENGTH;
-        // aborts_if b && account.guid_creation_num + 3 >= account::MAX_GUID_CREATION_NUM;
-        // aborts_if b && account.guid_creation_num + 3 > MAX_U64;
+        let collections_missing = !exists<Collections>(addr);
+        aborts_if len(name.bytes) > MAX_COLLECTION_NAME_LENGTH;
+        aborts_if len(uri.bytes) > MAX_URI_LENGTH;
+        include collections_missing ==> account::NewEventHandleAbortsIf { account: creator };
+        let creation_num = if (exists<account::Account>(addr)) {
+            global<account::Account>(addr).guid_creation_num
+        } else {
+            2
+        };
+        aborts_if collections_missing && creation_num + 3 >= account::MAX_GUID_CREATION_NUM;
+        aborts_if !collections_missing
+            && table::spec_contains(global<Collections>(addr).collection_data, name);
         include CreateCollectionMutabilityConfigAbortsIf;
     }
 
@@ -608,6 +643,21 @@ spec aptos_token::token {
         property_values: vector<vector<u8>>,
         property_types: vector<String>
     ): TokenDataId {
+        include CreateTokendataAbortsIf;
+    }
+
+    spec schema CreateTokendataAbortsIf {
+        account: signer;
+        collection: String;
+        name: String;
+        uri: String;
+        royalty_payee_address: address;
+        royalty_points_denominator: u64;
+        royalty_points_numerator: u64;
+        property_keys: vector<String>;
+        property_values: vector<vector<u8>>;
+        property_types: vector<String>;
+
         let account_addr = signer::address_of(account);
         let collections = global<Collections>(account_addr);
         let token_data_id = spec_create_token_data_id(account_addr, collection, name);
@@ -633,6 +683,8 @@ spec aptos_token::token {
         aborts_if length > property_map::MAX_PROPERTY_MAP_SIZE;
         aborts_if length != len(property_values);
         aborts_if length != len(property_types);
+        aborts_if property_map::spec_has_long_key(property_keys, length);
+        aborts_if property_map::spec_has_duplicate_key(property_keys, length);
     }
 
     spec fun spec_create_token_data_id(
@@ -900,11 +952,14 @@ spec aptos_token::token {
         values: vector<vector<u8>>,
         types: vector<String>,
     ) {
-        //TODO: Abort in `property_map::update_property_map` loop cannot be handled
+        // Partial: `property_map::update_property_map` is partial.
         pragma aborts_if_is_partial;
         let tokens = global<TokenStore>(token_owner).tokens;
         aborts_if !exists<TokenStore>(token_owner);
         aborts_if !table::spec_contains(tokens, token_id);
+        aborts_if exists i in 0..len(keys): spec_has_reserved_prefix(keys[i]);
+        aborts_if len(keys) != len(values);
+        aborts_if len(keys) != len(types);
     }
 
     spec direct_deposit(account_addr: address, token: Token) {
@@ -962,9 +1017,15 @@ spec aptos_token::token {
         aborts_if exists i in 0..len(keys): spec_has_reserved_prefix(keys[i]);
     }
 
-    /// Whether the first six bytes of `key`, as cut by `string::sub_string`, are `TOKEN_`.
+    /// Whether `key` fails the reserved-prefix check: its first six bytes, as cut by
+    /// `string::sub_string`, are `TOKEN_`, or that cut is not at a char boundary.
     spec fun spec_has_reserved_prefix(key: String): bool {
-        len(key.bytes) >= 6 && string::spec_internal_sub_string(key.bytes, 0, 6) == b"TOKEN_"
+        len(key.bytes) >= 6 && (
+            !string::spec_internal_is_char_boundary(key.bytes, 0)
+                || !string::spec_internal_is_char_boundary(key.bytes, 6)
+                || !string::spec_internal_check_utf8(b"TOKEN_")
+                || string::spec_internal_sub_string(key.bytes, 0, 6) == b"TOKEN_"
+        )
     }
 
     /// Deprecated function

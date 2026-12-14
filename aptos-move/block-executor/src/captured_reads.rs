@@ -13,8 +13,8 @@ use aptos_aggregator::{
 };
 use aptos_mvhashmap::{
     types::{
-        Incarnation, MVDataError, MVDataOutput, MVDelayedFieldsError, MVGroupError, StorageVersion,
-        TxnIndex, Version,
+        FastHashMap, FastHashSet, Incarnation, MVDataError, MVDataOutput, MVDelayedFieldsError,
+        MVGroupError, StorageVersion, TxnIndex, Version,
     },
     versioned_data::VersionedData,
     versioned_delayed_fields::TVersionedDelayedFieldView,
@@ -32,7 +32,7 @@ use aptos_types::{
 };
 use aptos_vm_types::resolver::ResourceGroupSize;
 use bytes::Bytes;
-use derivative::Derivative;
+use educe::Educe;
 use hashbrown::Equivalent;
 use move_binary_format::{
     errors::{Location, PartialVMError, PartialVMResult, VMResult},
@@ -76,8 +76,8 @@ pub(crate) enum ReadKind {
 /// The captured state is fine-grained, e.g. it distinguishes between reading
 /// a full value, and other kinds of reads that may access only the metadata
 /// information, or check whether data exists at a given key.
-#[derive(Derivative)]
-#[derivative(Clone(bound = ""), Debug(bound = ""), PartialEq(bound = ""))]
+#[derive(Educe)]
+#[educe(Clone(bound(false)), Debug(bound(false)), PartialEq(bound(false)))]
 pub(crate) enum DataRead<V> {
     // Version supersedes V comparison.
     Versioned(
@@ -85,8 +85,8 @@ pub(crate) enum DataRead<V> {
         // Currently, we are conservative and check the version for equality
         // (version implies value equality, but not vice versa). TODO: when
         // comparing the instances of V is cheaper, compare those instead.
-        #[derivative(PartialEq = "ignore", Debug = "ignore")] TriompheArc<V>,
-        #[derivative(PartialEq = "ignore", Debug = "ignore")] Option<TriompheArc<MoveTypeLayout>>,
+        #[educe(PartialEq(ignore), Debug(ignore))] TriompheArc<V>,
+        #[educe(PartialEq(ignore), Debug(ignore))] Option<TriompheArc<MoveTypeLayout>>,
     ),
     // Metadata and ResourceSize are insufficient to determine each other, but both
     // can be determined from Versioned. When both are available, the information
@@ -374,13 +374,13 @@ impl DataReadComparator {
 /// over the latest contents present in the group, i.e. the respective tags and values (in
 /// this sense, group size is even more speculative than other captured information, as it
 /// does not depend on a single "latest" entry, but collected sizes of many "latest" entries).
-#[derive(Derivative, Clone)]
-#[derivative(Default(bound = ""))]
+#[derive(Educe, Clone)]
+#[educe(Default(bound(false)))]
 pub(crate) struct GroupRead<T: Transaction> {
     /// The size of the resource group can be read (used for gas charging).
     pub(crate) collected_size: Option<ResourceGroupSize>,
     /// Reads to individual resources in the group, keyed by a tag.
-    pub(crate) inner_reads: HashMap<T::Tag, DataRead<T::Value>>,
+    pub(crate) inner_reads: FastHashMap<T::Tag, DataRead<T::Value>>,
 }
 
 /// Defines different ways `DelayedFieldResolver` can be used to read its values
@@ -523,9 +523,9 @@ pub enum CacheRead<T> {
 /// 'capture_read' will never be called with a read that can be resolved from the already
 /// captured variant (e.g. Size, Metadata, or exists if SizeAndMetadata is already captured).
 pub struct CapturedReads<T: Transaction, K, DC, VC, S> {
-    data_reads: HashMap<T::Key, DataRead<T::Value>>,
-    group_reads: HashMap<T::Key, GroupRead<T>>,
-    delayed_field_reads: HashMap<DelayedFieldID, DelayedFieldRead>,
+    data_reads: FastHashMap<T::Key, DataRead<T::Value>>,
+    group_reads: FastHashMap<T::Key, GroupRead<T>>,
+    delayed_field_reads: FastHashMap<DelayedFieldID, DelayedFieldRead>,
 
     module_reads: hashbrown::HashMap<K, ModuleRead<DC, VC, S>>,
 
@@ -552,9 +552,9 @@ impl<T: Transaction, K, DC, VC, S> Default for CapturedReads<T, K, DC, VC, S> {
 impl<T: Transaction, K, DC, VC, S> CapturedReads<T, K, DC, VC, S> {
     pub(crate) fn new(blockstm_v2_incarnation: Option<Incarnation>) -> Self {
         Self {
-            data_reads: HashMap::new(),
-            group_reads: HashMap::new(),
-            delayed_field_reads: HashMap::new(),
+            data_reads: FastHashMap::default(),
+            group_reads: FastHashMap::default(),
+            delayed_field_reads: FastHashMap::default(),
             module_reads: hashbrown::HashMap::new(),
             delayed_field_speculative_failure: false,
             non_delayed_field_speculative_failure: false,
@@ -1118,8 +1118,8 @@ where
     K: Hash + Eq + Ord + Clone + WithAddress + WithName,
     VC: Deref<Target = Arc<DC>>,
 {
-    pub(crate) fn get_read_summary(&self) -> HashSet<InputOutputKey<T::Key, T::Tag>> {
-        let mut ret = HashSet::new();
+    pub(crate) fn get_read_summary(&self) -> FastHashSet<InputOutputKey<T::Key, T::Tag>> {
+        let mut ret = FastHashSet::default();
         for (key, read) in &self.data_reads {
             if let DataRead::Versioned(_, _, _) = read {
                 ret.insert(InputOutputKey::Resource(key.clone()));
@@ -1150,8 +1150,8 @@ where
     }
 }
 
-#[derive(Derivative)]
-#[derivative(Default(bound = "", new = "true"))]
+#[derive(Educe)]
+#[educe(Default(bound(false), new))]
 pub struct UnsyncReadSet<T: Transaction, K> {
     pub(crate) resource_reads: HashSet<T::Key>,
     pub(crate) group_reads: HashMap<T::Key, HashSet<T::Tag>>,
@@ -1170,8 +1170,8 @@ where
         self.module_reads.insert(key);
     }
 
-    pub(crate) fn get_read_summary(&self) -> HashSet<InputOutputKey<T::Key, T::Tag>> {
-        let mut ret = HashSet::new();
+    pub(crate) fn get_read_summary(&self) -> FastHashSet<InputOutputKey<T::Key, T::Tag>> {
+        let mut ret = FastHashSet::default();
         for key in &self.resource_reads {
             ret.insert(InputOutputKey::Resource(key.clone()));
         }
@@ -1260,7 +1260,7 @@ pub trait TxnInput: Send + Sync {
     fn is_incorrect_use(&self) -> bool;
 
     /// Keys read by this transaction.
-    fn get_read_summary(&self) -> HashSet<InputOutputKey<Self::Key, Self::Tag>>;
+    fn get_read_summary(&self) -> FastHashSet<InputOutputKey<Self::Key, Self::Tag>>;
 }
 
 /// The read set produced by the legacy Move VM path (captured via `LatestView`).
@@ -1335,7 +1335,7 @@ impl<T: Transaction> TxnInput for CapturedReadSet<T> {
         CapturedReads::is_incorrect_use(self)
     }
 
-    fn get_read_summary(&self) -> HashSet<InputOutputKey<T::Key, T::Tag>> {
+    fn get_read_summary(&self) -> FastHashSet<InputOutputKey<T::Key, T::Tag>> {
         CapturedReads::get_read_summary(self)
     }
 }
@@ -1451,7 +1451,7 @@ impl<T: Transaction> TxnInput for LegacyReads<T> {
         }
     }
 
-    fn get_read_summary(&self) -> HashSet<InputOutputKey<T::Key, T::Tag>> {
+    fn get_read_summary(&self) -> FastHashSet<InputOutputKey<T::Key, T::Tag>> {
         match self {
             LegacyReads::Parallel(reads) => reads.get_read_summary(),
             LegacyReads::Sequential(reads) => reads.get_read_summary(),

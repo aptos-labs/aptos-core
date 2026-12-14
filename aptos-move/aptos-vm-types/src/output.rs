@@ -15,7 +15,7 @@ use aptos_types::{
     transaction::{TransactionAuxiliaryData, TransactionOutput, TransactionStatus},
     write_set::{NativeCollateralOp, NativeOrderOp, NativePositionOp, WriteOp},
 };
-use derivative::Derivative;
+use educe::Educe;
 use move_core_types::{
     value::MoveTypeLayout,
     vm_status::{StatusCode, VMStatus},
@@ -32,8 +32,8 @@ use std::{
 ///
 /// **WARNING**: This type should only be used inside the VM. For storage backends,
 /// use `TransactionOutput`.
-#[derive(Derivative)]
-#[derivative(Debug, Clone, Eq, PartialEq)]
+#[derive(Educe)]
+#[educe(Debug, Clone, Eq, PartialEq)]
 pub struct VMOutput {
     change_set: VMChangeSet,
     module_write_set: ModuleWriteSet,
@@ -43,7 +43,7 @@ pub struct VMOutput {
     hotness: BTreeSet<StateKey>,
     /// Trace of the user transaction payload execution in Move VM. Trace is always created as
     /// empty, and users have to set it manually after execution.
-    #[derivative(PartialEq = "ignore", Debug = "ignore")]
+    #[educe(PartialEq(ignore), Debug(ignore))]
     trace: Trace,
 }
 
@@ -306,24 +306,19 @@ impl VMOutput {
 /// A transaction's read set, used for hot-state promotion. Unordered at the
 /// per-transaction level; ordering is imposed later when aggregating per-block.
 ///
-/// Data and module keys are kept as recorded. Both sides are already deduplicated and
-/// they can never contain the same key (module and data state keys are disjoint), so
-/// merging them into one set would only re-hash every module key.
+/// Module reads are left out. Which modules the loader fetches depends on node-local caches,
+/// and the module cache serves most of them without reading the state anyway.
 #[derive(Clone, Debug, Default)]
 pub struct UnorderedReadSet {
-    data_keys: FxHashSet<StateKey>,
-    module_keys: FxHashSet<StateKey>,
+    keys: FxHashSet<StateKey>,
 }
 
 impl UnorderedReadSet {
-    pub fn new(data_keys: FxHashSet<StateKey>, module_keys: FxHashSet<StateKey>) -> Self {
-        Self {
-            data_keys,
-            module_keys,
-        }
+    pub fn new(keys: FxHashSet<StateKey>) -> Self {
+        Self { keys }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &StateKey> {
-        self.data_keys.iter().chain(self.module_keys.iter())
+        self.keys.iter()
     }
 }

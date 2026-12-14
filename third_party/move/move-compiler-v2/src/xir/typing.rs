@@ -351,16 +351,69 @@ impl FunctionTranslator<'_> {
         Ok(())
     }
 
-    /// The struct and type arguments of `ty`, which must be a struct of this
-    /// module; the translator resolves only those.
-    fn struct_instance(&self, ty: &Type, oper: &Oper) -> Result<(StructId, Vec<Type>)> {
+    /// The struct and type arguments of `ty`. A struct of this module is
+    /// declared in the document; one of another module is declared in the
+    /// model, and Move's rule for reaching into it is checked here.
+    fn struct_instance(
+        &self,
+        ty: &Type,
+        oper: &Oper,
+    ) -> Result<(QualifiedId<StructId>, Vec<Type>)> {
         match ty {
-            Type::Struct(mid, sid, args) if *mid == self.module_id => Ok((*sid, args.clone())),
-            other => bail!(
-                "{oper:?}: `{}` is not a struct of this module",
-                self.show(other)
-            ),
+            Type::Struct(mid, sid, args) => {
+                let declaration = mid.qualified(*sid);
+                if *mid != self.module_id {
+                    self.check_foreign_struct(declaration, oper)?;
+                }
+                Ok((declaration, args.clone()))
+            },
+            other => bail!("{oper:?}: `{}` is not a struct", self.show(other)),
         }
+    }
+
+    /// Move's rule for an operation of this module on a struct or enum of
+    /// another: the language version has struct visibility, and the
+    /// declaration is public, or it is reachable from this module — a package
+    /// declaration of a module of this package, or a friend declaration of a
+    /// module naming this one. The module declaring it is in the model
+    /// already, since a type of the document names it through an external
+    /// declaration the loader resolved.
+    ///
+    /// The bytecode generator reaches such a declaration through the struct
+    /// API its module carries (`pack$S`, `unpack$S`, `borrow$S$f`), and
+    /// refuses the same operations (`check_cross_module_struct_access`); the
+    /// reader states the rule itself so that a document stating one is
+    /// refused where it is written and not as a later stage's message.
+    fn check_foreign_struct(&self, declaration: QualifiedId<StructId>, oper: &Oper) -> Result<()> {
+        let declared = self.env.get_struct(declaration);
+        let name = declared.get_full_name_str();
+        ensure!(
+            self.env
+                .language_version()
+                .language_version_for_public_struct(),
+            "{oper:?}: `{name}` is declared in another module, which language version {} \
+             has no visibility for",
+            self.env.language_version()
+        );
+        let using = self.env.get_module(self.module_id);
+        let reachable = match declared.get_visibility() {
+            MoveVisibility::Public => true,
+            MoveVisibility::Friend if declared.has_package_visibility() => {
+                using.can_call_package_fun_in(&declared.module_env)
+            },
+            MoveVisibility::Friend => declared.module_env.has_friend(&self.module_id),
+            MoveVisibility::Private => false,
+        };
+        ensure!(
+            reachable,
+            "{oper:?}: `{name}` is {} of `{}`, which this module is not",
+            match declared.get_visibility() {
+                MoveVisibility::Private => "private to",
+                _ => "visible only to the package or the friends",
+            },
+            declared.module_env.get_full_name_str()
+        );
+        Ok(())
     }
 
     /// Resolves a struct operand: its declaration, and type arguments that
@@ -371,7 +424,7 @@ impl FunctionTranslator<'_> {
         ty: &Type,
         given: &[Ty],
         oper: &Oper,
-    ) -> Result<(StructId, Vec<Type>)> {
+    ) -> Result<(QualifiedId<StructId>, Vec<Type>)> {
         let (sid, args) = self.struct_instance(ty, oper)?;
         let given = self.type_args(given)?;
         ensure!(
@@ -386,16 +439,67 @@ impl FunctionTranslator<'_> {
     /// A struct's type arguments must match its declared parameters in
     /// number, or instantiating its fields indexes past them, and must not
     /// be references.
-    fn check_type_args(&self, sid: StructId, args: &[Type], oper: &Oper) -> Result<()> {
-        let decl = &self.xir.structs[self.struct_index(sid)?];
+    fn check_type_args(
+        &self,
+        sid: QualifiedId<StructId>,
+        args: &[Type],
+        oper: &Oper,
+    ) -> Result<()> {
+        let declared = self.env.get_struct(sid);
+        let parameters = declared.get_type_parameters().len();
         ensure!(
-            args.len() == decl.type_parameters.len(),
-            "{oper:?}: `{}` takes {} type arguments, got {}",
-            decl.name,
-            decl.type_parameters.len(),
+            args.len() == parameters,
+            "{oper:?}: `{}` takes {parameters} type arguments, got {}",
+            declared.get_full_name_str(),
             args.len()
         );
-        self.no_reference_args(args, oper)
+        self.no_reference_args(args, oper)?;
+        self.check_type_arg_abilities(
+            &declared
+                .get_type_parameters()
+                .iter()
+                .map(|parameter| parameter.1.clone())
+                .collect::<Vec<_>>(),
+            args,
+            &format!("`{}`", declared.get_full_name_str()),
+            oper,
+        )
+    }
+
+    /// Every type argument has what the declaration's own type parameter
+    /// requires of it, which is the check Move makes at a source call or a
+    /// source type instantiation. The argument's abilities are the model's
+    /// own computation (`GlobalEnv::type_abilities`), over the type
+    /// parameters of the function being translated, since an argument may
+    /// mention one of them. Without this the mismatch reaches the bytecode
+    /// verifier, which reports it as a compiler bug and names no declaration.
+    fn check_type_arg_abilities(
+        &self,
+        required: &[TypeParameterKind],
+        args: &[Type],
+        what: &str,
+        oper: &Oper,
+    ) -> Result<()> {
+        if required
+            .iter()
+            .all(|kind| kind.abilities == AbilitySet::EMPTY)
+        {
+            return Ok(());
+        }
+        let own = self.env.get_function(self.qid).get_type_parameters();
+        for (index, (arg, kind)) in args.iter().zip(required).enumerate() {
+            let have = self.env.type_abilities(arg, &own);
+            for ability in kind.abilities.iter() {
+                ensure!(
+                    have.has_ability(ability),
+                    "{oper:?}: type argument {index} `{}` of {what} does not have the `{}` \
+                     ability, which the declaration requires of it",
+                    self.show(arg),
+                    ability_name(ability)
+                );
+            }
+        }
+        Ok(())
     }
 
     fn no_reference_args(&self, args: &[Type], oper: &Oper) -> Result<()> {
@@ -538,6 +642,16 @@ impl FunctionTranslator<'_> {
             args.len()
         );
         self.no_reference_args(&args, oper)?;
+        self.check_type_arg_abilities(
+            &callee
+                .get_type_parameters()
+                .iter()
+                .map(|parameter| parameter.1.clone())
+                .collect::<Vec<_>>(),
+            &args,
+            &format!("function `{}`", callee.get_full_name_str()),
+            oper,
+        )?;
         let params = callee
             .get_parameter_types()
             .iter()
@@ -585,18 +699,18 @@ impl FunctionTranslator<'_> {
     /// instantiated with `args`.
     fn field_types(
         &self,
-        sid: StructId,
+        sid: QualifiedId<StructId>,
         args: &[Type],
         variant: Option<usize>,
     ) -> Result<Vec<Type>> {
-        let decl = &self.xir.structs[self.struct_index(sid)?];
+        let declared = self.env.get_struct(sid);
+        let parameters = declared.get_type_parameters().len();
         // `instantiate` indexes `args` by parameter number, so a short list
         // would panic rather than fail.
         ensure!(
-            args.len() == decl.type_parameters.len(),
-            "`{}` takes {} type arguments, got {}",
-            decl.name,
-            decl.type_parameters.len(),
+            args.len() == parameters,
+            "`{}` takes {parameters} type arguments, got {}",
+            declared.get_full_name_str(),
             args.len()
         );
         Ok(Type::instantiate_vec(
@@ -607,8 +721,15 @@ impl FunctionTranslator<'_> {
 
     /// The field types of struct `sid`, or of one of its variants, as
     /// declared (uninstantiated).
-    fn declared_field_types(&self, sid: StructId, variant: Option<usize>) -> Result<Vec<Type>> {
-        let decl = &self.xir.structs[self.struct_index(sid)?];
+    fn declared_field_types(
+        &self,
+        sid: QualifiedId<StructId>,
+        variant: Option<usize>,
+    ) -> Result<Vec<Type>> {
+        if sid.module_id != self.module_id {
+            return self.foreign_field_types(sid, variant);
+        }
+        let decl = &self.xir.structs[self.struct_index(sid.id)?];
         let fields = match (variant, &decl.variants) {
             (None, None) => &decl.fields,
             (Some(variant), Some(variants)) => {
@@ -627,9 +748,33 @@ impl FunctionTranslator<'_> {
             .collect()
     }
 
+    /// The declared field types of a struct or enum of another module, which
+    /// the model holds: the document declares only this module's own.
+    fn foreign_field_types(
+        &self,
+        sid: QualifiedId<StructId>,
+        variant: Option<usize>,
+    ) -> Result<Vec<Type>> {
+        let declared = self.env.get_struct(sid);
+        let name = declared.get_full_name_str();
+        let fields = match (variant, declared.has_variants()) {
+            (None, false) => declared.get_fields().collect::<Vec<_>>(),
+            (Some(variant), true) => {
+                let selected = declared
+                    .get_variants()
+                    .nth(variant)
+                    .with_context(|| format!("variant id {variant} is out of range"))?;
+                declared.get_fields_of_variant(selected).collect()
+            },
+            (None, true) => bail!("`{name}` is an enum, not a struct"),
+            (Some(_), false) => bail!("`{name}` is a struct, not an enum"),
+        };
+        Ok(fields.into_iter().map(|field| field.get_type()).collect())
+    }
+
     fn field_type(
         &self,
-        sid: StructId,
+        sid: QualifiedId<StructId>,
         args: &[Type],
         variant: Option<usize>,
         field: usize,
@@ -645,7 +790,7 @@ impl FunctionTranslator<'_> {
     fn resource(&self, id: usize, given: &[Ty], oper: &Oper) -> Result<Type> {
         let sid = struct_at(self.struct_ids, id, &self.decl.name)?;
         let args = self.type_args(given)?;
-        self.check_type_args(sid, &args, oper)?;
+        self.check_type_args(self.module_id.qualified(sid), &args, oper)?;
         Ok(Type::Struct(self.module_id, sid, args))
     }
 

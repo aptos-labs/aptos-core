@@ -14,8 +14,10 @@ rust-version = { workspace = true }
 
 [dependencies]
 aptos-runtimes = { workspace = true }
-core_affinity = { workspace = true }
 libc = { workspace = true }
 num_cpus = { workspace = true }
 once_cell = { workspace = true }
 rayon = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+core_affinity = { workspace = true }

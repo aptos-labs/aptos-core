@@ -233,39 +233,11 @@ impl AptosDB {
                 myself
                     .ledger_pruner
                     .maybe_set_pruner_target_db_version(version);
-                myself
-                    .state_store
-                    .state_pruner
-                    .state_kv_pruner
-                    .maybe_set_pruner_target_db_version(version);
-                myself
-                    .state_store
-                    .state_pruner
-                    .hot_state_kv_pruner
-                    .maybe_set_pruner_target_db_version(version);
+                myself.state_store.state_pruner.wake_kv_pruners(version);
             }
             // A restore loads no state checkpoint until it finishes.
             if !for_restore && let Some(version) = myself.get_latest_state_checkpoint_version()? {
-                myself
-                    .state_store
-                    .state_pruner
-                    .state_merkle_pruner
-                    .maybe_set_pruner_target_db_version(version);
-                myself
-                    .state_store
-                    .state_pruner
-                    .epoch_snapshot_pruner
-                    .maybe_set_pruner_target_db_version(version);
-                myself
-                    .state_store
-                    .state_pruner
-                    .hot_state_merkle_pruner
-                    .maybe_set_pruner_target_db_version(version);
-                myself
-                    .state_store
-                    .state_pruner
-                    .hot_epoch_snapshot_pruner
-                    .maybe_set_pruner_target_db_version(version);
+                myself.state_store.state_pruner.wake_merkle_pruners(version);
             }
 
             // Activate the native stores' pruners; otherwise their workers
@@ -433,49 +405,18 @@ impl AptosDB {
         data_type: &str,
         version: Version,
     ) -> Result<()> {
-        let min_readable_version = self
-            .state_store
-            .state_db
-            .state_pruner
-            .state_merkle_pruner
-            .get_min_readable_version();
-        if version >= min_readable_version {
-            return Ok(());
-        }
-
-        let min_readable_epoch_snapshot_version = self
-            .state_store
-            .state_db
-            .state_pruner
-            .epoch_snapshot_pruner
-            .get_min_readable_version();
-        if version >= min_readable_epoch_snapshot_version {
-            self.ledger_db.metadata_db().ensure_epoch_ending(version)
-        } else {
-            bail!(
-                "{} at version {} is pruned. snapshots are available at >= {}, epoch snapshots are available at >= {}",
-                data_type,
-                version,
-                min_readable_version,
-                min_readable_epoch_snapshot_version,
-            )
-        }
+        let pruner = &self.state_store.state_pruner;
+        self.error_if_merkle_pruned(
+            &pruner.state_merkle_pruner,
+            &pruner.epoch_snapshot_pruner,
+            data_type,
+            version,
+        )
     }
 
     pub(super) fn error_if_state_kv_pruned(&self, data_type: &str, version: Version) -> Result<()> {
-        let min_readable_version = self
-            .state_store
-            .state_pruner
-            .state_kv_pruner
-            .get_min_readable_version();
-        ensure!(
-            version >= min_readable_version,
-            "{} at version {} is pruned, min available version is {}.",
-            data_type,
-            version,
-            min_readable_version
-        );
-        Ok(())
+        let pruner = &self.state_store.state_pruner;
+        Self::error_if_kv_pruned(&pruner.state_kv_pruner, data_type, version)
     }
 
     pub(super) fn error_if_hot_state_merkle_pruned(
@@ -483,22 +424,39 @@ impl AptosDB {
         data_type: &str,
         version: Version,
     ) -> Result<()> {
-        let min_readable_version = self
-            .state_store
-            .state_db
-            .state_pruner
-            .hot_state_merkle_pruner
-            .get_min_readable_version();
+        let pruner = &self.state_store.state_pruner;
+        self.error_if_merkle_pruned(
+            &pruner.hot_state_merkle_pruner,
+            &pruner.hot_epoch_snapshot_pruner,
+            data_type,
+            version,
+        )
+    }
+
+    pub(super) fn error_if_hot_state_kv_pruned(
+        &self,
+        data_type: &str,
+        version: Version,
+    ) -> Result<()> {
+        let pruner = &self.state_store.state_pruner;
+        Self::error_if_kv_pruned(&pruner.hot_state_kv_pruner, data_type, version)
+    }
+
+    /// A version that `merkle_pruner` no longer keeps is still readable if it ends an epoch and
+    /// `epoch_snapshot_pruner` keeps it.
+    fn error_if_merkle_pruned(
+        &self,
+        merkle_pruner: &impl PrunerManager,
+        epoch_snapshot_pruner: &impl PrunerManager,
+        data_type: &str,
+        version: Version,
+    ) -> Result<()> {
+        let min_readable_version = merkle_pruner.get_min_readable_version();
         if version >= min_readable_version {
             return Ok(());
         }
 
-        let min_readable_epoch_snapshot_version = self
-            .state_store
-            .state_db
-            .state_pruner
-            .hot_epoch_snapshot_pruner
-            .get_min_readable_version();
+        let min_readable_epoch_snapshot_version = epoch_snapshot_pruner.get_min_readable_version();
         if version >= min_readable_epoch_snapshot_version {
             self.ledger_db.metadata_db().ensure_epoch_ending(version)
         } else {
@@ -512,16 +470,12 @@ impl AptosDB {
         }
     }
 
-    pub(super) fn error_if_hot_state_kv_pruned(
-        &self,
+    fn error_if_kv_pruned(
+        kv_pruner: &impl PrunerManager,
         data_type: &str,
         version: Version,
     ) -> Result<()> {
-        let min_readable_version = self
-            .state_store
-            .state_pruner
-            .hot_state_kv_pruner
-            .get_min_readable_version();
+        let min_readable_version = kv_pruner.get_min_readable_version();
         ensure!(
             version >= min_readable_version,
             "{} at version {} is pruned, min available version is {}.",

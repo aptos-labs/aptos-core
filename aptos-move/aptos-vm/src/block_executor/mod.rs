@@ -20,6 +20,7 @@ use aptos_block_executor::{
     types::InputOutputKey,
     Materializer,
 };
+use aptos_mvhashmap::types::FastHashSet;
 use aptos_types::{
     block_executor::{
         config::BlockExecutorConfig, transaction_slice_metadata::TransactionSliceMetadata,
@@ -117,8 +118,8 @@ impl BlockExecutorTransactionOutput for AptosTransactionOutput {
         self.vm_output.materialized_size()
     }
 
-    fn get_write_summary(&self) -> HashSet<InputOutputKey<StateKey, StructTag>> {
-        let mut writes = HashSet::new();
+    fn get_write_summary(&self) -> FastHashSet<InputOutputKey<StateKey, StructTag>> {
+        let mut writes = FastHashSet::default();
 
         for (state_key, write) in self.vm_output.resource_write_set() {
             match write {

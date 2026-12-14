@@ -12,24 +12,34 @@ spec aptos_token::property_map {
         values: vector<vector<u8>>,
         types: vector<String>
     ): PropertyMap {
-        // TODO: Can't handle abort in loop.
-        pragma aborts_if_is_partial;
         let length = len(keys);
 
         aborts_if !(length <= MAX_PROPERTY_MAP_SIZE);
         aborts_if !(length == len(values));
         aborts_if !(length == len(types));
+        aborts_if spec_has_long_key(keys, length);
+        aborts_if spec_has_duplicate_key(keys, length);
     }
 
     spec new_with_key_and_property_value (
         keys: vector<String>,
         values: vector<PropertyValue>
     ): PropertyMap {
-        // TODO: Can't handle abort in loop.
-        pragma aborts_if_is_partial;
         let length = len(keys);
         aborts_if !(length <= MAX_PROPERTY_MAP_SIZE);
         aborts_if !(length == len(values));
+        aborts_if spec_has_long_key(keys, length);
+        aborts_if spec_has_duplicate_key(keys, length);
+    }
+
+    /// Whether one of the first `n` keys is longer than `MAX_PROPERTY_NAME_LENGTH`.
+    spec fun spec_has_long_key(keys: vector<String>, n: num): bool {
+        exists k in 0..n: len(keys[k].bytes) > MAX_PROPERTY_NAME_LENGTH
+    }
+
+    /// Whether a key occurs twice among the first `n` keys.
+    spec fun spec_has_duplicate_key(keys: vector<String>, n: num): bool {
+        exists k in 0..n, l in 0..n: k < l && keys[k] == keys[l]
     }
 
     spec empty(): PropertyMap {
@@ -74,14 +84,14 @@ spec aptos_token::property_map {
     spec read_string(self: &PropertyMap, key: &String): String {
         use std::string;
         use aptos_framework::simple_map;
-        pragma aborts_if_is_partial;
-
-        // TODO: Unable to handle abort from `from_bcs::to_string` because there is a function call at assert.
         aborts_if !simple_map::spec_contains_key(self.map, key);
         aborts_if !string::spec_internal_check_utf8(b"0x1::string::String");
         let prop = simple_map::spec_get(self.map, key);
         aborts_if prop.type != spec_utf8(b"0x1::string::String");
         aborts_if !aptos_std::from_bcs::deserializable<String>(prop.value);
+        aborts_if !string::spec_internal_check_utf8(
+            aptos_std::from_bcs::deserialize<String>(prop.value).bytes
+        );
     }
 
     spec fun spec_utf8(bytes: vector<u8>): String {
@@ -169,7 +179,8 @@ spec aptos_token::property_map {
         values: vector<vector<u8>>,
         types: vector<String>,
     ) {
-        // TODO: Can't handle abort in loop.
+        // Partial: a new key aborts if too long or once the map is full, which depends on the
+        // count of distinct new keys before it; loop invariants for that do not verify in time.
         pragma aborts_if_is_partial;
         let key_len = len(keys);
         let val_len = len(values);

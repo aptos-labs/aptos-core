@@ -157,6 +157,13 @@ pub struct Options {
     #[arg(long)]
     #[serde(skip)]
     pub ignore_proofs: bool,
+    /// With `--lean`, runs certified verification (`verex.certify=true`),
+    /// kernel-checking every proof and auditing its artifacts. Without this
+    /// flag, `--lean` runs in development mode unless `VEREX_OPTIONS` sets
+    /// `verex.certify=true`.
+    #[arg(long)]
+    #[serde(skip)]
+    pub certified: bool,
 
     /// BEGIN OF STRUCTURED OPTIONS. DO NOT ADD VALUE FIELDS AFTER THIS
     /// Options for the prover.
@@ -192,6 +199,7 @@ impl Default for Options {
             lean: false,
             heartbeats: None,
             ignore_proofs: false,
+            certified: false,
         }
     }
 }

@@ -749,7 +749,15 @@ where
     }
 
     fn charge_slh_dsa_sha2_128s(&mut self) -> VMResult<()> {
-        let (cost, res) = self.delegate_charge(|base| base.charge_slh_dsa_sha2_128s());
+        // Count only the execution delta here. The balance delta also includes the
+        // authentication surcharge, which has its own counter outside execution and IO.
+        let execution_before = self.algebra().execution_gas_used();
+        let res = self.base.charge_slh_dsa_sha2_128s();
+        let cost = self
+            .algebra()
+            .execution_gas_used()
+            .checked_sub(execution_before)
+            .expect("execution gas cost must be non-negative");
 
         self.slh_dsa_sha2_128s_cost = Some(
             self.slh_dsa_sha2_128s_cost
@@ -858,6 +866,7 @@ where
 
         TransactionGasLog {
             exec_io,
+            authentication_surcharge: self.base.algebra().authentication_surcharge_used(),
             storage,
             num_txns: 1,
             peak_memory_usage: self.base.peak_memory_usage(),

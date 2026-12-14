@@ -14,7 +14,7 @@ use aptos_crypto::HashValue;
 use aptos_executor_types::*;
 use aptos_infallible::Mutex;
 use aptos_logger::prelude::*;
-use aptos_types::{transaction::SignedTransaction, validator_verifier::ValidatorVerifier, PeerId};
+use aptos_types::{validator_verifier::ValidatorVerifier, PeerId};
 use futures::{stream::FuturesUnordered, StreamExt};
 use rand::Rng;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -98,13 +98,16 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
         }
     }
 
+    /// `finish_unavailable` closes a shared fetch on timeout (`None`) or decides
+    /// whether certified time has expired every joined request (`Some`).
     pub(crate) async fn request_batch(
         &self,
         digest: HashValue,
-        expiration: u64,
+        initial_expiration: u64,
         responders: Arc<Mutex<BTreeSet<PeerId>>>,
         mut subscriber_rx: oneshot::Receiver<PersistedValue<BatchInfoExt>>,
-    ) -> ExecutorResult<Vec<SignedTransaction>> {
+        finish_unavailable: impl Fn(Option<u64>) -> bool + Send,
+    ) -> ExecutorResult<PersistedValue<BatchInfoExt>> {
         let validator_verifier = self.validator_verifier.clone();
         let mut request_state = BatchRequesterState::new(responders, self.retry_limit);
         let network_sender = self.network_sender.clone();
@@ -135,15 +138,16 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match response {
                             Ok(BatchResponse::Batch(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
-                                let payload = batch.into_transactions();
-                                return Ok(payload);
+                                return Ok(PersistedValue::from(batch).into());
                             }
                             // Short-circuit if the chain has moved beyond expiration
                             Ok(BatchResponse::NotFound(ledger_info)) => {
                                 counters::RECEIVED_BATCH_NOT_FOUND_COUNT.inc();
+                                let certified_time = ledger_info.commit_info().timestamp_usecs();
                                 if ledger_info.commit_info().epoch() == epoch
-                                    && ledger_info.commit_info().timestamp_usecs() > expiration
+                                    && certified_time > initial_expiration
                                     && ledger_info.verify_signatures(&validator_verifier).is_ok()
+                                    && finish_unavailable(Some(certified_time))
                                 {
                                     counters::RECEIVED_BATCH_EXPIRED_COUNT.inc();
                                     debug!("QS: batch request expired, digest:{}", digest);
@@ -152,8 +156,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                             }
                             Ok(BatchResponse::BatchV2(batch)) => {
                                 counters::RECEIVED_BATCH_RESPONSE_COUNT.inc();
-                                let payload = batch.into_transactions();
-                                return Ok(payload)
+                                return Ok(batch.into());
                             }
                             Err(e) => {
                                 counters::RECEIVED_BATCH_RESPONSE_ERROR_COUNT.inc();
@@ -165,8 +168,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                         match result {
                             Ok(persisted_value) => {
                                 counters::RECEIVED_BATCH_FROM_SUBSCRIPTION_COUNT.inc();
-                                let (_, maybe_payload) = persisted_value.unpack();
-                                return Ok(maybe_payload.expect("persisted value must exist"));
+                                return Ok(persisted_value);
                             }
                             Err(err) => {
                                 debug!("channel closed: {}", err);
@@ -175,6 +177,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                     },
                 }
             }
+            finish_unavailable(None);
             counters::RECEIVED_BATCH_REQUEST_TIMEOUT_COUNT.inc();
             debug!("QS: batch request timed out, digest:{}", digest);
             Err(ExecutorError::CouldNotGetData)

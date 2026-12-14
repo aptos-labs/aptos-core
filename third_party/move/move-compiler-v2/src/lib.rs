@@ -15,6 +15,7 @@ pub mod options;
 pub mod pipeline;
 pub mod plan_builder;
 pub mod verex;
+mod verex_rust;
 pub mod xir;
 
 use crate::{
@@ -60,7 +61,7 @@ use legacy_move_compiler::{
 use log::{debug, info, log_enabled, Level};
 use move_binary_format::errors::VMError;
 use move_bytecode_source_map::source_map::SourceMap;
-use move_core_types::vm_status::StatusType;
+use move_core_types::{account_address::AccountAddress, vm_status::StatusType};
 use move_model::{
     model::{DeferredClosureFrames, GlobalEnv, Loc, ModuleId, MoveIrLoc},
     PackageInfo,
@@ -88,7 +89,21 @@ pub fn run_move_compiler_to_stderr(
 /// Run move compiler and print errors to given writer. Returns the set of compiled units.
 pub fn run_move_compiler<E>(
     emitter: &mut E,
+    options: Options,
+) -> anyhow::Result<(GlobalEnv, Vec<AnnotatedCompiledUnit>)>
+where
+    E: Emitter + ?Sized,
+{
+    run_move_compiler_with_rust_driver(emitter, options, None)
+}
+
+/// Run move compiler with an explicit `verex-rust-move` driver for `.rs`
+/// sources. [`None`] takes the driver the environment or this checkout names;
+/// a test which must not depend on either passes its own.
+pub(crate) fn run_move_compiler_with_rust_driver<E>(
+    emitter: &mut E,
     mut options: Options,
+    rust_driver: Option<&Path>,
 ) -> anyhow::Result<(GlobalEnv, Vec<AnnotatedCompiledUnit>)>
 where
     E: Emitter + ?Sized,
@@ -96,13 +111,26 @@ where
     logging::setup_logging(None);
     info!("Move Compiler v2");
 
-    // Verex sources elaborate to versioned XIR in a child Lean process. Keep
-    // them out of the Move parser; they join the model after AST transforms.
+    // Lean and Rust sources elaborate to versioned XIR in a child process.
+    // Keep them out of the Move parser; they join the model after AST
+    // transforms.
     let verex_sources = verex::extract_sources(&mut options)?;
-    let verex_elaboration = verex::elaborate_sources(&verex_sources)?;
+    let rust_sources = verex_rust::extract_sources(&mut options)?;
+    let mut verex_elaboration = verex::elaborate_sources(&verex_sources)?;
+    verex_elaboration.extend(verex_rust::compile_sources(
+        &options,
+        &rust_sources,
+        rust_driver,
+    )?);
 
-    // Run context check.
-    let mut env = run_checker(options.clone())?;
+    // Run context check. The modules the elaborated XIR names externally are
+    // roots of the model's dependency closure: no Move abstract syntax
+    // reaches them, since an XIR source is not a Move input, and the XIR
+    // import resolves its external references against the model.
+    let mut env = run_checker_with_xir_roots(
+        options.clone(),
+        &xir::external_module_roots(&verex_elaboration.modules),
+    )?;
     check_errors(&env, emitter, "context checking errors")?;
     verex::add_diagnostics(&mut env, &verex_elaboration);
     check_errors(&env, emitter, "Verex elaboration errors")?;
@@ -256,9 +284,10 @@ pub fn run_move_compiler_for_analysis(
 /// always receives the model up to the first failing phase.
 pub fn run_move_compiler_to_model(mut options: Options) -> anyhow::Result<GlobalEnv> {
     let verex_sources = verex::extract_sources(&mut options)?;
+    let rust_sources = verex_rust::extract_sources(&mut options)?;
     anyhow::ensure!(
-        verex_sources.is_empty(),
-        "analysis-only compiler APIs do not yet model Lean-authored modules; compile `.lean` sources with run_move_compiler"
+        verex_sources.is_empty() && rust_sources.is_empty(),
+        "analysis-only compiler APIs do not yet model Lean- or Rust-authored modules; compile `.lean` and `.rs` sources with run_move_compiler"
     );
     options.whole_program = true;
     options = options.set_experiment(Experiment::SPEC_REWRITE, true);
@@ -336,10 +365,20 @@ pub fn run_move_compiler_to_model(mut options: Options) -> anyhow::Result<Global
 /// Run the type checker and return the global env (with errors if encountered). The result
 /// fails not on context checking errors, but possibly on i/o errors.
 pub fn run_checker(options: Options) -> anyhow::Result<GlobalEnv> {
+    run_checker_with_xir_roots(options, &BTreeSet::new())
+}
+
+/// Run the type checker as `run_checker` does, with `xir_module_roots` as
+/// additional roots of the model's dependency closure: the Move modules the
+/// compilation's XIR sources name externally, which no Move source reaches.
+pub fn run_checker_with_xir_roots(
+    options: Options,
+    xir_module_roots: &BTreeSet<(AccountAddress, String)>,
+) -> anyhow::Result<GlobalEnv> {
     info!("type checking");
     // Run the model builder, which performs context checking.
     let addrs = move_model::parse_addresses_from_options(options.named_address_mapping.clone())?;
-    let mut env = move_model::run_model_builder_in_compiler_mode(
+    let mut env = move_model::run_model_builder_in_compiler_mode_with_xir_roots(
         PackageInfo {
             sources: options.sources.clone(),
             address_map: addrs.clone(),
@@ -361,6 +400,7 @@ pub fn run_checker(options: Options) -> anyhow::Result<GlobalEnv> {
         options.language_version.unwrap_or_default(),
         options.compile_test_code,
         options.compile_verify_code,
+        xir_module_roots,
     )?;
     // Store address aliases
     let map = addrs

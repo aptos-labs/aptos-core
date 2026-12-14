@@ -12,9 +12,7 @@ use aptos_gas_algebra::{
     FeePerGasUnit, Gas, GasExpression, InternalGas, InternalGasUnit, NumBytes,
 };
 use aptos_gas_schedule::{
-    gas_params::txn::{
-        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, SLH_DSA_SHA2_128S_BASE_COST,
-    },
+    gas_params::txn::{ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST},
     AptosGasParameters, TransactionGasParameters, VMGasParameters,
 };
 use aptos_types::{
@@ -197,7 +195,12 @@ impl<'a> PreExecutionChecker<'a> {
     // is temporary; revisit with the gas schedule and VM config design.
     fn check_gas_budget_covers_base_cost(&self) -> Result<(), PreExecutionCheckFailure> {
         let keyless = self.surcharge(self.txn_data.is_keyless, KEYLESS_BASE_COST);
-        let slh_dsa = self.surcharge(self.txn_data.is_slh_dsa, SLH_DSA_SHA2_128S_BASE_COST);
+        let slh_dsa = if self.txn_data.is_slh_dsa {
+            self.txn_gas_params()
+                .slh_dsa_verification_cost(self.gas_feature_version)
+        } else {
+            InternalGas::zero()
+        };
         let decryption = self.surcharge(
             self.txn_data.is_encrypted_txn,
             ENCRYPTED_TXN_DECRYPTION_BASE_COST,

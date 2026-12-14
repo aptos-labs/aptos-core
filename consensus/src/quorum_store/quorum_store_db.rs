@@ -8,12 +8,13 @@ use crate::{
             BatchIdSchema, BatchSchema, BatchV2Schema, BATCH_CF_NAME, BATCH_ID_CF_NAME,
             BATCH_V2_CF_NAME,
         },
-        types::PersistedValue,
+        types::{Batch, PersistedValue},
     },
 };
 use anyhow::Result;
 use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt, TBatchInfo};
 use aptos_crypto::HashValue;
+use aptos_infallible::RwLock;
 use aptos_logger::prelude::*;
 use aptos_schemadb::{
     batch::{SchemaBatch, WriteBatch},
@@ -25,6 +26,8 @@ use std::{collections::HashMap, path::Path, time::Instant};
 
 pub trait QuorumStoreStorage: Sync + Send {
     fn delete_batches(&self, digests: Vec<HashValue>) -> Result<(), DbError>;
+
+    fn delete_invalid_batch(&self, digest: &HashValue, is_v2: bool) -> Result<(), DbError>;
 
     fn get_all_batches(&self) -> Result<HashMap<HashValue, PersistedValue<BatchInfo>>>;
 
@@ -57,6 +60,7 @@ const MAX_TOTAL_WAL_SIZE_BYTES: u64 = 256 << 20;
 
 pub struct QuorumStoreDB {
     db: DB,
+    batch_cleanup_lock: RwLock<()>,
 }
 
 impl QuorumStoreDB {
@@ -79,7 +83,10 @@ impl QuorumStoreDB {
             instant.elapsed().as_millis()
         );
 
-        Self { db }
+        Self {
+            db,
+            batch_cleanup_lock: RwLock::new(()),
+        }
     }
 
     /// Relaxed writes instead of sync writes.
@@ -103,6 +110,29 @@ impl QuorumStoreStorage for QuorumStoreDB {
         Ok(())
     }
 
+    fn delete_invalid_batch(&self, digest: &HashValue, is_v2: bool) -> Result<(), DbError> {
+        // A concurrent save may have repaired the entry since the bootstrap scan.
+        let _guard = self.batch_cleanup_lock.write();
+        let value = if is_v2 {
+            self.get_batch_v2(digest)?
+        } else {
+            self.get_batch(digest)?.map(PersistedValue::from)
+        };
+        if let Some(value) = value {
+            if Batch::try_from(value)
+                .and_then(|batch| batch.verify_with_digest(*digest))
+                .is_err()
+            {
+                if is_v2 {
+                    self.delete_batches_v2(vec![*digest])?;
+                } else {
+                    self.delete_batches(vec![*digest])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn get_all_batches(&self) -> Result<HashMap<HashValue, PersistedValue<BatchInfo>>> {
         let mut iter = self.db.iter::<BatchSchema>()?;
         iter.seek_to_first();
@@ -116,6 +146,7 @@ impl QuorumStoreStorage for QuorumStoreDB {
             batch.digest(),
             batch.expiration()
         );
+        let _guard = self.batch_cleanup_lock.read();
         self.put::<BatchSchema>(batch.digest(), &batch)
     }
 
@@ -146,6 +177,7 @@ impl QuorumStoreStorage for QuorumStoreDB {
             batch.digest(),
             batch.expiration()
         );
+        let _guard = self.batch_cleanup_lock.read();
         self.put::<BatchV2Schema>(batch.digest(), &batch)
     }
 
@@ -208,6 +240,10 @@ pub mod mock {
 
     impl QuorumStoreStorage for MockQuorumStoreDB {
         fn delete_batches(&self, _: Vec<HashValue>) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn delete_invalid_batch(&self, _: &HashValue, _: bool) -> Result<(), DbError> {
             Ok(())
         }
 

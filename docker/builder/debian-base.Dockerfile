@@ -16,7 +16,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libssl3 \
         netcat-openbsd \
         net-tools \
-        tcpdump
+        tcpdump \
+        libbrotli1 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libbrotli1)" ge '1.1.0-2+deb13u1'
 
 # Add Tini to make sure the binaries receive proper SIGTERM signals when Docker is shut down
 ADD --chmod=755 https://github.com/krallin/tini/releases/download/v0.19.0/tini-$TARGETARCH /tini

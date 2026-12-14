@@ -168,11 +168,12 @@ spec aptos_framework::coin {
     }
 
     spec mint {
-        // Partial: the supply overflow abort is assumed away in `mint_internal`.
+        pragma aborts_if_is_partial = false;
         let addr = type_info::type_of<CoinType>().account_address;
         modifies global<CoinInfo<CoinType>>(addr);
         aborts_if (amount != 0) && !type_info::spec_is_struct<CoinType>();
         aborts_if (amount != 0) && !exists<CoinInfo<CoinType>>(addr);
+        include amount != 0 ==> CoinAddAbortsIf<CoinType>;
         ensures supply<CoinType> == old(supply<CoinType>) + amount;
         include CoinSupplyDelta<CoinType> { added: amount, removed: 0 };
         ensures result.value == amount;
@@ -180,11 +181,12 @@ spec aptos_framework::coin {
     }
 
     spec mint_internal {
-        // Partial: the supply overflow abort is assumed away in `mint_internal`.
+        pragma aborts_if_is_partial = false;
         let addr = type_info::type_of<CoinType>().account_address;
         modifies global<CoinInfo<CoinType>>(addr);
         aborts_if (amount != 0) && !type_info::spec_is_struct<CoinType>();
         aborts_if (amount != 0) && !exists<CoinInfo<CoinType>>(addr);
+        include amount != 0 ==> CoinAddAbortsIf<CoinType>;
         ensures supply<CoinType> == old(supply<CoinType>) + amount;
         include CoinSupplyDelta<CoinType> { added: amount, removed: 0 };
         ensures result.value == amount;
@@ -308,6 +310,7 @@ spec aptos_framework::coin {
         use aptos_framework::object::ObjectCore;
         use aptos_framework::fungible_asset::{Supply, ConcurrentSupply};
         use aptos_framework::primary_fungible_store::DeriveRefPod;
+        pragma aborts_if_is_partial = false;
         let apt = @aptos_fungible_asset;
         let named = object::spec_create_object_address(apt, type_info::type_name<CoinType>().bytes);
         modifies global<CoinConversionMap>(@aptos_framework);
@@ -325,6 +328,102 @@ spec aptos_framework::coin {
         modifies global<PairedCoinType>(named);
         modifies global<PairedFungibleAssetRefs>(apt);
         modifies global<PairedFungibleAssetRefs>(named);
+        aborts_if signer::address_of(aptos_framework) != @aptos_framework;
+        include PairingAbortsIf<CoinType> { allow_apt: true };
+        let paired = spec_paired_metadata(type_info::type_of<CoinType>());
+        let post post_paired = spec_paired_metadata(type_info::type_of<CoinType>());
+        ensures option::is_some(post_paired);
+        ensures option::is_none(paired) ==>
+            option::borrow(post_paired).inner == spec_new_pairing_address(type_info::type_name<CoinType>().bytes);
+    }
+
+    /// The address a new pairing of the coin named `name` creates its metadata object at.
+    spec fun spec_new_pairing_address(name: vector<u8>): address {
+        if (name == b"0x1::aptos_coin::AptosCoin") {
+            @aptos_fungible_asset
+        } else {
+            object::spec_create_object_address(@aptos_fungible_asset, name)
+        }
+    }
+
+    /// The metadata address of the pairing of `coin_type` named `name`, existing or about to be created.
+    spec fun spec_pairing_address(coin_type: TypeInfo, name: vector<u8>): address {
+        let paired = spec_paired_metadata(coin_type);
+        if (option::is_some(paired)) { option::borrow(paired).inner } else { spec_new_pairing_address(name) }
+    }
+
+    /// Aborts of looking up the pairing of `CoinType`, creating it if missing; APT is paired only if `allow_apt`.
+    spec schema PairingAbortsIf<CoinType> {
+        allow_apt: bool;
+        let coin_name = type_info::type_name<CoinType>().bytes;
+        let new_pairing = option::is_none(spec_paired_metadata(type_info::type_of<CoinType>()));
+        let new_addr = spec_new_pairing_address(coin_name);
+        let coin_addr = type_info::type_of<CoinType>().account_address;
+        let coin_info = global<CoinInfo<CoinType>>(coin_addr);
+        let concurrent_supply = std::features::spec_is_enabled(std::features::CONCURRENT_FUNGIBLE_ASSETS);
+        aborts_if !exists<CoinConversionMap>(@aptos_framework);
+        aborts_if !type_info::spec_is_struct<CoinType>();
+        aborts_if new_pairing && !string::spec_internal_check_utf8(b"0x1::aptos_coin::AptosCoin");
+        aborts_if new_pairing && coin_name == b"0x1::aptos_coin::AptosCoin" && !allow_apt;
+        aborts_if new_pairing && exists<object::ObjectCore>(new_addr);
+        aborts_if new_pairing && !exists<CoinInfo<CoinType>>(coin_addr);
+        aborts_if new_pairing && !string::spec_internal_check_utf8(b"");
+        aborts_if new_pairing && len(coin_info.name.bytes) > 32;
+        aborts_if new_pairing && len(coin_info.symbol.bytes) > 32;
+        aborts_if new_pairing && coin_info.decimals > 32;
+        aborts_if new_pairing && exists<Metadata>(new_addr);
+        aborts_if new_pairing && concurrent_supply && exists<fungible_asset::ConcurrentSupply>(new_addr);
+        aborts_if new_pairing && !concurrent_supply && exists<fungible_asset::Supply>(new_addr);
+        aborts_if new_pairing && exists<primary_fungible_store::DeriveRefPod>(new_addr);
+        aborts_if new_pairing && exists<PairedCoinType>(new_addr);
+        aborts_if new_pairing && exists<PairedFungibleAssetRefs>(new_addr);
+    }
+
+    /// Aborts of converting a coin of `amount` into the paired fungible asset, pairing `CoinType` if needed.
+    spec schema CoinToFungibleAssetAbortsIf<CoinType> {
+        amount: u64;
+        include PairingAbortsIf<CoinType> { allow_apt: false };
+        aborts_if amount != 0 && !exists<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
+        include amount != 0 ==> CoinSubAbortsIf<CoinType>;
+        include PairedMintAbortsIf<CoinType>;
+    }
+
+    /// Aborts of minting `amount` of the paired fungible asset, after pairing `CoinType` if needed.
+    spec schema PairedMintAbortsIf<CoinType> {
+        amount: u64;
+        // A new pairing starts with zero supply and no maximum, unless a concurrent supply is left at its address.
+        let pairing_addr = spec_pairing_address(type_info::type_of<CoinType>(), type_info::type_name<CoinType>().bytes);
+        let is_paired = option::is_some(spec_paired_metadata(type_info::type_of<CoinType>()));
+        let concurrent_fa = std::features::spec_is_enabled(std::features::CONCURRENT_FUNGIBLE_ASSETS);
+        include is_paired || !concurrent_fa && exists<fungible_asset::ConcurrentSupply>(pairing_addr) ==>
+            fungible_asset::IncreaseSupplyAbortsIf { metadata_addr: pairing_addr };
+    }
+
+    /// Aborts of depositing `amount` of the paired asset into the primary store of `owner`, which is created if
+    /// missing, ignoring hooks and the frozen flag.
+    spec schema PairedStoreDepositAbortsIf<CoinType> {
+        owner: address;
+        amount: u64;
+        let new_pairing = option::is_none(spec_paired_metadata(type_info::type_of<CoinType>()));
+        let pairing_addr = spec_pairing_address(type_info::type_of<CoinType>(), type_info::type_name<CoinType>().bytes);
+        let fa_store_addr = object::spec_create_user_derived_object_address(owner, pairing_addr);
+        let store_exists = exists<fungible_asset::FungibleStore>(fa_store_addr);
+        let fa_store = global<fungible_asset::FungibleStore>(fa_store_addr);
+        let balance_agg = global<fungible_asset::ConcurrentFungibleBalance>(fa_store_addr).balance;
+        // The store address may coincide with the address of a metadata object created by the pairing.
+        let at_new = new_pairing && fa_store_addr == pairing_addr;
+        aborts_if !store_exists && at_new;
+        aborts_if !store_exists && exists<object::ObjectCore>(fa_store_addr);
+        aborts_if !store_exists && exists<object::Untransferable>(fa_store_addr);
+        aborts_if !store_exists && !new_pairing && (!exists<object::ObjectCore>(pairing_addr)
+            || !exists<Metadata>(pairing_addr) || !exists<primary_fungible_store::DeriveRefPod>(pairing_addr));
+        aborts_if store_exists && !at_new && !exists<object::ObjectCore>(fa_store_addr);
+        aborts_if store_exists && fa_store.metadata.inner != pairing_addr;
+        aborts_if store_exists && amount != 0 && fungible_asset::spec_is_concurrent_balance(fa_store_addr)
+            && aptos_framework::aggregator_v2::spec_get_value(balance_agg) + amount
+                > aptos_framework::aggregator_v2::spec_get_max_value(balance_agg);
+        aborts_if store_exists && amount != 0 && !fungible_asset::spec_is_concurrent_balance(fa_store_addr)
+            && fa_store.balance + amount > MAX_U64;
     }
 
     /// `CoinType` is paired and its metadata object holds the paired refs.
@@ -563,6 +662,9 @@ spec aptos_framework::coin {
             && option::is_none(global<PairedFungibleAssetRefs>(option::borrow(paired).inner).burn_ref_opt);
         aborts_if amount != 0 && !exists<fungible_asset::FungibleStore>(store_addr);
         aborts_if amount != 0 && fungible_asset::spec_balance(store_addr) < amount;
+        let burn_ref = option::borrow(global<PairedFungibleAssetRefs>(option::borrow(paired).inner).burn_ref_opt);
+        aborts_if amount != 0 && burn_ref.metadata != global<fungible_asset::FungibleStore>(store_addr).metadata;
+        include amount != 0 ==> fungible_asset::DecreaseSupplyAbortsIf { metadata_addr: burn_ref.metadata.inner };
         ensures fungible_asset::spec_balance(store_addr) == old(fungible_asset::spec_balance(store_addr)) - amount;
         ensures amount != 0 ==>
             fungible_asset::spec_supply(fa_addr) == old(fungible_asset::spec_supply(fa_addr)) - amount;
@@ -571,7 +673,7 @@ spec aptos_framework::coin {
     spec burn_from<CoinType>(
         account_addr: address, amount: u64, burn_cap: &BurnCapability<CoinType>
     ) {
-        // Partial: the abort conditions of a mismatched burn ref and of the supply update are not specified.
+        pragma aborts_if_is_partial = false;
         let paired = spec_paired_metadata(type_info::type_of<CoinType>());
         let store_addr = spec_paired_store_address(account_addr, paired);
         include PairedBurnFrom<CoinType>;
@@ -582,7 +684,7 @@ spec aptos_framework::coin {
     spec burn_from_for_gas<CoinType>(
         account_addr: address, amount: u64, burn_cap: &BurnCapability<CoinType>
     ) {
-        // Partial: the abort conditions of a mismatched burn ref and of the supply update are not specified.
+        pragma aborts_if_is_partial = false;
         include PairedBurnFrom<CoinType>;
     }
 
@@ -646,11 +748,11 @@ spec aptos_framework::coin {
 
     /// Burns the coin and mints the same amount of the paired fungible asset, pairing `CoinType` if needed.
     spec coin_to_fungible_asset<CoinType>(coin: Coin<CoinType>): FungibleAsset {
-        // Partial: the abort conditions of creating the pairing and of the supply updates are not specified.
+        pragma aborts_if_is_partial = false;
         let metadata = spec_paired_metadata(type_info::type_of<CoinType>());
         let fa_addr = option::borrow(metadata).inner;
         let post post_metadata = spec_paired_metadata(type_info::type_of<CoinType>());
-        aborts_if !exists<CoinConversionMap>(@aptos_framework);
+        include CoinToFungibleAssetAbortsIf<CoinType> { amount: coin.value };
         ensures option::is_some(post_metadata);
         ensures result == FungibleAsset { metadata: option::borrow(post_metadata), amount: coin.value };
         ensures supply<CoinType> == old(supply<CoinType>) - coin.value;
@@ -682,10 +784,25 @@ spec aptos_framework::coin {
             == old(fungible_asset::spec_supply(metadata_addr)) - fungible_asset.amount;
     }
 
+    /// Aborts of moving the `CoinStore` of `account`, if any, into the paired primary store.
+    spec schema MaybeConvertAbortsIf<CoinType> {
+        account: address;
+        let has_store = exists<CoinStore<CoinType>>(account);
+        let value = global<CoinStore<CoinType>>(account).coin.value;
+        let moved = has_store && value > 0
+            && exists<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
+        aborts_if has_store && !type_info::spec_is_struct<CoinType>();
+        // The coin of an uninitialized type cannot be destroyed.
+        aborts_if has_store && value > 0
+            && !exists<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address);
+        include moved ==> CoinToFungibleAssetAbortsIf<CoinType> { amount: value };
+        include moved ==> PairedStoreDepositAbortsIf<CoinType> { owner: account, amount: value };
+    }
+
     /// Removes the `CoinStore`, moving its coin and frozen flag into the paired primary store.
     spec maybe_convert_to_fungible_store<CoinType>(account: address) {
-        // Partial: the abort conditions of creating the pairing or the store and of the supply updates are not
-        // specified.
+        pragma aborts_if_is_partial = false;
+        include MaybeConvertAbortsIf<CoinType>;
         let coin_store = global<CoinStore<CoinType>>(account);
         let paired = spec_paired_metadata(type_info::type_of<CoinType>());
         let store_addr = spec_paired_store_address(account, paired);
@@ -702,8 +819,9 @@ spec aptos_framework::coin {
     }
 
     spec migrate_to_fungible_store<CoinType>(account: &signer) {
-        // Partial: as for `maybe_convert_to_fungible_store`.
+        pragma aborts_if_is_partial = false;
         let addr = signer::address_of(account);
+        include MaybeConvertAbortsIf<CoinType> { account: signer::address_of(account) };
         let removed = if (exists<CoinStore<CoinType>>(addr)) { global<CoinStore<CoinType>>(addr).coin.value } else { 0 };
         ensures !exists<CoinStore<CoinType>>(addr);
         ensures supply<CoinType> == old(supply<CoinType>) - removed;
@@ -712,12 +830,12 @@ spec aptos_framework::coin {
 
     /// The coin is converted and deposited into the paired primary store of `account_addr`, ignoring its frozen flag.
     spec deposit_for_gas_fee<CoinType>(account_addr: address, coin: Coin<CoinType>) {
-        // Partial: the abort conditions of creating the pairing or the store and of the supply updates are not
-        // specified.
+        pragma aborts_if_is_partial = false;
         let paired = spec_paired_metadata(type_info::type_of<CoinType>());
         let store_addr = spec_paired_store_address(account_addr, paired);
         let existing = spec_has_paired_store(account_addr, paired);
-        aborts_if !exists<CoinConversionMap>(@aptos_framework);
+        include CoinToFungibleAssetAbortsIf<CoinType> { amount: coin.value };
+        include PairedStoreDepositAbortsIf<CoinType> { owner: account_addr, amount: coin.value };
         // A missing store is created; hooks are bypassed.
         ensures option::is_some(paired) ==> exists<fungible_asset::FungibleStore>(store_addr)
             && fungible_asset::spec_balance(store_addr)

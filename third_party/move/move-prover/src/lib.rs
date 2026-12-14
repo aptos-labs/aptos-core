@@ -151,6 +151,7 @@ fn run_move_prover_lean<W: WriteColor>(
         &verex::Settings {
             heartbeats: options.heartbeats,
             ignore_proofs: options.ignore_proofs,
+            certified: options.certified,
             aptos_core_root: None,
         },
         error_writer,

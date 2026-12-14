@@ -17,6 +17,31 @@ use crate::types::{self, InternedType, Type};
 use move_core_types::int256::{I256, U256};
 use std::fmt;
 
+/// The width of a Move integer, signed or unsigned.
+#[derive(Clone, Copy)]
+pub enum IntWidth {
+    W8,
+    W16,
+    W32,
+    W64,
+    W128,
+    W256,
+}
+
+impl IntWidth {
+    #[inline(always)]
+    pub const fn num_bytes(self) -> u32 {
+        match self {
+            IntWidth::W8 => 1,
+            IntWidth::W16 => 2,
+            IntWidth::W32 => 4,
+            IntWidth::W64 => 8,
+            IntWidth::W128 => 16,
+            IntWidth::W256 => 32,
+        }
+    }
+}
+
 /// Move's integer types. Carries the type tag for the unspecialized
 /// micro-ops ([`super::MicroOp::IntShl`], [`super::MicroOp::IntNegate`], …)
 /// and as a building block for future cast / convert operations.
@@ -38,17 +63,22 @@ pub enum IntTy {
 }
 
 impl IntTy {
+    #[inline(always)]
+    pub const fn width(self) -> IntWidth {
+        match self {
+            IntTy::U8 | IntTy::I8 => IntWidth::W8,
+            IntTy::U16 | IntTy::I16 => IntWidth::W16,
+            IntTy::U32 | IntTy::I32 => IntWidth::W32,
+            IntTy::U64 | IntTy::I64 => IntWidth::W64,
+            IntTy::U128 | IntTy::I128 => IntWidth::W128,
+            IntTy::U256 | IntTy::I256 => IntWidth::W256,
+        }
+    }
+
     /// Width of the corresponding slot, in bytes.
     #[inline(always)]
     pub const fn byte_width(self) -> usize {
-        match self {
-            IntTy::U8 | IntTy::I8 => 1,
-            IntTy::U16 | IntTy::I16 => 2,
-            IntTy::U32 | IntTy::I32 => 4,
-            IntTy::U64 | IntTy::I64 => 8,
-            IntTy::U128 | IntTy::I128 => 16,
-            IntTy::U256 | IntTy::I256 => 32,
-        }
+        self.width().num_bytes() as usize
     }
 
     #[inline(always)]
@@ -164,18 +194,23 @@ pub enum IntOperand {
 const _: () = assert!(std::mem::size_of::<IntOperand>() == 16);
 
 impl IntOperand {
+    #[inline(always)]
+    pub fn width(&self) -> IntWidth {
+        use IntOperand::*;
+        match self {
+            SlotU8(_) | ImmU8(_) | SlotI8(_) | ImmI8(_) => IntWidth::W8,
+            SlotU16(_) | ImmU16(_) | SlotI16(_) | ImmI16(_) => IntWidth::W16,
+            SlotU32(_) | ImmU32(_) | SlotI32(_) | ImmI32(_) => IntWidth::W32,
+            SlotU64(_) | ImmU64(_) | SlotI64(_) | ImmI64(_) => IntWidth::W64,
+            SlotU128(_) | ImmU128(_) | SlotI128(_) | ImmI128(_) => IntWidth::W128,
+            SlotU256(_) | ImmU256(_) | SlotI256(_) | ImmI256(_) => IntWidth::W256,
+        }
+    }
+
     /// Width of the operand in bytes.
     #[inline(always)]
     pub fn byte_width(&self) -> usize {
-        use IntOperand::*;
-        match self {
-            SlotU8(_) | ImmU8(_) | SlotI8(_) | ImmI8(_) => 1,
-            SlotU16(_) | ImmU16(_) | SlotI16(_) | ImmI16(_) => 2,
-            SlotU32(_) | ImmU32(_) | SlotI32(_) | ImmI32(_) => 4,
-            SlotU64(_) | ImmU64(_) | SlotI64(_) | ImmI64(_) => 8,
-            SlotU128(_) | ImmU128(_) | SlotI128(_) | ImmI128(_) => 16,
-            SlotU256(_) | ImmU256(_) | SlotI256(_) | ImmI256(_) => 32,
-        }
+        self.width().num_bytes() as usize
     }
 
     #[inline(always)]

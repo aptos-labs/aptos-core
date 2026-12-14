@@ -1,0 +1,36 @@
+{"version": 9,
+ "structs": [],
+ "schema": "move-xir-module",
+ "module": {"name": "library", "dialect": "stackless", "address": "0x42"},
+ "functions":
+ [{"visibility": "package",
+   "type_parameters": [],
+   "spec": {"requires": [], "modifies": [], "ensures": [], "aborts_if": []},
+   "source_map":
+   {"span": {"start": 495, "end": 532},
+    "blocks":
+    [{"term": {"start": 558, "end": 558},
+      "instrs":
+      [{"start": 543, "end": 552},
+       {"start": 543, "end": 552},
+       {"start": 543, "end": 552},
+       {"start": 543, "end": 552}]}]},
+   "returns": ["u64"],
+   "params": 1,
+   "name": "step",
+   "loops": [],
+   "locals": ["u64", "u64", "u64", "u64", "u64"],
+   "local_names": ["value", "_0", "_2", null, null],
+   "is_native": false,
+   "is_entry": false,
+   "entry": 0,
+   "blocks":
+   [{"term": {"ret": [1]},
+     "instrs":
+     [{"load": [3, {"num": "1"}]},
+      {"call": [[4], {"add": "u64"}, [0, 3]]},
+      {"assign": [2, 4]},
+      {"assign": [1, 2]}]}],
+   "acquires": []}],
+ "external_structs": [],
+ "external_functions": []}

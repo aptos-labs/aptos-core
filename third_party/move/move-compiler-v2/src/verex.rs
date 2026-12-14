@@ -1,11 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Lean source adapter for compiler-v2's generic XIR reader.
+//! Lean source adapter for compiler-v2's generic XIR reader, and the layer
+//! it shares with the Rust adapter in [`crate::verex_rust`].
 //!
 //! A `.lean` source emits one versioned deployable XIR module. This module
 //! owns source discovery and Lean process orchestration; schema validation,
-//! model loading, and stackless translation live in [`crate::xir`].
+//! model loading, and stackless translation live in [`crate::xir`]. The
+//! source-language-neutral parts — the collected XIR modules with their
+//! diagnostics, their translation into model diagnostics, and the cap on
+//! concurrent child processes — serve both adapters.
 
 pub(crate) use crate::xir::import_sources;
 use crate::{xir::XirSource, Options};
@@ -14,7 +18,12 @@ use codespan::Span;
 use codespan_reporting::diagnostic::Severity;
 use move_command_line_common::files::{extension_equals, find_filenames, FileHash, LEAN_EXTENSION};
 use move_model::model::{GlobalEnv, Loc};
-pub use move_model_exchange::roots::{verex_root_is_set, VEREX_ROOT_UNSET_MESSAGE};
+pub use move_model_exchange::{
+    overlay::{resolve_expectation_baseline, OVERLAY_APTOS_CORE_REL},
+    roots::{
+        aptos_core_root_for_workspace, verex_root, verex_root_is_set, VEREX_ROOT_UNSET_MESSAGE,
+    },
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -25,15 +34,17 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
-const MAX_CONCURRENT_LEAN_ELABORATIONS: usize = 2;
+const MAX_CONCURRENT_ELABORATIONS: usize = 2;
+const VEREX_OPTIONS_ENV: &str = "VEREX_OPTIONS";
 
-// Lean opens enough library artifacts during startup that launching one
-// process per parallel transactional test can exceed the host descriptor
-// limit.
-static ACTIVE_LEAN_ELABORATIONS: Mutex<usize> = Mutex::new(0);
-static LEAN_ELABORATION_AVAILABLE: Condvar = Condvar::new();
+// A Lean process opens enough library artifacts during startup that launching
+// one per parallel transactional test can exceed the host descriptor limit.
+// The cap is shared by every source adapter that runs a child process.
+static ACTIVE_ELABORATIONS: Mutex<usize> = Mutex::new(0);
+static ELABORATION_AVAILABLE: Condvar = Condvar::new();
 
-struct LeanElaborationPermit;
+/// A permit for one running source-adapter child process.
+pub(crate) struct ElaborationPermit;
 
 /// A position emitted by `lean --json`.
 ///
@@ -46,33 +57,47 @@ struct LeanPosition {
     column: usize,
 }
 
+/// A diagnostic of a source adapter, at byte offsets of its source text.
 #[derive(Debug, Eq, PartialEq)]
-struct LeanDiagnostic {
-    message: String,
-    severity: Severity,
-    start: usize,
-    end: usize,
+pub(crate) struct SourceDiagnostic {
+    pub(crate) message: String,
+    pub(crate) severity: Severity,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-struct SourceDiagnostics {
-    path: PathBuf,
-    text: String,
-    is_target: bool,
-    diagnostics: Vec<LeanDiagnostic>,
+/// The diagnostics one source file received, with the exact text they locate
+/// against.
+pub(crate) struct SourceDiagnostics {
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+    pub(crate) is_target: bool,
+    pub(crate) diagnostics: Vec<SourceDiagnostic>,
 }
 
-pub(crate) struct LeanElaboration {
+/// What the source adapters contribute to the compilation: the XIR modules
+/// they emitted, and the diagnostics of the sources they read.
+#[derive(Default)]
+pub(crate) struct SourceElaboration {
     pub(crate) modules: Vec<XirSource>,
-    source_diagnostics: Vec<SourceDiagnostics>,
+    pub(crate) source_diagnostics: Vec<SourceDiagnostics>,
 }
 
-impl LeanElaborationPermit {
-    fn acquire() -> Self {
-        let mut active = ACTIVE_LEAN_ELABORATIONS
+impl SourceElaboration {
+    /// Adds another adapter's result to this one.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.modules.extend(other.modules);
+        self.source_diagnostics.extend(other.source_diagnostics);
+    }
+}
+
+impl ElaborationPermit {
+    pub(crate) fn acquire() -> Self {
+        let mut active = ACTIVE_ELABORATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= MAX_CONCURRENT_LEAN_ELABORATIONS {
-            active = LEAN_ELABORATION_AVAILABLE
+        while *active >= MAX_CONCURRENT_ELABORATIONS {
+            active = ELABORATION_AVAILABLE
                 .wait(active)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -81,14 +106,14 @@ impl LeanElaborationPermit {
     }
 }
 
-impl Drop for LeanElaborationPermit {
+impl Drop for ElaborationPermit {
     fn drop(&mut self) {
-        let mut active = ACTIVE_LEAN_ELABORATIONS
+        let mut active = ACTIVE_ELABORATIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *active -= 1;
         drop(active);
-        LEAN_ELABORATION_AVAILABLE.notify_one();
+        ELABORATION_AVAILABLE.notify_one();
     }
 }
 
@@ -179,7 +204,7 @@ fn sanitize_lean_diagnostic_message(source: &str, message: &str) -> String {
     sanitized
 }
 
-fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<LeanDiagnostic> {
+fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<SourceDiagnostic> {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {
@@ -212,7 +237,7 @@ fn parse_lean_diagnostics(source: &str, output: &[u8]) -> Vec<LeanDiagnostic> {
             }
             let start = position_to_byte_offset(source, start_position)?;
             let end = position_to_byte_offset(source, end_position)?;
-            Some(LeanDiagnostic {
+            Some(SourceDiagnostic {
                 message: sanitize_lean_diagnostic_message(source, value.get("data")?.as_str()?),
                 severity,
                 start,
@@ -237,16 +262,19 @@ pub(crate) fn extract_sources(options: &mut Options) -> Result<Vec<LeanSource>> 
         .collect())
 }
 
-fn add_source(
-    lean_sources: &mut BTreeMap<String, bool>,
+/// Records one extracted source under its canonical path, so that two inputs
+/// naming the same file elaborate once. A source which is both a target and a
+/// dependency stays a target.
+pub(crate) fn add_source(
+    sources: &mut BTreeMap<String, bool>,
     source: String,
     is_target: bool,
 ) -> Result<()> {
     let source = fs::canonicalize(&source)
-        .with_context(|| format!("unable to resolve Lean source `{source}`"))?
+        .with_context(|| format!("unable to resolve source `{source}`"))?
         .to_string_lossy()
         .into_owned();
-    lean_sources
+    sources
         .entry(source)
         .and_modify(|target| *target |= is_target)
         .or_insert(is_target);
@@ -278,7 +306,7 @@ fn extract_from(
     Ok(())
 }
 
-pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<LeanElaboration> {
+pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<SourceElaboration> {
     let mut modules = vec![];
     let mut source_diagnostics = vec![];
     for source in sources {
@@ -290,10 +318,71 @@ pub(crate) fn elaborate_sources(sources: &[LeanSource]) -> Result<LeanElaboratio
             source_diagnostics.push(diagnostics);
         }
     }
-    Ok(LeanElaboration {
+    Ok(SourceElaboration {
         modules,
         source_diagnostics,
     })
+}
+
+/// Parses comma-separated `name=value` entries from `VEREX_OPTIONS` into
+/// `-Dweak.<name>=<value>` flags for Lean elaboration.
+///
+/// Empty entries are skipped, matching `move-prover`'s `VEREX_OPTIONS`
+/// parsing. Duplicate assignments follow left-to-right last-assignment-wins
+/// precedence. Malformed entries fail explicitly rather than silently
+/// corrupting child arguments.
+fn parse_verex_options(raw: &str) -> Result<Vec<String>> {
+    let mut effective: Vec<(String, String)> = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_name, raw_value)) = trimmed.split_once('=') else {
+            bail!("invalid {VEREX_OPTIONS_ENV} entry `{trimmed}`: expected `name=value`");
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty()
+            || name.chars().any(char::is_whitespace)
+            || value.contains('=')
+            || value.chars().any(char::is_whitespace)
+        {
+            bail!("invalid {VEREX_OPTIONS_ENV} entry `{trimmed}`: expected `name=value`");
+        }
+        effective.retain(|(key, _)| key != name);
+        effective.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(effective
+        .into_iter()
+        .map(|(name, value)| format!("-Dweak.{name}={value}"))
+        .collect())
+}
+
+fn verex_options_from_env() -> Result<Vec<String>> {
+    match std::env::var(VEREX_OPTIONS_ENV) {
+        Ok(raw) => parse_verex_options(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{VEREX_OPTIONS_ENV} is not valid UTF-8")
+        },
+    }
+}
+
+fn lean_elaboration_command(
+    verex_move_package: &Path,
+    source_path: &Path,
+    xir_path: &Path,
+    option_args: &[String],
+) -> Command {
+    let mut command = Command::new("lake");
+    command
+        .args(["env", "lean", "--json"])
+        .args(option_args)
+        .arg(source_path)
+        .current_dir(verex_move_package)
+        .env("VEREX_XIR_OUTPUT", xir_path);
+    command
 }
 
 fn elaborate_source(
@@ -303,6 +392,7 @@ fn elaborate_source(
     let source_path = fs::canonicalize(source)
         .with_context(|| format!("unable to resolve Lean source `{source}`"))?;
     let source_text = fs::read_to_string(&source_path)?;
+    let option_args = verex_options_from_env()?;
     // Keep the output path in a private, randomly named directory. The Lean
     // exporter requires that its output does not already exist, and a unique
     // directory prevents another local user from replacing the emitted XIR
@@ -313,20 +403,17 @@ fn elaborate_source(
         .context("unable to create private XIR output directory")?;
     let xir_path = xir_dir.path().join("module.xir.json");
     let verex_move_package = move_model_exchange::roots::verex_root()?.join("verex-move");
-    let _elaboration_permit = LeanElaborationPermit::acquire();
-    let output = Command::new("lake")
-        .args(["env", "lean", "--json"])
-        .arg(&source_path)
-        .current_dir(&verex_move_package)
-        .env("VEREX_XIR_OUTPUT", &xir_path)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to launch `lake` in `{}` for `{}`",
-                verex_move_package.display(),
-                source_path.display()
-            )
-        })?;
+    let _elaboration_permit = ElaborationPermit::acquire();
+    let output =
+        lean_elaboration_command(&verex_move_package, &source_path, &xir_path, &option_args)
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to launch `lake` in `{}` for `{}`",
+                    verex_move_package.display(),
+                    source_path.display()
+                )
+            })?;
     let diagnostics = SourceDiagnostics {
         path: source_path.clone(),
         text: source_text.clone(),
@@ -358,7 +445,7 @@ fn elaborate_source(
     Ok((Some(module), diagnostics))
 }
 
-pub(crate) fn add_diagnostics(env: &mut GlobalEnv, elaboration: &LeanElaboration) {
+pub(crate) fn add_diagnostics(env: &mut GlobalEnv, elaboration: &SourceElaboration) {
     for source in &elaboration.source_diagnostics {
         let file_id = env.add_source(
             FileHash::new(&source.text),
@@ -412,7 +499,7 @@ mod tests {
         let source = "fun run := do\n  let result ← *poisoned\n";
         let output = br#"{"data":"borrow safety error","endPos":{"column":24,"line":2},"keepFullRange":false,"pos":{"column":2,"line":2},"severity":"error"}"#;
         assert_eq!(parse_lean_diagnostics(source, output), vec![
-            LeanDiagnostic {
+            SourceDiagnostic {
                 message: "borrow safety error".to_owned(),
                 severity: Severity::Error,
                 start: 16,
@@ -594,5 +681,157 @@ mod tests {
             .find(|module| module.get_name().display(&env).to_string() == "Math")
             .expect("Math dependency was imported");
         assert!(!math.is_target());
+    }
+
+    #[test]
+    fn parse_verex_options_handles_empty_precedence_and_invalid_entries() {
+        assert_eq!(parse_verex_options("").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_verex_options(" , , ").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_verex_options("verex.certify=true").unwrap(), vec![
+            "-Dweak.verex.certify=true"
+        ]);
+        assert_eq!(
+            parse_verex_options(
+                " , verex.stageLog=/tmp/stage.log , verex.certify=false , verex.jobs=2 , verex.certify = true , "
+            )
+            .unwrap(),
+            vec![
+                "-Dweak.verex.stageLog=/tmp/stage.log",
+                "-Dweak.verex.jobs=2",
+                "-Dweak.verex.certify=true",
+            ]
+        );
+        assert_eq!(
+            parse_verex_options("verex.certify=true,verex.certify=false").unwrap(),
+            vec!["-Dweak.verex.certify=false"]
+        );
+        assert_eq!(parse_verex_options("verex.stageLog=").unwrap(), vec![
+            "-Dweak.verex.stageLog="
+        ]);
+
+        for invalid in [
+            "verex.certify",
+            "=true",
+            "verex certify=true",
+            "verex.certify=true=false",
+            "verex.certify=true verex.jobs=2",
+        ] {
+            let err = parse_verex_options(invalid).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid VEREX_OPTIONS entry"),
+                "unexpected error for `{invalid}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lean_elaboration_command_propagates_verex_options_and_defaults_to_dev_mode() {
+        let package = Path::new("/tmp/verex/verex-move");
+        let source = Path::new("/tmp/Account.lean");
+        let xir = Path::new("/tmp/out/module.xir.json");
+
+        let default_args: Vec<String> = lean_elaboration_command(package, source, xir, &[])
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(default_args, vec![
+            "env",
+            "lean",
+            "--json",
+            "/tmp/Account.lean"
+        ]);
+
+        let option_args = parse_verex_options("verex.certify=false,verex.certify=true").unwrap();
+        let certified_args: Vec<String> =
+            lean_elaboration_command(package, source, xir, &option_args)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(certified_args, vec![
+            "env",
+            "lean",
+            "--json",
+            "-Dweak.verex.certify=true",
+            "/tmp/Account.lean",
+        ]);
+    }
+
+    #[test]
+    #[ignore = "needs VEREX_ROOT (a verex checkout)"]
+    fn lean_child_respects_verex_options_and_certified_baseline_update_mode() -> Result<()> {
+        if let Ok(case) = std::env::var("VEREX_COMPILER_V2_CHILD_MODE_TEST_CASE") {
+            let fixtures = fixtures();
+            let options = Options {
+                sources: vec![fixtures.join("Account.lean").to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let mut buffer = codespan_reporting::term::termcolor::Buffer::no_color();
+            let result = {
+                let mut emitter = options.error_emitter(&mut buffer);
+                crate::run_move_compiler(emitter.as_mut(), options)
+            };
+            let diagnostics = String::from_utf8_lossy(buffer.as_slice()).into_owned();
+            match case.as_str() {
+                "unset" | "dev" => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        diagnostics.contains("refusing to update baselines (UB=1) in development mode (verex.certify=false)"),
+                        "expected dev-mode baseline-update refusal diagnostic, got:\nerr: {err:#}\ndiagnostics:\n{diagnostics}"
+                    );
+                },
+                "certified" | "certified_override" => {
+                    let (env, units) = result?;
+                    assert!(!env.has_errors(), "unexpected diagnostics:\n{diagnostics}");
+                    assert_eq!(units.len(), 1);
+                },
+                "invalid" => {
+                    let err = result.unwrap_err().to_string();
+                    assert!(
+                        err.contains("invalid VEREX_OPTIONS entry"),
+                        "expected invalid VEREX_OPTIONS error, got: {err}"
+                    );
+                },
+                other => panic!("unexpected case {other}"),
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe()?;
+        for (case, verex_options) in [
+            ("unset", None),
+            ("dev", Some("verex.certify=true,verex.certify=false")),
+            ("certified", Some("verex.certify=true")),
+            (
+                "certified_override",
+                Some("verex.certify=false,verex.verifyHeartbeats=500000,verex.certify=true"),
+            ),
+            ("invalid", Some("bogus")),
+        ] {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "verex::tests::lean_child_respects_verex_options_and_certified_baseline_update_mode",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("VEREX_COMPILER_V2_CHILD_MODE_TEST_CASE", case)
+            .env("UB", "1");
+            match verex_options {
+                Some(value) => {
+                    cmd.env(VEREX_OPTIONS_ENV, value);
+                },
+                None => {
+                    cmd.env_remove(VEREX_OPTIONS_ENV);
+                },
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "case {case} failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 }

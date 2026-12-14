@@ -8,13 +8,8 @@ on:
 
   workflow_dispatch:
     inputs:
-      RUNNER_NAME:
-        required: false
-        type: choice
-        options: [benchmark-c3d-60]
-        default: benchmark-c3d-60
       # Bounded rather than free strings: both scale the work the benchmark
-      # runner is asked to do, and it is shared.
+      # runner is asked to do.
       REPEATS:
         required: false
         type: choice
@@ -61,11 +56,8 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'mono-move-e2e-perf') &&
         github.event.pull_request.head.repo.full_name == github.repository
       )
-    runs-on: ${{ inputs.RUNNER_NAME || 'benchmark-c3d-60' }}
-    concurrency:
-      group: execution-benchmark-${{ inputs.RUNNER_NAME || 'benchmark-c3d-60' }}
-      cancel-in-progress: false
-      queue: max
+    # A fresh on-demand AMD instance per run; spot capacity varies too much to benchmark on.
+    runs-on: runs-on,family=c7a.16xlarge,disk=large,spot=false,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -87,7 +79,7 @@ jobs:
         id: perf
         env:
           RUN_SOURCE: ci
-          RUNNER_NAME: ${{ inputs.RUNNER_NAME || 'benchmark-c3d-60' }}
+          RUNNER_NAME: c7a.16xlarge
           REPEATS: ${{ inputs.REPEATS || '3' }}
           NUM_BLOCKS_PER_TEST: ${{ inputs.NUM_BLOCKS_PER_TEST || '30' }}
           SELF_COMPARE: ${{ inputs.SELF_COMPARE && '1' || '' }}

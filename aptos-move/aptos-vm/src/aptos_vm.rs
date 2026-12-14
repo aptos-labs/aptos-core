@@ -119,7 +119,7 @@ use aptos_vm_types::{
 use claims::assert_err;
 use fail::fail_point;
 use move_binary_format::{
-    access::{ModuleAccess, ScriptAccess},
+    access::ModuleAccess,
     compatibility::Compatibility,
     deserializer::DeserializerConfig,
     errors::{Location, PartialVMError, PartialVMResult, VMError, VMResult},
@@ -614,6 +614,7 @@ impl AptosVM {
         gas_meter: &impl AptosGasMeter,
         storage_fee_refund: u64,
     ) -> FeeStatement {
+        // Authentication surcharges are included in gas_used through the gas balance.
         let gas_used = Self::gas_used(txn_data.max_gas_amount(), gas_meter);
         FeeStatement::builder()
             .total_charge_gas_units(gas_used)
@@ -993,15 +994,6 @@ impl AptosVM {
             let script = func.owner_as_script()?;
             self.reject_unstable_bytecode_for_script(script)?;
             framework_call_validation::verify_no_restricted_functions_in_compiled_script(script)?;
-
-            // Record the script's declared module dependencies as reads. These are a function of
-            // the script bytecode, so recording them here keeps the read set independent of the
-            // verified-script cache: its warmth depends on the execution schedule (parallel
-            // interleaving, aborts), so deriving these reads from cache-gated dependency fetches
-            // would make the hot-state promotion set nondeterministic across nodes.
-            for (address, module_name) in script.immediate_dependencies_iter() {
-                code_storage.record_module_read(address, module_name);
-            }
 
             let args = dispatch_transaction_arg_validation!(
                 session,

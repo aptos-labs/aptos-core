@@ -242,9 +242,18 @@ jobs:
         with:
           pyproject_directory: testsuite/replay-verify
 
+      - name: Prepare replay label file
+        id: replay-label
+        if: ${{ inputs.DRY_RUN == false }}
+        run: |
+          RUN_LABEL_FILE=$(mktemp "$RUNNER_TEMP/replay-label.XXXXXXXX")
+          printf 'path=%s\n' "$RUN_LABEL_FILE" >> "$GITHUB_OUTPUT"
+
       - name: Schedule replay verify
+        id: schedule-replay
         if: ${{ inputs.DRY_RUN == false }}
         env:
+          RUN_LABEL_FILE: ${{ steps.replay-label.outputs.path }}
           GOOGLE_CLOUD_PROJECT: aptos-devinfra-0
           NETWORK: ${{ inputs.NETWORK }}
           START_VERSION: ${{ inputs.START_VERSION }}
@@ -255,7 +264,7 @@ jobs:
           FRAMEWORK_USAGE: ${{ inputs.FRAMEWORK_USAGE }}
         run: |
           cd testsuite/replay-verify
-          ARGS=(--network "$NETWORK")
+          ARGS=(--network "$NETWORK" --run-label-file "$RUN_LABEL_FILE")
           if [ -n "$START_VERSION" ]; then
             ARGS+=(--start "$START_VERSION")
           fi
@@ -398,18 +407,15 @@ jobs:
           gcloud storage rm --recursive "$SHARD_PREFIX"
           echo "Deleted temporary framework usage shards from ${SHARD_PREFIX}"
 
-      # This is in case user manually cancel the step above, we still want to cleanup the resources
       - name: Post-run cleanup
         env:
           GOOGLE_CLOUD_PROJECT: aptos-devinfra-0
           NETWORK: ${{ inputs.NETWORK }}
-          IMAGE_TAG: ${{ inputs.IMAGE_TAG }}
-        if: ${{ always() && inputs.DRY_RUN == false && steps.replay-verify-python.outcome == 'success' }}
+          RUN_LABEL_FILE: ${{ steps.replay-label.outputs.path }}
+        if: ${{ always() && steps.schedule-replay.outcome != 'success' && steps.replay-label.outputs.path != '' }}
         run: |
-          cd testsuite/replay-verify
-          ARGS=(--network "$NETWORK" --cleanup)
-          if [ -n "$IMAGE_TAG" ]; then
-            ARGS+=(--image_tag "$IMAGE_TAG")
+          if [ ! -s "$RUN_LABEL_FILE" ]; then
+            exit 0
           fi
-          poetry run python main.py "${ARGS[@]}"
-          echo "Cleanup completed"
+          cd testsuite/replay-verify
+          poetry run python main.py --network "$NETWORK" --cleanup --run-label-file "$RUN_LABEL_FILE"

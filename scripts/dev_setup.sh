@@ -496,6 +496,10 @@ function install_toolchain {
 }
 
 function install_rustup_components_and_nightly {
+  if [[ "${APTOS_PRESERVE_TOOLCHAINS:-false}" == "true" ]]; then
+    rustup show active-toolchain
+    return
+  fi
   echo "Updating rustup and installing the latest rustc, rustfmt & clippy"
   rustup update
   rustup toolchain install stable # Install the latest toolchain to ensure that dependencies can always be built (even if aptos-core is behind)
@@ -530,7 +534,7 @@ function install_rustup_components_and_nightly {
 
 function install_cargo_sort {
   if ! command -v cargo-sort &>/dev/null; then
-    cargo install cargo-sort --locked --version 1.0.7
+    cargo install cargo-sort --locked --version 2.1.5
   fi
 }
 
@@ -1019,7 +1023,9 @@ install_pkg wget "$PACKAGE_MANAGER"
 if [[ "$INSTALL_BUILD_TOOLS" == "true" ]]; then
   install_build_essentials "$PACKAGE_MANAGER"
   install_pkg cmake "$PACKAGE_MANAGER"
-  install_clang_lld "$PACKAGE_MANAGER"
+  if [[ "${APTOS_COMPILERS_READY:-false}" != "true" ]]; then
+    install_clang_lld "$PACKAGE_MANAGER"
+  fi
 
   install_openssl_dev "$PACKAGE_MANAGER"
   install_pkg_config "$PACKAGE_MANAGER"

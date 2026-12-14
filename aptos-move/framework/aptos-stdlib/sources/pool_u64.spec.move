@@ -231,11 +231,19 @@ spec aptos_std::pool_u64 {
         shareholder_2: address,
         shares_to_transfer: u64
     ) {
-        pragma aborts_if_is_partial;
         pragma opaque = true;
         aborts_if !spec_contains(self, shareholder_1);
         aborts_if spec_shares(self, shareholder_1) < shares_to_transfer;
-        // TODO: difficult to specify due to the intermediate state problem.
+        // Adding the shares to `shareholder_2`, after `shareholder_1` is removed if left with no shares.
+        let moving = shares_to_transfer > 0 && shareholder_1 != shareholder_2;
+        let num_after_deduct = if (spec_shares(self, shareholder_1) == shares_to_transfer) {
+            len(self.shareholders) - 1
+        } else {
+            len(self.shareholders)
+        };
+        aborts_if moving && spec_contains(self, shareholder_2)
+            && spec_shares(self, shareholder_2) + shares_to_transfer > MAX_U64;
+        aborts_if moving && !spec_contains(self, shareholder_2) && num_after_deduct >= self.shareholders_limit;
     }
 
     spec deduct_shares(self: &mut Pool, shareholder: address, num_shares: u64): u64 {
@@ -256,6 +264,10 @@ spec aptos_std::pool_u64 {
         let remaining_shares = simple_map::spec_get(self.shares, shareholder) - num_shares;
         ensures remaining_shares > 0 ==> result == remaining_shares;
         ensures remaining_shares == 0 ==> result == 0;
+        // The other shareholders are unchanged.
+        ensures remaining_shares > 0 ==> self.shares == simple_map::spec_set(old(self).shares, shareholder, remaining_shares);
+        ensures remaining_shares > 0 ==> self.shareholders == old(self).shareholders;
+        ensures remaining_shares == 0 ==> self.shares == simple_map::spec_remove(old(self).shares, shareholder);
     }
     spec schema DeductSharesEnsures {
         self: Pool;

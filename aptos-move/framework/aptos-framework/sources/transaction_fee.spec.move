@@ -100,8 +100,6 @@ spec aptos_framework::transaction_fee {
         use aptos_std::type_info;
         use aptos_framework::aptos_account;
         use aptos_framework::fungible_asset;
-        // Partial: the abort conditions of minting and of creating the pairing or the store are not specified.
-        pragma aborts_if_is_partial;
         let fa_path = features::spec_is_enabled(features::GAS_REFUND_FA_MINT)
             && exists<AptosFAMintCapabilities>(@aptos_framework);
         let apt_store = aptos_account::spec_apt_store_address(account);
@@ -109,7 +107,7 @@ spec aptos_framework::transaction_fee {
         let coin_store = coin::spec_paired_store_address(account, paired);
         let apt_store_exists = exists<fungible_asset::FungibleStore>(apt_store);
         let coin_store_exists = coin::spec_has_paired_store(account, paired);
-        aborts_if !fa_path && !exists<AptosCoinMintCapability>(@aptos_framework);
+        include MintAndRefundAbortsIf;
         // A missing store is created, except for a zero refund on the FA path.
         ensures fa_path && (apt_store_exists || refund != 0) ==> exists<fungible_asset::FungibleStore>(apt_store)
             && fungible_asset::spec_balance(apt_store)
@@ -117,6 +115,34 @@ spec aptos_framework::transaction_fee {
         ensures !fa_path && option::is_some(paired) ==> exists<fungible_asset::FungibleStore>(coin_store)
             && fungible_asset::spec_balance(coin_store)
                 == (if (coin_store_exists) { old(fungible_asset::spec_balance(coin_store)) } else { 0 }) + refund;
+    }
+
+    /// Aborts of minting `refund` into the primary store of `account`: with the FA mint ref if enabled, else as a
+    /// coin converted into the paired asset, which must already be paired.
+    spec schema MintAndRefundAbortsIf {
+        use std::features;
+        use std::option;
+        use aptos_framework::fungible_asset;
+        use aptos_std::type_info;
+        use aptos_framework::aptos_account;
+        account: address;
+        refund: u64;
+        let refund_fa_path = features::spec_is_enabled(features::GAS_REFUND_FA_MINT)
+            && exists<AptosFAMintCapabilities>(@aptos_framework);
+        include refund_fa_path ==> aptos_account::MintToAptStoreAbortsIf {
+            ref: global<AptosFAMintCapabilities>(@aptos_framework).mint_ref, amount: refund
+        };
+        aborts_if !refund_fa_path && !exists<AptosCoinMintCapability>(@aptos_framework);
+        aborts_if !refund_fa_path && refund != 0
+            && !exists<coin::CoinInfo<AptosCoin>>(type_info::type_of<AptosCoin>().account_address);
+        include !refund_fa_path && refund != 0 ==> coin::CoinAddAbortsIf<AptosCoin> { amount: refund };
+        // Burning the minted coin cannot underflow the coin supply, and APT is not paired on demand.
+        let apt_paired = coin::spec_paired_metadata(type_info::type_of<AptosCoin>());
+        aborts_if !refund_fa_path && option::is_none(apt_paired);
+        include !refund_fa_path ==> fungible_asset::IncreaseSupplyAbortsIf {
+            metadata_addr: option::borrow(apt_paired).inner, amount: refund
+        };
+        include !refund_fa_path ==> coin::PairedStoreDepositAbortsIf<AptosCoin> { owner: account, amount: refund };
     }
 
     /// Ensure caller is admin.

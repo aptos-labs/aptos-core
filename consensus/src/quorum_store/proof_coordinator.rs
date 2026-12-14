@@ -286,11 +286,11 @@ impl ProofCoordinator {
         if signed_batch_info.author() != self.peer_id {
             return Err(SignedBatchInfoError::WrongAuthor);
         }
-        let batch_author = self
+        let batch_info = self
             .batch_reader
-            .exists(signed_batch_info.digest())
+            .get_batch_info(signed_batch_info.digest())
             .ok_or(SignedBatchInfoError::NotFound)?;
-        if batch_author != signed_batch_info.author() {
+        if batch_info.author() != signed_batch_info.author() {
             return Err(SignedBatchInfoError::WrongAuthor);
         }
 

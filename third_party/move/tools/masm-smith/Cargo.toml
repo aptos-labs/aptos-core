@@ -9,6 +9,13 @@ license = "Apache-2.0"
 publish = false
 edition = { workspace = true }
 
+[lib]
+doctest = false
+
+[[bin]]
+name = "masm-smith"
+path = "src/bin/masm-smith.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 arbitrary = { workspace = true, features = ["derive"] }
@@ -28,10 +35,3 @@ shared-dsa = { workspace = true }
 [dev-dependencies]
 move-transactional-test-matrix = { workspace = true }
 tempfile = { workspace = true }
-
-[lib]
-doctest = false
-
-[[bin]]
-name = "masm-smith"
-path = "src/bin/masm-smith.rs"
