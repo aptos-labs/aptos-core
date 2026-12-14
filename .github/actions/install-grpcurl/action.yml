@@ -16,9 +16,9 @@ runs:
       shell: bash
       run: |
         if [ -z "${INSTALL_DIRECTORY}" ]; then
-          INSTALL_DIRECTORY=${{ github.workspace }}
+          INSTALL_DIRECTORY="${GITHUB_WORKSPACE}"
         else
-          mv grpcurl $INSTALL_DIRECTORY
+          mv grpcurl "$INSTALL_DIRECTORY"
         fi
         echo "${INSTALL_DIRECTORY}" | tee -a $GITHUB_PATH
       env:

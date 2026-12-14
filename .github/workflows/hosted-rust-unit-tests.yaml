@@ -106,7 +106,7 @@ jobs:
         if: ${{ !cancelled() && env.HAS_TRUNK_TOKEN == 'true' }}
         env:
           HAS_TRUNK_TOKEN: ${{ secrets.TRUNK_API_TOKEN != '' }}
-        uses: trunk-io/analytics-uploader@main
+        uses: trunk-io/analytics-uploader@6bc623e3c4b7a80d7a35badde2a8e8be1e78605d # main
         with:
           junit-paths: results/**/junit.xml
           org-slug: aptoslabs
@@ -119,6 +119,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Move Prover tools
         run: scripts/dev_setup.sh -b -y
       - uses: ./.github/actions/rust-unit-tests

@@ -38,7 +38,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   # Every run publishes the same stable "latest" path, including manual runs
@@ -101,6 +100,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   collect:
+    permissions:
+      contents: read
+      id-token: write
     needs: prepare-range
     uses: ./.github/workflows/workflow-run-replay-verify-on-archive.yaml
     secrets:

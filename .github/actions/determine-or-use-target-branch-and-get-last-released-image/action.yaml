@@ -32,8 +32,9 @@ runs:
   steps:
     # Checkout repository based on base branch or target branch
     - name: Checkout branch
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
+        persist-credentials: false
         ref: ${{ inputs.base-branch || inputs.branch }}
         path: checkout_branch
         fetch-depth: 0
@@ -46,14 +47,16 @@ runs:
     # Determine the target branch if base-branch is used
     - name: Set target branch
       id: set-target-branch
+      env:
+        BASE_BRANCH: ${{ inputs.base-branch }}
+        BRANCH: ${{ inputs.branch }}
       run: |
-        if [[ -n "${{ inputs.base-branch }}" ]]; then
-          base_branch="${{ inputs.base-branch }}"
-          echo "Determining target branch from base branch: $base_branch"
-          ./testrun determine_target_branch_to_fetch_last_released_image.py "$base_branch"
+        if [[ -n "$BASE_BRANCH" ]]; then
+          echo "Determining target branch from base branch: $BASE_BRANCH"
+          ./testrun determine_target_branch_to_fetch_last_released_image.py "$BASE_BRANCH"
         else
-          echo "Using target branch: ${{ inputs.branch }}"
-          echo "TARGET_BRANCH=${{ inputs.branch }}" >> $GITHUB_OUTPUT
+          echo "Using target branch: $BRANCH"
+          echo "TARGET_BRANCH=$BRANCH" >> "$GITHUB_OUTPUT"
         fi
       shell: bash
       working-directory: checkout_branch/testsuite
@@ -61,8 +64,9 @@ runs:
     # Checkout the determined or target branch
     - name: Checkout target branch
       if: ${{ steps.set-target-branch.outputs.TARGET_BRANCH != inputs.branch }}
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
+        persist-credentials: false
         ref: ${{ steps.set-target-branch.outputs.TARGET_BRANCH }}
         path: checkout_branch
         fetch-depth: 0
@@ -77,8 +81,10 @@ runs:
     # Determine image tag using the target branch
     - name: Determine image tag
       id: determine-test-image-tag
+      env:
+        VARIANTS: ${{ inputs.variants }}
       run: |
-        variants=(${{ inputs.variants }}) # split the variants string into an array
+        read -r -a variants <<< "$VARIANTS" # split the variants string into an array
         variants_args=()
         for variant in "${variants[@]}"; do
           variants_args+=("--variant" "$variant")

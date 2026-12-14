@@ -5,8 +5,7 @@ on:
     types: ["labeled", "closed"]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   permission-check:
@@ -20,6 +19,9 @@ jobs:
           comment-not-permitted: Sorry, you don't have permission to trigger this workflow.
 
   backport:
+    permissions:
+      contents: write
+      pull-requests: write
     name: Backport PR
     needs: [permission-check]
     runs-on: 2cpu-gh-ubuntu24-x64
