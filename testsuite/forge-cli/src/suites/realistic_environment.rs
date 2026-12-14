@@ -16,8 +16,8 @@ use aptos_forge::{
         LatencyBreakdownThreshold, LatencyType, MetricsThreshold, StateProgressThreshold,
         SuccessCriteria, SystemMetricsThreshold,
     },
-    EmitJobMode, EmitJobRequest, EntryPoints, ForgeConfig, NetworkTest, NodeResourceOverride,
-    TransactionType,
+    AccountType, EmitJobMode, EmitJobRequest, EntryPoints, ForgeConfig, NetworkTest,
+    NodeResourceOverride, TransactionType,
 };
 use aptos_sdk::types::on_chain_config::{
     BlockGasLimitType, FeatureFlag, Features, OnChainChunkyDKGConfig, OnChainConsensusConfig,
@@ -54,6 +54,9 @@ pub(crate) fn get_realistic_env_test(
         "realistic_env_graceful_workload_sweep" => realistic_env_graceful_workload_sweep(),
         "realistic_env_graceful_overload" => realistic_env_graceful_overload(duration),
         "realistic_network_tuned_for_throughput" => realistic_network_tuned_for_throughput_test(),
+        "realistic_env_max_load_ml_dsa_44" => {
+            realistic_env_max_load_ml_dsa_44_test(duration, test_cmd)
+        },
         "realistic_env_max_load_encrypted" => realistic_env_max_load_encrypted_test(duration),
         "realistic_env_max_load_encrypted_mix" => {
             realistic_env_max_load_encrypted_mix_test(duration)
@@ -384,6 +387,34 @@ pub(crate) fn realistic_env_max_load_test(
     num_vfns: usize,
     num_pfns: usize,
 ) -> ForgeConfig {
+    realistic_env_max_load_test_with_accounts(
+        duration,
+        test_cmd,
+        num_validators,
+        num_vfns,
+        num_pfns,
+        AccountType::Local,
+    )
+}
+
+/// `realistic_env_max_load` (the land-blocking test), with the max-load traffic sent from SingleKey
+/// ML-DSA-44 accounts instead of Ed25519 accounts.
+pub(crate) fn realistic_env_max_load_ml_dsa_44_test(
+    duration: Duration,
+    test_cmd: &TestCommand,
+) -> ForgeConfig {
+    realistic_env_max_load_test_with_accounts(duration, test_cmd, 7, 0, 3, AccountType::MlDsa44)
+}
+
+/// `realistic_env_max_load_test`, with the max-load traffic sent from accounts of `account_type`.
+fn realistic_env_max_load_test_with_accounts(
+    duration: Duration,
+    test_cmd: &TestCommand,
+    num_validators: usize,
+    num_vfns: usize,
+    num_pfns: usize,
+    account_type: AccountType,
+) -> ForgeConfig {
     // Check if HAProxy is enabled
     let ha_proxy = if let TestCommand::K8sSwarm(k8s) = test_cmd {
         k8s.enable_haproxy
@@ -455,7 +486,8 @@ pub(crate) fn realistic_env_max_load_test(
         .add_network_test(wrap_with_realistic_env(num_validators, TwoTrafficsTest {
             inner_traffic: EmitJobRequest::default()
                 .mode(EmitJobMode::MaxLoad { mempool_backlog })
-                .init_gas_price_multiplier(20),
+                .init_gas_price_multiplier(20)
+                .account_type(account_type),
             inner_success_criteria: SuccessCriteria::new(
                 if ha_proxy {
                     7000
