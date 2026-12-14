@@ -110,6 +110,8 @@ pub enum AccountType {
     #[default]
     Local,
     Keyless,
+    /// SingleKey accounts with ML-DSA-44 (FIPS 204) keys (`--account-type ml-dsa44`).
+    MlDsa44,
 }
 
 #[derive(Debug, Copy, Clone)]
