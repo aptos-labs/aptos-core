@@ -308,6 +308,7 @@ fn test_db_indexer_data() {
         ident_str!("chunky_dkg_config"),
         ident_str!("federated_keyless"),
         ident_str!("randomness_config"),
+        ident_str!("slh_dsa_sha2_128s"),
         ident_str!("table_with_length"),
         ident_str!("aggregator_factory"),
         ident_str!("confidential_asset"),
