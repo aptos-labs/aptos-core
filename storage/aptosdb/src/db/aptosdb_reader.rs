@@ -10,6 +10,7 @@ use crate::{
     native_store::buffered_state::{NativeLedgerStateWithSummary, NativeStateWithSummary},
     pruner::PrunerManager,
     schema::block_info::BlockInfoSchema,
+    state_kv_db,
 };
 use aptos_crypto::HashValue;
 use aptos_storage_interface::{
@@ -696,8 +697,8 @@ impl DbReader for AptosDB {
             self.error_if_state_kv_pruned("StateValue", version)?;
 
             Ok(self
-                .get_latest_state_write(state_key, version)?
-                .and_then(|(_, value)| value))
+                .get_latest_state_value(state_key, version)?
+                .map(|(_, value)| value))
         })
     }
 
@@ -709,9 +710,7 @@ impl DbReader for AptosDB {
         gauged_api("get_state_value_with_version_by_version", || {
             self.error_if_state_kv_pruned("StateValue", version)?;
 
-            Ok(self
-                .get_latest_state_write(state_key, version)?
-                .and_then(|(version, value)| value.map(|value| (version, value))))
+            self.get_latest_state_value(state_key, version)
         })
     }
 
@@ -1165,6 +1164,20 @@ impl CheckpointStateReader for AptosDB {
         })
     }
 
+    fn get_cold_state_value_with_version_at_checkpoint(
+        &self,
+        state_key: &StateKey,
+        version: Version,
+    ) -> Result<Option<(Version, StateValue)>> {
+        gauged_api("get_cold_state_value_with_version_at_checkpoint", || {
+            self.error_if_state_kv_pruned("StateValue", version)?;
+            self.debug_assert_block_end(version);
+
+            self.state_store
+                .get_cold_state_value_with_version_at_checkpoint(state_key, version)
+        })
+    }
+
     /// Returns the proof of the given state key and version.
     fn get_state_proof_by_version_ext(
         &self,
@@ -1342,14 +1355,16 @@ impl AptosDB {
         );
     }
 
-    /// See [`StateKvDb::get_latest_state_write`](crate::state_kv_db::StateKvDb::get_latest_state_write).
-    fn get_latest_state_write(
+    /// See [`state_kv_db::get_latest_state_value`].
+    fn get_latest_state_value(
         &self,
         state_key: &StateKey,
         version: Version,
-    ) -> Result<Option<(Version, Option<StateValue>)>> {
-        self.state_kv_db.get_latest_state_write(
+    ) -> Result<Option<(Version, StateValue)>> {
+        state_kv_db::get_latest_state_value(
             &self.ledger_db,
+            &self.hot_state_kv_db,
+            &self.state_kv_db,
             state_key,
             version,
             |data_type, version| self.error_if_ledger_pruned(data_type, version),

@@ -243,7 +243,7 @@ impl CachedStateView {
             StateSlot::from_db_get(
                 state_key.clone(),
                 self.cold
-                    .get_state_value_with_version_at_checkpoint(state_key, base_version)?,
+                    .get_cold_state_value_with_version_at_checkpoint(state_key, base_version)?,
             )
         } else {
             StateSlot::new(state_key.clone(), StateSlotKind::ColdVacant)
