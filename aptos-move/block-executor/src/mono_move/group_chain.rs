@@ -73,9 +73,9 @@ impl<K> GroupMetadata<K> {
     /// The metadata for the group as storage holds it, with the metadata of
     /// its slot, or [`None`] if no group is stored.
     pub(crate) fn from_storage(view: GroupView, slot_metadata: Option<StateValueMetadata>) -> Self {
-        let slot = GroupSlot {
-            size: view.size(),
-            metadata: slot_metadata,
+        let slot = match slot_metadata {
+            Some(metadata) => GroupSlot::stored(view.size(), metadata),
+            None => GroupSlot::absent(),
         };
         Self {
             changes: vec![],
@@ -113,13 +113,13 @@ impl<K> GroupMetadata<K> {
     }
 
     pub(crate) fn size(&self) -> GroupSize {
-        self.slot.size
+        self.slot.size()
     }
 
     /// What this entry does to the group's slot. The stored group's entry is
     /// a modification, or a deletion if no group is stored.
     pub(crate) fn write_kind(&self) -> WriteOpKind {
-        match (&self.slot_before.metadata, &self.slot.metadata) {
+        match (self.slot_before.metadata(), self.slot.metadata()) {
             (None, Some(_)) => WriteOpKind::Creation,
             (Some(_), Some(_)) => WriteOpKind::Modification,
             (Some(_) | None, None) => WriteOpKind::Deletion,
@@ -462,9 +462,9 @@ mod tests {
                 microseconds: creation_time_usecs,
             })
         };
-        let slot = |view: &GroupView, metadata: Option<StateValueMetadata>| GroupSlot {
-            size: view.size(),
-            metadata,
+        let slot = |view: &GroupView, metadata: Option<StateValueMetadata>| match metadata {
+            Some(metadata) => GroupSlot::stored(view.size(), metadata),
+            None => GroupSlot::absent(),
         };
         let entry = |before: &GroupSlot, after: &GroupSlot| {
             GroupMetadata::<u32>::from_changes(vec![], before.clone(), after.clone())

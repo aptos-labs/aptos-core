@@ -642,29 +642,29 @@ impl ResourceReadWriteSet {
         for (group_key, group) in self.groups.iter_mut() {
             group.slot_before = provider.get_resource_group_slot(group_key)?;
             let Some(size) =
-                group_size_after_writes(&self.entries, group.slot_before.size, &group.members)?
+                group_size_after_writes(&self.entries, group.slot_before.size(), &group.members)?
             else {
                 group.slot = None;
                 continue;
             };
-            // An empty group is not stored, so its slot has no metadata.
-            let metadata = match size.bcs_size() as u64 {
-                0 => None,
+            group.slot = Some(match size.bcs_size() as u64 {
+                0 => GroupSlot::absent(),
                 new_size => {
                     let old = group
                         .slot_before
-                        .metadata
-                        .as_ref()
-                        .map(|metadata| (metadata, group.slot_before.size.bcs_size() as u64));
-                    Some(ctx.written_metadata(
-                        old,
-                        new_size,
-                        state_key_size(group_key)?,
-                        creation_time_usecs,
-                    ))
+                        .metadata()
+                        .map(|metadata| (metadata, group.slot_before.size().bcs_size() as u64));
+                    GroupSlot::stored(
+                        size,
+                        ctx.written_metadata(
+                            old,
+                            new_size,
+                            state_key_size(group_key)?,
+                            creation_time_usecs,
+                        ),
+                    )
                 },
-            };
-            group.slot = Some(GroupSlot { size, metadata });
+            });
         }
         Ok(())
     }

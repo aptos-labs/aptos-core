@@ -118,7 +118,8 @@ fn empty_output(
 /// One member's new state within a resource group: new bytes or removal.
 type MemberOp = Option<Bytes>;
 
-/// Serializes a written value straight out of the effects' frozen heap.
+/// Serializes a written value straight out of the effects' frozen heap. Fails
+/// if the encoding is not `bcs_size` bytes long.
 ///
 /// SAFETY: `ptr` must point to a live value of type `ty` in the effects' frozen
 /// heap, `layouts` must describe `ty`, and no GC may run meanwhile.
@@ -130,10 +131,18 @@ unsafe fn written_bytes(
     layouts: &impl LayoutProvider,
     ptr: NonNull<u8>,
     ty: InternedType,
+    bcs_size: usize,
 ) -> Result<Bytes, String> {
     // SAFETY: forwarded from this function's contract.
     let blob = unsafe { serialize(layouts, ptr.as_ptr(), ty) }
         .map_err(|e| format!("failed to serialize written value: {e}"))?;
+    // The slot's metadata was computed from `bcs_size`.
+    if blob.len() != bcs_size {
+        return Err(format!(
+            "written value serialized to {} bytes, but its size was {bcs_size}",
+            blob.len()
+        ));
+    }
     Ok(Bytes::from(blob))
 }
 
@@ -159,12 +168,20 @@ fn resource_writes(
         // SAFETY: written pointers refer to live values in the effects' frozen
         // heap, `layouts` describes their interned types, and no GC runs here.
         let op = match class {
-            WriteClass::Creation { ptr, metadata, .. } => WriteOp::creation(
-                unsafe { written_bytes(layouts, ptr, key.value_ty()) }?,
+            WriteClass::Creation {
+                ptr,
+                bcs_size,
+                metadata,
+            } => WriteOp::creation(
+                unsafe { written_bytes(layouts, ptr, key.value_ty(), bcs_size) }?,
                 metadata,
             ),
-            WriteClass::Modification { ptr, metadata, .. } => WriteOp::modification(
-                unsafe { written_bytes(layouts, ptr, key.value_ty()) }?,
+            WriteClass::Modification {
+                ptr,
+                bcs_size,
+                metadata,
+            } => WriteOp::modification(
+                unsafe { written_bytes(layouts, ptr, key.value_ty(), bcs_size) }?,
                 metadata,
             ),
             WriteClass::Deletion { metadata } => WriteOp::deletion(metadata),
@@ -226,8 +243,9 @@ pub(crate) fn group_writes(
         // SAFETY: written pointers refer to live values in the effects' frozen
         // heap, `layouts` describes their interned types, and no GC runs here.
         let member_op = match class {
-            WriteClass::Creation { ptr, .. } | WriteClass::Modification { ptr, .. } => {
-                Some(unsafe { written_bytes(layouts, ptr, key.value_ty()) }?)
+            WriteClass::Creation { ptr, bcs_size, .. }
+            | WriteClass::Modification { ptr, bcs_size, .. } => {
+                Some(unsafe { written_bytes(layouts, ptr, key.value_ty(), bcs_size) }?)
             },
             WriteClass::Deletion { .. } => None,
         };

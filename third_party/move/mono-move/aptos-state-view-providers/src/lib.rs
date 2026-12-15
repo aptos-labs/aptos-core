@@ -222,10 +222,10 @@ impl<S: StateView> ResourceProvider for StateViewResourceProvider<'_, '_, S> {
                 Ok((tag_len, bytes.len()))
             })
             .collect::<Result<Vec<_>, ResourceProviderError>>()?;
-        Ok(GroupSlot {
-            size: GroupSize::from_members(members),
-            metadata: Some(group.metadata),
-        })
+        Ok(GroupSlot::stored(
+            GroupSize::from_members(members),
+            group.metadata,
+        ))
     }
 }
 
