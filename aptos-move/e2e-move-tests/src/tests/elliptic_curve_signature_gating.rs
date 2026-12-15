@@ -3,7 +3,8 @@
 
 //! Tests for `FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES`, which rejects Ed25519,
 //! MultiEd25519 and Secp256k1 ECDSA account signatures, but keeps passkeys (WebAuthn), keyless
-//! and non-EC signatures (e.g., SLH-DSA) working.
+//! and non-EC signatures (e.g., SLH-DSA) working. Passkeys and keyless are left out on purpose:
+//! they already have their own feature flags.
 //!
 //! Keyless coverage lives in `keyless_feature_gating.rs`, next to the keyless setup helpers.
 

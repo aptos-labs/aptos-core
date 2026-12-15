@@ -251,8 +251,13 @@ pub enum FeatureFlag {
     /// Ethereum, Solana and Sui derivable account abstractions (which verify EC signatures in
     /// Move) abort as well.
     ///
-    /// Passkey (WebAuthn) and keyless signatures remain allowed, even though they rely on
-    /// elliptic curves internally, as do non-EC schemes (e.g., SLH-DSA) and account abstraction.
+    /// Passkey (WebAuthn) and keyless signatures are deliberately not disabled by this flag, even
+    /// though they rely on elliptic curves too. They already have their own feature flags
+    /// (`WEBAUTHN_SIGNATURE` for passkeys; `KEYLESS_ACCOUNTS` and `KEYLESS_BUT_ZKLESS_ACCOUNTS`
+    /// for the ZK and ZK-less keyless paths), so they can be turned off separately, and leaving
+    /// them out keeps this code simple.
+    ///
+    /// Non-EC schemes (e.g., SLH-DSA) and other account abstractions are not affected either.
     /// Intended as an emergency switch (e.g., against a quantum adversary). Off by default.
     DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES = 133,
 }

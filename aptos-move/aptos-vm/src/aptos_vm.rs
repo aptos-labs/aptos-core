@@ -304,8 +304,11 @@ pub struct AptosVM {
 /// [`FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES`] is enabled.
 ///
 /// Passkeys (WebAuthn) and keyless signatures are deliberately excluded, even though they use
-/// elliptic curves internally (e.g., secp256r1 ECDSA for passkeys; an ephemeral signature and,
-/// for ZK keyless, a BN254 Groth16 proof).
+/// elliptic curves too (e.g., secp256r1 ECDSA for passkeys; an ephemeral signature and, for ZK
+/// keyless, a BN254 Groth16 proof). They already have their own feature flags
+/// ([`FeatureFlag::WEBAUTHN_SIGNATURE`], [`FeatureFlag::KEYLESS_ACCOUNTS`] and
+/// [`FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS`]), so they can be turned off separately, and
+/// leaving them out keeps this check simple.
 fn is_disableable_elliptic_curve_signature(signature: &AnySignature) -> bool {
     match signature {
         AnySignature::Ed25519 { .. } | AnySignature::Secp256k1Ecdsa { .. } => true,

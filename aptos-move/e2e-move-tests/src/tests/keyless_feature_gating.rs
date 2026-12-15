@@ -213,7 +213,8 @@ fn test_feature_gating_with_zk_on() {
 }
 
 /// Keyless accounts must keep working when elliptic-curve account signatures are disabled, even
-/// though their ephemeral signature (Ed25519 here) and ZK proof (BN254) use elliptic curves.
+/// though their ephemeral signature (Ed25519 here) and ZK proof (BN254) use elliptic curves:
+/// keyless is gated by its own feature flags instead.
 #[test]
 fn test_keyless_allowed_when_elliptic_curve_signatures_disabled() {
     let (mut h, recipient, _) = init_feature_gating(
