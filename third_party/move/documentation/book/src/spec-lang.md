@@ -412,6 +412,7 @@ A number of pragmas control general behavior of verification. Those are listed i
 | `timeout`                  | Sets a timeout (in seconds) for a function or module. Overrides the timeout provided by command-line flags.                                                                |
 | `verify_duration_estimate` | Sets an estimate (in seconds) for how long the verification of a function takes. If the configured `timeout` is less than this value, verification will be skipped.        |
 | `seed`                     | Sets a random seed for a function or module. Overrides the seed provided by command-line flags.                                                                            |
+| `split_vcs_by_assert`      | With the Boogie backend, checks each condition of a function or lemma on its own, with the timeout applying to each. With `--lean`, the prover does not split, but checks the value and placement. See [Checking Conditions One at a Time](spec-proofs.md#checking-conditions-one-at-a-time). |
 
 The following properties control general behavior of verification:
 
