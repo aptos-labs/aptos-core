@@ -32,6 +32,8 @@ fuzzing = [
 pq-consensus = ["pq-consensus-any"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with FN-DSA-512 (Falcon-512) instead of ML-DSA-65.
 pq-consensus-falcon = ["pq-consensus-any"]
+# EXPERIMENT ONLY. Keep BLS receipts and proofs with Falcon consensus.
+pq-consensus-falcon-bls-quorum-store = ["pq-consensus-falcon"]
 # EXPERIMENT ONLY. Like `pq-consensus`, but with SLH-DSA-SHA2-128s instead of ML-DSA-65.
 pq-consensus-slh-dsa = ["pq-consensus-any"]
 # EXPERIMENT ONLY. Validators sign consensus messages with BLS12-381 and FN-DSA-512, and both

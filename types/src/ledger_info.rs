@@ -396,43 +396,26 @@ impl LedgerInfoWithVerifiedSignatures {
 /// `bls12381::Signature` directly.
 #[derive(Clone, Debug, Derivative)]
 #[derivative(PartialEq, Eq)]
-pub struct SignatureWithStatus {
-    signature: LazyConsensusSignature,
+pub struct SignatureWithStatus<S = LazyConsensusSignature> {
+    signature: S,
     #[derivative(PartialEq = "ignore")]
     // false if the signature not verified.
     // true if the signature is verified.
     verification_status: Arc<AtomicBool>,
 }
 
-impl SignatureWithStatus {
+impl<S> SignatureWithStatus<S> {
     pub(crate) fn set_verified(&self) {
         self.verification_status.store(true, Ordering::SeqCst);
     }
 
     /// The signature in its lazy, still-compressed form. Callers that only need
     /// the raw bytes can use this without paying for decompression.
-    pub fn lazy_signature(&self) -> &LazyConsensusSignature {
+    pub fn lazy_signature(&self) -> &S {
         &self.signature
     }
 
-    /// Decompress the signature into a `bls12381::Signature`, performing the
-    /// deferred G2-point decompression. Call this only after cheaper structural
-    /// checks have passed.
-    pub fn decompressed_signature(&self) -> Result<ConsensusSignature, CryptoMaterialError> {
-        self.signature.decompress()
-    }
-
-    pub fn from(signature: ConsensusSignature) -> Self {
-        Self {
-            signature: LazyConsensusSignature::from_signature(&signature),
-            verification_status: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Build directly from a (possibly invalid) lazy signature. Used by tests to
-    /// inject a signature whose bytes don't decompress to a valid curve point.
-    #[cfg(any(test, feature = "fuzzing"))]
-    pub fn new_for_test(signature: LazyConsensusSignature) -> Self {
+    pub(crate) fn from_lazy_signature(signature: S) -> Self {
         Self {
             signature,
             verification_status: Arc::new(AtomicBool::new(false)),
@@ -444,7 +427,27 @@ impl SignatureWithStatus {
     }
 }
 
-impl Serialize for SignatureWithStatus {
+impl SignatureWithStatus {
+    /// Decompress the signature into a `bls12381::Signature`, performing the
+    /// deferred G2-point decompression. Call this only after cheaper structural
+    /// checks have passed.
+    pub fn decompressed_signature(&self) -> Result<ConsensusSignature, CryptoMaterialError> {
+        self.signature.decompress()
+    }
+
+    pub fn from(signature: ConsensusSignature) -> Self {
+        Self::from_lazy_signature(LazyConsensusSignature::from_signature(&signature))
+    }
+
+    /// Build directly from a (possibly invalid) lazy signature. Used by tests to
+    /// inject a signature whose bytes don't decompress to a valid curve point.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn new_for_test(signature: LazyConsensusSignature) -> Self {
+        Self::from_lazy_signature(signature)
+    }
+}
+
+impl<T: Serialize> Serialize for SignatureWithStatus<T> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -453,17 +456,80 @@ impl Serialize for SignatureWithStatus {
     }
 }
 
-impl<'de> Deserialize<'de> for SignatureWithStatus {
-    fn deserialize<D>(deserializer: D) -> Result<SignatureWithStatus, D::Error>
+impl<'de, S: Deserialize<'de>> Deserialize<'de> for SignatureWithStatus<S> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         // Decodes the compressed bytes WITHOUT decompressing the G2 point.
-        let signature = LazyConsensusSignature::deserialize(deserializer)?;
-        Ok(SignatureWithStatus {
-            signature,
-            verification_status: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self::from_lazy_signature(S::deserialize(deserializer)?))
+    }
+}
+
+/// The signature operations used by the optimistic vote aggregator.
+#[doc(hidden)]
+pub trait VoteSignature: Clone + Send + Sync {
+    type Certificate;
+
+    fn verify<T: Serialize + CryptoHash>(
+        &self,
+        verifier: &ValidatorVerifier,
+        author: AccountAddress,
+        message: &T,
+    ) -> Result<(), VerifyError>;
+
+    fn aggregate<'a>(
+        verifier: &ValidatorVerifier,
+        signatures: impl Iterator<Item = (&'a AccountAddress, &'a Self)>,
+    ) -> Result<Self::Certificate, VerifyError>
+    where
+        Self: 'a;
+
+    fn verify_certificate<T: Serialize + CryptoHash>(
+        verifier: &ValidatorVerifier,
+        message: &T,
+        certificate: &Self::Certificate,
+        check_super_majority: bool,
+    ) -> Result<(), VerifyError>;
+}
+
+impl VoteSignature for LazyConsensusSignature {
+    type Certificate = AggregateSignature;
+
+    fn verify<T: Serialize + CryptoHash>(
+        &self,
+        verifier: &ValidatorVerifier,
+        author: AccountAddress,
+        message: &T,
+    ) -> Result<(), VerifyError> {
+        let signature = self
+            .decompress()
+            .map_err(|_| VerifyError::InvalidMultiSignature)?;
+        verifier.verify(author, message, &signature)
+    }
+
+    fn aggregate<'a>(
+        verifier: &ValidatorVerifier,
+        signatures: impl Iterator<Item = (&'a AccountAddress, &'a Self)>,
+    ) -> Result<Self::Certificate, VerifyError> {
+        let signatures = signatures
+            .map(|(voter, signature)| {
+                signature
+                    .decompress()
+                    .map(|sig| (voter, sig))
+                    .map_err(|_| VerifyError::FailedToAggregateSignature)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        verifier.aggregate_signatures(signatures.iter().map(|(voter, sig)| (*voter, sig)))
+    }
+
+    fn verify_certificate<T: Serialize + CryptoHash>(
+        verifier: &ValidatorVerifier,
+        message: &T,
+        certificate: &Self::Certificate,
+        check_super_majority: bool,
+    ) -> Result<(), VerifyError> {
+        verifier.verify_multi_signatures_with_threshold(message, certificate, check_super_majority)
     }
 }
 
@@ -474,18 +540,18 @@ impl<'de> Deserialize<'de> for SignatureWithStatus {
 /// verify the aggregated signature at once. If the aggregated signature is invalid, then we verify each individual
 /// unverified signature and remove the invalid signatures.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SignatureAggregator<T> {
+pub struct SignatureAggregator<T, S = LazyConsensusSignature> {
     data: T,
-    signatures: BTreeMap<AccountAddress, SignatureWithStatus>,
+    signatures: BTreeMap<AccountAddress, SignatureWithStatus<S>>,
 }
 
-impl<T: Display + Serialize> Display for SignatureAggregator<T> {
+impl<T: Display + Serialize, S> Display for SignatureAggregator<T, S> {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self.data)
     }
 }
 
-impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
+impl<T: Clone + Send + Sync + Serialize + CryptoHash, S: VoteSignature> SignatureAggregator<T, S> {
     pub fn new(data: T) -> Self {
         Self {
             data,
@@ -493,7 +559,7 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         }
     }
 
-    pub fn add_signature(&mut self, validator: AccountAddress, signature: &SignatureWithStatus) {
+    pub fn add_signature(&mut self, validator: AccountAddress, signature: &SignatureWithStatus<S>) {
         self.signatures.insert(validator, signature.clone());
     }
 
@@ -539,20 +605,14 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         &mut self,
         verifier: &ValidatorVerifier,
         check_super_majority: bool,
-    ) -> Result<AggregateSignature, VerifyError> {
+    ) -> Result<S::Certificate, VerifyError> {
         self.check_voting_power(verifier, check_super_majority)?;
-
-        // Decompress each signature now that voting power has been checked.
-        let all_signatures = self
-            .signatures
-            .iter()
-            .map(|(voter, sig)| {
-                sig.decompressed_signature()
-                    .map(|sig| (*voter, sig))
-                    .map_err(|_| VerifyError::FailedToAggregateSignature)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        verifier.aggregate_signatures(all_signatures.iter().map(|(voter, sig)| (voter, sig)))
+        S::aggregate(
+            verifier,
+            self.signatures
+                .iter()
+                .map(|(voter, sig)| (voter, sig.lazy_signature())),
+        )
     }
 
     fn filter_invalid_signatures(&mut self, verifier: &ValidatorVerifier) {
@@ -565,7 +625,7 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
     pub fn aggregate_and_verify(
         &mut self,
         verifier: &ValidatorVerifier,
-    ) -> Result<(T, AggregateSignature), VerifyError> {
+    ) -> Result<(T, S::Certificate), VerifyError> {
         self.aggregate_and_verify_with_threshold(verifier, true)
     }
 
@@ -575,7 +635,7 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         &mut self,
         verifier: &ValidatorVerifier,
         check_super_majority: bool,
-    ) -> Result<(T, AggregateSignature), VerifyError> {
+    ) -> Result<(T, S::Certificate), VerifyError> {
         // Bail early — before the expensive per-signature pass — if we don't
         // yet have quorum voting power; more votes may still arrive.
         self.check_voting_power(verifier, check_super_majority)?;
@@ -592,13 +652,13 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         let aggregated_sig =
             self.try_aggregate(verifier, check_super_majority)
                 .and_then(|aggregated_sig| {
-                    verifier
-                        .verify_multi_signatures_with_threshold(
-                            &self.data,
-                            &aggregated_sig,
-                            check_super_majority,
-                        )
-                        .map(|_| aggregated_sig)
+                    S::verify_certificate(
+                        verifier,
+                        &self.data,
+                        &aggregated_sig,
+                        check_super_majority,
+                    )
+                    .map(|_| aggregated_sig)
                 });
 
         match aggregated_sig {
@@ -612,11 +672,7 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
 
                 let aggregated_sig = self.try_aggregate(verifier, check_super_majority)?;
                 // Fail closed: never return a certificate that doesn't verify.
-                verifier.verify_multi_signatures_with_threshold(
-                    &self.data,
-                    &aggregated_sig,
-                    check_super_majority,
-                )?;
+                S::verify_certificate(verifier, &self.data, &aggregated_sig, check_super_majority)?;
                 Ok((self.data.clone(), aggregated_sig))
             },
         }

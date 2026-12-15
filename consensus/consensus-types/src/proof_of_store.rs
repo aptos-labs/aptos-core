@@ -6,9 +6,16 @@ use anyhow::{bail, ensure, Context};
 use aptos_crypto::{hash::CryptoHash, CryptoMaterialError, HashValue};
 use aptos_crypto_derive::{BCSCryptoHash, CryptoHasher};
 use aptos_types::{
-    aggregate_signature::AggregateSignature, consensus_signature::ConsensusSignature,
-    ledger_info::SignatureWithStatus, quorum_store::BatchId, validator_signer::ValidatorSigner,
-    validator_verifier::ValidatorVerifier, PeerId,
+    quorum_store::{
+        signature::{
+            batch_signature_with_status, sign_batch, verify_batch_certificate,
+            BatchAggregateSignature, BatchSignature, BatchSignatureWithStatus,
+        },
+        BatchId,
+    },
+    validator_signer::ValidatorSigner,
+    validator_verifier::ValidatorVerifier,
+    PeerId,
 };
 use mini_moka::sync::Cache;
 use rand::{seq::SliceRandom, thread_rng};
@@ -492,7 +499,7 @@ impl From<SignedBatchInfoMsg<BatchInfo>> for SignedBatchInfoMsg<BatchInfoExt> {
 pub struct SignedBatchInfo<T> {
     info: T,
     signer: PeerId,
-    signature: SignatureWithStatus,
+    signature: BatchSignatureWithStatus,
 }
 
 impl<T> SignedBatchInfo<T>
@@ -503,30 +510,26 @@ where
         batch_info: T,
         validator_signer: &ValidatorSigner,
     ) -> Result<Self, CryptoMaterialError> {
-        let signature = validator_signer.sign(&batch_info)?;
+        let signature = sign_batch(validator_signer, &batch_info)?;
 
         Ok(Self {
             info: batch_info,
             signer: validator_signer.author(),
-            signature: SignatureWithStatus::from(signature),
+            signature: batch_signature_with_status(&signature),
         })
     }
 
-    pub fn new_with_signature(
-        batch_info: T,
-        signer: PeerId,
-        signature: ConsensusSignature,
-    ) -> Self {
+    pub fn new_with_signature(batch_info: T, signer: PeerId, signature: BatchSignature) -> Self {
         Self {
             info: batch_info,
             signer,
-            signature: SignatureWithStatus::from(signature),
+            signature: batch_signature_with_status(&signature),
         }
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn dummy(batch_info: T, signer: PeerId) -> Self {
-        Self::new_with_signature(batch_info, signer, ConsensusSignature::dummy_signature())
+        Self::new_with_signature(batch_info, signer, BatchSignature::dummy_signature())
     }
 
     pub fn signer(&self) -> PeerId {
@@ -558,7 +561,7 @@ where
         Ok(validator.optimistic_verify(self.signer, &self.info, &self.signature)?)
     }
 
-    pub fn signature_with_status(&self) -> &SignatureWithStatus {
+    pub fn signature_with_status(&self) -> &BatchSignatureWithStatus {
         &self.signature
     }
 
@@ -719,19 +722,19 @@ impl From<ProofOfStoreMsg<BatchInfo>> for ProofOfStoreMsg<BatchInfoExt> {
     }
 }
 
-pub type ProofCache = Cache<BatchInfoExt, AggregateSignature>;
+pub type ProofCache = Cache<BatchInfoExt, BatchAggregateSignature>;
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProofOfStore<T> {
     info: T,
-    multi_signature: AggregateSignature,
+    multi_signature: BatchAggregateSignature,
 }
 
 impl<T> ProofOfStore<T>
 where
     T: TBatchInfo + Send + Sync + 'static,
 {
-    pub fn new(info: T, multi_signature: AggregateSignature) -> Self {
+    pub fn new(info: T, multi_signature: BatchAggregateSignature) -> Self {
         Self {
             info,
             multi_signature,
@@ -747,27 +750,27 @@ where
         }
         let check_super_majority = proof_needs_super_majority();
         let result = if batch_info_ext.is_v2() {
-            validator
-                .verify_multi_signatures_with_threshold(
-                    &batch_info_ext,
-                    &self.multi_signature,
-                    check_super_majority,
-                )
-                .context(format!(
-                    "Failed to verify ProofOfStore for batch: {:?}",
-                    self.info
-                ))
+            verify_batch_certificate(
+                validator,
+                &batch_info_ext,
+                &self.multi_signature,
+                check_super_majority,
+            )
+            .context(format!(
+                "Failed to verify ProofOfStore for batch: {:?}",
+                self.info
+            ))
         } else {
-            validator
-                .verify_multi_signatures_with_threshold(
-                    self.info.as_batch_info(),
-                    &self.multi_signature,
-                    check_super_majority,
-                )
-                .context(format!(
-                    "Failed to verify ProofOfStore for batch: {:?}",
-                    self.info
-                ))
+            verify_batch_certificate(
+                validator,
+                self.info.as_batch_info(),
+                &self.multi_signature,
+                check_super_majority,
+            )
+            .context(format!(
+                "Failed to verify ProofOfStore for batch: {:?}",
+                self.info
+            ))
         };
         if result.is_ok() {
             cache.insert(batch_info_ext, self.multi_signature.clone());
@@ -785,11 +788,11 @@ where
         &self.info
     }
 
-    pub fn multi_signature(&self) -> &AggregateSignature {
+    pub fn multi_signature(&self) -> &BatchAggregateSignature {
         &self.multi_signature
     }
 
-    pub fn unpack(self) -> (T, AggregateSignature) {
+    pub fn unpack(self) -> (T, BatchAggregateSignature) {
         (self.info, self.multi_signature)
     }
 }
@@ -839,7 +842,8 @@ mod tests {
     use aptos_bitvec::BitVec;
     use aptos_crypto::HashValue;
     use aptos_types::{
-        aggregate_signature::PartialSignatures, quorum_store::BatchId,
+        ledger_info::VoteSignature,
+        quorum_store::{signature::LazyBatchSignature, BatchId},
         validator_verifier::random_validator_verifier,
     };
 
@@ -887,16 +891,19 @@ mod tests {
         signers: &[ValidatorSigner],
         verifier: &ValidatorVerifier,
         msg: &T,
-    ) -> AggregateSignature {
-        let partial = PartialSignatures::new(
-            signers
-                .iter()
-                .map(|s| (s.author(), s.sign(msg).unwrap()))
-                .collect(),
-        );
-        verifier
-            .aggregate_signatures(partial.signatures_iter())
-            .unwrap()
+    ) -> BatchAggregateSignature {
+        let signatures: Vec<_> = signers
+            .iter()
+            .map(|s| {
+                let signature = sign_batch(s, msg).unwrap();
+                (s.author(), LazyBatchSignature::from_signature(&signature))
+            })
+            .collect();
+        LazyBatchSignature::aggregate(
+            verifier,
+            signatures.iter().map(|(author, sig)| (author, sig)),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -919,8 +926,8 @@ mod tests {
     #[test]
     fn proof_of_store_msg_verify_v2_rejects_v1_entry() {
         let msg = ProofOfStoreMsg::new(vec![
-            ProofOfStore::new(v1_info(), AggregateSignature::empty()),
-            ProofOfStore::new(v2_info(), AggregateSignature::empty()),
+            ProofOfStore::new(v1_info(), BatchAggregateSignature::empty()),
+            ProofOfStore::new(v2_info(), BatchAggregateSignature::empty()),
         ]);
         let err = msg
             .verify_v2(10, &ValidatorVerifier::new(vec![]), &ProofCache::new(1))
@@ -990,16 +997,7 @@ mod tests {
         let (signers, verifier) = random_validator_verifier(4, None, false);
         let info = make_batch_info(signers[0].author());
 
-        let one_signer = &signers[..1];
-        let partial = PartialSignatures::new(
-            one_signer
-                .iter()
-                .map(|s| (s.author(), s.sign(&info).unwrap()))
-                .collect(),
-        );
-        let agg = verifier
-            .aggregate_signatures(partial.signatures_iter())
-            .unwrap();
+        let agg = aggregate(&signers[..1], &verifier, &info);
         // Sanity-check the bitmask actually reflects a single signer.
         let bits: BitVec = agg.get_signers_bitvec().clone();
         assert_eq!(bits.iter_ones().count(), 1);

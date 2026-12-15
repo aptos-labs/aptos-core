@@ -23,9 +23,9 @@ use std::collections::BTreeMap;
 /// peer-supplied payload can force on the receiver. The on-wire encoding is
 /// byte-identical to storing a `bls12381::Signature` directly.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
-pub struct AggregateSignature {
+pub struct AggregateSignature<S = LazyConsensusMultiSignature> {
     validator_bitmask: BitVec,
-    sig: Option<LazyConsensusMultiSignature>,
+    sig: Option<S>,
 }
 
 impl AggregateSignature {
@@ -38,6 +38,21 @@ impl AggregateSignature {
             sig: aggregated_signature
                 .as_ref()
                 .map(LazyConsensusMultiSignature::from_signature),
+        }
+    }
+
+    /// Decompress the certificate after validating its bitmask and voting power.
+    pub fn decompressed_sig(&self) -> Result<Option<ConsensusMultiSignature>, CryptoMaterialError> {
+        self.sig.as_ref().map(|s| s.decompress()).transpose()
+    }
+}
+
+impl<S> AggregateSignature<S> {
+    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    pub(crate) fn from_lazy(validator_bitmask: BitVec, sig: S) -> Self {
+        Self {
+            validator_bitmask,
+            sig: Some(sig),
         }
     }
 
@@ -76,16 +91,8 @@ impl AggregateSignature {
     /// The aggregated signature in its lazy, still-compressed form. Callers that
     /// only need the raw bytes (e.g. API hex export) can use this without paying
     /// for decompression.
-    pub fn sig(&self) -> &Option<LazyConsensusMultiSignature> {
+    pub fn sig(&self) -> &Option<S> {
         &self.sig
-    }
-
-    /// Decompress the aggregated signature into a `bls12381::Signature`,
-    /// performing the deferred G2-point decompression. Returns `Ok(None)` if no
-    /// signature is present. This is the verification entry point — call it only
-    /// after cheaper structural checks (bitmask, voting power) have passed.
-    pub fn decompressed_sig(&self) -> Result<Option<ConsensusMultiSignature>, CryptoMaterialError> {
-        self.sig.as_ref().map(|s| s.decompress()).transpose()
     }
 }
 

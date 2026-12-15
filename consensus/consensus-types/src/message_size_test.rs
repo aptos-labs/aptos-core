@@ -17,7 +17,7 @@ use aptos_types::{
     aggregate_signature::PartialSignatures,
     block_info::BlockInfo,
     ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
-    quorum_store::BatchId,
+    quorum_store::{signature::BatchSignatureAggregator, BatchId},
     validator_verifier::random_validator_verifier,
 };
 use serde::Serialize;
@@ -90,7 +90,13 @@ fn consensus_message_sizes() {
             0,
         );
         let signed_batch_info = SignedBatchInfo::new(batch_info.clone(), &signers[0]).unwrap();
-        let proof_of_store = ProofOfStore::new(batch_info, signatures);
+        let mut batch_votes = BatchSignatureAggregator::new(batch_info.clone());
+        for signer in signers.iter().take(quorum) {
+            let ack = SignedBatchInfo::new(batch_info.clone(), signer).unwrap();
+            batch_votes.add_signature(ack.signer(), ack.signature_with_status());
+        }
+        let (_, batch_certificate) = batch_votes.aggregate_and_verify(&verifier).unwrap();
+        let proof_of_store = ProofOfStore::new(batch_info, batch_certificate);
 
         println!("--- {num_validators} validators, {quorum} signers ---");
         println!("Vote                 {:>9} B", size(&vote));

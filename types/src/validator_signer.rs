@@ -4,7 +4,11 @@
 #[cfg(feature = "pq-consensus-any")]
 use crate::consensus_signature::PqSigningKey;
 use crate::{account_address::AccountAddress, consensus_signature::ConsensusSignature};
-#[cfg(any(not(feature = "pq-consensus-any"), feature = "pq-consensus-hybrid"))]
+#[cfg(any(
+    not(feature = "pq-consensus-any"),
+    feature = "pq-consensus-hybrid",
+    feature = "pq-consensus-falcon-bls-quorum-store"
+))]
 use aptos_crypto::SigningKey;
 use aptos_crypto::{
     bls12381, hash::CryptoHash, test_utils::TEST_SEED, CryptoMaterialError, PrivateKey, Uniform,
@@ -56,6 +60,14 @@ impl ValidatorSigner {
                 self.pq_signing_key.sign(message)?,
             ))
         }
+    }
+
+    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    pub(crate) fn sign_bls<T: Serialize + CryptoHash>(
+        &self,
+        message: &T,
+    ) -> Result<bls12381::Signature, CryptoMaterialError> {
+        self.private_key.sign(message)
     }
 
     /// Returns the author associated with this signer.

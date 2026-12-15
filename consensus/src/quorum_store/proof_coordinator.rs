@@ -20,8 +20,10 @@ use aptos_consensus_types::proof_of_store::{
 use aptos_logger::prelude::*;
 use aptos_short_hex_str::AsShortHexStr;
 use aptos_types::{
-    aggregate_signature::AggregateSignature,
-    ledger_info::{SignatureAggregator, SignatureWithStatus},
+    quorum_store::signature::{
+        BatchAggregateSignature, BatchSignatureAggregator as SignatureAggregator,
+        BatchSignatureWithStatus,
+    },
     validator_verifier::{ValidatorVerifier, VerifyError},
     PeerId,
 };
@@ -48,7 +50,7 @@ enum BatchSignatureAggregator {
 }
 
 impl BatchSignatureAggregator {
-    pub fn add_signature(&mut self, validator: PeerId, signature: &SignatureWithStatus) {
+    pub fn add_signature(&mut self, validator: PeerId, signature: &BatchSignatureWithStatus) {
         match self {
             Self::BatchInfo(aggregator) => aggregator.add_signature(validator, signature),
             Self::BatchInfoExt(aggregator) => aggregator.add_signature(validator, signature),
@@ -88,7 +90,7 @@ impl BatchSignatureAggregator {
         &mut self,
         verifier: &ValidatorVerifier,
         check_super_majority: bool,
-    ) -> Result<(BatchInfoExt, AggregateSignature), VerifyError> {
+    ) -> Result<(BatchInfoExt, BatchAggregateSignature), VerifyError> {
         match self {
             Self::BatchInfo(aggregator) => {
                 let (batch_info, aggregate_sig) = aggregator
@@ -683,7 +685,7 @@ mod tests {
         );
         ProofOfStore::new(
             batch.batch_info().clone().into(),
-            AggregateSignature::empty(),
+            BatchAggregateSignature::empty(),
         )
     }
 

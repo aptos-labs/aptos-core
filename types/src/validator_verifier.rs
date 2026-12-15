@@ -8,8 +8,10 @@ use crate::consensus_signature::{
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::validator_signer::ValidatorSigner;
 use crate::{
-    account_address::AccountAddress, aggregate_signature::AggregateSignature,
-    consensus_signature::ConsensusSignature, ledger_info::SignatureWithStatus,
+    account_address::AccountAddress,
+    aggregate_signature::AggregateSignature,
+    consensus_signature::ConsensusSignature,
+    ledger_info::{SignatureWithStatus, VoteSignature},
     on_chain_config::ValidatorSet,
 };
 use anyhow::{ensure, Result};
@@ -385,11 +387,11 @@ impl ValidatorVerifier {
         })
     }
 
-    pub fn optimistic_verify<T: Serialize + CryptoHash>(
+    pub fn optimistic_verify<T: Serialize + CryptoHash, S: VoteSignature>(
         &self,
         author: AccountAddress,
         message: &T,
-        signature_with_status: &SignatureWithStatus,
+        signature_with_status: &SignatureWithStatus<S>,
     ) -> std::result::Result<(), VerifyError> {
         if self.get_public_key(&author).is_none() {
             return Err(VerifyError::UnknownAuthor);
@@ -398,10 +400,9 @@ impl ValidatorVerifier {
             && !signature_with_status.is_verified()
         {
             // Decompress the signature only now, after the cheap author check.
-            let signature = signature_with_status
-                .decompressed_signature()
-                .map_err(|_| VerifyError::InvalidMultiSignature)?;
-            self.verify(author, message, &signature)?;
+            signature_with_status
+                .lazy_signature()
+                .verify(self, author, message)?;
             signature_with_status.set_verified();
         }
         Ok(())
@@ -412,11 +413,11 @@ impl ValidatorVerifier {
     ///
     /// Ignores cached verification status: that flag records *that* a signature
     /// verified, not *which message*, so honoring it would retain cross-message ones.
-    pub fn filter_invalid_signatures<T: Send + Sync + Serialize + CryptoHash>(
+    pub fn filter_invalid_signatures<T: Send + Sync + Serialize + CryptoHash, S: VoteSignature>(
         &self,
         message: &T,
-        signatures: BTreeMap<AccountAddress, SignatureWithStatus>,
-    ) -> BTreeMap<AccountAddress, SignatureWithStatus> {
+        signatures: BTreeMap<AccountAddress, SignatureWithStatus<S>>,
+    ) -> BTreeMap<AccountAddress, SignatureWithStatus<S>> {
         signatures
             .into_iter()
             .collect_vec()
@@ -424,8 +425,9 @@ impl ValidatorVerifier {
             .with_min_len(4) // At least 4 signatures are verified in each task
             .filter_map(|(account_address, signature)| {
                 if signature
-                    .decompressed_signature()
-                    .is_ok_and(|sig| self.verify(account_address, message, &sig).is_ok())
+                    .lazy_signature()
+                    .verify(self, account_address, message)
+                    .is_ok()
                 {
                     signature.set_verified();
                     Some((account_address, signature))
@@ -637,7 +639,7 @@ impl ValidatorVerifier {
     }
 
     /// Ensure there are not more than the maximum expected voters (all possible signatures).
-    fn check_num_of_voters(
+    pub(crate) fn check_num_of_voters(
         num_validators: u16,
         bitvec: &BitVec,
     ) -> std::result::Result<(), VerifyError> {
@@ -729,6 +731,11 @@ impl ValidatorVerifier {
     /// Returns an ordered list of account addresses as an `Iterator`.
     pub fn get_ordered_account_addresses_iter(&self) -> impl Iterator<Item = AccountAddress> + '_ {
         self.validator_infos.iter().map(|info| info.address)
+    }
+
+    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    pub(crate) fn validator_infos(&self) -> &[ValidatorConsensusInfo] {
+        &self.validator_infos
     }
 
     /// Returns the number of authors to be validated.
