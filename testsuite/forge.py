@@ -876,7 +876,8 @@ class K8sForgeRunner(ForgeRunner):
 
         rendered = template.decode().format(
             FORGE_POD_NAME=forge_pod_name,
-            FORGE_IMAGE_TAG=context.forge_image_tag,
+            # Only this pod label needs to fit Kubernetes' 63-character limit.
+            FORGE_IMAGE_TAG=context.forge_image_tag[:63].rstrip("-_."),
             IMAGE_TAG=context.image_tag,
             UPGRADE_IMAGE_TAG=context.upgrade_image_tag,
             FORGE_IMAGE=forge_image_full,
