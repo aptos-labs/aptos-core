@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::{assert_success, tests::common, MoveHarness};
+use crate::{
+    assert_success,
+    tests::{common, elliptic_curve_signature_gating::go_in_the_bunker},
+    MoveHarness,
+};
 use aptos_cached_packages::aptos_stdlib;
 use aptos_crypto::SigningKey;
 use aptos_framework::BuiltPackage;
@@ -234,6 +238,28 @@ fn test_keyless_allowed_when_elliptic_curve_signatures_disabled() {
 
     // Groth16-based sig => success
     test_feature_gating(&mut h, &recipient, get_sample_groth16_sig_and_pk, true);
+    // OIDC-based sig => success
+    test_feature_gating(&mut h, &recipient, get_sample_openid_sig_and_pk, true);
+}
+
+/// After the "go in the bunker" governance proposal, the ZK path of keyless is off, while the
+/// ZK-less path is left exactly as it was (on, here).
+#[test]
+fn test_keyless_in_the_bunker() {
+    let (mut h, recipient, _) = init_feature_gating(
+        vec![
+            FeatureFlag::CRYPTOGRAPHY_ALGEBRA_NATIVES,
+            FeatureFlag::BN254_STRUCTURES,
+            FeatureFlag::KEYLESS_ACCOUNTS,
+            FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS,
+        ],
+        vec![],
+    );
+    // Only after setup, since the setup scripts are signed with Ed25519.
+    go_in_the_bunker(&mut h);
+
+    // Groth16-based sig => discard
+    test_feature_gating(&mut h, &recipient, get_sample_groth16_sig_and_pk, false);
     // OIDC-based sig => success
     test_feature_gating(&mut h, &recipient, get_sample_openid_sig_and_pk, true);
 }

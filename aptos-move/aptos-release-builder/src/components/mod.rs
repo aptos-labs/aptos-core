@@ -939,7 +939,27 @@ static MAX_ASYNC_RECONFIG_TIME: Lazy<Duration> = Lazy::new(|| Duration::from_sec
 
 #[cfg(test)]
 mod tests {
-    use super::GAS_VERSION_RE;
+    use super::{
+        feature_flags::{FeatureFlag, Features},
+        ReleaseConfig, ReleaseEntry, GAS_VERSION_RE,
+    };
+
+    /// The "go in the bunker" proposal is excluded from the forge framework upgrade test, which
+    /// would be locked out by it. So check here that it parses and that it changes exactly the
+    /// intended feature flags. In particular, it must not touch the ZK-less keyless path.
+    #[test]
+    fn go_in_the_bunker_proposal() {
+        let config = ReleaseConfig::parse(include_str!("../../data/go-in-the-bunker.yaml"))
+            .expect("go-in-the-bunker.yaml should parse");
+        assert_eq!(config.name, "go-in-the-bunker");
+        assert_eq!(config.proposals.len(), 1);
+        assert_eq!(config.proposals[0].update_sequence, vec![
+            ReleaseEntry::FeatureFlag(Features {
+                enabled: vec![FeatureFlag::DisableEllipticCurveAccountSignatures],
+                disabled: vec![FeatureFlag::KeylessAccounts, FeatureFlag::WebAuthnSignature],
+            })
+        ]);
+    }
 
     #[test]
     fn gas_version_vs_path() {

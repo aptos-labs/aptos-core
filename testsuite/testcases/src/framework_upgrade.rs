@@ -30,7 +30,9 @@ impl Test for FrameworkUpgrade {
 }
 
 const RELEASE_YAML_PATH: &str = "aptos-move/aptos-release-builder/data";
-const IGNORED_YAMLS: [&str; 2] = ["release.yaml", "example.yaml"];
+/// Release YAMLs that this test does not execute. `go-in-the-bunker.yaml` disables Ed25519 account
+/// signatures, which would lock out every account this test uses.
+const IGNORED_YAMLS: [&str; 3] = ["release.yaml", "example.yaml", "go-in-the-bunker.yaml"];
 
 fn is_release_yaml(path: &Path) -> bool {
     let basename = path.file_name().unwrap().to_str().unwrap();

@@ -249,3 +249,38 @@ fn non_ec_and_passkey_signatures_allowed_when_flag_enabled() {
         assert_outcome(&mut h, txn, true);
     }
 }
+
+/// Applies the feature flag changes of the "go in the bunker" governance proposal. Keep in sync
+/// with `aptos-move/aptos-release-builder/data/go-in-the-bunker.yaml`, whose contents are checked
+/// by the `go_in_the_bunker_proposal` test in `aptos-release-builder`.
+pub(super) fn go_in_the_bunker(h: &mut MoveHarness) {
+    h.enable_features(
+        vec![FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES],
+        vec![
+            FeatureFlag::KEYLESS_ACCOUNTS,
+            FeatureFlag::WEBAUTHN_SIGNATURE,
+        ],
+    );
+}
+
+/// In the bunker, elliptic-curve and passkey signatures are rejected, while a non-EC scheme like
+/// SLH-DSA keeps working. See `keyless_feature_gating.rs` for what happens to keyless.
+#[test]
+fn go_in_the_bunker_rejects_ec_and_passkey_signatures() {
+    let mut h = new_harness(false);
+    go_in_the_bunker(&mut h);
+    for make_txn in [
+        ed25519_txn,
+        single_key_ed25519_txn,
+        multi_ed25519_txn,
+        secp256k1_txn,
+        webauthn_txn,
+        slh_dsa_sender_with_ed25519_fee_payer_txn,
+    ] {
+        let txn = make_txn(&mut h);
+        assert_outcome(&mut h, txn, false);
+    }
+
+    let txn = slh_dsa_txn(&mut h);
+    assert_outcome(&mut h, txn, true);
+}
