@@ -149,6 +149,14 @@ Owner region         Heap (outer)               Heap (inner)
               └──────────────────────┘    └──────────────────────┘
 ```
 
+## Size Limit
+
+A value's in-memory size, and the offset of every field in it, must fit in `u32`. A type that does not fit, such as a struct of eight fields of 2^29 bytes each, is recorded as too large instead of getting a layout. Recording it is not an error, so the module that defines the type still loads.
+
+Code that needs the size or layout of a too-large type fails with a limit error: a frame slot of the type, a field access through a reference to it, an operation on vector elements of it, serializing it, `bcs::constant_serialized_size` of it, or a read from storage that finds a resource of the type (so `exists` fails when such a resource is present). Code that only names the type behaves as for any other type: `exists`, and a borrow of an absent resource, which fails with the usual missing-resource error.
+
+A struct with a field of a too-large type is too large as well, and so is an enum with a variant that holds one, such as `Option<T>`. A vector is different: it holds its elements behind a pointer, so a `vector<T>` slot is 8 bytes even when `T` is too large, and a function can create an empty `vector<T>`, keep it in a local, move it, pass it to another function and read its length. What fails is every operation that needs the element layout, even on an empty vector (pushing, borrowing an element, destroying it, serializing it, `bcs::constant_serialized_size` of `vector<T>`), and every layout that holds the vector: a struct or enum with a `vector<T>` field, or a closure that captures one. A `vector<vector<T>>` has 8-byte pointers as its elements, so a function can build one from `vector<T>` values and push to it, but serializing it still fails.
+
 ## References (Fat Pointers)
 
 References are 16-byte fat pointers: `(base_ptr: *mut u8, byte_offset: u64)`. The actual target address is `base_ptr + byte_offset`.

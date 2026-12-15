@@ -5,14 +5,14 @@
 //! through the Move value model.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError, RuntimeInvariantViolation},
     heap::{alloc_enum_no_gc, alloc_vec_no_gc, AllocationError, Heap},
     memory::write_ptr,
     types::VEC_DATA_OFFSET,
 };
 use mono_move_core::{
-    types::InternedType, FieldValueLayout, LayoutKind, LayoutProvider, ValueLayout,
-    ENUM_DATA_OFFSET,
+    types::InternedType, FieldValueLayout, LayoutKind, LayoutProvider, VMInternalError, VMResult,
+    ValueLayout, ENUM_DATA_OFFSET,
 };
 use move_core_types::{
     account_address::AccountAddress,
@@ -36,20 +36,20 @@ pub(crate) unsafe fn write_value<L: LayoutProvider + ?Sized, T: MoveValueView + 
     ty: InternedType,
     value: &T,
     dst: *mut u8,
-) -> Result<(), RuntimeError> {
-    let layout = layouts.layout_by_ty(ty).ok_or({
-        RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-    })?;
+) -> VMResult<()> {
+    let layout = layouts.layout_by_ty(ty).map_err(no_value_layout)?;
     debug_assert!(
         dst.addr().is_multiple_of(layout.align as usize),
         "write destination must meet the type's alignment"
     );
-    value.visit(ValueWriter {
-        layouts,
-        heap,
-        layout,
-        dst,
-    })
+    value
+        .visit(ValueWriter {
+            layouts,
+            heap,
+            layout,
+            dst,
+        })
+        .map_err(VMInternalError::new)
 }
 
 /// Writes a single value of `layout` at `dst`.
@@ -608,7 +608,7 @@ mod tests {
             crate::value_conv::bcs::deserialize_into(
                 guard,
                 &mut decoded_heap,
-                ty,
+                guard.layout_by_ty(ty).expect("the test type has a layout"),
                 &bytes,
                 decoded_slot.as_mut_ptr(),
             )

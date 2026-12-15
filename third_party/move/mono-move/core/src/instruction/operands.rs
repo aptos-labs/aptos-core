@@ -89,7 +89,7 @@ impl OperandKind {
             Value(ty) => layouts
                 .layout_by_ty(ty)
                 .map(|layout| (layout.size, layout.align))
-                .ok_or(OperandLayoutError::NoLayout(ty))?,
+                .map_err(|_| OperandLayoutError::NoLayout(ty))?,
             Constant(idx) => {
                 let ty = constants
                     .constant_type(idx)
@@ -97,7 +97,7 @@ impl OperandKind {
                 layouts
                     .layout_by_ty(ty)
                     .map(|layout| (layout.size, layout.align))
-                    .ok_or(OperandLayoutError::ConstantHasNoLayout(idx))?
+                    .map_err(|_| OperandLayoutError::ConstantHasNoLayout(idx))?
             },
         })
     }
@@ -117,8 +117,8 @@ impl OperandKind {
             Address => return Some(0..ADDRESS_SLOT.0),
             FatPtr => return Some(PTR_SLOT.0..REF_SLOT.0),
             Ptr | Bytes(_) => return None,
-            Value(ty) => layouts.layout_by_ty(ty)?,
-            Constant(idx) => layouts.layout_by_ty(constants.constant_type(idx)?)?,
+            Value(ty) => layouts.layout_by_ty(ty).ok()?,
+            Constant(idx) => layouts.layout_by_ty(constants.constant_type(idx)?).ok()?,
         };
         if layout.has_no_pointers_no_padding() {
             Some(0..layout.size)

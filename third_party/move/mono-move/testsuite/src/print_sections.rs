@@ -20,8 +20,8 @@ use mono_move_core::{
     interner::{InternedIdentifier, InternedModuleId},
     native::NoNatives,
     types::{InternedType, InternedTypeList, EMPTY_TYPE_LIST},
-    DescriptorId, FrameOffset, FrameworkSymbols, Interner, LayoutId, LayoutProvider, NominalFields,
-    VMResult, ValueLayout,
+    DescriptorId, FrameOffset, FrameworkSymbols, Interner, LayoutId, LayoutProvider, NoLayout,
+    NominalFields, VMResult, ValueLayout,
 };
 use mono_move_global_context::ExecutionGuard;
 use move_binary_format::{access::ModuleAccess, CompiledModule};
@@ -204,7 +204,7 @@ impl LayoutProvider for SnapshotLoaderContext<'_, '_, '_> {
         self.guard.layout(id)
     }
 
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
         self.guard.layout_id(ty)
     }
 
@@ -281,6 +281,10 @@ impl SpecializerContext for SnapshotLoaderContext<'_, '_, '_> {
 
     fn publish_layout(&self, layout: ValueLayout) -> Option<LayoutId> {
         self.guard.publish_layout(layout)
+    }
+
+    fn publish_too_large(&self, ty: InternedType) {
+        self.guard.publish_too_large(ty)
     }
 
     fn framework_symbols(&self) -> &FrameworkSymbols {

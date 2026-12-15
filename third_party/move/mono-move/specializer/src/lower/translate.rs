@@ -5,8 +5,8 @@
 
 use super::{
     context::{
-        concrete_type_size, resolve_variant_field_access, CallSiteInfo, LoweringContext, TypedSlot,
-        VariantFieldAccess,
+        concrete_type_size, missing_layout_reason, resolve_variant_field_access, CallSiteInfo,
+        LoweringContext, TypedSlot, VariantFieldAccess,
     },
     gc_layout::type_pointer_offsets,
     lower_utils::ranges_overlap,
@@ -27,7 +27,7 @@ use mono_move_core::{
     FrameLayoutInfo, FrameOffset, IntBinaryOp, IntCastOp, IntCmpOp, IntNegateOp, IntOperand,
     IntShiftOp, IntTy, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, LayoutKind, LayoutProvider,
     MicroOp, PackClosureOp, SafePointEntry, ShiftOperand, SizedSlot, VMInternalError, VMResult,
-    ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, FRAME_METADATA_SIZE,
+    ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp,
 };
 use move_binary_format::file_format::{
     ConstantPoolIndex, FieldHandleIndex, VariantFieldHandleIndex,
@@ -233,10 +233,10 @@ impl<'a> LoweringState<'a> {
         Ok(ty)
     }
 
-    /// Per-field `(offset, size, align)` of a concrete struct type, read from
-    /// its published value layout: byte offsets from the struct layout, and each
-    /// field's size and alignment from its child layout. Errors if `struct_ty`
-    /// has no published layout or is not a struct. `op` labels the caller.
+    /// Returns each field's byte offset from the struct layout and its size and
+    /// alignment from the child layout. An oversized struct returns the type limit
+    /// error. Missing layouts or a non-struct type are invariant violations
+    /// reported with the caller's `op`.
     fn struct_field_layouts(
         &self,
         struct_ty: InternedType,
@@ -246,7 +246,9 @@ impl<'a> LoweringState<'a> {
             .ctx
             .layouts
             .layout_by_ty(struct_ty)
-            .ok_or(LoweringError::StructLayoutNotPopulated { op })?;
+            .map_err(|no_layout| {
+                no_layout.into_error(LoweringError::StructLayoutNotPopulated { op })
+            })?;
         let LayoutKind::Struct { fields } = &layout.kind else {
             return Err(VMInternalError::new(LoweringError::NominalTypeNotStruct {
                 op,
@@ -265,18 +267,18 @@ impl<'a> LoweringState<'a> {
             .collect()
     }
 
-    /// Resolve a `FieldHandleIndex` against the struct type `struct_ty`
-    /// and return `(field_byte_offset, field_byte_size)`. Indexes the single
-    /// field directly, resolving only its child layout — unlike
-    /// [`Self::struct_field_layouts`], which builds the all-fields table that
-    /// `Pack`/`Unpack` need.
+    /// Returns the byte offset and size of the field identified by `fh`, looking
+    /// up that field's child layout. An oversized struct returns the type limit
+    /// error. An invalid field position or inconsistent layout is an invariant violation.
     fn resolve_field(&self, struct_ty: InternedType, fh: FieldHandleIndex) -> VMResult<(u32, u32)> {
         let op = "field access";
         let layout = self
             .ctx
             .layouts
             .layout_by_ty(struct_ty)
-            .ok_or(LoweringError::StructLayoutNotPopulated { op })?;
+            .map_err(|no_layout| {
+                no_layout.into_error(LoweringError::StructLayoutNotPopulated { op })
+            })?;
         let LayoutKind::Struct { fields } = &layout.kind else {
             return Err(VMInternalError::new(LoweringError::NominalTypeNotStruct {
                 op,
@@ -588,15 +590,17 @@ impl<'a> LoweringState<'a> {
         Ok(())
     }
 
-    /// `DescriptorId` published for `vec_ty`, with the shared diagnostic of
-    /// the allocating vector ops. `op_name` prefixes the error message.
+    /// Returns the GC descriptor for elements of `vec_ty`. If the descriptor is
+    /// unavailable, an oversized layout yields the type limit error. Otherwise,
+    /// the missing descriptor is an invariant violation labeled with `op_name`.
     fn vector_descriptor_id(
         &self,
         op_name: &'static str,
         vec_ty: InternedType,
     ) -> VMResult<DescriptorId> {
         self.ctx.vec_descriptor_id(vec_ty).ok_or_else(|| {
-            VMInternalError::new(LoweringError::VectorTypeNoDescriptor { op: op_name })
+            missing_layout_reason(self.ctx.layouts, vec_ty)
+                .into_error(LoweringError::VectorTypeNoDescriptor { op: op_name })
         })
     }
 
@@ -2265,7 +2269,7 @@ impl<'a> LoweringState<'a> {
     /// Derive a [`NativeABI`] for a native call site from its arg/ret
     /// slots.
     fn derive_native_abi(&self, cs: &CallSiteInfo) -> VMResult<NativeABI> {
-        let callee_base = self.ctx.frame_data_size + FRAME_METADATA_SIZE as u32;
+        let callee_base = self.ctx.callee_base;
         let to_slot = |s: &TypedSlot| FrameSlot {
             offset: s.slot.offset.0 - callee_base,
             size: s.slot.size,

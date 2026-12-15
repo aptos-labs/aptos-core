@@ -35,7 +35,7 @@ use mono_move_core::{
         InternedType, InternedTypeList, Type, EMPTY_TYPE_LIST,
     },
     DescriptorId, ErrorLocation, ExecutionErrorKind, FrameOffset, FrameworkSymbols, Function,
-    FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider, ModuleId, ModuleProvider,
+    FunctionPtr, GasMeter, Interner, LayoutId, LayoutProvider, ModuleId, ModuleProvider, NoLayout,
     NominalFields, PreparedModule, VMInternalError, VMResult, ValueLayout,
 };
 use mono_move_global_context::{
@@ -316,9 +316,11 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
         self.load_function(read_set, gas_meter, module_id, func_name, ty_args)
     }
 
-    /// Publishes the layout and GC descriptor of the resource type `ty`, so a
-    /// read of it can be materialized outside lowered code. Loads and charges
-    /// for the modules its definition pulls in.
+    /// Loads and charges for the modules needed to publish `ty`'s metadata for
+    /// storage reads outside lowered code. A sized resource gets a layout and GC
+    /// descriptor. Discovery succeeds for an oversized resource and records it as
+    /// too large. A storage read only needs the layout if a value exists.
+    /// Returns [`LoaderError::ResourceLayoutNotDerivable`] if discovery yields no record.
     pub fn publish_resource_type(
         &self,
         read_set: &mut ModuleReadSet<'guard>,
@@ -665,12 +667,11 @@ impl<'guard, 'ctx> Loader<'guard, 'ctx> {
             LoweringOutcome::Built(f) => f,
             // TODO(cleanup, completeness): drop this arm, together with
             // `LoweringOutcome`, `BuildContextOutcome::Skipped` and
-            // `LoaderError::LoweringSkipped`, once lowering is total. The
-            // remaining skips are: native closure targets (reachable at
-            // runtime), unpublished layouts (only on layout-size overflow),
-            // and wrong `ty_args` arity (only reachable from publish-time
-            // snapshot printing). Then `try_lower_function` can return
-            // `Result<Function>` directly.
+            // `LoaderError::LoweringSkipped`, once lowering is total. Native
+            // closure targets can still be skipped at runtime. Publish-time
+            // snapshots can also encounter unpublished layouts or a type argument
+            // count mismatch. Once these cases are handled, `try_lower_function`
+            // can return `Result<Function>` directly.
             LoweringOutcome::Skipped(reason) => {
                 return Err(VMInternalError::new(LoaderError::LoweringSkipped {
                     reason,
@@ -1064,7 +1065,7 @@ impl LayoutProvider for LoweringContext<'_, '_, '_> {
         self.loader.guard.layout(id)
     }
 
-    fn layout_id(&self, ty: InternedType) -> Option<LayoutId> {
+    fn layout_id(&self, ty: InternedType) -> Result<LayoutId, NoLayout> {
         self.loader.guard.layout_id(ty)
     }
 
@@ -1142,6 +1143,10 @@ impl SpecializerContext for LoweringContext<'_, '_, '_> {
 
     fn publish_layout(&self, layout: ValueLayout) -> Option<LayoutId> {
         self.loader.guard.publish_layout(layout)
+    }
+
+    fn publish_too_large(&self, ty: InternedType) {
+        self.loader.guard.publish_too_large(ty)
     }
 
     fn framework_symbols(&self) -> &FrameworkSymbols {

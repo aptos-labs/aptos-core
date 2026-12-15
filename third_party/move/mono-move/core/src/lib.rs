@@ -11,6 +11,7 @@ mod function_well_formedness;
 mod gas;
 mod instruction;
 pub mod interner;
+mod layout_cursor;
 pub mod memory;
 pub mod native;
 mod object_descriptor;
@@ -23,8 +24,7 @@ pub mod value_layout;
 pub mod vm_error;
 
 pub use align::{
-    align_max, align_up, align_up_u32, checked_align_max, checked_align_up, checked_align_up_u32,
-    MAX_ALIGN,
+    align_max, align_up, checked_align_max, checked_align_up, checked_align_up_u32, MAX_ALIGN,
 };
 pub use error::{ExecutionError, ExecutionErrorKind, ExecutionResult, IntoExecutionError};
 pub use framework_symbols::FrameworkSymbols;
@@ -58,6 +58,7 @@ pub use interner::{
     module_id_of, struct_tag_of, type_tag_of, view_function_ref, view_module_id, FunctionRef,
     InternedFunctionRef, Interner, ModuleId, TypeSubstitutionError,
 };
+pub use layout_cursor::{LayoutCursor, LayoutLimitError, TooLarge};
 pub use move_binary_format::file_format::{ConstantPoolIndex, FunctionDefinitionIndex};
 pub use object_descriptor::{
     DescriptorProvider, ObjectDescriptor, ObjectDescriptorInner, ObjectDescriptorTable,
@@ -78,6 +79,6 @@ pub use types::{convert_mut_to_immut_ref, is_assignable, is_nominal, strip_ref};
 pub use value_format::FormatOptions;
 pub use value_layout::{
     reserved_layout_id, reserved_layouts, FieldValueLayout, LayoutFlags, LayoutId, LayoutKind,
-    LayoutProvider, ValueLayout, ValueLayoutTable, VariantValueLayout,
+    LayoutProvider, NoLayout, ValueLayout, ValueLayoutTable, VariantValueLayout,
 };
 pub use vm_error::{CallFrame, ErrorLocation, VMInternalError, VMResult};

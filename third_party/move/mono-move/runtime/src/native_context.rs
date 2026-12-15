@@ -7,7 +7,7 @@
 //! [`NativeContext`] trait, never on these types directly.
 
 use crate::{
-    error::{RuntimeError, RuntimeInvariantViolation},
+    error::{no_value_layout, RuntimeError},
     global_storage::{EntryPtr, ResourceReadWriteSet},
     heap::{
         alloc_obj, alloc_or_gc, alloc_vec, deep_copy_batch_or_gc, deep_copy_or_gc,
@@ -477,8 +477,10 @@ impl NativeContext for ProductionNativeContext<'_> {
         self.guard
             .size_and_align(ty)
             .map(|(size, _)| size)
-            .ok_or_else(|| {
-                native_invariant_violation("value_size: type has no known layout".into())
+            .map_err(|no_layout| {
+                no_layout.into_error(native_invariant_violation(
+                    "value_size: type has no known layout".into(),
+                ))
             })
     }
 
@@ -986,8 +988,10 @@ impl NativeContext for ProductionNativeContext<'_> {
         ty: InternedType,
         bytes: &[u8],
     ) -> VMResult<Option<MemoryRegion>> {
-        let layout = self.guard.layout_by_ty(ty).ok_or_else(|| {
-            native_invariant_violation("bcs deserialize: no layout for type".into())
+        let layout = self.guard.layout_by_ty(ty).map_err(|no_layout| {
+            no_layout.into_error(native_invariant_violation(
+                "bcs deserialize: no layout for type".into(),
+            ))
         })?;
         // `MemoryRegion` meets the alignment `deserialize` requires.
         let region = value_region(layout.size as usize)?;
@@ -996,14 +1000,14 @@ impl NativeContext for ProductionNativeContext<'_> {
         // rule), so reborrowing both through `&self` at once is sound.
         borrow_cell!(let heap = unsafe { &mut **self.heap.get() });
         borrow_cell!(let rws = unsafe { &mut **self.rws.get() });
-        // `bytes` is off-heap (the native copied it), so it survives the GC the
-        // retry may run.
-        // SAFETY: `dst` is `layout.size` writable, correctly aligned bytes.
+        // SAFETY: The guard supplies the layout for `ty`. The native's input copy
+        // lives outside the GC heap, and `region` stays aligned and writable for
+        // `layout.size` bytes across collection.
         let result = unsafe {
             deserialize_or_gc(
                 heap,
                 self.guard,
-                ty,
+                layout,
                 bytes,
                 dst,
                 rws,
@@ -1141,9 +1145,7 @@ impl NativeContext for ProductionNativeContext<'_> {
     }
 
     fn field_offset(&self, ty: InternedType, i: usize) -> VMResult<Option<u32>> {
-        let layout = self.guard.layout_by_ty(ty).ok_or({
-            RuntimeError::InvariantViolation(RuntimeInvariantViolation::ValueLayoutNotFound)
-        })?;
+        let layout = self.guard.layout_by_ty(ty).map_err(no_value_layout)?;
         let LayoutKind::Struct { fields } = &layout.kind else {
             return Ok(None);
         };

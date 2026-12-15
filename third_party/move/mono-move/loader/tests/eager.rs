@@ -7,7 +7,7 @@
 //! closure (excluding M itself). Lowering itself stays per-call in
 //! `load_function`.
 
-use mono_move_core::{native::NoNatives, types::EMPTY_TYPE_LIST, GasMeter};
+use mono_move_core::{native::NoNatives, types::EMPTY_TYPE_LIST, GasMeter, LayoutLimitError};
 use mono_move_global_context::GlobalContext;
 use mono_move_loader::{
     Loader, LoadingPolicy, LoweringPolicy, ModuleRead, ModuleReadSet, ModuleState,
@@ -268,4 +268,87 @@ fn load_eager_promotes_side_loaded_metered_module_on_function_call() {
             ..
         })
     ));
+}
+
+const TOO_LARGE_TYPE_SOURCE: &str = r#"
+module 0x1::big {
+    struct S0 { f0: u256, f1: u256, f2: u256, f3: u256, f4: u256, f5: u256, f6: u256, f7: u256 }
+    struct S1 { f0: S0, f1: S0, f2: S0, f3: S0, f4: S0, f5: S0, f6: S0, f7: S0 }
+    struct S2 { f0: S1, f1: S1, f2: S1, f3: S1, f4: S1, f5: S1, f6: S1, f7: S1 }
+    struct S3 { f0: S2, f1: S2, f2: S2, f3: S2, f4: S2, f5: S2, f6: S2, f7: S2 }
+    struct S4 { f0: S3, f1: S3, f2: S3, f3: S3, f4: S3, f5: S3, f6: S3, f7: S3 }
+    struct S5 { f0: S4, f1: S4, f2: S4, f3: S4, f4: S4, f5: S4, f6: S4, f7: S4 }
+    struct S6 { f0: S5, f1: S5, f2: S5, f3: S5, f4: S5, f5: S5, f6: S5, f7: S5 }
+    struct S7 { f0: S6, f1: S6, f2: S6, f3: S6, f4: S6, f5: S6, f6: S6, f7: S6 }
+    struct S8 { f0: S7, f1: S7, f2: S7, f3: S7, f4: S7, f5: S7, f6: S7, f7: S7 }
+
+    public fun read_field(value: &S8): u256 {
+        value.f7.f7.f7.f7.f7.f7.f7.f7.f7
+    }
+
+    public fun add_one(x: u64): u64 { x + 1 }
+}
+"#;
+
+#[test]
+fn load_eager_module_with_too_large_type() {
+    let modules = mono_move_testsuite::compile_move_source(TOO_LARGE_TYPE_SOURCE)
+        .expect("compilation failed");
+    let mut module_provider = InMemoryModuleProvider::new();
+    module_provider.add_modules(&modules);
+
+    let ctx = GlobalContext::with_num_execution_workers(1);
+    let guard = ctx.try_execution_context(0).unwrap();
+    let loader = Loader::new_with_policy(
+        &guard,
+        &module_provider,
+        LoadingPolicy::Lazy(LoweringPolicy::Eager),
+        &NoNatives,
+    );
+
+    let id_big_key = guard.intern_module_id(&ModuleId::new(
+        AccountAddress::ONE,
+        ident_str!("big").to_owned(),
+    ));
+    let id_big = id_big_key.into_global_arena_ptr();
+    let name_read_field = guard
+        .intern_identifier(ident_str!("read_field"))
+        .into_global_arena_ptr();
+    let name_add_one = guard
+        .intern_identifier(ident_str!("add_one"))
+        .into_global_arena_ptr();
+
+    let mut read_set = ModuleReadSet::new();
+    let mut gas = GasMeter::with_max_budget();
+    loader
+        .load_module(&mut read_set, &mut gas, id_big_key)
+        .expect("load_module(big) must succeed");
+
+    loader
+        .load_function(
+            &mut read_set,
+            &mut gas,
+            id_big,
+            name_add_one,
+            EMPTY_TYPE_LIST,
+        )
+        .expect("load_function(big::add_one) must succeed");
+
+    let err = loader
+        .load_function(
+            &mut read_set,
+            &mut gas,
+            id_big,
+            name_read_field,
+            EMPTY_TYPE_LIST,
+        )
+        .err()
+        .expect("load_function(big::read_field) must fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<LayoutLimitError>(),
+            Some(LayoutLimitError::TypeTooLarge)
+        ),
+        "expected the type limit error, got: {err}"
+    );
 }

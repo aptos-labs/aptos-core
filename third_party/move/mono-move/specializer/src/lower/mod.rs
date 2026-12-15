@@ -3,7 +3,10 @@
 
 //! Lowers stackless execution IR to monomorphized micro-ops.
 
-use mono_move_core::{native::NativeABIError, ExecutionErrorKind, IntoExecutionError};
+use mono_move_core::{
+    native::NativeABIError, ExecutionErrorKind, IntoExecutionError, LayoutLimitError, TooLarge,
+    VMInternalError,
+};
 use thiserror::Error;
 
 pub mod context;
@@ -13,6 +16,10 @@ mod parallel_copy;
 mod translate;
 
 pub use context::{try_build_context, BuildContextOutcome, LoweringContext, LoweringOutcome};
+
+fn frame_too_large(_: TooLarge) -> VMInternalError {
+    LayoutLimitError::FrameTooLarge.into()
+}
 
 #[derive(Debug, Error)]
 enum LoweringError {
@@ -32,9 +39,6 @@ enum LoweringError {
 
     #[error("parallel copy stuck: found no copy cycle to break")]
     ParallelCopyNoProgress,
-
-    #[error("parallel copy scratch offset overflows u32")]
-    ParallelCopyScratchOverflow,
 
     // ---- GC layout derivation ----
     #[error("nominal type has no layout populated")]
@@ -59,7 +63,7 @@ enum LoweringError {
     #[error("a closure's captured values have no derivable layout")]
     CapturedLayoutNotDerivable,
 
-    #[error("a closure's captured values region overflows u32")]
+    #[error("a closure captures more than 64 values")]
     CapturedValuesOverflow,
 
     // ---- layout / size resolution ----
@@ -77,6 +81,9 @@ enum LoweringError {
 
     #[error("field index {pos} out of range for struct")]
     FieldIndexOutOfRange { pos: usize },
+
+    #[error("inline aggregate has {fields} fields but {ids} field layout ids")]
+    FieldLayoutIdCountMismatch { fields: usize, ids: usize },
 
     // ---- variant field resolution ----
     #[error("{op}: no derived layout for enum")]
@@ -209,7 +216,6 @@ impl IntoExecutionError for LoweringError {
             | ClosureSignatureNotFunction
             | TransferReadWithoutDef { .. }
             | ParallelCopyNoProgress
-            | ParallelCopyScratchOverflow
             | LayoutNotPopulated
             | TypeParamReachedGcLayout
             | LayoutIdUnresolved
@@ -222,6 +228,7 @@ impl IntoExecutionError for LoweringError {
             | NominalTypeNotStruct { .. }
             | FieldLayoutIdUnresolved { .. }
             | FieldIndexOutOfRange { .. }
+            | FieldLayoutIdCountMismatch { .. }
             | EnumLayoutNotDerived { .. }
             | VariantFieldIndexOutOfRange
             | VariantFieldHandleNoVariants
