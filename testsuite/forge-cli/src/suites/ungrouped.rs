@@ -95,14 +95,15 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
             Some(pq_slim_max_load_test(true, Some(6_000)))
         },
         "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms" => {
-            Some(pq_slim_delayed_proof_test())
+            Some(pq_slim_delayed_proof_test(true))
         },
         "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms_no_execution_limits" => {
-            Some(pq_slim_no_execution_limits_test())
+            Some(pq_slim_no_execution_limits_test(true))
         },
-        "pq_slim_paced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(0)),
-        "pq_slim_paced_falcon_delayed_qs_vote_750ms" => Some(pq_slim_qs_vote_test(750)),
-        "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_qs_vote_test(1_500)),
+        "pq_slim_paced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(true, 0)),
+        "pq_slim_unpaced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(false, 0)),
+        "pq_slim_paced_falcon_delayed_qs_vote_750ms" => Some(pq_slim_qs_vote_test(true, 750)),
+        "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_qs_vote_test(true, 1_500)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -492,8 +493,8 @@ fn pq_slim_max_load_test(paced: bool, max_block_txns_after_filtering: Option<u64
         .add_network_test(ReportConsensusRoundAdvances)
 }
 
-fn pq_slim_delayed_proof_test() -> ForgeConfig {
-    let mut suite = pq_slim_max_load_test(true, Some(6_000));
+fn pq_slim_delayed_proof_test(paced: bool) -> ForgeConfig {
+    let mut suite = pq_slim_max_load_test(paced, Some(6_000));
     let validator_config = suite.validator_override_node_config_fn.take();
     suite
         .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
@@ -506,8 +507,8 @@ fn pq_slim_delayed_proof_test() -> ForgeConfig {
         .add_network_test(ReportBlockTransactions)
 }
 
-fn pq_slim_no_execution_limits_test() -> ForgeConfig {
-    let mut suite = pq_slim_delayed_proof_test();
+fn pq_slim_no_execution_limits_test(paced: bool) -> ForgeConfig {
+    let mut suite = pq_slim_delayed_proof_test(paced);
     let configure_genesis = suite.genesis_helm_config_fn.take().unwrap();
     suite
         .without_execution_backpressure()
@@ -526,8 +527,8 @@ fn pq_slim_no_execution_limits_test() -> ForgeConfig {
         }))
 }
 
-fn pq_slim_qs_vote_test(batch_vote_delay_ms: u64) -> ForgeConfig {
-    let mut suite = pq_slim_no_execution_limits_test();
+fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
+    let mut suite = pq_slim_no_execution_limits_test(paced);
     let configure_validator = suite.validator_override_node_config_fn.take().unwrap();
     suite
         .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
@@ -1750,8 +1751,8 @@ mod tests {
 
     #[test]
     fn falcon_execution_limits_are_disabled_only_for_treatment() {
-        let control = pq_slim_delayed_proof_test();
-        let treatment = pq_slim_no_execution_limits_test();
+        let control = pq_slim_delayed_proof_test(true);
+        let treatment = pq_slim_no_execution_limits_test(true);
         let mut control_genesis = serde_yaml::Value::Mapping(Default::default());
         let mut treatment_genesis = control_genesis.clone();
         control.genesis_helm_config_fn.as_ref().unwrap()(&mut control_genesis);
@@ -1827,7 +1828,7 @@ mod tests {
             suite.build_node_helm_config_fn(false).unwrap()(&mut values);
             values
         };
-        let mut expected = render(pq_slim_no_execution_limits_test());
+        let mut expected = render(pq_slim_no_execution_limits_test(true));
         let quorum_store = &mut expected["validator"]["config"]["consensus"]["quorum_store"];
         // The Helm override omits values equal to the base configuration.
         quorum_store
