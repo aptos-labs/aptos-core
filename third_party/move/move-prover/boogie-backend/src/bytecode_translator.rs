@@ -29,6 +29,7 @@ use crate::{
     },
     options::BoogieOptions,
     spec_translator::{LabelInfo, SpecTranslator},
+    split_outcomes::{SplitProcedure, SplitProcedures},
 };
 use codespan::LineIndex;
 use codespan_reporting::diagnostic::Severity;
@@ -135,6 +136,8 @@ pub struct BoogieTranslator<'env> {
     /// Transition-guarded closure targets for which a pre-state-only
     /// `ensures_of` predicate (suffix `_pre`) has been emitted.
     pre_state_ensures_funs: RefCell<BTreeSet<QualifiedInstId<FunId>>>,
+    /// The verification procedures that Boogie checks one assertion at a time.
+    split_procedures: RefCell<SplitProcedures>,
 }
 
 pub struct FunctionTranslator<'env> {
@@ -267,7 +270,13 @@ impl<'env> BoogieTranslator<'env> {
             selected_theory: MonoSlice::default(),
             verification_root,
             pre_state_ensures_funs: RefCell::new(BTreeSet::new()),
+            split_procedures: RefCell::new(SplitProcedures::new()),
         }
+    }
+
+    /// The translated verification procedures that Boogie checks one assertion at a time.
+    pub fn into_split_procedures(self) -> SplitProcedures {
+        self.split_procedures.into_inner()
     }
 
     fn get_timeout(&self, fun_target: &FunctionTarget) -> usize {
@@ -6763,6 +6772,20 @@ impl FunctionTranslator<'_> {
                         format!("$verify_{}", flavor)
                     },
                 };
+                // The command-line option splits every procedure of the Boogie file.
+                if options.split_vcs_by_assert {
+                    self.parent.split_procedures.borrow_mut().insert(
+                        format!(
+                            "{}{}",
+                            boogie_function_name(fun_target.func_env, self.type_inst, &[]),
+                            suffix
+                        ),
+                        SplitProcedure {
+                            loc: fun_target.get_loc(),
+                            inconsistency: matches!(flavor, VerificationFlavor::Inconsistency(_)),
+                        },
+                    );
+                }
                 (suffix, attribs.join(""))
             },
         };
