@@ -102,6 +102,11 @@ pub const DISABLE_INVARIANTS_IN_BODY_PRAGMA: &str = "disable_invariants_in_body"
 /// to this function
 pub const DELEGATE_INVARIANTS_TO_CALLER_PRAGMA: &str = "delegate_invariants_to_caller";
 
+/// Pragma indicating that the `&mut` parameters of this function are accepted while under
+/// mutation: their data invariants are not assumed on entry and not checked at the call
+/// sites of the function. They are checked at the exit of the function as usual.
+pub const UNPACKED_MUT_PARAMS_PRAGMA: &str = "unpacked_mut_params";
+
 /// Pragma indicating that all loops within the scope of this pragma should be unrolled
 /// to a certain depth *when there are no invariants specified*
 pub const UNROLL_PRAGMA: &str = "unroll";
@@ -754,6 +759,7 @@ const FUNCTION_PRAGMAS: &[&str] = &[
     FRIEND_PRAGMA,
     DISABLE_INVARIANTS_IN_BODY_PRAGMA,
     DELEGATE_INVARIANTS_TO_CALLER_PRAGMA,
+    UNPACKED_MUT_PARAMS_PRAGMA,
     BV_PARAM_PROP,
     BV_RET_PROP,
     BV_INTERNAL_PRAGMA,

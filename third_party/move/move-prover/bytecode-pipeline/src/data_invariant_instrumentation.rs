@@ -12,7 +12,7 @@
 //! (which depends on the compilation scheme). It also handles PackRef/PackRefDeep
 //! instructions introduced by memory instrumentation, as well as the Pack instructions.
 
-use crate::options::ProverOptions;
+use crate::{data_invariant_escape::accepts_unpacked_mut_params, options::ProverOptions};
 use move_model::{
     ast,
     ast::{ConditionKind, Exp, ExpData, QuantKind, RewriteResult, TempIndex},
@@ -21,6 +21,7 @@ use move_model::{
     pragmas::{
         INTRINSIC_FUN_MAP_BORROW_MUT, INTRINSIC_FUN_MAP_BORROW_MUT_WITH_DEFAULT,
         INTRINSIC_FUN_MAP_ITER_BORROW_MUT, INTRINSIC_FUN_MAP_SPEC_GET, INTRINSIC_TYPE_MAP,
+        UNPACKED_MUT_PARAMS_PRAGMA,
     },
     ty::Type,
     well_known,
@@ -96,8 +97,53 @@ impl<'a> Instrumenter<'a> {
         let old_code = std::mem::take(&mut self.builder.data.code);
 
         // Instrument and generate new code
-        for bc in old_code {
-            self.instrument_bytecode(bc.clone());
+        let unpacked_mut_params = accepts_unpacked_mut_params(self.builder.fun_env);
+        let mut entry_assumptions = 0;
+        for (offset, bc) in old_code.into_iter().enumerate() {
+            if unpacked_mut_params && self.is_entry_assumption_for_mut_param(offset, &bc) {
+                // Keep the type assumption without the data invariant.
+                entry_assumptions += 1;
+                self.builder.emit(bc);
+            } else {
+                self.instrument_bytecode(bc);
+            }
+        }
+        if unpacked_mut_params && self.builder.data.variant.is_verified() {
+            // Callers skip their check for these parameters, so an entry assumption which
+            // was not recognized would leave the invariant assumed and checked nowhere.
+            let mut_params = (0..self.builder.fun_env.get_parameter_count())
+                .filter(|param| self.builder.get_local_type(*param).is_mutable_reference())
+                .count();
+            if entry_assumptions != mut_params {
+                self.builder.global_env().error(
+                    &self.builder.fun_env.get_loc(),
+                    &format!(
+                        "internal error: the entry assumption of a `&mut` parameter was not \
+                         found, which pragma `{}` requires",
+                        UNPACKED_MUT_PARAMS_PRAGMA
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether `bc` is the well-formedness assumption for a `&mut` parameter at function
+    /// entry. Well-formed instrumentation emits these assumptions at the start of the code,
+    /// one per parameter in parameter order.
+    fn is_entry_assumption_for_mut_param(&self, offset: usize, bc: &Bytecode) -> bool {
+        if offset >= self.builder.fun_env.get_parameter_count()
+            || !self.builder.get_local_type(offset).is_mutable_reference()
+        {
+            return false;
+        }
+        let Bytecode::Prop(_, PropKind::Assume, exp) = bc else {
+            return false;
+        };
+        match exp.as_ref() {
+            ExpData::Call(_, ast::Operation::WellFormed, args) => {
+                matches!(args[0].as_ref(), ExpData::Temporary(_, temp) if *temp == offset)
+            },
+            _ => false,
         }
     }
 

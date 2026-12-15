@@ -1,0 +1,24 @@
+Move prover returns: exiting with bytecode transformation errors
+error: pragma `unpacked_mut_params` is not supported for a `&mut` parameter whose type contains a type parameter
+  ┌─ tests/sources/functional/data_invariant_escape_pragma_err.move:7:5
+  │
+7 │     fun keep<T>(_x: &mut T) {}
+  │     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: pragma `unpacked_mut_params` is not supported for a native or intrinsic function
+   ┌─ tests/sources/functional/data_invariant_escape_pragma_err.move:34:5
+   │
+34 │     native fun keep(x: &mut P);
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: pragma `unpacked_mut_params` is not supported for a function with a loop
+   ┌─ tests/sources/functional/data_invariant_escape_pragma_err.move:49:5
+   │
+49 │ ╭     fun spin(s: &mut S, n: u64) {
+50 │ │         let i = 0;
+51 │ │         while (i < n) {
+52 │ │             s.x = s.x + 0;
+53 │ │             i = i + 1;
+54 │ │         }
+55 │ │     }
+   │ ╰─────^
