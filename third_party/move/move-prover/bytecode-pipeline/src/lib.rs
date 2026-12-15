@@ -1,6 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 pub mod clean_and_optimize;
+pub mod data_invariant_escape;
 pub mod data_invariant_instrumentation;
 pub mod eliminate_imm_refs;
 pub mod global_invariant_analysis;
