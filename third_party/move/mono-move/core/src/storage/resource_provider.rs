@@ -323,9 +323,37 @@ impl GroupSize {
 /// its metadata.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GroupSlot {
-    pub size: GroupSize,
+    size: GroupSize,
     /// [`None`] if no group is stored in the slot.
-    pub metadata: Option<StateValueMetadata>,
+    metadata: Option<StateValueMetadata>,
+}
+
+impl GroupSlot {
+    /// A slot with no group stored in it.
+    pub fn absent() -> Self {
+        Self::default()
+    }
+
+    /// A slot storing a group of size `size`, with `metadata`. An empty group
+    /// is not stored, so its slot is [`Self::absent`].
+    pub fn stored(size: GroupSize, metadata: StateValueMetadata) -> Self {
+        if size.bcs_size() == 0 {
+            return Self::absent();
+        }
+        Self {
+            size,
+            metadata: Some(metadata),
+        }
+    }
+
+    pub fn size(&self) -> GroupSize {
+        self.size
+    }
+
+    /// [`None`] if no group is stored in the slot.
+    pub fn metadata(&self) -> Option<&StateValueMetadata> {
+        self.metadata.as_ref()
+    }
 }
 
 /// What one member adds to its group's encoding.

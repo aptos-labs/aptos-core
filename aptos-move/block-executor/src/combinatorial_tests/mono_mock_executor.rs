@@ -666,21 +666,18 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
             };
             group_slot_reads.push((
                 *group_key,
-                GroupSizeOrMetadata::Size(slot_before.size.bcs_size() as u64),
+                GroupSizeOrMetadata::Size(slot_before.size().bcs_size() as u64),
             ));
             group_slot_reads.push((
                 *group_key,
-                GroupSizeOrMetadata::Metadata(slot_before.metadata.clone()),
+                GroupSizeOrMetadata::Metadata(slot_before.metadata().cloned()),
             ));
-            let Some(size) = self.group_size_after_writes(group_key, slot_before.size, &members)
+            let Some(size) = self.group_size_after_writes(group_key, slot_before.size(), &members)
             else {
                 return Ok(None);
             };
             // The spec chooses the metadata of the slots it writes.
-            let slot = GroupSlot {
-                size,
-                metadata: (size.bcs_size() != 0).then(|| metadata.clone()),
-            };
+            let slot = GroupSlot::stored(size, metadata.clone());
             let group_metadata = Arc::new(GroupMetadata::from_changes(
                 members
                     .keys()

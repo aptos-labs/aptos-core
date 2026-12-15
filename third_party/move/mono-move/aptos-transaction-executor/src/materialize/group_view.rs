@@ -54,7 +54,7 @@ impl GroupView {
     /// The write for the group's slot, whose members these are after a
     /// transaction took the slot from `slot_before` to `slot`.
     pub fn write_op(&self, slot_before: &GroupSlot, slot: &GroupSlot) -> Result<WriteOp, String> {
-        Ok(match (&slot_before.metadata, &slot.metadata) {
+        Ok(match (slot_before.metadata(), slot.metadata()) {
             (None, Some(metadata)) => WriteOp::creation(self.encode(), metadata.clone()),
             (Some(_), Some(metadata)) => WriteOp::modification(self.encode(), metadata.clone()),
             (Some(metadata), None) => WriteOp::deletion(metadata.clone()),
