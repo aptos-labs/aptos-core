@@ -75,14 +75,12 @@ pub(crate) fn execute<S: StateView + Sync>(
     let outcome = executor.execute_transaction(txn, aux_info);
     let unsupported = unsupported(&outcome);
     let vm_error = vm_error(&outcome).map(|err| format!("{:#}", err));
-    let materialized = outcome
-        .materialize(
-            &guard,
-            &data_provider,
-            env.features(),
-            TransactionAuxiliaryData::default(),
-        )
-        .map(|(output, _groups)| output);
+    let materialized = outcome.materialize(
+        &guard,
+        &data_provider,
+        env.features(),
+        TransactionAuxiliaryData::default(),
+    );
     Ok(V2Run {
         output: materialized.map_err(|e| anyhow!("failed to materialize V2 output: {}", e)),
         unsupported,

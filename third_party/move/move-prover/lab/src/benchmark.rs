@@ -17,7 +17,7 @@ use itertools::Itertools;
 use move_model::model::{FunctionEnv, GlobalEnv, ModuleEnv, VerificationScope};
 use move_prover::{
     check_errors, cli::Options, create_and_process_bytecode, create_init_num_operation_state,
-    generate_boogie, verify_boogie,
+    generate_boogie_with_split_procedures, verify_boogie,
 };
 use move_prover_boogie_backend::bytecode_translator::BoogieTranslator;
 use move_prover_bytecode_pipeline::options::ProverOptions;
@@ -279,7 +279,8 @@ impl Runner {
         }
 
         // Generate boogie code.
-        let code_writer = generate_boogie(env, &self.options, None, &targets)?;
+        let (code_writer, split_procedures) =
+            generate_boogie_with_split_procedures(env, &self.options, None, &targets)?;
         check_errors(
             env,
             &self.options,
@@ -289,11 +290,13 @@ impl Runner {
 
         // Verify boogie, measuring duration.
         let now = Instant::now();
-        verify_boogie(env, &self.options, &targets, code_writer)?;
+        let has_split_refutation =
+            verify_boogie(env, &self.options, &targets, code_writer, split_procedures)?;
 
-        // Determine result status.
+        // Determine result status. A failed check of a split procedure makes the run an error
+        // even beside timeouts, as a printed counterexample does without splitting.
         let status = if env.error_count() > 0 {
-            if env.has_diag("timeout") {
+            if env.has_diag("timeout") && !has_split_refutation {
                 "timeout"
             } else {
                 "errors"

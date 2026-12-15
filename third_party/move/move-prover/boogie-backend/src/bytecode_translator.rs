@@ -29,6 +29,7 @@ use crate::{
     },
     options::BoogieOptions,
     spec_translator::{LabelInfo, SpecTranslator},
+    split_outcomes::{SplitProcedure, SplitProcedures},
 };
 use codespan::LineIndex;
 use codespan_reporting::diagnostic::Severity;
@@ -50,8 +51,8 @@ use move_model::{
         QualifiedInstId, StructEnv, StructId,
     },
     pragmas::{
-        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA, TIMEOUT_PRAGMA,
-        VERIFY_DURATION_ESTIMATE_PRAGMA,
+        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA,
+        SPLIT_VCS_BY_ASSERT_PRAGMA, TIMEOUT_PRAGMA, VERIFY_DURATION_ESTIMATE_PRAGMA,
     },
     spec_derivation,
     spec_translator::wrap_mut_ref_spec_fun_inputs_deep,
@@ -135,6 +136,8 @@ pub struct BoogieTranslator<'env> {
     /// Transition-guarded closure targets for which a pre-state-only
     /// `ensures_of` predicate (suffix `_pre`) has been emitted.
     pre_state_ensures_funs: RefCell<BTreeSet<QualifiedInstId<FunId>>>,
+    /// The verification procedures that Boogie checks one assertion at a time.
+    split_procedures: RefCell<SplitProcedures>,
 }
 
 pub struct FunctionTranslator<'env> {
@@ -267,7 +270,13 @@ impl<'env> BoogieTranslator<'env> {
             selected_theory: MonoSlice::default(),
             verification_root,
             pre_state_ensures_funs: RefCell::new(BTreeSet::new()),
+            split_procedures: RefCell::new(SplitProcedures::new()),
         }
+    }
+
+    /// The translated verification procedures that Boogie checks one assertion at a time.
+    pub fn into_split_procedures(self) -> SplitProcedures {
+        self.split_procedures.into_inner()
     }
 
     fn get_timeout(&self, fun_target: &FunctionTarget) -> usize {
@@ -6717,6 +6726,16 @@ impl FunctionTranslator<'_> {
         emitln!(self.parent.writer);
     }
 
+    /// The value of `pragma split_vcs_by_assert` of this function, if given. It overrides the
+    /// command-line option, which splits every procedure, on all the function's verification
+    /// procedures, including the inconsistency check.
+    fn split_pragma(&self) -> Option<bool> {
+        self.fun_target.global_env().is_property_true(
+            &self.fun_target.func_env.get_spec().properties,
+            SPLIT_VCS_BY_ASSERT_PRAGMA,
+        )
+    }
+
     /// Return a string for a boogie procedure header. Use inline attribute and name
     /// suffix as indicated by `entry_point`.
     fn generate_function_sig(&self) {
@@ -6763,6 +6782,23 @@ impl FunctionTranslator<'_> {
                         format!("$verify_{}", flavor)
                     },
                 };
+                let pragma = self.split_pragma();
+                if let Some(split) = pragma {
+                    attribs.push(format!("{{:vcs_split_on_every_assert {}}} ", split));
+                }
+                if pragma.unwrap_or(options.split_vcs_by_assert) {
+                    self.parent.split_procedures.borrow_mut().insert(
+                        format!(
+                            "{}{}",
+                            boogie_function_name(fun_target.func_env, self.type_inst, &[]),
+                            suffix
+                        ),
+                        SplitProcedure {
+                            loc: fun_target.get_loc(),
+                            inconsistency: matches!(flavor, VerificationFlavor::Inconsistency(_)),
+                        },
+                    );
+                }
                 (suffix, attribs.join(""))
             },
         };
