@@ -647,14 +647,14 @@ impl<'a, S: TStateView<Key = KeyType<[u8; 32]>>> MockSession<'a, S> {
             }
             let group_slot = MockKey::Resource(*group_key);
             let size_before = match self.reader {
-                MockReader::Parallel(reader) => reader
-                    .read_group_size(&group_slot, || self.get_pre_block_group(group_key))?,
-                MockReader::Sequential(unsync_map) => {
-                    self.sequential_group_metadata(unsync_map, group_key)?.size()
+                MockReader::Parallel(reader) => {
+                    reader.read_group_size(&group_slot, || self.get_pre_block_group(group_key))?
                 },
+                MockReader::Sequential(unsync_map) => self
+                    .sequential_group_metadata(unsync_map, group_key)?
+                    .size(),
             };
-            let Some(size) = self.group_size_after_writes(group_key, size_before, &members)
-            else {
+            let Some(size) = self.group_size_after_writes(group_key, size_before, &members) else {
                 return Ok(None);
             };
             let group_metadata = Arc::new(GroupMetadata::from_changes(

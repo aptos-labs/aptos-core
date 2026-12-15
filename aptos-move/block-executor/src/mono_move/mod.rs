@@ -37,9 +37,7 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use aptos_vm_types::resolver::ResourceGroupSize;
 use bytes::Bytes;
-use group_chain::{
-    committed_value, post_commit_group_views, validate_size_before, GroupMetadata,
-};
+use group_chain::{committed_value, post_commit_group_views, validate_size_before, GroupMetadata};
 use mono_move_aptos_state_view_providers::StateViewModuleProvider;
 use mono_move_aptos_transaction_executor::{
     production_natives, AptosTransactionExecutor, DiscardReason, InterruptSource, NoInterrupts,

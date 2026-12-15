@@ -26,8 +26,7 @@ use mono_move_core::{
         InMemoryStorageKey, ResourceProvider, ResourceProviderError, StorageRead, Version,
     },
     types::InternedType,
-    GroupSize,
-    InterruptSource,
+    GroupSize, InterruptSource,
 };
 use mono_move_global_context::ExecutionGuard;
 use mono_move_runtime::SegmentedArena;

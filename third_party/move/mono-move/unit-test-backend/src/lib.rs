@@ -251,7 +251,7 @@ impl MonoMoveBackend {
                     }
                 },
                 Classification::Unsupported => None,
-                Classification::BackendError | Classification::Ran => {
+                Classification::BackendError | Classification::Ran | Classification::Diverged => {
                     return backend_error(format!("failed to finish the session: {err}"))
                 },
             },
