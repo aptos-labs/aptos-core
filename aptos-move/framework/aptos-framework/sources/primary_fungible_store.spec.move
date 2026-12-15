@@ -193,6 +193,11 @@ spec aptos_framework::primary_fungible_store {
         ensures exists<FungibleStore>(store_addr);
         ensures global<object::ObjectCore>(store_addr).owner == owner_addr;
         ensures !global<object::ObjectCore>(store_addr).allow_ungated_transfer;
+        // Only the resources at the new store's address are written.
+        modifies global<object::ObjectCore>(store_addr);
+        modifies global<object::Untransferable>(store_addr);
+        modifies global<FungibleStore>(store_addr);
+        modifies global<fungible_asset::ConcurrentFungibleBalance>(store_addr);
     }
 
     spec schema CreatePrimaryStoreAbortsIf<T> {

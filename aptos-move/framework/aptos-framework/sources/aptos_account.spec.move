@@ -75,6 +75,17 @@ spec aptos_framework::aptos_account {
         ensures account::spec_exists_at(auth_key);
         /// [high-level-req-2]
         ensures exists<fungible_asset::FungibleStore>(spec_apt_store_address(auth_key));
+        modifies global<account::Account>(auth_key);
+        include AptStoreModifies { owner: auth_key };
+    }
+
+    /// Creating or updating the APT primary store of `owner` only writes the resources at that store's address.
+    spec schema AptStoreModifies {
+        owner: address;
+        modifies global<object::ObjectCore>(spec_apt_store_address(owner));
+        modifies global<object::Untransferable>(spec_apt_store_address(owner));
+        modifies global<fungible_asset::FungibleStore>(spec_apt_store_address(owner));
+        modifies global<fungible_asset::ConcurrentFungibleBalance>(spec_apt_store_address(owner));
     }
     spec schema CreateAccountAbortsIf {
         use std::features;
@@ -92,10 +103,30 @@ spec aptos_framework::aptos_account {
     }
 
     spec transfer(source: &signer, to: address, amount: u64) {
+        use aptos_std::type_info;
+        use std::option;
+        pragma opaque;
         include CreateAccountTransferAbortsIf;
         include AptTransfer;
         /// [high-level-req-5.1]
         ensures account::spec_exists_at(to);
+        // An existing pairing of APT with its fungible asset never changes.
+        let paired = coin::spec_paired_metadata(type_info::type_of<AptosCoin>());
+        let post post_paired = coin::spec_paired_metadata(type_info::type_of<AptosCoin>());
+        ensures option::is_some(paired) ==> post_paired == paired;
+        let from_store = spec_apt_store_address(signer::address_of(source));
+        let to_store = spec_apt_store_address(to);
+        // A zero transfer leaves the balance of `to` unchanged, and the store of `source` is kept.
+        ensures amount == 0 ==> fungible_asset::spec_balance(to_store)
+            == if (old(exists<fungible_asset::FungibleStore>(to_store))) {
+                old(fungible_asset::spec_balance(to_store))
+            } else { 0 };
+        ensures old(exists<fungible_asset::FungibleStore>(from_store))
+            ==> exists<fungible_asset::FungibleStore>(from_store);
+        // Only the account of `to` and the APT stores of `source` and `to` change.
+        modifies global<account::Account>(to);
+        include AptStoreModifies { owner: signer::address_of(source) };
+        include AptStoreModifies { owner: to };
     }
 
     spec assert_account_exists(addr: address) {
@@ -266,6 +297,7 @@ spec aptos_framework::aptos_account {
         let store_addr = spec_apt_store_address(signer::address_of(account_signer));
         include RegisterAptAbortsIf { owner: signer::address_of(account_signer) };
         ensures exists<fungible_asset::FungibleStore>(store_addr);
+        include AptStoreModifies { owner: signer::address_of(account_signer) };
     }
 
     /// Creating the APT primary store of `owner` when it is missing.
@@ -284,6 +316,8 @@ spec aptos_framework::aptos_account {
 
     spec fungible_transfer_only(source: &signer, to: address, amount: u64) {
         include AptTransfer;
+        include AptStoreModifies { owner: signer::address_of(source) };
+        include AptStoreModifies { owner: to };
     }
 
     spec is_fungible_balance_at_least(account: address, amount: u64): bool {
