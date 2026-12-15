@@ -1793,9 +1793,17 @@ mod tests {
         };
         let mut expected = render(pq_slim_no_execution_limits_test());
         let quorum_store = &mut expected["validator"]["config"]["consensus"]["quorum_store"];
-        quorum_store["proof_broadcast_delay_ms"] = 0.into();
+        // The Helm override omits values equal to the base configuration.
+        quorum_store
+            .as_mapping_mut()
+            .unwrap()
+            .remove(&"proof_broadcast_delay_ms".into());
         quorum_store["batch_vote_delay_ms"] = 1500.into();
-        assert_eq!(render(pq_slim_delayed_qs_vote_test()), expected);
+        let actual = render(pq_slim_delayed_qs_vote_test());
+        assert_eq!(actual, expected);
+        let consensus: ConsensusConfig =
+            serde_yaml::from_value(actual["validator"]["config"]["consensus"].clone()).unwrap();
+        assert_eq!(consensus.quorum_store.proof_broadcast_delay_ms, 0);
     }
 
     #[test]
