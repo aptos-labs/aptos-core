@@ -29,7 +29,9 @@
 //! copy.
 //!
 //! Once no rollback can follow, [`ResourceReadWriteSet::drop_unchanged_writes`]
-//! demotes every copy that still equals its read.
+//! demotes every copy that still equals its read, and
+//! [`ResourceReadWriteSet::compute_write_sizes`] records the serialized size of
+//! each value still written and of each resource group written.
 //!
 //! # Checkpoints and the checkpoint counter
 //!
@@ -56,15 +58,18 @@
 //! never relocated.
 
 use crate::{
-    error::{GlobalStorageOp, RuntimeError},
+    error::{GlobalStorageOp, RuntimeError, RuntimeInvariantViolation},
     heap::RootScanner,
     invariant_violation,
     value_cmp::equals,
+    value_conv::bcs::serialized_size,
 };
 use hashbrown::{hash_map::EntryRef, HashMap};
 use mono_move_core::{
-    storage::resource_provider::InMemoryStorageKey, types::InternedType, LayoutProvider,
-    ResourceProvider, StorageRead, VMResult,
+    nominal_tag,
+    storage::resource_provider::{InMemoryStorageKey, Version},
+    types::InternedType,
+    GroupSize, LayoutProvider, ResourceProvider, StorageRead, VMResult,
 };
 use std::ptr::NonNull;
 
@@ -107,19 +112,60 @@ impl StorageWrite {
 pub struct Entry {
     pub read: StorageRead,
     pub write: StorageWrite,
+    /// Size of the BCS encoding of the value `write` holds. Zero until the
+    /// session ends, so only [`SessionEffects`] expose it.
+    ///
+    /// [`SessionEffects`]: crate::SessionEffects
+    write_bcs_size: usize,
     /// Extra metadata for this entry: the resource-group container this entry
     /// belongs to. [`None`] means this is not a resource group member. Used to
     /// place the write and to fetch the read from the right storage slot.
     pub group: Option<InternedType>,
 }
 
+/// A resource group whose members the transaction wrote. Its sizes are set
+/// when the session ends, so only [`SessionEffects`] expose them.
+///
+/// [`SessionEffects`]: crate::SessionEffects
+#[derive(Default)]
+pub struct GroupEntry {
+    /// The keys of the members written.
+    members: Vec<InMemoryStorageKey>,
+    /// The group's size before the transaction.
+    size_before: GroupSize,
+    /// The group's size after the transaction's writes, or [`None`] if the
+    /// written members' sizes do not add up to `size_before`.
+    size: Option<GroupSize>,
+}
+
+impl GroupEntry {
+    /// The keys of the members the transaction wrote.
+    pub fn members(&self) -> &[InMemoryStorageKey] {
+        &self.members
+    }
+
+    /// The group's size before the transaction.
+    pub fn size_before(&self) -> GroupSize {
+        self.size_before
+    }
+
+    /// The group's size after the transaction's writes, or [`None`] if the
+    /// written members' sizes do not add up to the size before, which only
+    /// reads inconsistent with each other cause.
+    pub fn size(&self) -> Option<GroupSize> {
+        self.size
+    }
+}
+
 /// The write an [`Entry`] contributes to the write set, by its `(read, write)`
 /// pair.
 pub enum WriteClass {
-    /// Did not exist before, now does. Carries the value pointer to serialize.
-    Creation(NonNull<u8>),
-    /// Existed before, now modified. Carries the value pointer to serialize.
-    Modification(NonNull<u8>),
+    /// Did not exist before, now does. Carries the value pointer to serialize
+    /// and the size of its BCS encoding.
+    Creation { ptr: NonNull<u8>, bcs_size: usize },
+    /// Existed before, now modified. Carries the value pointer to serialize
+    /// and the size of its BCS encoding.
+    Modification { ptr: NonNull<u8>, bcs_size: usize },
     /// Existed before, now moved out.
     Deletion,
 }
@@ -143,7 +189,7 @@ impl Entry {
     pub(crate) fn exists(&self) -> bool {
         match self.write {
             StorageWrite::NotModified => match self.read {
-                StorageRead::DoesNotExist => false,
+                StorageRead::DoesNotExist { .. } => false,
                 StorageRead::ExternalHeap { .. } => true,
             },
             StorageWrite::Deleted { .. } => false,
@@ -156,14 +202,17 @@ impl Entry {
     pub fn write_class(&self) -> Option<WriteClass> {
         match self.write {
             StorageWrite::NotModified => None,
-            StorageWrite::LocalHeap { ptr, .. } => Some(match self.read {
-                StorageRead::DoesNotExist => WriteClass::Creation(ptr),
-                StorageRead::ExternalHeap { .. } => WriteClass::Modification(ptr),
-            }),
+            StorageWrite::LocalHeap { ptr, .. } => {
+                let bcs_size = self.write_bcs_size;
+                Some(match self.read {
+                    StorageRead::DoesNotExist { .. } => WriteClass::Creation { ptr, bcs_size },
+                    StorageRead::ExternalHeap { .. } => WriteClass::Modification { ptr, bcs_size },
+                })
+            },
             StorageWrite::Deleted { .. } => match self.read {
                 // Published and then removed in the same transaction: the
                 // on-chain slot never existed, so this is not a write.
-                StorageRead::DoesNotExist => None,
+                StorageRead::DoesNotExist { .. } => None,
                 StorageRead::ExternalHeap { .. } => Some(WriteClass::Deletion),
             },
         }
@@ -175,7 +224,7 @@ impl Entry {
     pub(crate) fn as_ptr(&self) -> Option<NonNull<u8>> {
         match self.write {
             StorageWrite::NotModified => match self.read {
-                StorageRead::DoesNotExist => None,
+                StorageRead::DoesNotExist { .. } => None,
                 StorageRead::ExternalHeap { ptr, .. } => Some(ptr),
             },
             StorageWrite::Deleted { .. } => None,
@@ -192,7 +241,7 @@ impl Entry {
     pub(crate) fn as_ptr_mut(&self, current_epoch: CheckpointCounter) -> Option<EntryPtr> {
         match self.write {
             StorageWrite::NotModified => match self.read {
-                StorageRead::DoesNotExist => None,
+                StorageRead::DoesNotExist { .. } => None,
                 StorageRead::ExternalHeap { ptr, .. } => Some(EntryPtr::NonWritable(ptr)),
             },
             StorageWrite::Deleted { .. } => None,
@@ -227,17 +276,14 @@ struct Checkpoint {
 pub struct ResourceReadWriteSet {
     /// Reads and writes to the global storage.
     ///
-    /// This is a hash map, so iteration order is non-deterministic. Every place
-    /// that iterates `entries` must not depend on that order:
-    ///   - read-set validation (Block-STM) only checks each entry, so order
-    ///     does not matter;
-    ///   - aggregation (such as gas) must use a commutative combine so the
-    ///     result is order-independent;
-    ///   - producing the final write set must sort the entries into a
-    ///     deterministic order before emitting them.
-    // TODO(correctness):
-    //   Make sure we have a deterministic iteration API and write-set
-    //   generation.
+    /// This is a hash map, so iteration order is non-deterministic. Both
+    /// iteration APIs, [`Self::reads_unordered`] and [`Self::writes_unordered`],
+    /// say so in their name, and every consumer either collects into an
+    /// order-independent container or sorts before emitting:
+    ///   - read-set validation (Block-STM) checks each entry independently;
+    ///   - the write set is collected into a `BTreeMap` keyed by state key
+    ///     before it becomes a `WriteSet`;
+    ///   - aggregation (such as gas) must use a commutative combine.
     //
     // Kept as a hash map: `InMemoryStorageKey` holds an `InternedType` (an
     // arena pointer, not `Ord`), so a `BTreeMap` is not an option, and the
@@ -245,6 +291,12 @@ pub struct ResourceReadWriteSet {
     // which only clones the key on a miss.
     #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
     entries: HashMap<InMemoryStorageKey, Entry>,
+    /// Each resource group this transaction wrote, by the group's own key.
+    /// Collected when the session ends.
+    //
+    // A hash map for the same reasons as `entries`.
+    #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
+    groups: HashMap<InMemoryStorageKey, GroupEntry>,
     /// Undo log of writes originating from older epochs. Used for rolling back
     /// to older checkpoints.
     journal: Vec<JournalEntry>,
@@ -436,8 +488,9 @@ impl ResourceReadWriteSet {
 
     /// Yields each entry that is a write, with its [`WriteClass`] and the
     /// resource-group container it belongs to (or [`None`] for an own slot).
-    /// Callers must sort before emitting.
-    pub fn writes_unordered(
+    /// The sizes are only set once the session ended. Callers must sort before
+    /// emitting.
+    pub(crate) fn writes_unordered(
         &self,
     ) -> impl Iterator<Item = (&InMemoryStorageKey, WriteClass, Option<InternedType>)> {
         self.entries
@@ -447,7 +500,7 @@ impl ResourceReadWriteSet {
 
     /// Demotes to `NotModified` every local copy that still equals the value
     /// it was copied from, so a mutable borrow that changed nothing is not a
-    /// write.
+    /// write, then collects the resource groups written.
     ///
     /// Terminal: it discards state the undo journal would need, so no rollback
     /// may follow.
@@ -476,7 +529,87 @@ impl ResourceReadWriteSet {
                 entry.write = StorageWrite::NotModified;
             }
         }
+        self.collect_written_groups();
         Ok(())
+    }
+
+    /// Records, for each resource group this transaction wrote, the members it
+    /// wrote.
+    fn collect_written_groups(&mut self) {
+        self.groups.clear();
+        for (key, entry) in &self.entries {
+            if let (Some(group_ty), Some(_)) = (entry.group, entry.write_class()) {
+                self.groups
+                    .entry(InMemoryStorageKey::resource_group(key.address(), group_ty))
+                    .or_default()
+                    .members
+                    .push(key.clone());
+            }
+        }
+    }
+
+    /// Records the size of the BCS encoding of every written value, and the
+    /// size of every written resource group before and after its writes, as
+    /// `provider` serves the size before.
+    ///
+    /// Terminal: a later mutation would make the sizes stale.
+    ///
+    /// TODO(metering): refactor this pass so it includes metadata calculation.
+    /// Charging for the write set needs these sizes before the epilogue, which
+    /// can still write, so they have to be computed before it and again after
+    /// it, ideally without serializing the same values twice.
+    ///
+    /// TODO(correctness): a payload can write a closure whose captured layout
+    /// exceeds V1's bounds. Serializing it fails here, and the caller treats
+    /// that as a VM bug, so even a speculative incarnation aborts the block.
+    /// V1 fails the payload with `VALUE_SERIALIZATION_ERROR` instead. Do the
+    /// same once this pass runs before the epilogue. A closure over a function
+    /// that is not persistent cannot reach a write, since the verifier gives
+    /// it no `store`, so that case should be an invariant violation here. The
+    /// `bcs` natives must keep aborting on it, as in V1.
+    ///
+    /// # Safety
+    ///
+    /// Every entry's pointers hold initialized values of the type at its key.
+    pub(crate) unsafe fn compute_write_sizes<T: LayoutProvider + ?Sized>(
+        &mut self,
+        layouts: &T,
+        provider: &dyn ResourceProvider,
+    ) -> VMResult<()> {
+        for (key, entry) in self.entries.iter_mut() {
+            if let StorageWrite::LocalHeap { ptr, .. } = entry.write {
+                // SAFETY: forwarded from this function's contract.
+                entry.write_bcs_size =
+                    unsafe { serialized_size(layouts, ptr.as_ptr(), key.value_ty()) }?;
+            }
+        }
+        for (group_key, group) in self.groups.iter_mut() {
+            group.size_before = provider.get_resource_group_size(group_key)?;
+            group.size = group_size_after_writes(&self.entries, group.size_before, &group.members)?;
+        }
+        Ok(())
+    }
+
+    /// Yields each resource group this transaction wrote, by the group's own
+    /// key. Empty until the session ends. Callers must not depend on the
+    /// order.
+    pub(crate) fn written_groups_unordered(
+        &self,
+    ) -> impl Iterator<Item = (&InMemoryStorageKey, &GroupEntry)> {
+        self.groups.iter()
+    }
+
+    /// Yields every key the transaction read, with the version it observed and
+    /// the resource-group container it was read from ([`None`] for an own slot).
+    ///
+    /// Every entry carries a read: an entry is only created by fetching from the
+    /// provider, and neither rollback nor any later write ever clears one.
+    pub fn reads_unordered(
+        &self,
+    ) -> impl Iterator<Item = (&InMemoryStorageKey, Version, Option<InternedType>)> {
+        self.entries
+            .iter()
+            .map(|(key, entry)| (key, entry.read.version(), entry.group))
     }
 
     /// Save the current state and advance the epoch. A subsequent roll back
@@ -562,6 +695,48 @@ impl ResourceReadWriteSet {
     }
 }
 
+/// The size of a group of size `size` once the writes to `members` apply:
+/// each member's size as read is counted out, and its size as written is
+/// counted in. [`None`] if the sizes do not add up.
+// The hash map is `ResourceReadWriteSet::entries`; see the rationale there.
+#[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
+fn group_size_after_writes(
+    entries: &HashMap<InMemoryStorageKey, Entry>,
+    mut size: GroupSize,
+    members: &[InMemoryStorageKey],
+) -> VMResult<Option<GroupSize>> {
+    for key in members {
+        let Some(entry) = entries.get(key) else {
+            invariant_violation!(Unreachable(format!(
+                "group member at {} has no entry",
+                key.address()
+            )));
+        };
+        let tag_len = match nominal_tag(key.value_ty()).map(|tag| bcs::serialized_size(&tag)) {
+            Ok(Ok(tag_len)) => tag_len,
+            Ok(Err(err)) => invariant_violation!(Unreachable(format!(
+                "failed to size a group member's tag: {err}"
+            ))),
+            Err(err) => {
+                invariant_violation!(Unreachable(format!("group member has no tag: {err:#}")))
+            },
+        };
+        let written = match entry.write_class() {
+            Some(
+                WriteClass::Creation { bcs_size, .. } | WriteClass::Modification { bcs_size, .. },
+            ) => Some(bcs_size),
+            Some(WriteClass::Deletion) | None => None,
+        };
+        if size
+            .replace_member(tag_len, entry.read.bcs_size(), written)
+            .is_none()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(size))
+}
+
 /// Looks up the resource entry, materializing it as a read and recording in
 /// the read-set.
 // The hash map is `ResourceReadWriteSet::entries`; see the rationale there.
@@ -573,12 +748,26 @@ fn get_or_create_resource_entry<'a>(
     group: Option<InternedType>,
 ) -> Result<&'a mut Entry, RuntimeError> {
     match entries.entry_ref(key) {
-        EntryRef::Occupied(entry) => Ok(entry.into_mut()),
+        EntryRef::Occupied(entry) => {
+            // The write set places a write by the group recorded on the entry,
+            // so a key that resolved to two different groups would silently
+            // write to the wrong slot.
+            if entry.get().group != group {
+                return Err(RuntimeError::InvariantViolation(
+                    RuntimeInvariantViolation::Unreachable(format!(
+                        "resource at {} was read both inside and outside a resource group",
+                        key.address()
+                    )),
+                ));
+            }
+            Ok(entry.into_mut())
+        },
         EntryRef::Vacant(entry) => {
             let read = provider.get_resource(key, group)?;
             Ok(entry.insert(Entry {
                 read,
                 write: StorageWrite::NotModified,
+                write_bcs_size: 0,
                 group,
             }))
         },
@@ -591,10 +780,15 @@ mod tests {
     use crate::{heap::Heap, write_object_header};
     use mono_move_alloc::GlobalArenaPtr;
     use mono_move_core::{
-        storage::resource_provider::ResourceProviderError, types::Type, DescriptorId, ReadPin,
-        ValueLayoutTable, OBJECT_HEADER_SIZE,
+        intern_type_tag, storage::resource_provider::ResourceProviderError, types::Type,
+        DescriptorId, ReadPin, ValueLayoutTable, OBJECT_HEADER_SIZE,
     };
-    use move_core_types::account_address::AccountAddress;
+    use mono_move_global_context::GlobalContext;
+    use move_core_types::{
+        account_address::AccountAddress,
+        identifier::Identifier,
+        language_storage::{StructTag, TypeTag},
+    };
     use shared_dsa::UnorderedMap;
     use std::sync::Arc;
 
@@ -652,11 +846,20 @@ mod tests {
     impl ReadPin for TestPin {}
 
     fn ext_read(ptr: NonNull<u8>) -> StorageRead {
+        sized_ext_read(ptr, 0)
+    }
+
+    fn sized_ext_read(ptr: NonNull<u8>, bcs_size: usize) -> StorageRead {
         StorageRead::ExternalHeap {
             ptr,
-            version: 0,
+            bcs_size,
+            version: None,
             pin: Arc::new(TestPin),
         }
+    }
+
+    fn dne() -> StorageRead {
+        StorageRead::DoesNotExist { version: None }
     }
 
     /// Minimal in-crate provider: keys present here are external (committed)
@@ -686,8 +889,15 @@ mod tests {
         ) -> Result<StorageRead, ResourceProviderError> {
             Ok(match self.external.get(key) {
                 Some(&ptr) => ext_read(ptr),
-                None => StorageRead::DoesNotExist,
+                None => dne(),
             })
+        }
+
+        fn get_resource_group_size(
+            &self,
+            _group_key: &InMemoryStorageKey,
+        ) -> Result<GroupSize, ResourceProviderError> {
+            Ok(GroupSize::default())
         }
     }
 
@@ -695,6 +905,7 @@ mod tests {
         Entry {
             read,
             write,
+            write_bcs_size: 0,
             group: None,
         }
     }
@@ -705,14 +916,10 @@ mod tests {
     fn exists_reflects_read_and_write_state() {
         let p = fake_ptr(0x10);
         // An unmodified entry follows its read.
-        assert!(!entry(StorageRead::DoesNotExist, StorageWrite::NotModified).exists());
+        assert!(!entry(dne(), StorageWrite::NotModified).exists());
         assert!(entry(ext_read(p), StorageWrite::NotModified).exists());
         // A local write means present, regardless of the read.
-        assert!(entry(StorageRead::DoesNotExist, StorageWrite::LocalHeap {
-            ptr: p,
-            epoch: 0
-        })
-        .exists());
+        assert!(entry(dne(), StorageWrite::LocalHeap { ptr: p, epoch: 0 }).exists());
         // Deletion shadows any read.
         assert!(!entry(ext_read(p), StorageWrite::Deleted { epoch: 0 }).exists());
     }
@@ -728,17 +935,14 @@ mod tests {
             Some(ext)
         );
         assert_eq!(
-            entry(StorageRead::DoesNotExist, StorageWrite::LocalHeap {
+            entry(dne(), StorageWrite::LocalHeap {
                 ptr: local,
                 epoch: 0
             })
             .as_ptr(),
             Some(local)
         );
-        assert_eq!(
-            entry(StorageRead::DoesNotExist, StorageWrite::NotModified).as_ptr(),
-            None
-        );
+        assert_eq!(entry(dne(), StorageWrite::NotModified).as_ptr(), None);
         assert_eq!(
             entry(ext_read(ext), StorageWrite::Deleted { epoch: 0 }).as_ptr(),
             None
@@ -757,7 +961,7 @@ mod tests {
         // A local write in the current epoch is writable in place.
         assert!(matches!(
             entry(
-                StorageRead::DoesNotExist,
+                dne(),
                 StorageWrite::LocalHeap { ptr: local, epoch: 5 }
             )
             .as_ptr_mut(5),
@@ -766,19 +970,17 @@ mod tests {
         // A local write from an older epoch needs a copy.
         assert!(matches!(
             entry(
-                StorageRead::DoesNotExist,
+                dne(),
                 StorageWrite::LocalHeap { ptr: local, epoch: 4 }
             )
             .as_ptr_mut(5),
             Some(EntryPtr::NonWritable(p)) if p == local
         ));
         // Deleted / absent have no pointer.
-        assert!(entry(StorageRead::DoesNotExist, StorageWrite::Deleted {
-            epoch: 0
-        })
-        .as_ptr_mut(0)
-        .is_none());
-        assert!(entry(StorageRead::DoesNotExist, StorageWrite::NotModified)
+        assert!(entry(dne(), StorageWrite::Deleted { epoch: 0 })
+            .as_ptr_mut(0)
+            .is_none());
+        assert!(entry(dne(), StorageWrite::NotModified)
             .as_ptr_mut(0)
             .is_none());
     }
@@ -879,6 +1081,31 @@ mod tests {
             rws.try_borrow_global_mut(&provider, &k, None),
             Ok(EntryPtr::Writable(p)) if p == local
         ));
+    }
+
+    #[test]
+    fn groups_collect_only_written_members() {
+        // Any interned type stands in for the group's container type.
+        static GROUP_TY: Type = Type::U8;
+        let group = GlobalArenaPtr::from_static(&GROUP_TY);
+        let provider = Provider::empty();
+        let mut rws = ResourceReadWriteSet::new();
+        // At address 1, one member is only read and another is published.
+        rws.exists(&provider, &key_a(1), Some(group)).unwrap();
+        rws.move_to(&provider, &key_b(1), Some(group), fake_ptr(0x70))
+            .unwrap();
+        // At address 2, the group is only read.
+        rws.exists(&provider, &key_a(2), Some(group)).unwrap();
+
+        rws.collect_written_groups();
+        let groups = rws
+            .written_groups_unordered()
+            .map(|(group_key, group)| (group_key.clone(), group.members().to_vec()))
+            .collect::<Vec<_>>();
+        assert_eq!(groups, vec![(
+            InMemoryStorageKey::resource_group(addr(1), group),
+            vec![key_b(1)]
+        )]);
     }
 
     #[test]
@@ -1110,17 +1337,17 @@ mod tests {
         let deleted = || StorageWrite::Deleted { epoch: 0 };
 
         // Untouched / read-only: no write.
-        assert!(class_of(StorageRead::DoesNotExist, StorageWrite::NotModified).is_none());
+        assert!(class_of(dne(), StorageWrite::NotModified).is_none());
         assert!(class_of(ext(), StorageWrite::NotModified).is_none());
         // Published this txn -> Creation.
         assert!(matches!(
-            class_of(StorageRead::DoesNotExist, local()),
-            Some(WriteClass::Creation(_))
+            class_of(dne(), local()),
+            Some(WriteClass::Creation { .. })
         ));
         // Pre-existing + local write -> Modification.
         assert!(matches!(
             class_of(ext(), local()),
-            Some(WriteClass::Modification(_))
+            Some(WriteClass::Modification { .. })
         ));
         // Pre-existing + deleted -> Deletion.
         assert!(matches!(
@@ -1128,7 +1355,7 @@ mod tests {
             Some(WriteClass::Deletion)
         ));
         // Published then removed within the txn: net no-op, not a write.
-        assert!(class_of(StorageRead::DoesNotExist, deleted()).is_none());
+        assert!(class_of(dne(), deleted()).is_none());
     }
 
     /// Borrows `key` mutably over a stored `before`, commits `copy` as the
@@ -1158,7 +1385,7 @@ mod tests {
         let mut rws = ResourceReadWriteSet::new();
         rws.entries.insert(
             key_a(1),
-            entry(StorageRead::DoesNotExist, StorageWrite::LocalHeap {
+            entry(dne(), StorageWrite::LocalHeap {
                 ptr: u64_ptr(&value),
                 epoch: 0,
             }),
@@ -1174,6 +1401,101 @@ mod tests {
         // SAFETY: every pointer holds a live `u64`, which is `TY_A`.
         unsafe { rws.drop_unchanged_writes(&layouts) }.unwrap();
         assert_eq!(rws.writes_unordered().count(), 2);
+    }
+
+    #[test]
+    fn write_sizes_cover_creations_and_modifications() {
+        let value = 7u64;
+        let mut rws = ResourceReadWriteSet::new();
+        for (key, read) in [(key_a(1), dne()), (key_a(2), ext_read(u64_ptr(&value)))] {
+            rws.entries.insert(
+                key,
+                entry(read, StorageWrite::LocalHeap {
+                    ptr: u64_ptr(&value),
+                    epoch: 0,
+                }),
+            );
+        }
+        rws.entries.insert(
+            key_a(3),
+            entry(ext_read(u64_ptr(&value)), StorageWrite::Deleted {
+                epoch: 0,
+            }),
+        );
+
+        let layouts = ValueLayoutTable::new();
+        // SAFETY: every pointer holds a live `u64`, which is `TY_A`.
+        unsafe { rws.compute_write_sizes(&layouts, &Provider::empty()) }.unwrap();
+        let mut sizes = rws
+            .writes_unordered()
+            .map(|(_, class, _)| match class {
+                WriteClass::Creation { bcs_size, .. }
+                | WriteClass::Modification { bcs_size, .. } => Some(bcs_size),
+                WriteClass::Deletion => None,
+            })
+            .collect::<Vec<_>>();
+        sizes.sort();
+        assert_eq!(sizes, vec![None, Some(8), Some(8)]);
+    }
+
+    #[test]
+    fn group_size_follows_member_writes() {
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = ctx.try_execution_context(0).unwrap();
+        let [created, modified, deleted, untouched] =
+            ["Created", "Modified", "Deleted", "Untouched"].map(|name| {
+                let tag = TypeTag::Struct(Box::new(StructTag {
+                    address: AccountAddress::ONE,
+                    module: Identifier::new("m").unwrap(),
+                    name: Identifier::new(name).unwrap(),
+                    type_args: vec![],
+                }));
+                InMemoryStorageKey::Resource {
+                    address: addr(1),
+                    ty: intern_type_tag(&tag, &guard).unwrap(),
+                }
+            });
+        let tag_len = |key: &InMemoryStorageKey| {
+            bcs::serialized_size(&nominal_tag(key.value_ty()).unwrap()).unwrap()
+        };
+
+        let ptr = fake_ptr(0x80);
+        let local = StorageWrite::LocalHeap { ptr, epoch: 0 };
+        let mut rws = ResourceReadWriteSet::new();
+        rws.entries.insert(created.clone(), Entry {
+            write_bcs_size: 3,
+            ..entry(dne(), local)
+        });
+        rws.entries.insert(modified.clone(), Entry {
+            write_bcs_size: 2,
+            ..entry(sized_ext_read(ptr, 5), local)
+        });
+        rws.entries.insert(
+            deleted.clone(),
+            entry(sized_ext_read(ptr, 4), StorageWrite::Deleted { epoch: 0 }),
+        );
+        let written = [created.clone(), modified.clone(), deleted.clone()];
+
+        let before = GroupSize::from_members([
+            (tag_len(&modified), 5),
+            (tag_len(&deleted), 4),
+            (tag_len(&untouched), 6),
+        ]);
+        let after = GroupSize::from_members([
+            (tag_len(&created), 3),
+            (tag_len(&modified), 2),
+            (tag_len(&untouched), 6),
+        ]);
+        assert_eq!(
+            group_size_after_writes(&rws.entries, before, &written).unwrap(),
+            Some(after)
+        );
+
+        // A group that does not hold the members read cannot lose them.
+        assert_eq!(
+            group_size_after_writes(&rws.entries, GroupSize::default(), &written).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1213,14 +1535,16 @@ mod tests {
         rws.entries.insert(k_ext.clone(), Entry {
             read: ext_read(ext),
             write: StorageWrite::NotModified,
+            write_bcs_size: 0,
             group: None,
         });
         rws.entries.insert(k_local.clone(), Entry {
-            read: StorageRead::DoesNotExist,
+            read: dne(),
             write: StorageWrite::LocalHeap {
                 ptr: local,
                 epoch: 0,
             },
+            write_bcs_size: 0,
             group: None,
         });
 
@@ -1229,7 +1553,7 @@ mod tests {
         // The external read is owned by the provider and must not be relocated.
         match rws.entries[&k_ext].read {
             StorageRead::ExternalHeap { ptr, .. } => assert_eq!(ptr, ext),
-            StorageRead::DoesNotExist => panic!("external read must survive the scan"),
+            StorageRead::DoesNotExist { .. } => panic!("external read must survive the scan"),
         }
         // The local write is relocated into to-space, payload preserved.
         match rws.entries[&k_local].write {

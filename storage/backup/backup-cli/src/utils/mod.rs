@@ -383,6 +383,13 @@ impl RestoreRunMode {
         }
     }
 
+    pub fn get_restore_tree_version(&self) -> Result<Option<Version>> {
+        match self {
+            Self::Restore { restore_handler } => restore_handler.get_restore_tree_version(),
+            Self::Verify => Ok(None),
+        }
+    }
+
     pub fn get_state_snapshot_before(&self, version: Version) -> Option<(Version, HashValue)> {
         match self {
             RestoreRunMode::Restore { restore_handler } => restore_handler
