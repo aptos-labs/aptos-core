@@ -13,7 +13,9 @@ use crate::{
         TPayloadManager,
     },
     quorum_store::{
-        batch_coordinator::{BatchCoordinator, BatchCoordinatorCommand, BatchCoordinatorQueueKey},
+        batch_coordinator::{
+            BatchCoordinator, BatchCoordinatorCommand, BatchCoordinatorQueueKey, DelayedBatchVotes,
+        },
         batch_generator::{BackPressure, BatchGenerator, BatchGeneratorCommand},
         batch_requester::BatchRequester,
         batch_store::{BatchReader, BatchReaderImpl, BatchStore},
@@ -154,6 +156,7 @@ pub struct InnerBuilder {
         Vec<aptos_channel::Receiver<BatchCoordinatorQueueKey, BatchCoordinatorCommand>>,
     batch_store: Option<Arc<BatchStore>>,
     batch_reader: Option<Arc<dyn BatchReader>>,
+    delayed_batch_votes: Option<Arc<DelayedBatchVotes>>,
     broadcast_proofs: bool,
     consensus_key: Arc<PrivateKey>,
 }
@@ -203,6 +206,14 @@ impl InnerBuilder {
             remote_batch_coordinator_cmd_rx.push(batch_coordinator_cmd_rx);
         }
 
+        let delayed_batch_votes = (config.batch_vote_delay_ms > 0).then(|| {
+            Arc::new(DelayedBatchVotes::new(
+                Duration::from_millis(config.batch_vote_delay_ms),
+                config.channel_size,
+                config.receiver_max_num_batches,
+            ))
+        });
+
         Self {
             epoch,
             author,
@@ -233,6 +244,7 @@ impl InnerBuilder {
             remote_batch_coordinator_cmd_rx,
             batch_store: None,
             batch_reader: None,
+            delayed_batch_votes,
             broadcast_proofs,
             consensus_key,
         }
@@ -339,7 +351,8 @@ impl InnerBuilder {
                 self.config.receiver_max_total_bytes as u64,
                 self.config.batch_expiry_gap_when_init_usecs,
                 self.transaction_filter_config.clone(),
-            );
+            )
+            .with_delayed_batch_votes(self.delayed_batch_votes.clone());
             #[allow(unused_variables)]
             let name = format!("batch_coordinator-{}", i);
             spawn_named!(
@@ -463,14 +476,17 @@ impl InnerBuilder {
         let batch_reader = monitor!("qs_create_batch_store", self.create_batch_store());
 
         (
-            Arc::from(QuorumStorePayloadManager::new(
-                batch_reader,
-                // TODO: remove after splitting out clean requests
-                Box::new(QuorumStoreCommitNotifier::new(self.coordinator_tx.clone())),
-                consensus_publisher,
-                self.verifier.get_ordered_account_addresses(),
-                self.verifier.address_to_validator_index().clone(),
-            )),
+            Arc::from(
+                QuorumStorePayloadManager::new(
+                    batch_reader,
+                    // TODO: remove after splitting out clean requests
+                    Box::new(QuorumStoreCommitNotifier::new(self.coordinator_tx.clone())),
+                    consensus_publisher,
+                    self.verifier.get_ordered_account_addresses(),
+                    self.verifier.address_to_validator_index().clone(),
+                )
+                .with_delayed_batch_votes(self.delayed_batch_votes.clone()),
+            ),
             Some(self.quorum_store_msg_tx.clone()),
         )
     }

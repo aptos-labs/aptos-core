@@ -29,6 +29,9 @@ pub trait TPayloadManager: Send + Sync {
     /// transactions in the block's payload are no longer required for consensus.
     fn notify_commit(&self, block_timestamp: u64, payloads: Vec<Payload>);
 
+    /// Notify Quorum Store of a block stored with its quorum certificate.
+    fn notify_block_certified(&self, _block: &Block) {}
+
     /// Prefetch the data for a payload. This is used to ensure that the data for a payload is
     /// available when block is executed.
     fn prefetch_payload_data(&self, payload: &Payload, author: Author, timestamp: u64);

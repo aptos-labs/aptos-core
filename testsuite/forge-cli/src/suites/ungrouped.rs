@@ -100,6 +100,7 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms_no_execution_limits" => {
             Some(pq_slim_no_execution_limits_test())
         },
+        "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_delayed_qs_vote_test()),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -523,6 +524,16 @@ fn pq_slim_no_execution_limits_test() -> ForgeConfig {
         }))
 }
 
+fn pq_slim_delayed_qs_vote_test() -> ForgeConfig {
+    let mut suite = pq_slim_no_execution_limits_test();
+    let configure_validator = suite.validator_override_node_config_fn.take().unwrap();
+    suite.with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
+        configure_validator(config, base_config);
+        config.consensus.quorum_store.proof_broadcast_delay_ms = 0;
+        config.consensus.quorum_store.batch_vote_delay_ms = 1_500;
+    }))
+}
+
 struct ReportBlockTransactions;
 
 impl Test for ReportBlockTransactions {
@@ -571,7 +582,7 @@ impl Test for ReportDelayedProofs {
 impl NetworkTest for ReportDelayedProofs {
     async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
         let swarm = ctx.ctx.lock().await.swarm.clone();
-        let query = r#"sum by (outcome) (quorum_store_delayed_proof_count{role="validator"})"#;
+        let query = r#"sum by (__name__, outcome) ({__name__=~"quorum_store_delayed_(proof|batch_vote)_count",role="validator"})"#;
         let report = match swarm.read().await.query_metrics(query, None, None).await {
             Ok(metrics) => {
                 let counters: std::collections::BTreeMap<_, _> = metrics
@@ -579,11 +590,14 @@ impl NetworkTest for ReportDelayedProofs {
                     .unwrap_or_default()
                     .iter()
                     .filter_map(|sample| {
+                        let metric = sample.metric().get("__name__")?;
                         let outcome = sample.metric().get("outcome")?;
-                        Some((outcome.as_str(), sample.sample().value()))
+                        Some(((metric.as_str(), outcome.as_str()), sample.sample().value()))
                     })
                     .collect();
-                format!("Delayed Quorum Store proof outcomes since swarm launch: {counters:?}")
+                format!(
+                    "Delayed Quorum Store vote and proof outcomes since swarm launch: {counters:?}"
+                )
             },
             Err(error) => format!("Delayed Quorum Store proof metrics unavailable: {error}"),
         };
@@ -1768,6 +1782,20 @@ mod tests {
             500.into();
         let actual = render("pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn delayed_qs_vote_replaces_proof_delay_in_falcon_suite() {
+        let render = |suite: ForgeConfig| {
+            let mut values = serde_yaml::Value::Mapping(Default::default());
+            suite.build_node_helm_config_fn(false).unwrap()(&mut values);
+            values
+        };
+        let mut expected = render(pq_slim_no_execution_limits_test());
+        let quorum_store = &mut expected["validator"]["config"]["consensus"]["quorum_store"];
+        quorum_store["proof_broadcast_delay_ms"] = 0.into();
+        quorum_store["batch_vote_delay_ms"] = 1500.into();
+        assert_eq!(render(pq_slim_delayed_qs_vote_test()), expected);
     }
 
     #[test]

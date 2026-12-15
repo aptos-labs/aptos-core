@@ -1058,6 +1058,15 @@ pub static DELAYED_PROOF_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+pub static DELAYED_BATCH_VOTE_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "quorum_store_delayed_batch_vote_count",
+        "Count of delayed Quorum Store votes, by outcome",
+        &["outcome"]
+    )
+    .unwrap()
+});
+
 /// Histogram of the time durations from created batch to created PoS.
 pub static BATCH_TO_POS_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(

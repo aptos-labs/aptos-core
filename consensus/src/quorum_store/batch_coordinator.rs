@@ -18,14 +18,18 @@ use aptos_channels::aptos_channel;
 use aptos_config::config::BatchTransactionFilterConfig;
 use aptos_consensus_types::{
     common::verify_batch_info_limits,
-    proof_of_store::{BatchInfoExt, BatchKind, TBatchInfo},
+    proof_of_store::{BatchInfoExt, BatchKind, SignedBatchInfo, TBatchInfo},
 };
 use aptos_logger::prelude::*;
 use aptos_short_hex_str::AsShortHexStr;
 use aptos_types::PeerId;
 use futures::StreamExt;
-use std::sync::Arc;
-use tokio::sync::{mpsc::Sender, oneshot};
+use mini_moka::sync::Cache;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc::Sender, oneshot, Semaphore},
+    time::{sleep_until, Instant},
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum BatchCoordinatorQueueKey {
@@ -53,6 +57,7 @@ pub struct BatchCoordinator {
     max_total_bytes: u64,
     batch_expiry_gap_when_init_usecs: u64,
     transaction_filter_config: BatchTransactionFilterConfig,
+    delayed_batch_votes: Option<Arc<DelayedBatchVotes>>,
 }
 
 impl BatchCoordinator {
@@ -83,7 +88,16 @@ impl BatchCoordinator {
             max_total_bytes,
             batch_expiry_gap_when_init_usecs,
             transaction_filter_config,
+            delayed_batch_votes: None,
         }
+    }
+
+    pub(crate) fn with_delayed_batch_votes(
+        mut self,
+        votes: Option<Arc<DelayedBatchVotes>>,
+    ) -> Self {
+        self.delayed_batch_votes = votes;
+        self
     }
 
     fn persist_and_send_digests(
@@ -98,62 +112,147 @@ impl BatchCoordinator {
         let batch_store = self.batch_store.clone();
         let network_sender = self.network_sender.clone();
         let sender_to_proof_manager = self.sender_to_proof_manager.clone();
+        let delayed_batch_votes = self.delayed_batch_votes.clone();
         tokio::spawn(async move {
-            let peer_id = persist_requests[0].author();
-            let batches = persist_requests
-                .iter()
-                .map(|persisted_value| {
-                    (
-                        persisted_value.batch_info().clone(),
-                        persisted_value.summary(),
-                    )
+            let first_batch_info = persist_requests[0].batch_info().clone();
+            let Some(votes) = delayed_batch_votes else {
+                let batches = persist_requests
+                    .iter()
+                    .map(|value| (value.batch_info().clone(), value.summary()))
+                    .collect();
+                let signed = batch_store.persist(persist_requests);
+                Self::send_votes(
+                    &network_sender,
+                    signed,
+                    &first_batch_info,
+                    approx_created_ts_usecs,
+                )
+                .await;
+                let _ = sender_to_proof_manager
+                    .send(ProofManagerCommand::ReceiveBatches(batches))
+                    .await;
+                return;
+            };
+
+            let batches: Vec<_> = persist_requests
+                .into_iter()
+                .filter_map(|value| {
+                    let batch = (value.batch_info().clone(), value.summary());
+                    batch_store.persist_without_vote(value).then_some(batch)
                 })
                 .collect();
-
-            let first_batch_info = persist_requests[0].batch_info().clone();
-            if first_batch_info.is_v2() {
-                let signed_batch_infos = batch_store.persist(persist_requests);
-                if !signed_batch_infos.is_empty() {
-                    if approx_created_ts_usecs > 0 {
-                        observe_batch(
-                            approx_created_ts_usecs,
-                            peer_id,
-                            BatchStage::SIGNED,
-                            &first_batch_info,
-                        );
-                    }
-                    network_sender
-                        .send_signed_batch_info_msg_v2(signed_batch_infos, vec![peer_id])
-                        .await;
-                }
-            } else {
-                let signed_batch_infos = batch_store.persist(persist_requests);
-                if !signed_batch_infos.is_empty() {
-                    assert!(!signed_batch_infos
-                        .first()
-                        .expect("must not be empty")
-                        .is_v2());
-                    if approx_created_ts_usecs > 0 {
-                        observe_batch(
-                            approx_created_ts_usecs,
-                            peer_id,
-                            BatchStage::SIGNED,
-                            &first_batch_info,
-                        );
-                    }
-                    let signed_batch_infos = signed_batch_infos
-                        .into_iter()
-                        .map(|sbi| sbi.try_into().expect("Batch must be V1 batch"))
-                        .collect();
-                    network_sender
-                        .send_signed_batch_info_msg(signed_batch_infos, vec![peer_id])
-                        .await;
-                }
+            if batches.is_empty() || votes.pending.is_closed() {
+                return;
             }
-            let _ = sender_to_proof_manager
+            let mut batch_infos: Vec<_> = batches.iter().map(|(info, _)| info.clone()).collect();
+            let deadline = Instant::now() + votes.delay;
+            let fallback_deadline = deadline + votes.delay;
+            let permit = votes.pending.try_acquire();
+            if sender_to_proof_manager
                 .send(ProofManagerCommand::ReceiveBatches(batches))
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            if let Ok(ref _permit) = permit {
+                record_delayed_votes("queued", batch_infos.len());
+                sleep_until(deadline).await;
+                if votes.pending.is_closed() {
+                    return;
+                }
+                let mut fallback = Vec::new();
+                let mut signed = Vec::new();
+                for info in batch_infos {
+                    match votes.disposition(&info) {
+                        VoteDisposition::Committed => record_delayed_votes("canceled_on_commit", 1),
+                        VoteDisposition::Certified => {
+                            record_delayed_votes("canceled_at_deadline_on_qc", 1);
+                            fallback.push(info);
+                        },
+                        VoteDisposition::Uncertified => {
+                            signed.extend(batch_store.sign_batch_info(info))
+                        },
+                    }
+                }
+                record_delayed_votes("sent_after_delay", signed.len());
+                Self::send_votes(
+                    &network_sender,
+                    signed,
+                    &first_batch_info,
+                    approx_created_ts_usecs,
+                )
                 .await;
+                if fallback.is_empty() {
+                    return;
+                }
+                sleep_until(fallback_deadline).await;
+                if votes.pending.is_closed() {
+                    return;
+                }
+                batch_infos = fallback;
+            }
+
+            let sent_outcome = if permit.is_ok() {
+                "sent_after_qc_fallback"
+            } else {
+                "sent_queue_full"
+            };
+            let signed: Vec<_> = batch_infos
+                .into_iter()
+                .filter_map(|info| {
+                    if votes.disposition(&info) == VoteDisposition::Committed {
+                        record_delayed_votes("canceled_on_commit", 1);
+                        return None;
+                    }
+                    batch_store.sign_batch_info(info)
+                })
+                .collect();
+            record_delayed_votes(sent_outcome, signed.len());
+            Self::send_votes(
+                &network_sender,
+                signed,
+                &first_batch_info,
+                approx_created_ts_usecs,
+            )
+            .await;
         });
+    }
+
+    async fn send_votes(
+        network_sender: &NetworkSender,
+        signed: Vec<SignedBatchInfo<BatchInfoExt>>,
+        first_batch_info: &BatchInfoExt,
+        approx_created_ts_usecs: u64,
+    ) {
+        if signed.is_empty() {
+            return;
+        }
+        let peer_id = first_batch_info.author();
+        if approx_created_ts_usecs > 0 {
+            observe_batch(
+                approx_created_ts_usecs,
+                peer_id,
+                BatchStage::SIGNED,
+                first_batch_info,
+            );
+        }
+        if first_batch_info.is_v2() {
+            network_sender
+                .clone()
+                .send_signed_batch_info_msg_v2(signed, vec![peer_id])
+                .await;
+        } else {
+            let signed = signed
+                .into_iter()
+                .map(|vote| vote.try_into().expect("Batch must be V1"))
+                .collect();
+            network_sender
+                .clone()
+                .send_signed_batch_info_msg(signed, vec![peer_id])
+                .await;
+        }
     }
 
     fn ensure_max_limits(&self, batches: &[Batch<BatchInfoExt>]) -> anyhow::Result<()> {
@@ -275,6 +374,9 @@ impl BatchCoordinator {
         while let Some(command) = command_rx.next().await {
             match command {
                 BatchCoordinatorCommand::Shutdown(ack_tx) => {
+                    if let Some(votes) = &self.delayed_batch_votes {
+                        votes.pending.close();
+                    }
                     ack_tx
                         .send(())
                         .expect("Failed to send shutdown ack to QuorumStoreCoordinator");
@@ -288,5 +390,100 @@ impl BatchCoordinator {
                 },
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VoteDisposition {
+    Uncertified,
+    Certified,
+    Committed,
+}
+
+/// Recent local observations can arrive before or after the batch itself. A cache miss
+/// conservatively sends the vote. Every scheduled vote has a fixed fallback deadline.
+pub(crate) struct DelayedBatchVotes {
+    delay: Duration,
+    pending: Semaphore,
+    certified: Cache<BatchInfoExt, ()>,
+    committed: Cache<BatchInfoExt, ()>,
+}
+
+impl DelayedBatchVotes {
+    pub(crate) fn new(delay: Duration, channel_size: usize, max_batches: usize) -> Self {
+        let capacity = channel_size.saturating_mul(max_batches).max(1) as u64;
+        let cache = || {
+            Cache::builder()
+                .max_capacity(capacity)
+                .time_to_live(delay.saturating_mul(2))
+                .build()
+        };
+        Self {
+            delay,
+            pending: Semaphore::new(channel_size),
+            certified: cache(),
+            committed: cache(),
+        }
+    }
+
+    pub(crate) fn certify(&self, info: BatchInfoExt) {
+        self.certified.insert(info, ());
+    }
+
+    pub(crate) fn commit(&self, info: BatchInfoExt) {
+        self.committed.insert(info, ());
+    }
+
+    fn disposition(&self, info: &BatchInfoExt) -> VoteDisposition {
+        if self.committed.get(info).is_some() {
+            VoteDisposition::Committed
+        } else if self.certified.get(info).is_some() {
+            VoteDisposition::Certified
+        } else {
+            VoteDisposition::Uncertified
+        }
+    }
+}
+
+fn record_delayed_votes(outcome: &str, count: usize) {
+    if count > 0 {
+        counters::DELAYED_BATCH_VOTE_COUNT
+            .with_label_values(&[outcome])
+            .inc_by(count as u64);
+    }
+}
+
+#[cfg(test)]
+mod delayed_vote_tests {
+    use super::*;
+    use aptos_consensus_types::proof_of_store::BatchInfo;
+    use aptos_crypto::HashValue;
+    use aptos_types::quorum_store::BatchId;
+
+    #[test]
+    fn delayed_votes_use_exact_metadata_and_commit_overrides_qc() {
+        let votes = DelayedBatchVotes::new(Duration::from_millis(1500), 10, 10);
+        let batch = |expiration| -> BatchInfoExt {
+            BatchInfo::new(
+                PeerId::ZERO,
+                BatchId::new(0),
+                1,
+                expiration,
+                HashValue::zero(),
+                1,
+                1,
+                0,
+            )
+            .into()
+        };
+        let certified = batch(10);
+        let renewed = batch(20);
+        assert_eq!(votes.disposition(&certified), VoteDisposition::Uncertified);
+        votes.certify(certified.clone());
+        assert_eq!(votes.disposition(&certified), VoteDisposition::Certified);
+        assert_eq!(votes.disposition(&renewed), VoteDisposition::Uncertified);
+        votes.commit(certified.clone());
+        votes.certify(certified.clone());
+        assert_eq!(votes.disposition(&certified), VoteDisposition::Committed);
     }
 }

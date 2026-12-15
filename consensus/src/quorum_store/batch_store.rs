@@ -429,20 +429,11 @@ impl BatchStore {
         SignedBatchInfo::new(batch_info, &self.validator_signer)
     }
 
-    fn persist_inner(
-        &self,
-        batch_info: BatchInfoExt,
-        persist_request: PersistedValue<BatchInfoExt>,
-    ) -> Option<SignedBatchInfo<BatchInfoExt>> {
-        assert!(
-            &batch_info == persist_request.batch_info(),
-            "Provided batch info doesn't match persist request batch info"
-        );
+    fn persist_inner(&self, persist_request: PersistedValue<BatchInfoExt>) -> bool {
         match self.save(&persist_request) {
             Ok(needs_db) => {
-                trace!("QS: sign digest {}", persist_request.digest());
                 if needs_db {
-                    if !batch_info.is_v2() {
+                    if !persist_request.batch_info().is_v2() {
                         let persist_request =
                             persist_request.try_into().expect("Must be a V1 batch");
                         #[allow(clippy::unwrap_in_result)]
@@ -453,21 +444,41 @@ impl BatchStore {
                         #[allow(clippy::unwrap_in_result)]
                         self.db
                             .save_batch_v2(persist_request)
-                            .expect("Could not write to DB")
+                            .expect("Could not write to DB");
                     }
                 }
-                if !batch_info.is_v2() {
-                    self.generate_signed_batch_info(batch_info.info().clone())
-                        .ok()
-                        .map(|inner| inner.into())
-                } else {
-                    self.generate_signed_batch_info(batch_info).ok()
-                }
+                true
             },
             Err(e) => {
                 debug!("QS: failed to store to cache {:?}", e);
-                None
+                false
             },
+        }
+    }
+
+    pub(crate) fn persist_without_vote(&self, request: PersistedValue<BatchInfoExt>) -> bool {
+        if self.persist_inner(request.clone()) {
+            self.notify_subscribers(request);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn sign_batch_info(
+        &self,
+        info: BatchInfoExt,
+    ) -> Option<SignedBatchInfo<BatchInfoExt>> {
+        if info.expiration() <= self.last_certified_time() {
+            return None;
+        }
+        trace!("QS: sign digest {}", info.digest());
+        if info.is_v2() {
+            self.generate_signed_batch_info(info).ok()
+        } else {
+            self.generate_signed_batch_info(info.info().clone())
+                .ok()
+                .map(Into::into)
         }
     }
 
@@ -565,9 +576,11 @@ impl BatchWriter for BatchStore {
         let mut signed_infos = vec![];
         for persist_request in persist_requests.into_iter() {
             let batch_info = persist_request.batch_info().clone();
-            if let Some(signed_info) = self.persist_inner(batch_info, persist_request.clone()) {
-                self.notify_subscribers(persist_request);
-                signed_infos.push(signed_info);
+            if self.persist_inner(persist_request.clone()) {
+                if let Some(signed_info) = self.sign_batch_info(batch_info) {
+                    self.notify_subscribers(persist_request);
+                    signed_infos.push(signed_info);
+                }
             }
         }
         signed_infos

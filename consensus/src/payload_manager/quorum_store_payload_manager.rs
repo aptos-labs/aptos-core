@@ -7,7 +7,10 @@ use crate::{
         publisher::consensus_publisher::ConsensusPublisher,
     },
     payload_manager::TPayloadManager,
-    quorum_store::{batch_store::BatchReader, quorum_store_coordinator::CoordinatorCommand},
+    quorum_store::{
+        batch_coordinator::DelayedBatchVotes, batch_store::BatchReader,
+        quorum_store_coordinator::CoordinatorCommand,
+    },
 };
 use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
@@ -62,6 +65,7 @@ pub struct QuorumStorePayloadManager {
     maybe_consensus_publisher: Option<Arc<ConsensusPublisher>>,
     ordered_authors: Vec<PeerId>,
     address_to_validator_index: HashMap<PeerId, usize>,
+    delayed_batch_votes: Option<Arc<DelayedBatchVotes>>,
 }
 
 impl QuorumStorePayloadManager {
@@ -78,7 +82,16 @@ impl QuorumStorePayloadManager {
             maybe_consensus_publisher,
             ordered_authors,
             address_to_validator_index,
+            delayed_batch_votes: None,
         }
+    }
+
+    pub(crate) fn with_delayed_batch_votes(
+        mut self,
+        votes: Option<Arc<DelayedBatchVotes>>,
+    ) -> Self {
+        self.delayed_batch_votes = votes;
+        self
     }
 
     fn request_transactions(
@@ -139,7 +152,31 @@ impl TPayloadManager for QuorumStorePayloadManager {
             })
             .collect();
 
+        if let Some(votes) = &self.delayed_batch_votes {
+            for batch in &batches {
+                votes.commit(batch.clone());
+            }
+        }
         self.commit_notifier.notify(block_timestamp, batches);
+    }
+
+    fn notify_block_certified(&self, block: &Block) {
+        let Some(votes) = &self.delayed_batch_votes else {
+            return;
+        };
+        match block.payload() {
+            Some(Payload::OptQuorumStore(OptQuorumStorePayload::V1(payload))) => {
+                for batch in payload.opt_batches().iter() {
+                    votes.certify(batch.clone().into());
+                }
+            },
+            Some(Payload::OptQuorumStore(OptQuorumStorePayload::V2(payload))) => {
+                for batch in payload.opt_batches().iter() {
+                    votes.certify(batch.clone());
+                }
+            },
+            _ => (),
+        }
     }
 
     fn prefetch_payload_data(&self, payload: &Payload, author: Author, timestamp: u64) {

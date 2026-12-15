@@ -539,7 +539,7 @@ impl BlockStore {
         // state and on restart, a new execution will agree with it.  A new execution will match
         // the QuorumCert's state on the next restart will work if there is a memory
         // corruption, for example.
-        match self.get_block(qc.certified_block().id()) {
+        let certified_block = match self.get_block(qc.certified_block().id()) {
             Some(pipelined_block) => {
                 ensure!(
                     // decoupled execution allows dummy block infos
@@ -562,6 +562,7 @@ impl BlockStore {
                     );
                 }
                 pipelined_block.set_qc(Arc::new(qc.clone()));
+                pipelined_block
             },
             None => bail!("Insert {} without having the block in store first", qc),
         };
@@ -569,7 +570,10 @@ impl BlockStore {
         self.storage
             .save_tree(vec![], vec![qc.clone()])
             .context("Insert block failed when saving quorum")?;
-        self.inner.write().insert_quorum_cert(qc)
+        self.inner.write().insert_quorum_cert(qc)?;
+        self.payload_manager
+            .notify_block_certified(certified_block.block());
+        Ok(())
     }
 
     /// Replace the highest 2chain timeout certificate in case the given one has a higher round.

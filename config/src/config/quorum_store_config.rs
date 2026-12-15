@@ -56,6 +56,10 @@ pub struct QuorumStoreConfig {
     /// broadcast, in milliseconds. If the batch commits first, the author drops the proof.
     /// 0 broadcasts each proof at once.
     pub proof_broadcast_delay_ms: u64,
+    /// EXPERIMENT ONLY. Hold batch votes to allow optimistic ordering. A QC for the
+    /// optimistic batch cancels the initial vote and allows one more interval to commit.
+    /// 0 sends batch votes immediately.
+    pub batch_vote_delay_ms: u64,
     /// EXPERIMENT ONLY. The maximum number of proofs that a proposer puts in a block. The
     /// block byte limit counts transaction bytes, not the certificate of each proof, and a
     /// post-quantum certificate is tens of KB. 0 means no limit.
@@ -137,6 +141,7 @@ impl Default for QuorumStoreConfig {
             channel_size: 1000,
             proof_timeout_ms: 10000,
             proof_broadcast_delay_ms: 0,
+            batch_vote_delay_ms: 0,
             max_proofs_per_block: 0,
             proof_minority_quorum: false,
             count_proof_certificate_bytes: false,
