@@ -81,3 +81,34 @@ error: data invariant does not hold
    =         s = <redacted>
    =     at tests/sources/regression/mut_ref_returned_data_invariant.move:14
 
+error: data invariant does not hold
+   ┌─ tests/sources/regression/mut_ref_returned_data_invariant.move:14:9
+   │
+14 │         invariant v == 0;
+   │         ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:54: return_free_reborrow_broken
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:55: return_free_reborrow_broken
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:56: return_free_reborrow_broken
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:54: return_free_reborrow_broken
+   =         result = <redacted>
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:14
+
+error: data invariant does not hold
+   ┌─ tests/sources/regression/mut_ref_returned_data_invariant.move:14:9
+   │
+14 │         invariant v == 0;
+   │         ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:41: return_reborrow_broken
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:42: return_reborrow_broken
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:43: return_reborrow_broken
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:41: return_reborrow_broken
+   =         result = <redacted>
+   =         o = <redacted>
+   =     at tests/sources/regression/mut_ref_returned_data_invariant.move:14

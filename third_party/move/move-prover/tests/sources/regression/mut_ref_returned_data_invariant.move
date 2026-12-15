@@ -34,10 +34,10 @@ module 0x42::mut_ref_returned_data_invariant {
         s
     }
 
-    /// Rejected here, accepted by the Boogie backend, whose `PackRefDeep` at
-    /// the exit covers the parameter and not the reborrow it handed on: the
-    /// reborrow's current reaches the caller as one whose invariants hold, so
-    /// it is owed where it leaves. The two baselines differ for this reason.
+    /// Rejected: the `PackRefDeep` at the exit covers the parameter, and
+    /// the reborrow it handed on is checked as well. The reborrow's current
+    /// reaches the caller as one whose invariants hold, so it is owed where
+    /// it leaves.
     public fun return_reborrow_broken(o: &mut Outer): &mut S {
         o.inner.v = 1;
         &mut o.inner
