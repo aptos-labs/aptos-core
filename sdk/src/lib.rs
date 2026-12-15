@@ -37,4 +37,6 @@ pub mod rest_client {
 
 pub mod transaction_builder;
 
+mod ml_dsa_44_account_key;
+
 pub mod types;

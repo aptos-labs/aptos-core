@@ -1,5 +1,6 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+pub use crate::ml_dsa_44_account_key::MlDsa44AccountKey;
 use crate::{
     crypto::{
         ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
@@ -65,6 +66,7 @@ lazy_static! {
 #[derive(Debug)]
 enum LocalAccountAuthenticator {
     PrivateKey(AccountKey),
+    MlDsa44(MlDsa44AccountKey),
     Keyless(KeylessAccount),
     FederatedKeyless(FederatedKeylessAccount),
     Abstraction(AbstractedAccount), // TODO: Add support for keyless authentication
@@ -78,6 +80,7 @@ impl LocalAccountAuthenticator {
                 .sign(key.private_key(), key.public_key().clone())
                 .expect("Signing a txn can't fail")
                 .into_inner(),
+            LocalAccountAuthenticator::MlDsa44(key) => key.sign_transaction(txn),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 let sig = self.build_keyless_signature(txn.clone(), &keyless_account);
                 SignedTransaction::new_keyless(txn, keyless_account.public_key.clone(), sig)
@@ -172,6 +175,19 @@ impl LocalAccount {
         Self {
             address,
             auth: LocalAccountAuthenticator::from(key),
+            sequence_number: AtomicU64::new(sequence_number),
+        }
+    }
+
+    /// A SingleKey account that signs with an ML-DSA-44 key.
+    pub fn new_ml_dsa_44(
+        address: AccountAddress,
+        key: MlDsa44AccountKey,
+        sequence_number: u64,
+    ) -> Self {
+        Self {
+            address,
+            auth: LocalAccountAuthenticator::MlDsa44(key),
             sequence_number: AtomicU64::new(sequence_number),
         }
     }
@@ -475,6 +491,7 @@ impl LocalAccount {
     pub fn private_key(&self) -> &Ed25519PrivateKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.private_key(),
+            LocalAccountAuthenticator::MlDsa44(_) => todo!(),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -485,6 +502,7 @@ impl LocalAccount {
     pub fn public_key(&self) -> &Ed25519PublicKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.public_key(),
+            LocalAccountAuthenticator::MlDsa44(_) => todo!(),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -495,6 +513,7 @@ impl LocalAccount {
     pub fn authentication_key(&self) -> AuthenticationKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.authentication_key(),
+            LocalAccountAuthenticator::MlDsa44(key) => key.authentication_key(),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 keyless_account.authentication_key()
             },
@@ -509,6 +528,7 @@ impl LocalAccount {
     fn optional_authentication_key(&self) -> Option<AuthenticationKey> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Some(key.authentication_key()),
+            LocalAccountAuthenticator::MlDsa44(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 Some(keyless_account.authentication_key())
             },
@@ -528,6 +548,7 @@ impl LocalAccount {
     pub fn auth(&self) -> Auth<'_> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Auth::Ed25519(key.private_key()),
+            LocalAccountAuthenticator::MlDsa44(_) => todo!(),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
@@ -572,6 +593,7 @@ impl LocalAccount {
     pub fn rotate_key<T: Into<AccountKey>>(&mut self, new_key: T) -> AccountKey {
         match &mut self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => std::mem::replace(key, new_key.into()),
+            LocalAccountAuthenticator::MlDsa44(_) => todo!(),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),

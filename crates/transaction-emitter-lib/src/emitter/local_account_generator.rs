@@ -2,8 +2,12 @@ use anyhow::bail;
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 use aptos_crypto::ed25519::Ed25519PrivateKey;
-use aptos_sdk::types::{
-    AccountKey, EphemeralKeyPair, EphemeralPrivateKey, KeylessAccount, LocalAccount,
+use aptos_sdk::{
+    move_types::account_address::AccountAddress,
+    types::{
+        AccountKey, EphemeralKeyPair, EphemeralPrivateKey, KeylessAccount, LocalAccount,
+        MlDsa44AccountKey,
+    },
 };
 use aptos_transaction_generator_lib::ReliableTransactionSubmitter;
 use aptos_types::{
@@ -36,6 +40,10 @@ pub trait LocalAccountGenerator: Send + Sync {
 
 pub fn create_private_key_account_generator() -> Box<dyn LocalAccountGenerator> {
     Box::new(PrivateKeyAccountGenerator)
+}
+
+pub fn create_ml_dsa_44_account_generator() -> Box<dyn LocalAccountGenerator> {
+    Box::new(MlDsa44AccountGenerator)
 }
 
 pub fn create_keyless_account_generator(
@@ -82,17 +90,7 @@ impl LocalAccountGenerator for PrivateKeyAccountGenerator {
             account_keys.push(account_key);
             i += 1;
         }
-        let result_futures = addresses
-            .iter()
-            .map(|address| txn_executor.query_sequence_number(*address))
-            .collect::<Vec<_>>();
-
-        let seq_nums = futures::stream::iter(result_futures)
-            .buffered(QUERY_PARALLELISM)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+        let seq_nums = query_sequence_numbers(txn_executor, &addresses).await?;
 
         let accounts = account_keys
             .into_iter()
@@ -103,6 +101,38 @@ impl LocalAccountGenerator for PrivateKeyAccountGenerator {
                     account_key,
                     sequence_number,
                 )
+            })
+            .collect();
+        Ok(accounts)
+    }
+}
+
+/// Generates SingleKey ML-DSA-44 accounts, drawing each key from `rng` as the Ed25519 generator
+/// does.
+pub struct MlDsa44AccountGenerator;
+
+#[async_trait]
+impl LocalAccountGenerator for MlDsa44AccountGenerator {
+    async fn gen_local_accounts(
+        &self,
+        txn_executor: &dyn ReliableTransactionSubmitter,
+        num_accounts: usize,
+        rng: &mut StdRng,
+    ) -> anyhow::Result<Vec<LocalAccount>> {
+        let account_keys: Vec<_> = (0..num_accounts)
+            .map(|_| MlDsa44AccountKey::generate(rng))
+            .collect();
+        let addresses: Vec<_> = account_keys
+            .iter()
+            .map(|account_key| account_key.authentication_key().account_address())
+            .collect();
+        let seq_nums = query_sequence_numbers(txn_executor, &addresses).await?;
+        let accounts = account_keys
+            .into_iter()
+            .zip(addresses)
+            .zip(seq_nums)
+            .map(|((account_key, address), sequence_number)| {
+                LocalAccount::new_ml_dsa_44(address, account_key, sequence_number)
             })
             .collect();
         Ok(accounts)
@@ -187,17 +217,7 @@ impl LocalAccountGenerator for KeylessAccountGenerator {
             bail!("not enough proofs - {num_accounts} num_accounts, {i} found")
         }
 
-        let result_futures = addresses
-            .iter()
-            .map(|address| txn_executor.query_sequence_number(*address))
-            .collect::<Vec<_>>();
-
-        let seq_nums = futures::stream::iter(result_futures)
-            .buffered(QUERY_PARALLELISM)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+        let seq_nums = query_sequence_numbers(txn_executor, &addresses).await?;
 
         let accounts = keyless_accounts
             .into_iter()
@@ -212,4 +232,21 @@ impl LocalAccountGenerator for KeylessAccountGenerator {
             .collect();
         Ok(accounts)
     }
+}
+
+/// Looks up the on-chain sequence number of each address, `QUERY_PARALLELISM` at a time.
+async fn query_sequence_numbers(
+    txn_executor: &dyn ReliableTransactionSubmitter,
+    addresses: &[AccountAddress],
+) -> anyhow::Result<Vec<u64>> {
+    let result_futures = addresses
+        .iter()
+        .map(|address| txn_executor.query_sequence_number(*address))
+        .collect::<Vec<_>>();
+    futures::stream::iter(result_futures)
+        .buffered(QUERY_PARALLELISM)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
 }
