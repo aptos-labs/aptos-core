@@ -100,7 +100,9 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "pq_slim_paced_max_load_falcon_2_block_6000_proof_delay_500ms_no_execution_limits" => {
             Some(pq_slim_no_execution_limits_test())
         },
-        "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_delayed_qs_vote_test()),
+        "pq_slim_paced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(0)),
+        "pq_slim_paced_falcon_delayed_qs_vote_750ms" => Some(pq_slim_qs_vote_test(750)),
+        "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_qs_vote_test(1_500)),
         "changing_working_quorum_test_high_load" => Some(changing_working_quorum_test_high_load()),
         // not scheduled on continuous
         "load_vs_perf_benchmark" => Some(load_vs_perf_benchmark()),
@@ -524,14 +526,48 @@ fn pq_slim_no_execution_limits_test() -> ForgeConfig {
         }))
 }
 
-fn pq_slim_delayed_qs_vote_test() -> ForgeConfig {
+fn pq_slim_qs_vote_test(batch_vote_delay_ms: u64) -> ForgeConfig {
     let mut suite = pq_slim_no_execution_limits_test();
     let configure_validator = suite.validator_override_node_config_fn.take().unwrap();
-    suite.with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
-        configure_validator(config, base_config);
-        config.consensus.quorum_store.proof_broadcast_delay_ms = 0;
-        config.consensus.quorum_store.batch_vote_delay_ms = 1_500;
-    }))
+    suite
+        .with_validator_override_node_config_fn(Arc::new(move |config, base_config| {
+            configure_validator(config, base_config);
+            config.consensus.quorum_store.proof_broadcast_delay_ms = 0;
+            config.consensus.quorum_store.batch_vote_delay_ms = batch_vote_delay_ms;
+        }))
+        .add_network_test(ReportConsensusTimeoutReasons)
+}
+
+struct ReportConsensusTimeoutReasons;
+
+impl Test for ReportConsensusTimeoutReasons {
+    fn name(&self) -> &'static str {
+        "network::consensus-timeout-reasons"
+    }
+}
+
+#[async_trait]
+impl NetworkTest for ReportConsensusTimeoutReasons {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query =
+            r#"sum by (reason) (aptos_consensus_agg_round_timeout_reason{role="validator"})"#;
+        let metrics = swarm.read().await.query_metrics(query, None, None).await?;
+        let counters: std::collections::BTreeMap<_, _> = metrics
+            .as_instant()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|sample| {
+                let reason = sample.metric().get("reason")?;
+                Some((reason.as_str(), sample.sample().value()))
+            })
+            .collect();
+        let report =
+            format!("Validator timeout certificate reasons since swarm launch: {counters:?}");
+        println!("{report}");
+        ctx.report_text(report).await;
+        Ok(())
+    }
 }
 
 struct ReportBlockTransactions;
@@ -1798,12 +1834,28 @@ mod tests {
             .as_mapping_mut()
             .unwrap()
             .remove(&"proof_broadcast_delay_ms".into());
-        quorum_store["batch_vote_delay_ms"] = 1500.into();
-        let actual = render(pq_slim_delayed_qs_vote_test());
-        assert_eq!(actual, expected);
-        let consensus: ConsensusConfig =
-            serde_yaml::from_value(actual["validator"]["config"]["consensus"].clone()).unwrap();
-        assert_eq!(consensus.quorum_store.proof_broadcast_delay_ms, 0);
+        for (name, vote_delay_ms) in [
+            ("pq_slim_paced_falcon_immediate_qs_vote", 0_u64),
+            ("pq_slim_paced_falcon_delayed_qs_vote_750ms", 750),
+            ("pq_slim_paced_falcon_delayed_qs_vote", 1_500),
+        ] {
+            let mut expected = expected.clone();
+            let consensus = &mut expected["validator"]["config"]["consensus"];
+            if vote_delay_ms == 0 {
+                consensus
+                    .as_mapping_mut()
+                    .unwrap()
+                    .remove(&"quorum_store".into());
+            } else {
+                consensus["quorum_store"]["batch_vote_delay_ms"] = vote_delay_ms.into();
+            }
+            let actual = render(get_ungrouped_test(name, Duration::from_secs(390)).unwrap());
+            assert_eq!(actual, expected);
+            let consensus: ConsensusConfig =
+                serde_yaml::from_value(actual["validator"]["config"]["consensus"].clone()).unwrap();
+            assert_eq!(consensus.quorum_store.proof_broadcast_delay_ms, 0);
+            assert_eq!(consensus.quorum_store.batch_vote_delay_ms, vote_delay_ms);
+        }
     }
 
     #[test]
