@@ -137,6 +137,46 @@ fn dependent_transfers_block_matches_v1() {
     }
 }
 
+/// A block of one orderless transfer whose payload aborts: the nonce the
+/// prologue inserted survives the payload's rollback and commits.
+#[test]
+fn failed_orderless_transfer_block_matches_v1() {
+    use aptos_types::state_store::state_key::inner::StateKeyInner;
+
+    let (mut fx, alice, bob) = setup();
+    let payload =
+        aptos_cached_packages::aptos_stdlib::aptos_account_transfer(*bob.address(), u64::MAX)
+            .upgrade_payload_with_fn(true, Some(|| 42));
+    let txn = alice
+        .account()
+        .transaction()
+        .payload(payload)
+        .sequence_number(u64::MAX)
+        // An orderless transaction has to expire soon.
+        .ttl(30)
+        .gas_unit_price(100)
+        .max_gas_amount(1_000_000)
+        .sign();
+
+    let both = run_both(&mut fx, vec![txn]);
+    for (label, outputs) in [("legacy", &both.v1), ("mono", &both.v2)] {
+        assert!(
+            matches!(
+                outputs[0].status(),
+                TransactionStatus::Keep(ExecutionStatus::MoveAbort { .. })
+            ),
+            "{label} did not abort: {:?}",
+            outputs[0].status()
+        );
+    }
+    compare_outputs(&both.v1[0], &both.v2[0], *alice.address(), 0);
+    let wrote_nonce = both.v2[0]
+        .write_set()
+        .write_op_iter()
+        .any(|(key, _)| matches!(key.inner(), StateKeyInner::TableItem { .. }));
+    assert!(wrote_nonce, "mono did not commit the nonce");
+}
+
 /// A block whose transfer targets an account that does not yet exist: the mono
 /// path must create the recipient's primary-store object group for the first
 /// time. Exercises the block-STM group path where the group is *born* in the
@@ -363,17 +403,17 @@ fn group_deleted_then_recreated_matches_v1() {
         assert_eq!(g2.write_op_kind(), expected_kinds[i], "transaction {i}");
         assert_eq!(g1.write_op_kind(), g2.write_op_kind(), "transaction {i}");
         assert_eq!(g1.bytes(), g2.bytes(), "transaction {i}");
-        assert_eq!(g1.metadata(), g2.metadata(), "transaction {i}");
     }
 
-    // The deleted slot carries the deposits it held, and the recreated slot
-    // takes new ones.
+    // The deleted slot carries the deposits it held. MonoMove's deposit prices
+    // are zero, so the recreated slot takes none, also once it grows.
     let deleted = group_write(&both.v2[0], &group_key).metadata();
     let recreated = group_write(&both.v2[1], &group_key).metadata();
     let grown = group_write(&both.v2[2], &group_key).metadata();
     assert!(deleted.slot_deposit() > 0);
-    assert!(recreated.slot_deposit() > 0);
-    assert!(grown.bytes_deposit() > recreated.bytes_deposit());
+    assert_eq!(recreated.total_deposit(), 0);
+    assert_eq!(grown.total_deposit(), 0);
+    assert_eq!(recreated.creation_time_usecs(), grown.creation_time_usecs());
 }
 
 /// The write op for the resource group at `key` in `output`, panicking if the
@@ -479,11 +519,18 @@ fn compare_outputs(
             v2_op.write_op_kind(),
             "transaction {idx}: write op kind differs at {key:?}"
         );
-        // The fee changes no value's size, so it does not reach the metadata.
+        // MonoMove's deposit prices are zero until it charges storage fees: a
+        // slot it creates takes no deposit, and a slot it grows takes no more.
+        let (v1_metadata, v2_metadata) = (v1_op.metadata(), v2_op.metadata());
         assert_eq!(
-            v1_op.metadata(),
-            v2_op.metadata(),
-            "transaction {idx}: state value metadata differs at {key:?}"
+            v1_metadata.creation_time_usecs(),
+            v2_metadata.creation_time_usecs(),
+            "transaction {idx}: slot creation time differs at {key:?}"
+        );
+        assert!(
+            v2_metadata.slot_deposit() <= v1_metadata.slot_deposit()
+                && v2_metadata.bytes_deposit() <= v1_metadata.bytes_deposit(),
+            "transaction {idx}: mono holds a larger deposit than legacy at {key:?}"
         );
         if v1_op.bytes() == v2_op.bytes() || fee_related.contains(key) {
             continue;

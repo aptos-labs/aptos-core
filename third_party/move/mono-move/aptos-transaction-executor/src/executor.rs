@@ -12,7 +12,7 @@ use aptos_types::{
 use aptos_vm_environment::environment::AptosEnvironment;
 use mono_move_core::{
     storage::{module_provider::ModuleProvider, resource_provider::ResourceProvider},
-    FrameworkSymbols, InterruptSource,
+    FrameworkSymbols, InterruptSource, SlotMetadataContext,
 };
 use mono_move_global_context::ExecutionGuard;
 use mono_move_runtime::ProductionNativeRegistry;
@@ -45,6 +45,8 @@ pub struct AptosTransactionExecutor<'a> {
     /// If set, the payload runs unmetered and the epilogue charges a zero
     /// fee.
     pub(crate) unmetered: bool,
+    /// Deposit prices for the storage slots user transactions write.
+    pub(crate) storage_prices: SlotMetadataContext,
 }
 
 impl<'a> AptosTransactionExecutor<'a> {
@@ -70,6 +72,7 @@ impl<'a> AptosTransactionExecutor<'a> {
             env,
             usage,
             unmetered: false,
+            storage_prices: SlotMetadataContext::default(),
         }
     }
 
@@ -78,6 +81,12 @@ impl<'a> AptosTransactionExecutor<'a> {
     /// outputs.
     pub fn without_metering(mut self) -> Self {
         self.unmetered = true;
+        self
+    }
+
+    /// Sets the deposit prices for the storage slots user transactions write.
+    pub fn with_storage_prices(mut self, storage_prices: SlotMetadataContext) -> Self {
+        self.storage_prices = storage_prices;
         self
     }
 

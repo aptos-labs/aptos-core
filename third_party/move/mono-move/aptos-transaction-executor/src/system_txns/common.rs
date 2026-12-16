@@ -23,7 +23,7 @@ use mono_move_core::{
 };
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_natives::TransactionContextExtension;
-use mono_move_runtime::{CallBuilder, InterpreterContext};
+use mono_move_runtime::{CallBuilder, FinishMode, InterpreterContext};
 use move_core_types::account_address::AccountAddress;
 
 /// The VM's signer (`0x0`), which every `0x1::block` call runs as.
@@ -117,7 +117,9 @@ pub(super) fn system_txn_outcome(
     interp: InterpreterContext<'_>,
     creation_time_usecs: u64,
 ) -> TxnOutcome {
-    match interp.finish(creation_time_usecs) {
+    match interp.finish(FinishMode::NoFeePass {
+        creation_time_usecs,
+    }) {
         Ok(effects) => TxnOutcome::Executed {
             status: ExecutionStatus::Success,
             fee_statement: FeeStatement::zero(),
@@ -137,7 +139,11 @@ pub(super) fn discard_system_session(
     interp: InterpreterContext<'_>,
 ) -> Result<(), VMInternalError> {
     // The effects are dropped, so the creation time does not matter.
-    interp.finish(0).map(drop)
+    interp
+        .finish(FinishMode::NoFeePass {
+            creation_time_usecs: 0,
+        })
+        .map(drop)
 }
 
 /// Calls `0x1::block::<function>` as the VM, with `place` filling the call

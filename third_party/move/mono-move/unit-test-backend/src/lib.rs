@@ -33,7 +33,7 @@ use mono_move_output::{
     v1_return_bcs,
 };
 use mono_move_runtime::{
-    serialize, InterpreterContext, InterpreterOptions, ProductionContextFamily,
+    serialize, FinishMode, InterpreterContext, InterpreterOptions, ProductionContextFamily,
     ProductionNativeRegistry, RuntimeError, RuntimeStatus, SessionEffects, WriteClass,
 };
 use move_binary_format::errors::VMError;
@@ -199,7 +199,9 @@ impl MonoMoveBackend {
         // Return the interpreter's buffers before classifying the outcome.
         // TODO(cleanup): tests have no `0x1::timestamp`, so the slots they
         // create are stamped with time 0.
-        let finished = interpreter.finish(0);
+        let finished = interpreter.finish(FinishMode::NoFeePass {
+            creation_time_usecs: 0,
+        });
         let (result, v1_exact_error) = match outcome {
             Outcome::Returned(values) => (Ok(values), true),
             Outcome::Failed(error, v1_exact_error) => (Err(error), v1_exact_error),

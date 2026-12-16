@@ -21,8 +21,8 @@ use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
 use mono_move_output::{gap::gap, v1_return_bcs};
 use mono_move_runtime::{
-    serialize, CompletedCall, InterpreterContext, InterpreterOptions, RuntimeError, RuntimeStatus,
-    SessionEffects, WriteClass,
+    serialize, CompletedCall, FinishMode, InterpreterContext, InterpreterOptions, RuntimeError,
+    RuntimeStatus, SessionEffects, WriteClass,
 };
 use move_binary_format::{compatibility::Compatibility, errors::VMError};
 use move_core_types::{
@@ -269,7 +269,12 @@ impl TransactionalSession {
                 let writes = match &outcome {
                     // TODO(cleanup): tests have no `0x1::timestamp`, so the slots
                     // they create are stamped with time 0.
-                    RunOutcome::Success { .. } => resource_changes(guard, &interp.finish(0)?)?,
+                    RunOutcome::Success { .. } => resource_changes(
+                        guard,
+                        &interp.finish(FinishMode::NoFeePass {
+                            creation_time_usecs: 0,
+                        })?,
+                    )?,
                     RunOutcome::Aborted { .. } => ChangeSet::new(),
                 };
                 Ok((outcome, writes, gc_count))

@@ -285,21 +285,42 @@ Hence, while traversing, it is possible to:
 
 ### Storage Metadata, Refunds, and Aptos VM integration
 
-Aptos VM needs to charge gas for writes and compute refunds when the user session finishes.
-Specifically, for each entry whose bytes differ from the source:
-1. Compute BCS size of the new value (write).
-2. Compute BCS size of the old value (read, or 0 if newly created).
-3. Calculate the charge based on old and new sizes, and compute the refund and state value metadata.
+Every storage slot has state value metadata: the slot deposit, the bytes deposit, and the creation time. A transaction that writes a slot decides the slot's new metadata.
 
-To make MonoMove work with this approach, the following must be done.
+The read-write set does this in two passes.
 
-**Pass 1 at end of user session:**
-Iterate over the heap to compact, compute individual gas charges, and charge as a sum (enforces determinism).
-Also compute refunds.
+**The fee pass** (`record_fee_pass`). For each entry it:
+1. Drops the write if the local copy equals the value read.
+2. Computes the BCS size of the written value.
+3. Computes the metadata of the written slot. A new slot takes a slot deposit and a bytes deposit and is stamped with the chain's time. A modified slot keeps its deposits, and its bytes deposit grows if the value grew. A deleted slot keeps the metadata it had.
 
-Then there are two options to handle the epilogue:
-- Option 1: run another compaction. Enforce that epilogue writes are BCS-serializable.
-- Option 2: do nothing. Via tests, ensure epilogue writes are BCS-serializable and that they do not create excessive memory allocations that need compaction.
+A resource group has one slot. The pass computes the group's new size from its written members and the metadata of that one slot.
+
+Each entry remembers what the pass computed for it. The undo journal saves this with the entry's write, so a rollback restores the results of the pass that ran before the checkpoint.
+
+A user transaction runs the fee pass twice:
+
+```
+prologue
+fee pass        over the prologue's writes
+checkpoint
+payload
+fee pass        over all writes; a failure fails the payload
+epilogue
+final pass
+```
+
+A failed payload, or a failed epilogue, rolls back to the checkpoint. The prologue's writes are then left with the sizes and metadata the first pass computed. Every write a user transaction commits is priced, whether or not the payload succeeded.
+
+The fee pass only computes metadata. Charging the fee and paying the refund are not implemented: prices are zero unless the executor is given others.
+
+**The final pass** (`finalize_writes`) runs when the session ends, after the epilogue. It:
+1. Drops writes that equal the value read, again. The epilogue may have left a copy unchanged, or set a slot back to the value in storage.
+2. Computes the BCS size of every written value again, since the epilogue may have changed it.
+3. Keeps the metadata the fee pass computed. A slot only the epilogue wrote keeps the metadata it has in storage.
+4. Fails if a slot exists that did not exist after the fee pass. The fee pass takes the deposit for a new slot and refunds a deleted one, so the epilogue may not create a slot or put a deleted one back.
+
+A session with no fee pass, such as a system transaction, computes metadata once at its end and charges nothing: a new slot has zero deposits, and an existing slot keeps its metadata.
 
 ## Extensions
 

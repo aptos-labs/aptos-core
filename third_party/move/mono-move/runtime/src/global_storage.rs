@@ -28,11 +28,13 @@
 //! `LocalHeap` write. Later mutable borrows in the same checkpoint reuse that
 //! copy.
 //!
-//! Once no rollback can follow, [`ResourceReadWriteSet::drop_unchanged_writes`]
-//! demotes every copy that still equals its read, and
-//! [`ResourceReadWriteSet::compute_write_sizes_and_metadata`] records the
+//! [`ResourceReadWriteSet::drop_unchanged_writes`] demotes every copy that
+//! still equals its read. The fee pass,
+//! [`ResourceReadWriteSet::record_fee_pass`], runs it and then records the
 //! serialized size of each value still written and of each resource group
 //! written, and the metadata of each written slot.
+//! [`ResourceReadWriteSet::finalize_writes`] brings these up to date when the
+//! session ends.
 //!
 //! # Checkpoints and the checkpoint counter
 //!
@@ -65,7 +67,9 @@ use crate::{
     value_cmp::equals,
     value_conv::bcs::serialized_size,
 };
-use aptos_types::state_store::state_value::StateValueMetadata;
+use aptos_types::{
+    on_chain_config::CurrentTimeMicroseconds, state_store::state_value::StateValueMetadata,
+};
 use hashbrown::{hash_map::EntryRef, HashMap};
 use mono_move_core::{
     nominal_tag,
@@ -109,41 +113,87 @@ impl StorageWrite {
     }
 }
 
+/// What the fee pass computed for the state value an entry writes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StateValueInfo {
+    /// The fee pass computed nothing for this entry.
+    #[default]
+    NotComputed,
+    /// The fee pass saw the value written, and computed this metadata for it.
+    Computed(StateValueMetadata),
+    /// The fee pass saw the value in storage deleted.
+    Deleted,
+}
+
+/// How the fee pass sets the metadata of the slots it sees written.
+pub(crate) enum StorageFeeMode<'a> {
+    /// New and grown slots take deposits at these prices.
+    Priced(&'a SlotMetadataContext),
+    /// Nothing is charged. A new slot gets zero deposits, an existing slot
+    /// keeps its metadata.
+    Free,
+}
+
+impl StorageFeeMode<'_> {
+    /// The metadata of the slot at `key` written with a value of `new_size`
+    /// bytes. `old` is the slot's metadata and value size before the
+    /// transaction, or [`None`] if the slot did not exist.
+    fn written_metadata(
+        &self,
+        key: &InMemoryStorageKey,
+        old: Option<(&StateValueMetadata, u64)>,
+        new_size: u64,
+        creation_time_usecs: u64,
+    ) -> VMResult<StateValueMetadata> {
+        Ok(match self {
+            StorageFeeMode::Priced(ctx) => {
+                ctx.written_metadata(old, new_size, state_key_size(key)?, creation_time_usecs)
+            },
+            StorageFeeMode::Free => match old {
+                Some((metadata, _)) => metadata.clone(),
+                None => StateValueMetadata::placeholder(&CurrentTimeMicroseconds {
+                    microseconds: creation_time_usecs,
+                }),
+            },
+        })
+    }
+}
+
 /// An entry in the read-write set. Records a read of the value (before the
 /// start of the transaction) and its modification (if any).
 #[derive(Clone)]
 pub struct Entry {
     pub read: StorageRead,
     pub write: StorageWrite,
-    /// Size of the BCS encoding of the value `write` holds. Zero until the
-    /// session ends, so only [`SessionEffects`] expose it.
+    /// Size of the BCS encoding of the value `write` holds, as the last pass
+    /// over the writes computed it. Final once the session ends, so only
+    /// [`SessionEffects`] expose it.
     ///
     /// [`SessionEffects`]: crate::SessionEffects
     write_bcs_size: usize,
-    /// Metadata of the slot once `write` applies. Not set until the session
-    /// ends, so only [`SessionEffects`] expose it, and never set for a
-    /// resource group member, which has no slot of its own.
-    ///
-    /// [`SessionEffects`]: crate::SessionEffects
-    write_metadata: StateValueMetadata,
+    /// What the fee pass computed for the slot. A write after the pass leaves
+    /// it as is. A resource group member has no slot of its own, so its
+    /// group carries the metadata.
+    state_value_info: StateValueInfo,
     /// Extra metadata for this entry: the resource-group container this entry
     /// belongs to. [`None`] means this is not a resource group member. Used to
     /// place the write and to fetch the read from the right storage slot.
     pub group: Option<InternedType>,
 }
 
-/// A resource group whose members the transaction wrote. Its slots are set
+/// A resource group whose members the transaction wrote. Its slots are final
 /// when the session ends, so only [`SessionEffects`] expose them.
 ///
 /// [`SessionEffects`]: crate::SessionEffects
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GroupEntry {
     /// The keys of the members written.
     members: Vec<InMemoryStorageKey>,
     /// The group's slot before the transaction.
     slot_before: GroupSlot,
-    /// The group's slot after the transaction's writes, or [`None`] if the
-    /// written members' sizes do not add up to the size before.
+    /// The group's slot after the transaction's writes, with the metadata
+    /// the fee pass computed for it. [`None`] if the written members' sizes
+    /// do not add up to the size before.
     slot: Option<GroupSlot>,
 }
 
@@ -221,26 +271,43 @@ impl Entry {
             StorageWrite::NotModified => None,
             StorageWrite::LocalHeap { ptr, .. } => {
                 let bcs_size = self.write_bcs_size;
-                let metadata = self.write_metadata.clone();
-                Some(match self.read {
-                    StorageRead::DoesNotExist { .. } => WriteClass::Creation {
-                        ptr,
-                        bcs_size,
-                        metadata,
+                // A slot the fee pass computed nothing for keeps the metadata
+                // it has in storage.
+                Some(match (&self.read, &self.state_value_info) {
+                    (StorageRead::DoesNotExist { .. }, StateValueInfo::Computed(metadata)) => {
+                        WriteClass::Creation {
+                            ptr,
+                            bcs_size,
+                            metadata: metadata.clone(),
+                        }
                     },
-                    StorageRead::ExternalHeap { .. } => WriteClass::Modification {
+                    // Unreachable once the session ended: a new slot always
+                    // has metadata computed for it.
+                    (
+                        StorageRead::DoesNotExist { .. },
+                        StateValueInfo::NotComputed | StateValueInfo::Deleted,
+                    ) => WriteClass::Creation {
                         ptr,
                         bcs_size,
-                        metadata,
+                        metadata: StateValueMetadata::none(),
+                    },
+                    (StorageRead::ExternalHeap { .. }, StateValueInfo::Computed(metadata))
+                    | (
+                        StorageRead::ExternalHeap { metadata, .. },
+                        StateValueInfo::NotComputed | StateValueInfo::Deleted,
+                    ) => WriteClass::Modification {
+                        ptr,
+                        bcs_size,
+                        metadata: metadata.clone(),
                     },
                 })
             },
-            StorageWrite::Deleted { .. } => match self.read {
+            StorageWrite::Deleted { .. } => match &self.read {
                 // Published and then removed in the same transaction: the
                 // on-chain slot never existed, so this is not a write.
                 StorageRead::DoesNotExist { .. } => None,
-                StorageRead::ExternalHeap { .. } => Some(WriteClass::Deletion {
-                    metadata: self.write_metadata.clone(),
+                StorageRead::ExternalHeap { metadata, .. } => Some(WriteClass::Deletion {
+                    metadata: metadata.clone(),
                 }),
             },
         }
@@ -284,19 +351,27 @@ impl Entry {
     }
 }
 
-/// An entry in the undo journal that records old state of the resource.
+/// An entry in the undo journal that records old state of the resource: its
+/// write, and what the fee pass computed for that write.
 struct JournalEntry {
     key: InMemoryStorageKey,
     write: StorageWrite,
+    write_bcs_size: usize,
+    state_value_info: StateValueInfo,
 }
 
 /// A single checkpoint that snapshots the length of the undo journal at a
 /// particular epoch. In order to roll back to some checkpoint it is enough
 /// to re-apply writes from the log backwards until the chosen length.
-#[derive(Clone, Copy)]
 struct Checkpoint {
     journal_len: usize,
     epoch: CheckpointCounter,
+    /// The written resource groups as the fee pass left them. The journal
+    /// does not cover them.
+    //
+    // A hash map for the same reasons as `ResourceReadWriteSet::entries`.
+    #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
+    groups: HashMap<InMemoryStorageKey, GroupEntry>,
 }
 
 /// Per-transaction global storage state.
@@ -320,7 +395,7 @@ pub struct ResourceReadWriteSet {
     #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
     entries: HashMap<InMemoryStorageKey, Entry>,
     /// Each resource group this transaction wrote, by the group's own key.
-    /// Collected when the session ends.
+    /// Collected by the fee pass and again when the session ends.
     //
     // A hash map for the same reasons as `entries`.
     #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
@@ -516,8 +591,8 @@ impl ResourceReadWriteSet {
 
     /// Yields each entry that is a write, with its [`WriteClass`] and the
     /// resource-group container it belongs to (or [`None`] for an own slot).
-    /// The sizes are only set once the session ended. Callers must sort before
-    /// emitting.
+    /// The sizes and metadata are final once the session ended. Callers must
+    /// sort before emitting.
     pub(crate) fn writes_unordered(
         &self,
     ) -> impl Iterator<Item = (&InMemoryStorageKey, WriteClass, Option<InternedType>)> {
@@ -528,10 +603,10 @@ impl ResourceReadWriteSet {
 
     /// Demotes to `NotModified` every local copy that still equals the value
     /// it was copied from, so a mutable borrow that changed nothing is not a
-    /// write, then collects the resource groups written.
+    /// write.
     ///
-    /// Terminal: it discards state the undo journal would need, so no rollback
-    /// may follow.
+    /// A rollback may follow: the journal holds the write each demoted copy
+    /// replaced, and a write after the demotion is journaled again.
     ///
     /// TODO(correctness): a comparison failure has to be an invariant violation
     /// and has to happen on every node, or replays diverge. Audit the `equals`
@@ -557,7 +632,6 @@ impl ResourceReadWriteSet {
                 entry.write = StorageWrite::NotModified;
             }
         }
-        self.collect_written_groups();
         Ok(())
     }
 
@@ -576,69 +650,96 @@ impl ResourceReadWriteSet {
         }
     }
 
-    /// Records the size of the BCS encoding of every written value, and the
-    /// metadata of every written slot under `ctx`, with `creation_time_usecs`
-    /// for the slots it creates. For every written resource group, records its
-    /// slot before and after its writes, as `provider` serves the slot before.
+    /// The fee pass. Decides which entries are writes, then records the size
+    /// of the BCS encoding of every written value and, under `mode`, the
+    /// metadata of every written slot, with `creation_time_usecs` for the
+    /// slots created. For every written resource group, records its slot
+    /// before and after its writes, as `provider` serves the slot before.
     ///
-    /// Terminal: a later mutation would make the sizes and metadata stale.
+    /// Each run recomputes everything, so it can run again after more writes.
+    /// A rollback restores what the run before the checkpoint recorded.
     ///
-    /// TODO(metering): charging for the write set needs these sizes before the
-    /// epilogue, which can still write, so they have to be computed before it
-    /// and again after it, ideally without serializing the same values twice.
+    /// TODO(metering): only the metadata is computed. Take the prices and the
+    /// write limits from the gas schedule, charge IO gas, compute the fee and
+    /// the refund and take them from the gas budget, and pass both to the
+    /// epilogue. When the budget does not cover the fee, the caller discards
+    /// the transaction after the prologue and rolls back after the payload.
     ///
     /// TODO(correctness): a payload can write a closure whose captured layout
-    /// exceeds V1's bounds. Serializing it fails here, and the caller treats
-    /// that as a VM bug, so even a speculative incarnation aborts the block.
-    /// V1 fails the payload with `VALUE_SERIALIZATION_ERROR` instead. Do the
-    /// same once this pass runs before the epilogue. A closure over a function
-    /// that is not persistent cannot reach a write, since the verifier gives
-    /// it no `store`, so that case should be an invariant violation here. The
-    /// `bcs` natives must keep aborting on it, as in V1.
+    /// exceeds V1's bounds. Serializing it fails here. V1 fails the payload
+    /// with `VALUE_SERIALIZATION_ERROR`, so map this error to that status. A
+    /// closure over a function that is not persistent cannot reach a write,
+    /// since the verifier gives it no `store`, so that case should be an
+    /// invariant violation here. The `bcs` natives must keep aborting on it,
+    /// as in V1.
     ///
     /// # Safety
     ///
     /// Every entry's pointers hold initialized values of the type at its key.
-    pub(crate) unsafe fn compute_write_sizes_and_metadata<T: LayoutProvider + ?Sized>(
+    pub(crate) unsafe fn record_fee_pass<T: LayoutProvider + ?Sized>(
         &mut self,
         layouts: &T,
         provider: &dyn ResourceProvider,
-        ctx: &SlotMetadataContext,
+        mode: StorageFeeMode<'_>,
+        creation_time_usecs: u64,
+    ) -> VMResult<()> {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.drop_unchanged_writes(layouts) }?;
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.compute_state_value_infos(layouts, provider, mode, creation_time_usecs) }
+    }
+
+    /// The fee pass without its first step: every entry that is a write stays
+    /// one.
+    ///
+    /// # Safety
+    ///
+    /// Every entry's pointers hold initialized values of the type at its key.
+    pub(crate) unsafe fn compute_state_value_infos<T: LayoutProvider + ?Sized>(
+        &mut self,
+        layouts: &T,
+        provider: &dyn ResourceProvider,
+        mode: StorageFeeMode<'_>,
         creation_time_usecs: u64,
     ) -> VMResult<()> {
         for (key, entry) in self.entries.iter_mut() {
-            if let StorageWrite::LocalHeap { ptr, .. } = entry.write {
-                // SAFETY: forwarded from this function's contract.
-                entry.write_bcs_size =
-                    unsafe { serialized_size(layouts, ptr.as_ptr(), key.value_ty()) }?;
-            }
-            // A group member's write is part of the write to its group's slot.
-            if entry.group.is_some() {
-                continue;
-            }
+            // SAFETY: forwarded from this function's contract.
+            entry.write_bcs_size = unsafe { written_size(layouts, key, entry.write) }?;
             let new_size = entry.write_bcs_size as u64;
-            entry.write_metadata = match (&entry.read, entry.write) {
-                (_, StorageWrite::NotModified)
-                | (StorageRead::DoesNotExist { .. }, StorageWrite::Deleted { .. }) => continue,
-                (StorageRead::DoesNotExist { .. }, StorageWrite::LocalHeap { .. }) => {
-                    ctx.written_metadata(None, new_size, state_key_size(key)?, creation_time_usecs)
+            entry.state_value_info = match (&entry.read, entry.write, entry.group) {
+                // A group member's write is part of the write to its group's
+                // slot.
+                (_, _, Some(_))
+                | (_, StorageWrite::NotModified, None)
+                | (StorageRead::DoesNotExist { .. }, StorageWrite::Deleted { .. }, None) => {
+                    StateValueInfo::NotComputed
+                },
+                (StorageRead::DoesNotExist { .. }, StorageWrite::LocalHeap { .. }, None) => {
+                    StateValueInfo::Computed(mode.written_metadata(
+                        key,
+                        None,
+                        new_size,
+                        creation_time_usecs,
+                    )?)
                 },
                 (
                     StorageRead::ExternalHeap {
                         metadata, bcs_size, ..
                     },
                     StorageWrite::LocalHeap { .. },
-                ) => ctx.written_metadata(
+                    None,
+                ) => StateValueInfo::Computed(mode.written_metadata(
+                    key,
                     Some((metadata, *bcs_size as u64)),
                     new_size,
-                    state_key_size(key)?,
                     creation_time_usecs,
-                ),
-                (StorageRead::ExternalHeap { metadata, .. }, StorageWrite::Deleted { .. }) => {
-                    metadata.clone()
+                )?),
+                (StorageRead::ExternalHeap { .. }, StorageWrite::Deleted { .. }, None) => {
+                    StateValueInfo::Deleted
                 },
             };
         }
+        self.collect_written_groups();
         for (group_key, group) in self.groups.iter_mut() {
             group.slot_before = provider.get_resource_group_slot(group_key)?;
             let Some(size) =
@@ -656,12 +757,7 @@ impl ResourceReadWriteSet {
                         .map(|metadata| (metadata, group.slot_before.size().bcs_size() as u64));
                     GroupSlot::stored(
                         size,
-                        ctx.written_metadata(
-                            old,
-                            new_size,
-                            state_key_size(group_key)?,
-                            creation_time_usecs,
-                        ),
+                        mode.written_metadata(group_key, old, new_size, creation_time_usecs)?,
                     )
                 },
             });
@@ -669,8 +765,82 @@ impl ResourceReadWriteSet {
         Ok(())
     }
 
+    /// Ends a session that ran the fee pass: records the final size of every
+    /// written value and of every written resource group. A slot written after
+    /// the fee pass keeps the metadata the pass computed for it, or the
+    /// metadata it has in storage if the pass computed none.
+    ///
+    /// Fails if a slot exists that did not exist when the fee pass ran: the
+    /// pass takes the deposit for a new slot, and refunds a deleted one.
+    ///
+    /// TODO(perf): the writes the fee pass saw are compared and sized twice.
+    ///
+    /// # Safety
+    ///
+    /// Every entry's pointers hold initialized values of the type at its key.
+    pub(crate) unsafe fn finalize_writes<T: LayoutProvider + ?Sized>(
+        &mut self,
+        layouts: &T,
+        provider: &dyn ResourceProvider,
+    ) -> VMResult<()> {
+        for (key, entry) in self.entries.iter_mut() {
+            // SAFETY: forwarded from this function's contract.
+            entry.write_bcs_size = unsafe { written_size(layouts, key, entry.write) }?;
+            if entry.group.is_some() || !entry.exists() {
+                continue;
+            }
+            // The value exists, whether or not it is still a write.
+            match (&entry.state_value_info, &entry.read) {
+                (StateValueInfo::Computed(_), _)
+                | (StateValueInfo::NotComputed, StorageRead::ExternalHeap { .. }) => {},
+                (StateValueInfo::Deleted, _)
+                | (StateValueInfo::NotComputed, StorageRead::DoesNotExist { .. }) => {
+                    invariant_violation!(SlotCreatedAfterFeePass)
+                },
+            }
+        }
+
+        let computed_groups = std::mem::take(&mut self.groups);
+        self.collect_written_groups();
+        for (group_key, computed) in &computed_groups {
+            // A group with no member written is as it is in storage.
+            let deleted_by_fee_pass = computed.slot_before.metadata().is_some()
+                && computed
+                    .slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.metadata().is_none());
+            if deleted_by_fee_pass && !self.groups.contains_key(group_key) {
+                invariant_violation!(SlotCreatedAfterFeePass);
+            }
+        }
+        for (group_key, group) in self.groups.iter_mut() {
+            let computed = computed_groups.get(group_key);
+            group.slot_before = match computed {
+                Some(computed) => computed.slot_before.clone(),
+                None => provider.get_resource_group_slot(group_key)?,
+            };
+            // A group the fee pass did not see written is as it is in storage.
+            let slot_after_fee_pass = match computed {
+                Some(computed) => computed.slot.as_ref(),
+                None => Some(&group.slot_before),
+            };
+            let size =
+                group_size_after_writes(&self.entries, group.slot_before.size(), &group.members)?;
+            let (Some(slot_after_fee_pass), Some(size)) = (slot_after_fee_pass, size) else {
+                group.slot = None;
+                continue;
+            };
+            group.slot = Some(match (size.bcs_size(), slot_after_fee_pass.metadata()) {
+                (0, _) => GroupSlot::absent(),
+                (_, Some(metadata)) => GroupSlot::stored(size, metadata.clone()),
+                (_, None) => invariant_violation!(SlotCreatedAfterFeePass),
+            });
+        }
+        Ok(())
+    }
+
     /// Yields each resource group this transaction wrote, by the group's own
-    /// key. Empty until the session ends. Callers must not depend on the
+    /// key. Final once the session ended. Callers must not depend on the
     /// order.
     pub(crate) fn written_groups_unordered(
         &self,
@@ -703,6 +873,7 @@ impl ResourceReadWriteSet {
         self.checkpoints.push(Checkpoint {
             journal_len: self.journal.len(),
             epoch: self.current_epoch,
+            groups: self.groups.clone(),
         });
         self.current_epoch = self
             .current_epoch
@@ -740,7 +911,10 @@ impl ResourceReadWriteSet {
                 .get_mut(&restored_entry.key)
                 .expect("Journal entry always has a corresponding read/write-set entry");
             curr_entry.write = restored_entry.write;
+            curr_entry.write_bcs_size = restored_entry.write_bcs_size;
+            curr_entry.state_value_info = restored_entry.state_value_info;
         }
+        self.groups = target.groups;
         Ok(())
     }
 
@@ -772,11 +946,37 @@ impl ResourceReadWriteSet {
     ///   - previous write was made in a different (older) epoch.
     fn record_write_to_journal(&mut self, key: &InMemoryStorageKey, write: StorageWrite) {
         if !write.is_at_epoch(self.current_epoch) {
+            let entry = self
+                .entries
+                .get(key)
+                .expect("A journaled write always has a read/write-set entry");
             self.journal.push(JournalEntry {
                 key: key.clone(),
                 write,
+                write_bcs_size: entry.write_bcs_size,
+                state_value_info: entry.state_value_info.clone(),
             });
         }
+    }
+}
+
+/// The size of the BCS encoding of the value `write` holds at `key`. Zero if
+/// it holds none.
+///
+/// # Safety
+///
+/// A `LocalHeap` pointer holds an initialized value of the type at `key`.
+unsafe fn written_size<T: LayoutProvider + ?Sized>(
+    layouts: &T,
+    key: &InMemoryStorageKey,
+    write: StorageWrite,
+) -> VMResult<usize> {
+    match write {
+        // SAFETY: forwarded from this function's contract.
+        StorageWrite::LocalHeap { ptr, .. } => unsafe {
+            serialized_size(layouts, ptr.as_ptr(), key.value_ty())
+        },
+        StorageWrite::NotModified | StorageWrite::Deleted { .. } => Ok(0),
     }
 }
 
@@ -865,7 +1065,7 @@ fn get_or_create_resource_entry<'a>(
                 read,
                 write: StorageWrite::NotModified,
                 write_bcs_size: 0,
-                write_metadata: StateValueMetadata::none(),
+                state_value_info: StateValueInfo::NotComputed,
                 group,
             }))
         },
@@ -1006,7 +1206,7 @@ mod tests {
             read,
             write,
             write_bcs_size: 0,
-            write_metadata: StateValueMetadata::none(),
+            state_value_info: StateValueInfo::NotComputed,
             group: None,
         }
     }
@@ -1504,75 +1704,333 @@ mod tests {
         assert_eq!(rws.writes_unordered().count(), 2);
     }
 
-    #[test]
-    fn write_sizes_and_metadata_cover_every_write_class() {
-        let value = 7u64;
-        let stored_metadata =
-            StateValueMetadata::new(100, 50, &CurrentTimeMicroseconds { microseconds: 5 });
-        let stored = || StorageRead::ExternalHeap {
-            ptr: u64_ptr(&value),
+    // -- Fee pass --------------------------------------------------------------
+
+    const PRICES: SlotMetadataContext = SlotMetadataContext {
+        slot_deposit_price: 1000,
+        byte_deposit_price: 3,
+    };
+
+    /// A table item, which has a state key whatever its value type.
+    fn item(n: u8) -> InMemoryStorageKey {
+        InMemoryStorageKey::table_item(
+            TableHandle::new(addr(n)),
+            Box::new([n]),
+            GlobalArenaPtr::from_static(&TY_A),
+        )
+    }
+
+    fn key_size(key: &InMemoryStorageKey) -> u64 {
+        key.as_state_key().unwrap().size() as u64
+    }
+
+    fn metadata(slot_deposit: u64, bytes_deposit: u64, microseconds: u64) -> StateValueMetadata {
+        StateValueMetadata::new(slot_deposit, bytes_deposit, &CurrentTimeMicroseconds {
+            microseconds,
+        })
+    }
+
+    /// A read of a stored `u64`.
+    fn stored(value: &u64, metadata: StateValueMetadata) -> StorageRead {
+        StorageRead::ExternalHeap {
+            ptr: u64_ptr(value),
             bcs_size: 8,
-            metadata: stored_metadata.clone(),
+            metadata,
             version: None,
             pin: Arc::new(TestPin),
+        }
+    }
+
+    /// A set whose entries are reads, with nothing written.
+    fn read_only(
+        reads: impl IntoIterator<Item = (InMemoryStorageKey, StorageRead)>,
+    ) -> ResourceReadWriteSet {
+        let mut rws = ResourceReadWriteSet::new();
+        for (key, read) in reads {
+            rws.entries
+                .insert(key, entry(read, StorageWrite::NotModified));
+        }
+        rws
+    }
+
+    /// Writes `value` at `key` through a mutable borrow.
+    fn write(rws: &mut ResourceReadWriteSet, key: &InMemoryStorageKey, value: &u64) {
+        let _ = rws
+            .try_borrow_global_mut(&Provider::empty(), key, None)
+            .unwrap();
+        rws.commit_borrow_global_mut(key, u64_ptr(value));
+    }
+
+    fn publish(rws: &mut ResourceReadWriteSet, key: &InMemoryStorageKey, value: &u64) {
+        rws.move_to(&Provider::empty(), key, None, u64_ptr(value))
+            .unwrap();
+    }
+
+    fn remove(rws: &mut ResourceReadWriteSet, key: &InMemoryStorageKey) {
+        let _ = rws.try_move_from(&Provider::empty(), key, None).unwrap();
+        rws.commit_move_from(key);
+    }
+
+    // SAFETY (for the three helpers below): every pointer the tests store
+    // holds a live `u64`, which is `TY_A`.
+    fn fee_pass(rws: &mut ResourceReadWriteSet, mode: StorageFeeMode<'_>) {
+        unsafe { rws.record_fee_pass(&ValueLayoutTable::new(), &Provider::empty(), mode, 9) }
+            .unwrap();
+    }
+
+    fn priced_fee_pass(rws: &mut ResourceReadWriteSet) {
+        fee_pass(rws, StorageFeeMode::Priced(&PRICES));
+    }
+
+    /// Ends the session as `finish` does after a fee pass.
+    fn finalize(rws: &mut ResourceReadWriteSet) -> VMResult<()> {
+        let layouts = ValueLayoutTable::new();
+        unsafe { rws.drop_unchanged_writes(&layouts) }?;
+        unsafe { rws.finalize_writes(&layouts, &Provider::empty()) }
+    }
+
+    fn info(rws: &ResourceReadWriteSet, key: &InMemoryStorageKey) -> StateValueInfo {
+        rws.entries[key].state_value_info.clone()
+    }
+
+    fn class(rws: &ResourceReadWriteSet, key: &InMemoryStorageKey) -> Option<WriteClass> {
+        rws.entries[key].write_class()
+    }
+
+    #[test]
+    fn fee_pass_computes_metadata_for_every_write_class() {
+        let (old, new) = (7u64, 8u64);
+        let stored_metadata = metadata(100, 50, 5);
+        let [created, modified, without_metadata, deleted, unchanged] = [1, 2, 3, 4, 5].map(item);
+        let written = || {
+            let mut rws = read_only([
+                (created.clone(), dne()),
+                (modified.clone(), stored(&old, stored_metadata.clone())),
+                (
+                    without_metadata.clone(),
+                    stored(&old, StateValueMetadata::none()),
+                ),
+                (deleted.clone(), stored(&old, stored_metadata.clone())),
+                (unchanged.clone(), stored(&old, stored_metadata.clone())),
+            ]);
+            publish(&mut rws, &created, &new);
+            write(&mut rws, &modified, &new);
+            write(&mut rws, &without_metadata, &new);
+            remove(&mut rws, &deleted);
+            write(&mut rws, &unchanged, &old);
+            rws
         };
-        let local = StorageWrite::LocalHeap {
-            ptr: u64_ptr(&value),
+
+        let mut rws = written();
+        priced_fee_pass(&mut rws);
+        assert_eq!(
+            info(&rws, &created),
+            StateValueInfo::Computed(PRICES.written_metadata(None, 8, key_size(&created), 9))
+        );
+        // The value did not grow, so the deposits stay.
+        assert_eq!(
+            info(&rws, &modified),
+            StateValueInfo::Computed(stored_metadata.clone())
+        );
+        assert_eq!(
+            info(&rws, &without_metadata),
+            StateValueInfo::Computed(metadata(0, 0, 0))
+        );
+        assert_eq!(info(&rws, &deleted), StateValueInfo::Deleted);
+        assert!(matches!(
+            class(&rws, &deleted),
+            Some(WriteClass::Deletion { metadata }) if metadata == stored_metadata
+        ));
+        // A copy equal to its read is not a write.
+        assert_eq!(info(&rws, &unchanged), StateValueInfo::NotComputed);
+        assert!(class(&rws, &unchanged).is_none());
+        assert_eq!(rws.entries[&created].write_bcs_size, 8);
+        assert_eq!(rws.writes_unordered().count(), 4);
+
+        let mut rws = written();
+        fee_pass(&mut rws, StorageFeeMode::Free);
+        assert_eq!(
+            info(&rws, &created),
+            StateValueInfo::Computed(metadata(0, 0, 9))
+        );
+        assert_eq!(
+            info(&rws, &modified),
+            StateValueInfo::Computed(stored_metadata)
+        );
+        assert_eq!(
+            info(&rws, &without_metadata),
+            StateValueInfo::Computed(StateValueMetadata::none())
+        );
+        assert_eq!(info(&rws, &deleted), StateValueInfo::Deleted);
+        assert_eq!(rws.writes_unordered().count(), 4);
+    }
+
+    #[test]
+    fn rollback_restores_what_the_fee_pass_computed_before_the_checkpoint() {
+        let (old, first, second) = (7u64, 8u64, 9u64);
+        let [rewritten, kept, created, deleted] = [1, 2, 3, 4].map(item);
+        let mut rws = read_only([
+            (rewritten.clone(), stored(&old, StateValueMetadata::none())),
+            (kept.clone(), dne()),
+            (created.clone(), dne()),
+            (deleted.clone(), stored(&old, metadata(100, 50, 5))),
+        ]);
+
+        write(&mut rws, &rewritten, &first);
+        publish(&mut rws, &kept, &first);
+        priced_fee_pass(&mut rws);
+        let before = [&rewritten, &kept, &created, &deleted].map(|key| {
+            let entry = &rws.entries[key];
+            (entry.write_bcs_size, entry.state_value_info.clone())
+        });
+        assert_eq!(before[0].1, StateValueInfo::Computed(metadata(0, 0, 0)));
+        assert_eq!(before[2], (0, StateValueInfo::NotComputed));
+
+        rws.checkpoint();
+        write(&mut rws, &rewritten, &second);
+        publish(&mut rws, &created, &second);
+        remove(&mut rws, &deleted);
+        priced_fee_pass(&mut rws);
+        assert!(matches!(info(&rws, &created), StateValueInfo::Computed(_)));
+        assert_eq!(info(&rws, &deleted), StateValueInfo::Deleted);
+        // An entry not written since the first pass gets the same result.
+        assert_eq!(info(&rws, &kept), before[1].1);
+
+        rws.rollback(1).unwrap();
+        let after = [&rewritten, &kept, &created, &deleted].map(|key| {
+            let entry = &rws.entries[key];
+            (entry.write_bcs_size, entry.state_value_info.clone())
+        });
+        assert_eq!(after, before);
+        assert!(matches!(
+            rws.entries[&rewritten].write,
+            StorageWrite::LocalHeap { ptr, .. } if ptr == u64_ptr(&first)
+        ));
+        assert_eq!(rws.writes_unordered().count(), 2);
+        // The session can end on the restored results.
+        finalize(&mut rws).unwrap();
+    }
+
+    #[test]
+    fn rollback_restores_a_write_the_fee_pass_demoted() {
+        let (old, new) = (7u64, 8u64);
+        let key = item(1);
+        let mut rws = read_only([(key.clone(), stored(&old, metadata(100, 50, 5)))]);
+        write(&mut rws, &key, &new);
+        priced_fee_pass(&mut rws);
+
+        rws.checkpoint();
+        // Sets the value back to what storage holds.
+        write(&mut rws, &key, &old);
+        priced_fee_pass(&mut rws);
+        assert!(class(&rws, &key).is_none());
+        assert_eq!(info(&rws, &key), StateValueInfo::NotComputed);
+
+        rws.rollback(1).unwrap();
+        assert!(matches!(
+            class(&rws, &key),
+            Some(WriteClass::Modification { ptr, bcs_size: 8, .. }) if ptr == u64_ptr(&new)
+        ));
+        assert_eq!(
+            info(&rws, &key),
+            StateValueInfo::Computed(metadata(100, 50, 5))
+        );
+    }
+
+    #[test]
+    fn rollback_restores_the_written_groups() {
+        static GROUP_TY: Type = Type::U8;
+        let group_key =
+            |n| InMemoryStorageKey::resource_group(addr(n), GlobalArenaPtr::from_static(&GROUP_TY));
+        let mut rws = ResourceReadWriteSet::new();
+        rws.groups.insert(group_key(1), GroupEntry::default());
+        rws.checkpoint();
+        rws.groups.clear();
+        rws.groups.insert(group_key(2), GroupEntry::default());
+
+        rws.rollback(1).unwrap();
+        assert_eq!(rws.groups.keys().collect::<Vec<_>>(), vec![&group_key(1)]);
+    }
+
+    #[test]
+    fn writes_after_the_fee_pass_keep_its_metadata() {
+        let (old, new, newer) = (7u64, 8u64, 9u64);
+        let stored_metadata = metadata(100, 50, 5);
+        let [priced, unpriced, reverted] = [1, 2, 3].map(item);
+        let mut rws = read_only([
+            (priced.clone(), stored(&old, StateValueMetadata::none())),
+            (unpriced.clone(), stored(&old, stored_metadata.clone())),
+            (reverted.clone(), stored(&old, stored_metadata.clone())),
+        ]);
+        write(&mut rws, &priced, &new);
+        write(&mut rws, &reverted, &new);
+        priced_fee_pass(&mut rws);
+
+        // In the same epoch, the copies are written in place.
+        rws.entries.get_mut(&priced).unwrap().write = StorageWrite::LocalHeap {
+            ptr: u64_ptr(&newer),
             epoch: 0,
         };
-        // Table items have a state key whatever their value type.
-        let item = |n: u8| {
-            InMemoryStorageKey::table_item(
-                TableHandle::new(addr(n)),
-                Box::new([n]),
-                GlobalArenaPtr::from_static(&TY_A),
-            )
+        rws.entries.get_mut(&reverted).unwrap().write = StorageWrite::LocalHeap {
+            ptr: u64_ptr(&old),
+            epoch: 0,
         };
+        write(&mut rws, &unpriced, &new);
+        finalize(&mut rws).unwrap();
 
-        let mut rws = ResourceReadWriteSet::new();
-        rws.entries.insert(item(1), entry(dne(), local));
-        rws.entries.insert(item(2), entry(stored(), local));
-        rws.entries
-            .insert(item(3), entry(stored(), StorageWrite::Deleted { epoch: 0 }));
-        // A group member is sized, but has no slot of its own.
+        // Written by the pass and again after it: the pass's metadata.
+        assert!(matches!(
+            class(&rws, &priced),
+            Some(WriteClass::Modification { ptr, bcs_size: 8, metadata: written })
+                if ptr == u64_ptr(&newer) && written == metadata(0, 0, 0)
+        ));
+        // Written only after the pass: the metadata in storage.
+        assert!(matches!(
+            class(&rws, &unpriced),
+            Some(WriteClass::Modification { bcs_size: 8, metadata: written, .. })
+                if written == stored_metadata
+        ));
+        // Set back to the value in storage: not a write.
+        assert!(class(&rws, &reverted).is_none());
+    }
+
+    #[test]
+    fn a_slot_created_after_the_fee_pass_fails_the_session() {
+        let value = 7u64;
+        let key = item(1);
+
+        // A new slot.
+        let mut rws = read_only([(key.clone(), dne())]);
+        priced_fee_pass(&mut rws);
+        publish(&mut rws, &key, &value);
+        assert!(finalize(&mut rws).is_err());
+
+        // A slot the pass saw deleted, put back with the value it had.
+        let mut rws = read_only([(key.clone(), stored(&value, metadata(100, 50, 5)))]);
+        remove(&mut rws, &key);
+        priced_fee_pass(&mut rws);
+        publish(&mut rws, &key, &value);
+        assert!(finalize(&mut rws).is_err());
+
+        // The same slot, still deleted.
+        let mut rws = read_only([(key.clone(), stored(&value, metadata(100, 50, 5)))]);
+        remove(&mut rws, &key);
+        priced_fee_pass(&mut rws);
+        finalize(&mut rws).unwrap();
+
+        // A group the pass saw deleted, with no member written any more.
         static GROUP_TY: Type = Type::U8;
-        let mut member = entry(dne(), local);
-        member.group = Some(GlobalArenaPtr::from_static(&GROUP_TY));
-        rws.entries.insert(key_a(4), member);
-
-        let layouts = ValueLayoutTable::new();
-        let ctx = SlotMetadataContext {
-            slot_deposit_price: 1000,
-            byte_deposit_price: 3,
-        };
-        // SAFETY: every pointer holds a live `u64`, which is `TY_A`.
-        unsafe { rws.compute_write_sizes_and_metadata(&layouts, &Provider::empty(), &ctx, 9) }
-            .unwrap();
-
-        let key_size = |key: &InMemoryStorageKey| key.as_state_key().unwrap().size() as u64;
-        for (key, class, _) in rws.writes_unordered() {
-            match class {
-                WriteClass::Creation {
-                    bcs_size, metadata, ..
-                } => {
-                    assert_eq!(bcs_size, 8);
-                    if *key == key_a(4) {
-                        assert!(metadata.is_none());
-                    } else {
-                        assert_eq!(metadata, ctx.written_metadata(None, 8, key_size(key), 9));
-                        assert_eq!(metadata.creation_time_usecs(), 9);
-                    }
-                },
-                WriteClass::Modification {
-                    bcs_size, metadata, ..
-                } => {
-                    assert_eq!(bcs_size, 8);
-                    assert_eq!(metadata, stored_metadata);
-                },
-                WriteClass::Deletion { metadata } => assert_eq!(metadata, stored_metadata),
-            }
-        }
-        assert_eq!(rws.writes_unordered().count(), 4);
+        let group_key =
+            InMemoryStorageKey::resource_group(addr(1), GlobalArenaPtr::from_static(&GROUP_TY));
+        let stored_group =
+            GroupSlot::stored(GroupSize::from_members([(1, 8)]), metadata(100, 50, 5));
+        let mut rws = ResourceReadWriteSet::new();
+        rws.groups.insert(group_key, GroupEntry {
+            members: vec![],
+            slot_before: stored_group,
+            slot: Some(GroupSlot::absent()),
+        });
+        assert!(finalize(&mut rws).is_err());
     }
 
     #[test]
@@ -1673,7 +2131,7 @@ mod tests {
             read: ext_read(ext),
             write: StorageWrite::NotModified,
             write_bcs_size: 0,
-            write_metadata: StateValueMetadata::none(),
+            state_value_info: StateValueInfo::NotComputed,
             group: None,
         });
         rws.entries.insert(k_local.clone(), Entry {
@@ -1683,7 +2141,7 @@ mod tests {
                 epoch: 0,
             },
             write_bcs_size: 0,
-            write_metadata: StateValueMetadata::none(),
+            state_value_info: StateValueInfo::NotComputed,
             group: None,
         });
 
