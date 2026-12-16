@@ -1,0 +1,11 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/split_vcs_by_assert_lemma.move:25:13
+   │
+25 │             ensures (x / 2) * 2 == x;
+   │             ^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_lemma.move:22: half (spec)
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_lemma.move:24: half (spec)
+   =     at tests/sources/functional/split_vcs_by_assert_lemma.move:25: half (spec)

@@ -18,8 +18,9 @@ use move_model::{
 };
 use move_prover_boogie_backend::{
     add_prelude,
-    boogie_wrapper::{BoogieRunStatus, BoogieWrapper},
+    boogie_wrapper::{BoogieJobSpec, BoogieRunStatus, BoogieWrapper},
     bytecode_translator::BoogieTranslator,
+    split_outcomes::SplitProcedures,
 };
 use move_prover_bytecode_pipeline::{
     mono_analysis::{self, MonoAnalysisProcessor, VerificationRoot},
@@ -50,6 +51,7 @@ struct BoogieJob {
     root_timeout: usize,
     seed_handoff_after: Option<Duration>,
     process_deadline: Option<Instant>,
+    split_procedures: SplitProcedures,
 }
 
 pub mod cli;
@@ -316,7 +318,7 @@ fn run_move_prover_with_model_v2_internal<W: WriteColor>(
             |root_index| {
                 let error_count = env.error_count();
                 let path = verification_output_path(&output_base_file, root_count, root_index);
-                let (job, duration) = generate_boogie_job(
+                let (mut job, duration) = generate_boogie_job(
                     env,
                     &options,
                     &targets,
@@ -362,11 +364,14 @@ fn run_move_prover_with_model_v2_internal<W: WriteColor>(
                     )?;
                 }
                 Ok((
-                    job.path.clone(),
-                    job.process_timeout,
-                    job.root_timeout,
-                    job.seed_handoff_after,
-                    job.process_deadline,
+                    BoogieJobSpec {
+                        boogie_file: job.path.clone(),
+                        process_timeout_secs: job.process_timeout,
+                        vc_timeout_secs: job.root_timeout,
+                        seed_handoff_after: job.seed_handoff_after,
+                        process_deadline: job.process_deadline,
+                        split_procedures: std::mem::take(&mut job.split_procedures),
+                    },
                     job,
                 ))
             },
@@ -476,21 +481,38 @@ pub fn generate_boogie(
     verification_root: Option<VerificationRoot>,
     targets: &FunctionTargetsHolder,
 ) -> anyhow::Result<CodeWriter> {
+    generate_boogie_with_split_procedures(env, options, verification_root, targets)
+        .map(|(writer, _)| writer)
+}
+
+/// Like `generate_boogie`, and also returns the procedures Boogie checks one assertion at a
+/// time.
+pub fn generate_boogie_with_split_procedures(
+    env: &GlobalEnv,
+    options: &Options,
+    verification_root: Option<VerificationRoot>,
+    targets: &FunctionTargetsHolder,
+) -> anyhow::Result<(CodeWriter, SplitProcedures)> {
     let writer = CodeWriter::new(env.internal_loc());
     add_prelude(env, &options.backend, &writer)?;
     let mut translator =
         BoogieTranslator::new(env, &options.backend, verification_root, targets, &writer);
     translator.translate();
-    Ok(writer)
+    let split_procedures = translator.into_split_procedures();
+    Ok((writer, split_procedures))
 }
 
+/// Verifies the generated program. Returns whether the run has split procedures and a
+/// refutation, which makes the run an error even beside timeouts.
 pub fn verify_boogie(
     env: &GlobalEnv,
     options: &Options,
     targets: &FunctionTargetsHolder,
     writer: CodeWriter,
-) -> anyhow::Result<()> {
+    split_procedures: SplitProcedures,
+) -> anyhow::Result<bool> {
     let output_existed = write_boogie(&options.output_path, &writer)?;
+    let mut has_split_refutation = false;
     if !options.prover.generate_only {
         let boogie = BoogieWrapper {
             env,
@@ -498,12 +520,13 @@ pub fn verify_boogie(
             writer: &writer,
             options: &options.backend,
         };
-        boogie.call_boogie_and_verify_output(&options.output_path)?;
+        has_split_refutation =
+            boogie.call_boogie_and_verify_output(&options.output_path, split_procedures)?;
         if !output_existed && !options.backend.keep_artifacts {
             std::fs::remove_file(&options.output_path).unwrap_or_default();
         }
     }
-    Ok(())
+    Ok(has_split_refutation)
 }
 
 fn write_boogie(output_path: &str, writer: &CodeWriter) -> anyhow::Result<bool> {
@@ -548,9 +571,10 @@ fn generate_boogie_job(
     let now = Instant::now();
     let root_mono_info = MonoAnalysisProcessor::analyze_for_root(env, targets, root.clone());
     env.set_extension(root_mono_info);
-    let generated = generate_boogie(env, &root_options, Some(root.clone()), targets);
+    let generated =
+        generate_boogie_with_split_procedures(env, &root_options, Some(root.clone()), targets);
     env.set_extension(package_mono_info.clone());
-    let writer = generated?;
+    let (writer, split_procedures) = generated?;
     let duration = now.elapsed();
     if package_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(anyhow!("package verification deadline exceeded"));
@@ -566,6 +590,7 @@ fn generate_boogie_job(
             root_timeout,
             seed_handoff_after,
             process_deadline: package_deadline,
+            split_procedures,
         },
         duration,
     ))
@@ -722,6 +747,125 @@ mod tests {
         assert_eq!(output, "kept.bpl");
         assert!(temporary_dir.is_none());
     }
+
+    /// `pragma split_vcs_by_assert` writes Boogie's attribute with its value on all
+    /// verification procedures of the function, also under the command-line option; without
+    /// the pragma there is no attribute.
+    #[test]
+    fn split_pragma_writes_the_procedure_attribute() {
+        for option in [false, true] {
+            let (dir, mut options) = split_attr_options(option);
+            options.output_path = dir.path().join("out.bpl").to_string_lossy().to_string();
+            options.prover.generate_only = true;
+            options.backend.boogie_exe = String::new();
+            options.backend.timeout_analysis = false;
+            options.backend.keep_artifacts = true;
+            let mut errors = codespan_reporting::term::termcolor::Buffer::no_color();
+            run_move_prover_v2(&mut errors, options, vec![]).unwrap_or_else(|err| {
+                panic!("{err}\n{}", String::from_utf8_lossy(errors.as_slice()))
+            });
+            let mut boogie = String::new();
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "bpl") {
+                    boogie.push_str(&fs::read_to_string(path).unwrap());
+                }
+            }
+            let header = |procedure: &str| {
+                let name = format!(" $42.split_attr.{}(", procedure);
+                boogie
+                    .lines()
+                    .find(|line| line.starts_with("procedure ") && line.contains(&name))
+                    .unwrap_or_else(|| panic!("no procedure {procedure}"))
+                    .to_string()
+            };
+            for procedure in ["on$verify", "on$verify_inconsistency_", "lem$verify"] {
+                assert!(header(procedure).contains("{:vcs_split_on_every_assert true}"));
+            }
+            for procedure in ["off$verify", "off$verify_inconsistency_"] {
+                assert!(header(procedure).contains("{:vcs_split_on_every_assert false}"));
+            }
+            for procedure in ["plain$verify", "plain$verify_inconsistency_"] {
+                assert!(!header(procedure).contains("vcs_split_on_every_assert"));
+            }
+        }
+    }
+
+    /// The procedures recorded as split, whose checks are read from Boogie's report, follow
+    /// the pragma, and the command-line option where there is no pragma.
+    #[test]
+    fn split_pragma_decides_the_recorded_split_procedures() {
+        for option in [false, true] {
+            let (_dir, options) = split_attr_options(option);
+            let mut errors = codespan_reporting::term::termcolor::Buffer::no_color();
+            let env = create_move_prover_v2_model(&mut errors, options.clone(), vec![
+                Experiment::DEFERRED_CLOSURE_FRAMES.to_string(),
+            ])
+            .unwrap_or_else(|err| panic!("{err}\n{}", String::from_utf8_lossy(errors.as_slice())));
+            env.set_extension(options.prover.clone());
+            create_init_num_operation_state(&env);
+            let targets = create_and_process_bytecode(&options, &env);
+            let (_, split) =
+                generate_boogie_with_split_procedures(&env, &options, None, &targets).unwrap();
+            let split = split
+                .iter()
+                .map(|(name, procedure)| (name.as_str(), procedure.inconsistency))
+                .collect::<Vec<_>>();
+            let mut expected = vec![
+                ("$42.split_attr.lem$verify", false),
+                ("$42.split_attr.on$verify", false),
+                ("$42.split_attr.on$verify_inconsistency_", true),
+            ];
+            if option {
+                expected.extend([
+                    ("$42.split_attr.plain$verify", false),
+                    ("$42.split_attr.plain$verify_inconsistency_", true),
+                ]);
+            }
+            expected.sort();
+            assert_eq!(split, expected, "with the option: {option}");
+        }
+    }
+
+    /// Options over `SPLIT_ATTR_SOURCE`, written into a new directory, with inconsistency
+    /// checks and the command-line option `--split-vcs-by-assert` as given.
+    fn split_attr_options(option: bool) -> (tempfile::TempDir, Options) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("split_attr.move");
+        fs::write(&source, SPLIT_ATTR_SOURCE).unwrap();
+        let mut options = Options {
+            move_sources: vec![source.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        options.prover.check_inconsistency = true;
+        options.backend.split_vcs_by_assert = option;
+        (dir, options)
+    }
+
+    const SPLIT_ATTR_SOURCE: &str = r#"
+module 0x42::split_attr {
+    fun on(x: u64): u64 { x }
+    spec on {
+        pragma split_vcs_by_assert;
+        ensures result == x;
+    }
+    fun off(x: u64): u64 { x }
+    spec off {
+        pragma split_vcs_by_assert = false;
+        ensures result == x;
+    }
+    fun plain(x: u64): u64 { x }
+    spec plain {
+        ensures result == x;
+    }
+    spec module {
+        lemma lem(x: u64) {
+            pragma split_vcs_by_assert;
+            ensures x <= x;
+        }
+    }
+}
+"#;
 
     /// The opaque `$apply` variant takes its result from the carrier for a
     /// target whose specification determines it, and havocs it otherwise.

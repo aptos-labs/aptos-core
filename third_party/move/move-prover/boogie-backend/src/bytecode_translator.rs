@@ -29,6 +29,7 @@ use crate::{
     },
     options::BoogieOptions,
     spec_translator::{LabelInfo, SpecTranslator},
+    split_outcomes::{SplitProcedure, SplitProcedures},
 };
 use codespan::LineIndex;
 use codespan_reporting::diagnostic::Severity;
@@ -50,8 +51,8 @@ use move_model::{
         QualifiedInstId, StructEnv, StructId,
     },
     pragmas::{
-        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA, TIMEOUT_PRAGMA,
-        VERIFY_DURATION_ESTIMATE_PRAGMA,
+        ADDITION_OVERFLOW_UNCHECKED_PRAGMA, INTRINSIC_TYPE_MAP, SEED_PRAGMA,
+        SPLIT_VCS_BY_ASSERT_PRAGMA, TIMEOUT_PRAGMA, VERIFY_DURATION_ESTIMATE_PRAGMA,
     },
     spec_derivation,
     spec_translator::wrap_mut_ref_spec_fun_inputs_deep,
@@ -67,7 +68,7 @@ use move_prover_bytecode_pipeline::{
         NumOperation::{Bitwise, Bottom},
     },
     options::ProverOptions,
-    spec_instrumentation::{defined_state_labels, state_label_defining_fragment},
+    spec_instrumentation::{defined_state_labels, state_label_defining_fragment, CallLabelWrites},
 };
 use move_stackless_bytecode::{
     function_target::FunctionTarget,
@@ -135,6 +136,8 @@ pub struct BoogieTranslator<'env> {
     /// Transition-guarded closure targets for which a pre-state-only
     /// `ensures_of` predicate (suffix `_pre`) has been emitted.
     pre_state_ensures_funs: RefCell<BTreeSet<QualifiedInstId<FunId>>>,
+    /// The verification procedures that Boogie checks one assertion at a time.
+    split_procedures: RefCell<SplitProcedures>,
 }
 
 pub struct FunctionTranslator<'env> {
@@ -267,7 +270,13 @@ impl<'env> BoogieTranslator<'env> {
             selected_theory: MonoSlice::default(),
             verification_root,
             pre_state_ensures_funs: RefCell::new(BTreeSet::new()),
+            split_procedures: RefCell::new(SplitProcedures::new()),
         }
+    }
+
+    /// The translated verification procedures that Boogie checks one assertion at a time.
+    pub fn into_split_procedures(self) -> SplitProcedures {
+        self.split_procedures.into_inner()
     }
 
     fn get_timeout(&self, fun_target: &FunctionTarget) -> usize {
@@ -6717,6 +6726,16 @@ impl FunctionTranslator<'_> {
         emitln!(self.parent.writer);
     }
 
+    /// The value of `pragma split_vcs_by_assert` of this function, if given. It overrides the
+    /// command-line option, which splits every procedure, on all the function's verification
+    /// procedures, including the inconsistency check.
+    fn split_pragma(&self) -> Option<bool> {
+        self.fun_target.global_env().is_property_true(
+            &self.fun_target.func_env.get_spec().properties,
+            SPLIT_VCS_BY_ASSERT_PRAGMA,
+        )
+    }
+
     /// Return a string for a boogie procedure header. Use inline attribute and name
     /// suffix as indicated by `entry_point`.
     fn generate_function_sig(&self) {
@@ -6763,6 +6782,23 @@ impl FunctionTranslator<'_> {
                         format!("$verify_{}", flavor)
                     },
                 };
+                let pragma = self.split_pragma();
+                if let Some(split) = pragma {
+                    attribs.push(format!("{{:vcs_split_on_every_assert {}}} ", split));
+                }
+                if pragma.unwrap_or(options.split_vcs_by_assert) {
+                    self.parent.split_procedures.borrow_mut().insert(
+                        format!(
+                            "{}{}",
+                            boogie_function_name(fun_target.func_env, self.type_inst, &[]),
+                            suffix
+                        ),
+                        SplitProcedure {
+                            loc: fun_target.get_loc(),
+                            inconsistency: matches!(flavor, VerificationFlavor::Inconsistency(_)),
+                        },
+                    );
+                }
                 (suffix, attribs.join(""))
             },
         };
@@ -7160,6 +7196,8 @@ impl FunctionTranslator<'_> {
     ) -> BTreeMap<MemoryLabel, LabelInfo> {
         use move_model::ast::BehaviorKind;
         let mut label_info: BTreeMap<MemoryLabel, LabelInfo> = BTreeMap::new();
+        // What a step with no known bound on its writes may change: every memory type.
+        let all_memory = || mono_analysis::get_info(env).all_memory_qids(env);
 
         for exp in all_exps {
             exp.visit_pre_order(&mut |e| {
@@ -7207,6 +7245,7 @@ impl FunctionTranslator<'_> {
                                     }),
                                     _ => None,
                                 };
+                                // What the run may write must not resolve to the pre label.
                                 if let Some((inst, mid, fid)) = closure_info {
                                     let callee = env.get_function(mid.qualified(fid));
                                     let info = label_info.entry(post_label).or_default();
@@ -7216,22 +7255,38 @@ impl FunctionTranslator<'_> {
                                             mem.module_id.qualified_inst(mem.id, inst.clone());
                                         info.modified_types.insert(mem_inst);
                                     }
+                                    // A target writes more than its `modifies` targets where
+                                    // it has no `modifies` for a resource.
+                                    info.modified_types.extend(
+                                        usage_analysis::write_bound_in(
+                                            env,
+                                            self.parent.targets,
+                                            mid.qualified(fid),
+                                            &inst,
+                                        )
+                                        .unwrap_or_else(all_memory),
+                                    );
                                     info.pre = info.pre.or(range.pre);
                                 } else if let Some(fun_arg) = args.first() {
-                                    // Runtime function value: use the evaluator
-                                    // memory union from MonoInfo to determine
-                                    // which memories could be modified.
+                                    // Runtime function value: any closure of its type, or a
+                                    // value bounded by a declared frame, whose writes the
+                                    // evaluator's old memory does not cover.
                                     let fun_type = env.get_node_type(fun_arg.node_id());
                                     let fun_type = fun_type.instantiate(self.type_inst);
-                                    let (_, old) = compute_evaluator_memory_union(env, &fun_type);
+                                    let (_, mut modified) =
+                                        compute_evaluator_memory_union(env, &fun_type);
+                                    modified.extend(
+                                        evaluator_write_bound(env, self.parent.targets, &fun_type)
+                                            .unwrap_or_else(all_memory),
+                                    );
                                     // Only create an entry if there are actually
                                     // modified memories. An empty entry would change
                                     // label resolution from "preserve as-is" (SaveMem
                                     // snapshot) to "walk back" mode, which is incorrect
                                     // for pure functions that don't modify resources.
-                                    if !old.is_empty() {
+                                    if !modified.is_empty() {
                                         let info = label_info.entry(post_label).or_default();
-                                        info.modified_types.extend(old);
+                                        info.modified_types.extend(modified);
                                         info.pre = info.pre.or(range.pre);
                                     }
                                 }
@@ -7255,6 +7310,20 @@ impl FunctionTranslator<'_> {
                 }
                 true
             });
+        }
+        // At an opaque call, what the call itself may change on the way to a label its
+        // callee's specification defines (`CallLabelWrites`).
+        if let Some(call_writes) = env.get_extension::<CallLabelWrites>() {
+            for (label, info) in label_info.iter_mut() {
+                match call_writes.0.get(label) {
+                    Some(Some(mems)) => info.modified_types.extend(
+                        mems.iter()
+                            .map(|mem| mem.clone().instantiate(self.type_inst)),
+                    ),
+                    Some(None) => info.modified_types.extend(all_memory()),
+                    None => {},
+                }
+            }
         }
         label_info
     }
@@ -7285,8 +7354,15 @@ impl FunctionTranslator<'_> {
             }
         }
 
-        let behavior_labels = self.collect_label_memory_pairs(&all_exps, code, env);
+        let mut behavior_labels = self.collect_label_memory_pairs(&all_exps, code, env);
         let label_info = self.compute_label_info(&all_exps, code, env);
+        // Memory modified at a label resolves to that label's own variable, also when a
+        // later label reaches it through its pre-state chain.
+        for (lab, info) in &label_info {
+            for mem in &info.modified_types {
+                behavior_labels.insert((*lab, mem.clone()));
+            }
+        }
 
         // Emit declarations for all (label, type) pairs referenced by any
         // expression. The label resolution chain (label_info) determines which
@@ -9743,6 +9819,32 @@ impl FunctionTranslator<'_> {
             }
         }
     }
+}
+
+/// A bound on what any closure of `fun_type` in the program may write
+/// (`usage_analysis::write_bound_in`); `None` when one of them is not bounded.
+fn evaluator_write_bound(
+    env: &GlobalEnv,
+    targets: &FunctionTargetsHolder,
+    fun_type: &Type,
+) -> Option<BTreeSet<QualifiedInstId<StructId>>> {
+    let mono_info = mono_analysis::get_info(env);
+    let boogie_name = boogie_type(env, fun_type, false);
+    let mut writes = BTreeSet::new();
+    for (ty, closure_infos) in &mono_info.fun_infos {
+        if boogie_type(env, ty, false) != boogie_name {
+            continue;
+        }
+        for info in closure_infos {
+            writes.extend(usage_analysis::write_bound_in(
+                env,
+                targets,
+                info.fun.to_qualified_id(),
+                &info.fun.inst,
+            )?);
+        }
+    }
+    Some(writes)
 }
 
 /// Look backwards through bytecode to find the Closure operation that assigns to

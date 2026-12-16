@@ -9,7 +9,16 @@ use clap::ValueEnum;
 use std::str::FromStr;
 use url::Url;
 
+/// The mainnet archive node. Replays read state at past versions, which public fullnodes prune
+/// (they keep the last ~150M versions, about ten days of mainnet); archive nodes keep all of it.
+pub const MAINNET_ARCHIVE_URL: &str = "https://archive.mainnet.aptoslabs.com";
+
+/// The testnet archive node (see [`MAINNET_ARCHIVE_URL`]). Devnet has none.
+pub const TESTNET_ARCHIVE_URL: &str = "https://archive.testnet.aptoslabs.com";
+
 /// The chain to capture from. Mirrors [`AptosBaseUrl`]: a named network or a custom REST endpoint.
+/// Mainnet and testnet also have an archive node ([`Network::archive`]) for state the public
+/// fullnodes have pruned.
 #[derive(Clone)]
 pub enum Network {
     Mainnet,
@@ -39,6 +48,21 @@ impl From<Network> for AptosBaseUrl {
             Network::Devnet => AptosBaseUrl::Devnet,
             Network::Custom(url) => AptosBaseUrl::Custom(url),
         }
+    }
+}
+
+impl Network {
+    /// The network's archive node, which keeps every version, if it has one. Archive nodes rate-limit
+    /// harder than the public fullnodes, so they are for what the fullnodes no longer hold.
+    pub fn archive(&self) -> Option<AptosBaseUrl> {
+        let url = match self {
+            Network::Mainnet => MAINNET_ARCHIVE_URL,
+            Network::Testnet => TESTNET_ARCHIVE_URL,
+            Network::Devnet | Network::Custom(_) => return None,
+        };
+        Some(AptosBaseUrl::Custom(
+            Url::parse(url).expect("the archive URL constants are valid URLs"),
+        ))
     }
 }
 

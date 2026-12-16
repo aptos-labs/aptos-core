@@ -379,6 +379,7 @@ dependencies = [
  "aptos-network-checker",
  "aptos-node",
  "aptos-rest-client",
+ "aptos-retrier",
  "aptos-sdk",
  "aptos-telemetry",
  "aptos-temppath",
@@ -389,7 +390,6 @@ dependencies = [
  "aptos-vm-types",
  "aptos-workspace-server",
  "async-trait",
- "backoff",
  "base64 0.23.1",
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
  "blake3",
@@ -1207,6 +1207,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "aptos-crypto-derive",
+ "aptos-mldsa-native",
  "arbitrary",
  "ark-bls12-381 0.4.0",
  "ark-bls12-381 0.5.0",
@@ -1275,6 +1276,7 @@ dependencies = [
  "trybuild",
  "typenum",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -2690,9 +2692,9 @@ dependencies = [
  "anyhow",
  "aptos-metrics-core",
  "aptos-protos 1.3.1",
+ "aptos-retrier",
  "aptos-transaction-filter 0.1.0",
  "async-trait",
- "backoff",
  "base64 0.23.1",
  "build_html",
  "bytesize",
@@ -3291,6 +3293,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aptos-mldsa-native"
+version = "0.1.0"
+source = "git+https://github.com/aptos-labs/aptos-mldsa-native?rev=959f2fa3956ab160fd097c996cd6c8e40f5ecd43#959f2fa3956ab160fd097c996cd6c8e40f5ecd43"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "aptos-move-cli"
 version = "1.0.0"
 dependencies = [
@@ -3561,7 +3571,6 @@ dependencies = [
  "dashmap 7.0.0-rc2",
  "equivalent",
  "fail",
- "mono-move-runtime",
  "move-binary-format",
  "move-core-types",
  "move-vm-runtime",
@@ -3729,9 +3738,9 @@ dependencies = [
  "anyhow",
  "aptos-indexer-grpc-server-framework",
  "aptos-metrics-core",
+ "aptos-retrier",
  "async-trait",
  "axum 0.8.9",
- "backoff",
  "bytes",
  "chrono",
  "clap 4.6.7",
@@ -13174,6 +13183,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aptos-types",
+ "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
  "bytes",
  "mono-move-aptos-transaction-executor",
  "mono-move-core",
@@ -13392,6 +13402,7 @@ dependencies = [
  "mono-move-replay-common",
  "move-binary-format",
  "move-core-types",
+ "once_cell",
  "reqwest 0.11.27",
  "serde",
  "serde_json",
@@ -14058,6 +14069,7 @@ dependencies = [
  "pretty",
  "regex",
  "serde",
+ "tempfile",
  "tera",
  "tokio",
 ]
