@@ -1,0 +1,86 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_field_frame_enum_variant.move:73:9
+   │
+73 │         ensures Book[a].n == old(Book[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:67: f_opaque_keeps
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:68: f_opaque_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:32: new
+   =         on_fill = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:33: new
+   =         result = <redacted>
+   =         cb = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:69: f_opaque_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:73: f_opaque_keeps (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_field_frame_enum_variant.move:82:9
+   │
+82 │         ensures Book[a].n == old(Book[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:76: f_mid_keeps
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:77: f_mid_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:32: new
+   =         on_fill = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:33: new
+   =         result = <redacted>
+   =         cb = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:78: f_mid_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:63: mid
+   =         cb = <redacted>
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:64: mid
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:82: f_mid_keeps (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_field_frame_enum_variant.move:92:9
+   │
+92 │         ensures Book[a].n == old(Book[a].n);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:85: f_loop_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:91: f_loop_keeps (spec)
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:85: f_loop_keeps
+   =         a = <redacted>
+   =         k = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:86: f_loop_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:32: new
+   =         on_fill = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:33: new
+   =         result = <redacted>
+   =         cb = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:87: f_loop_keeps
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:54: run_loop
+   =         cb = <redacted>
+   =         a = <redacted>
+   =         k = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:55: run_loop
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:56: run_loop
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:56: run_loop
+   =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:92: f_loop_keeps (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_field_frame_enum_variant.move:102:9
+    │
+102 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:95: f_twice_no_abort
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:96: f_twice_no_abort
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:32: new
+    =         on_fill = <redacted>
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:33: new
+    =         result = <redacted>
+    =         cb = <redacted>
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:97: f_twice_no_abort
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:98: f_twice_no_abort
+    =     at tests/sources/functional/closures/fun_field_frame_enum_variant.move:102: f_twice_no_abort (spec)
