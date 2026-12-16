@@ -314,7 +314,7 @@ A failed payload, or a failed epilogue, rolls back to the checkpoint. The prolog
 
 The fee pass only computes metadata. Charging the fee and paying the refund are not implemented: prices are zero unless the executor is given others.
 
-**The final pass** (`finalize_writes`) runs when the session ends, after the epilogue. It:
+**The final pass** runs when the session ends, after the epilogue. `finish` does step 1 before it evacuates the heap, and `finalize_writes` does the rest after. It:
 1. Drops writes that equal the value read, again. The epilogue may have left a copy unchanged, or set a slot back to the value in storage.
 2. Computes the BCS size of every written value again, since the epilogue may have changed it.
 3. Keeps the metadata the fee pass computed. A slot only the epilogue wrote keeps the metadata it has in storage.

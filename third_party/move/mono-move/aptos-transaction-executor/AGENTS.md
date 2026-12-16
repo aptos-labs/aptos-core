@@ -17,9 +17,9 @@ Block-level coordination lives above this crate.
   intrinsic cost, the authentication and decryption surcharges, IO gas, and
   storage fees are none of them charged. The pre-execution checks still bound
   the budget against those costs, except for the slots the metered prologue
-  creates, which are to be charged as they are written (see the
-  `TODO(metering)` at its call site) rather than estimated up front as AptosVM
-  does. Do not treat a gas mismatch against the legacy VM as a regression.
+  creates, which the storage fee pass after it is to charge (see the
+  `TODO(metering)` on `record_fee_pass`) rather than estimated up front as
+  AptosVM does. Do not treat a gas mismatch against the legacy VM as a regression.
 - Past the prologue, a transaction always commits and charges the fee. There
   are two exceptions:
   - A failure in the metered prologue (today: running out of gas creating the
