@@ -36,6 +36,7 @@ use aptos_types::{
     on_chain_config::Features,
     state_store::{state_key::StateKey, state_value::StateValue},
     transaction::{PersistedAuxiliaryInfo, Transaction, Version},
+    write_set::WriteSet,
 };
 use aptos_validator_interface::{AptosValidatorInterface, RestDebuggerInterface};
 use futures::{stream, StreamExt};
@@ -80,6 +81,11 @@ pub struct CommittedTxn {
     pub txn: Transaction,
     pub onchain: OnChainInfo,
     pub aux_info: PersistedAuxiliaryInfo,
+    /// The transaction's write set, when fetched from chain by a source that keeps them
+    /// ([`RestChainSource::with_write_sets`]): capture derives the state of a contiguous run from
+    /// it (see [`crate::range_state`]). Never cached or stored.
+    #[serde(skip)]
+    pub changes: Option<Arc<WriteSet>>,
 }
 
 /// What the importer reads from chain. All versions are ledger versions: the state a transaction
@@ -977,6 +983,8 @@ pub struct RestChainSource {
     client: Client,
     debugger: RestDebuggerInterface,
     concurrency: usize,
+    /// Whether committed transactions keep their write sets (see [`Self::with_write_sets`]).
+    write_sets: bool,
 }
 
 impl RestChainSource {
@@ -998,7 +1006,27 @@ impl RestChainSource {
             debugger: RestDebuggerInterface::new(client.clone()),
             client,
             concurrency: concurrency.max(1),
+            write_sets: false,
         })
+    }
+
+    /// Keeps each committed transaction's write set (`CommittedTxn::changes`), which capture needs
+    /// to share state across a contiguous range. Off by default: `import` holds every transaction
+    /// of a dump at once and has no use for them.
+    pub fn with_write_sets(mut self) -> Self {
+        self.write_sets = true;
+        self
+    }
+
+    /// The oldest version whose state the node still holds: 0 on an archive node, recent on a
+    /// public fullnode, which prunes.
+    pub fn oldest_version(&self) -> Result<Version> {
+        Ok(self.ledger()?.oldest_ledger_version)
+    }
+
+    /// The chain the node serves.
+    pub fn chain_id(&self) -> Result<u8> {
+        Ok(self.ledger()?.chain_id)
     }
 
     /// Retried, like every read from the node.
@@ -1084,6 +1112,7 @@ impl RestChainSource {
                     },
                     txn: txn.transaction,
                     aux_info,
+                    changes: self.write_sets.then(|| Arc::new(txn.changes)),
                 })
             })
             .collect()
@@ -1315,6 +1344,7 @@ mod tests {
                             aux_info: PersistedAuxiliaryInfo::V1 {
                                 transaction_index: version as u32,
                             },
+                            changes: None,
                         })
                         .collect())
                 })

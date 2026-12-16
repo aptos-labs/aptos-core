@@ -7,7 +7,7 @@ use crate::{
         observer::payload_store::BlockPayloadStatus,
         publisher::consensus_publisher::ConsensusPublisher,
     },
-    payload_manager::TPayloadManager,
+    payload_manager::{PayloadAvailabilityError, TPayloadManager},
 };
 use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
@@ -106,7 +106,7 @@ impl TPayloadManager for ConsensusObserverPayloadManager {
         Ok(()) // Consensus observer doesn't filter transactions
     }
 
-    fn check_payload_availability(&self, _block: &Block) -> Result<(), BitVec> {
+    fn check_payload_availability(&self, _block: &Block) -> Result<(), PayloadAvailabilityError> {
         unreachable!("this method isn't used in ConsensusObserver")
     }
 

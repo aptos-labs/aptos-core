@@ -129,6 +129,7 @@ pub struct StateUpdateRefs<'kv> {
 }
 
 impl<'kv> StateUpdateRefs<'kv> {
+    #[cfg(test)]
     pub(crate) fn all_checkpoint_versions(&self) -> &[Version] {
         &self.all_checkpoint_versions
     }

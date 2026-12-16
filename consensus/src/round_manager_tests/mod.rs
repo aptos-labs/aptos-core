@@ -742,7 +742,7 @@ impl TQuorumStoreCommitNotifier for MockQuorumStoreCommitNotifier {
 struct MockBatchReader;
 
 impl BatchReader for MockBatchReader {
-    fn exists(&self, _digest: &HashValue) -> Option<PeerId> {
+    fn get_batch_info(&self, _digest: &HashValue) -> Option<BatchInfo> {
         None
     }
 

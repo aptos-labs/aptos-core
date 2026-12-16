@@ -4,11 +4,22 @@
 use aptos_aggregator::types::DelayedFieldsSpeculativeError;
 use aptos_types::error::PanicOr;
 use move_core_types::value::MoveTypeLayout;
-use std::sync::atomic::AtomicU32;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::BuildHasherDefault,
+    sync::atomic::AtomicU32,
+};
 
 pub type AtomicTxnIndex = AtomicU32;
 pub type TxnIndex = u32;
 pub type Incarnation = u32;
+
+/// Hasher for maps and sets on the execution path, much cheaper than the default SipHash.
+/// Keyed randomly once per process, so maps are free to create: `ahash::RandomState` updates
+/// a global counter per map, which contends across workers.
+pub type FastBuildHasher = BuildHasherDefault<ahash::AHasher>;
+pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastHashSet<T> = HashSet<T, FastBuildHasher>;
 
 /// Custom error type representing storage version. Result<Index, StorageVersion>
 /// then represents either index of some type (i.e. TxnIndex, Version), or a

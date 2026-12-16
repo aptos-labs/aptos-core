@@ -19,16 +19,16 @@ use aptos_types::{
 };
 use futures::future::Shared;
 use mini_moka::sync::Cache;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use tokio::sync::mpsc::channel;
 
 pub struct MockBatchReader {
-    peer: PeerId,
+    batch_infos: HashMap<HashValue, BatchInfo>,
 }
 
 impl BatchReader for MockBatchReader {
-    fn exists(&self, _digest: &HashValue) -> Option<PeerId> {
-        Some(self.peer)
+    fn get_batch_info(&self, digest: &HashValue) -> Option<BatchInfo> {
+        self.batch_infos.get(digest).cloned()
     }
 
     fn get_batch(
@@ -48,13 +48,18 @@ impl BatchReader for MockBatchReader {
 async fn test_proof_coordinator_basic() {
     aptos_logger::Logger::init_for_testing();
     let (signers, verifier) = random_validator_verifier(4, None, true);
+    let batch_author = signers[0].author();
+    let batch_id = BatchId::new_for_test(1);
+    let payload = create_vec_signed_transactions(100);
+    let batch = Batch::new(batch_id, payload, 1, 20, batch_author, 0);
+    let digest = batch.digest();
     let (tx, _rx) = channel(100);
     let proof_cache = Cache::builder().build();
     let proof_coordinator = ProofCoordinator::new(
         100,
         signers[0].author(),
         Arc::new(MockBatchReader {
-            peer: signers[0].author(),
+            batch_infos: HashMap::from([(*digest, batch.batch_info().clone())]),
         }),
         tx,
         proof_cache.clone(),
@@ -66,12 +71,6 @@ async fn test_proof_coordinator_basic() {
     let network_sender = MockQuorumStoreSender::new(tx);
     let verifier = Arc::new(verifier);
     tokio::spawn(proof_coordinator.start(proof_coordinator_rx, network_sender, verifier.clone()));
-
-    let batch_author = signers[0].author();
-    let batch_id = BatchId::new_for_test(1);
-    let payload = create_vec_signed_transactions(100);
-    let batch = Batch::new(batch_id, payload, 1, 20, batch_author, 0);
-    let digest = batch.digest();
 
     for signer in &signers {
         let signed_batch_info = SignedBatchInfo::new(batch.batch_info().clone(), signer)
@@ -101,6 +100,14 @@ async fn test_proof_coordinator_basic() {
 async fn test_proof_coordinator_with_unverified_signatures() {
     aptos_logger::Logger::init_for_testing();
     let (signers, verifier) = random_validator_verifier(10, Some(4), true);
+    let batch_author = signers[0].author();
+    let batches: Vec<_> = (1..10)
+        .map(|batch_index| {
+            let batch_id = BatchId::new_for_test(batch_index);
+            let payload = create_vec_signed_transactions(100);
+            Batch::new(batch_id, payload, 1, 20, batch_author, 0)
+        })
+        .collect();
     let verifier = Arc::new(verifier);
     let (tx, _rx) = channel(100);
     let proof_cache = Cache::builder().build();
@@ -108,7 +115,10 @@ async fn test_proof_coordinator_with_unverified_signatures() {
         100,
         signers[0].author(),
         Arc::new(MockBatchReader {
-            peer: signers[0].author(),
+            batch_infos: batches
+                .iter()
+                .map(|batch| (*batch.digest(), batch.batch_info().clone()))
+                .collect(),
         }),
         tx,
         proof_cache.clone(),
@@ -120,11 +130,7 @@ async fn test_proof_coordinator_with_unverified_signatures() {
     let network_sender = MockQuorumStoreSender::new(tx);
     tokio::spawn(proof_coordinator.start(proof_coordinator_rx, network_sender, verifier.clone()));
 
-    let batch_author = signers[0].author();
-    for batch_index in 1..10 {
-        let batch_id = BatchId::new_for_test(batch_index);
-        let payload = create_vec_signed_transactions(100);
-        let batch = Batch::new(batch_id, payload, 1, 20, batch_author, 0);
+    for batch in batches {
         let digest = batch.digest();
 
         for (signer_index, signer) in signers.iter().enumerate() {

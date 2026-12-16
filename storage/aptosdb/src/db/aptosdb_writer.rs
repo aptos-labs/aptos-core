@@ -427,27 +427,6 @@ impl DbWriter for AptosDB {
             self.ledger_pruner.save_min_readable_version(version)?;
             self.state_store
                 .state_pruner
-                .state_merkle_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .epoch_snapshot_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .state_kv_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_state_merkle_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_epoch_snapshot_pruner
-                .save_min_readable_version(version)?;
-            self.state_store
-                .state_pruner
-                .hot_state_kv_pruner
                 .save_min_readable_version(version)?;
 
             restore_utils::update_latest_ledger_info(self.ledger_db.metadata_db(), ledger_infos)?;
@@ -1071,14 +1050,7 @@ impl AptosDB {
             // in their async thread.
             self.ledger_pruner
                 .maybe_set_pruner_target_db_version(version);
-            self.state_store
-                .state_pruner
-                .state_kv_pruner
-                .maybe_set_pruner_target_db_version(version);
-            self.state_store
-                .state_pruner
-                .hot_state_kv_pruner
-                .maybe_set_pruner_target_db_version(version);
+            self.state_store.state_pruner.wake_kv_pruners(version);
             // The native stores' value pruners too, at the same point as
             // `state_kv_pruner`.
             if let Some(bundle) = self.position.as_ref() {

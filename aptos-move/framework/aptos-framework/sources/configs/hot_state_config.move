@@ -71,7 +71,12 @@ module aptos_framework::hot_state_config {
     #[test_only]
     /// A valid config, distinguished by `max_items`.
     fun valid_config(max_items: u64): vector<u8> {
-        let num_shards = 16;
+        config_with_num_shards(16, max_items)
+    }
+
+    #[test_only]
+    /// Only valid with 16 shards.
+    fun config_with_num_shards(num_shards: u64, max_items: u64): vector<u8> {
         // Variant index of `OnChainHotStateConfig::V1`.
         let config = vector[0u8];
         config.append(bcs::to_bytes(&HotStateConfigV1 {
@@ -130,8 +135,16 @@ module aptos_framework::hot_state_config {
     #[expected_failure(abort_code = 0x10001, location = Self)]
     fun test_invalid_config_aborts(framework: signer) {
         config_buffer::initialize(&framework);
-        // Zero items per shard.
+        // Missing a shard.
+        set_for_next_epoch(&framework, config_with_num_shards(15, 1));
+    }
+
+    #[test(framework = @aptos_framework)]
+    fun test_zero_max_items_is_valid(framework: signer) acquires HotStateConfig {
+        config_buffer::initialize(&framework);
         set_for_next_epoch(&framework, valid_config(0));
+        on_new_epoch(&framework);
+        assert!(config_for_testing() == valid_config(0), 1);
     }
 
     #[test(framework = @aptos_framework)]
@@ -144,7 +157,7 @@ module aptos_framework::hot_state_config {
     #[test(framework = @aptos_framework)]
     #[expected_failure(abort_code = 0x10001, location = Self)]
     fun test_initialize_invalid_config_aborts(framework: signer) {
-        initialize(&framework, valid_config(0));
+        initialize(&framework, config_with_num_shards(15, 1));
     }
 
     #[test(framework = @aptos_framework, attacker = @0xa11ce)]

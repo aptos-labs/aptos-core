@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::payload_manager::TPayloadManager;
+use crate::payload_manager::{PayloadAvailabilityError, TPayloadManager};
 use aptos_bitvec::BitVec;
 use aptos_config::config::BlockTransactionFilterConfig;
 use aptos_consensus_types::{
@@ -69,7 +69,7 @@ impl TPayloadManager for DirectMempoolPayloadManager {
         Ok(()) // No transactions were denied
     }
 
-    fn check_payload_availability(&self, _block: &Block) -> Result<(), BitVec> {
+    fn check_payload_availability(&self, _block: &Block) -> Result<(), PayloadAvailabilityError> {
         Ok(())
     }
 

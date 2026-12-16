@@ -18,7 +18,7 @@ use aptos_aggregator::{
     delayed_change::{DelayedApplyChange, DelayedChange},
     delta_change_set::{DeltaOp, DeltaWithMax},
 };
-use aptos_mvhashmap::types::TxnIndex;
+use aptos_mvhashmap::types::{FastHashSet, TxnIndex};
 use aptos_types::{
     block_executor::{output::CommittedTransactionOutput, value::ValueWithLayout},
     contract_event::TransactionEvent,
@@ -623,7 +623,7 @@ impl<K: Ord + Clone + Debug + Eq + PartialEq + Hash, E: Clone> MockOutputBuilder
 }
 
 impl<K, E> MockOutput<K, E> {
-    fn empty_success_output() -> Self {
+    pub(crate) fn empty_success_output() -> Self {
         Self {
             writes: vec![],
             group_writes: vec![],
@@ -681,7 +681,7 @@ impl<K, E> MockOutput<K, E> {
     }
 }
 
-fn mock_fee_statement(total_gas: u64) -> FeeStatement {
+pub(crate) fn mock_fee_statement(total_gas: u64) -> FeeStatement {
     // First argument is supposed to be total (not important for the test though).
     // Next two arguments are different kinds of execution gas that are counted
     // towards the block limit. We split the total into two pieces for these arguments.
@@ -826,9 +826,9 @@ where
         0
     }
 
-    fn get_write_summary(&self) -> HashSet<crate::types::InputOutputKey<K, u32>> {
+    fn get_write_summary(&self) -> FastHashSet<crate::types::InputOutputKey<K, u32>> {
         _ = self.called_write_summary.set(());
-        HashSet::new()
+        FastHashSet::default()
     }
 
     fn storage_keys_read(&self) -> impl Iterator<Item = &K> {

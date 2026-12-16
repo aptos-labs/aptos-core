@@ -117,8 +117,9 @@ impl AptosDB {
             .max_num_nodes_per_lru_cache_shard(max_num_nodes_per_lru_cache_shard)
             .for_restore(true)
             .maybe_internal_indexer_db(internal_indexer_db)
+            // A restore brings in hot state snapshots, and can be resumed after a restart.
             .hot_state_config(HotStateConfig {
-                delete_on_restart: !readonly,
+                delete_on_restart: false,
                 ..Default::default()
             })
             .build()

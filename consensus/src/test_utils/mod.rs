@@ -10,7 +10,7 @@ use crate::{
         proposal_status_tracker::{TOptQSPullParamsProvider, TPastProposalStatusTracker},
         round_state::NewRoundReason,
     },
-    payload_manager::DirectMempoolPayloadManager,
+    payload_manager::{DirectMempoolPayloadManager, TPayloadManager},
 };
 use aptos_consensus_types::{
     block::{block_test_utils::certificate_for_genesis, Block},
@@ -92,6 +92,7 @@ fn build_empty_tree_inner(
     window_size: Option<u64>,
     max_pruned_blocks_in_mem: usize,
     pipeline_builder: Option<PipelineBuilder>,
+    payload_manager: Arc<dyn TPayloadManager>,
 ) -> BlockStore {
     let (initial_data, storage) = EmptyStorage::start_for_testing();
     BlockStore::new(
@@ -102,7 +103,7 @@ fn build_empty_tree_inner(
         Arc::new(SimulatedTimeService::new()),
         10,
         60,
-        Arc::from(DirectMempoolPayloadManager::new()),
+        payload_manager,
         false,
         window_size,
         Arc::new(Mutex::new(PendingBlocks::new())),
@@ -112,12 +113,19 @@ fn build_empty_tree_inner(
 }
 
 pub fn build_default_empty_tree() -> Arc<BlockStore> {
+    build_empty_tree_with_payload_manager(Arc::from(DirectMempoolPayloadManager::new()))
+}
+
+pub fn build_empty_tree_with_payload_manager(
+    payload_manager: Arc<dyn TPayloadManager>,
+) -> Arc<BlockStore> {
     let window_size = DEFAULT_ENABLED_WINDOW_SIZE;
     let max_pruned_blocks_in_mem: usize = 10;
     Arc::new(build_empty_tree_inner(
         window_size,
         max_pruned_blocks_in_mem,
         None,
+        payload_manager,
     ))
 }
 
@@ -126,8 +134,12 @@ pub fn build_custom_empty_tree(
     max_pruned_blocks_in_mem: usize,
     pipeline_builder: Option<PipelineBuilder>,
 ) -> Arc<BlockStore> {
-    let block_store =
-        build_empty_tree_inner(window_size, max_pruned_blocks_in_mem, pipeline_builder);
+    let block_store = build_empty_tree_inner(
+        window_size,
+        max_pruned_blocks_in_mem,
+        pipeline_builder,
+        Arc::from(DirectMempoolPayloadManager::new()),
+    );
     Arc::new(block_store)
 }
 

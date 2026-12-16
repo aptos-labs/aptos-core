@@ -5,7 +5,8 @@ use crate::{
     backup_types::{
         epoch_ending::restore::EpochHistory,
         state_snapshot::manifest::{
-            NativeSnapshotBackup, SnapshotKind, StateSnapshotBackup, StateSnapshotChunk,
+            HotStateSnapshotBackup, NativeSnapshotBackup, SnapshotKind, StateSnapshotBackup,
+            StateSnapshotChunk,
         },
     },
     metrics::{
@@ -25,9 +26,10 @@ use crate::{
     },
 };
 use anyhow::{anyhow, ensure, Result};
-use aptos_crypto::HashValue;
+use aptos_crypto::{hash::SPARSE_MERKLE_PLACEHOLDER_HASH, HashValue};
 use aptos_db::state_restore::{StateSnapshotRestore, StateSnapshotRestoreMode};
 use aptos_infallible::Mutex;
+use aptos_jellyfish_merkle::Value;
 use aptos_logger::prelude::*;
 use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::StateSnapshotReceiver;
@@ -129,9 +131,8 @@ impl StateSnapshotRestoreController {
         let (txn_info_with_proof, li): (TransactionInfoWithProof, LedgerInfoWithSignatures) =
             self.storage.load_bcs_file(&manifest.proof).await?;
         txn_info_with_proof.verify(li.ledger_info(), manifest.version)?;
-        let state_root_hash = txn_info_with_proof
-            .transaction_info()
-            .ensure_state_checkpoint_hash()?;
+        let txn_info = txn_info_with_proof.transaction_info();
+        let state_root_hash = txn_info.ensure_state_checkpoint_hash()?;
         ensure!(
             state_root_hash == manifest.root_hash,
             "Root hash mismatch with that in proof. root hash: {}, expected: {}",
@@ -142,19 +143,37 @@ impl StateSnapshotRestoreController {
             epoch_history.verify_ledger_info(&li)?;
         }
 
+        let hot_root = txn_info
+            .hot_state_checkpoint_hash()
+            .filter(|root| *root != *SPARSE_MERKLE_PLACEHOLDER_HASH);
+        // Hot entries retain their authenticated hot_since_version. Loading an earlier
+        // version would silently skip entries newer than the destination.
+        if self.restore_mode != StateSnapshotRestoreMode::KvOnly && hot_root.is_some() {
+            ensure!(
+                self.version >= manifest.version,
+                "Cannot restore hot state from version {} into earlier version {}.",
+                manifest.version,
+                self.version,
+            );
+        }
+
         let receiver = self.run_mode.get_state_restore_receiver(
             self.version,
             manifest.root_hash,
             self.restore_mode,
         )?;
         let receiver = self
-            .add_chunks(receiver, manifest.chunks, SnapshotKind::State)
+            .add_chunks(
+                receiver,
+                manifest.chunks,
+                SnapshotKind::State,
+                self.validate_modules.then_some(Self::validate_modules),
+            )
             .await?;
 
-        // The native trees land before the main tree is finished: a resumed
-        // run skips the snapshot once its tree root exists, so the tree root
-        // must be the last thing written.
-        let txn_info = txn_info_with_proof.transaction_info();
+        // The native trees and the hot state land before the main tree is
+        // finished: a resumed run skips the snapshot once its tree root
+        // exists, so the tree root must be the last thing written.
         for (kind, committed_root, section) in [
             (
                 SnapshotKind::Position,
@@ -179,11 +198,12 @@ impl StateSnapshotRestoreController {
             let receiver =
                 self.run_mode
                     .get_native_restore_receiver(kind, self.version, root_hash)?;
-            let receiver = self.add_chunks(receiver, chunks, kind).await?;
+            let receiver = self.add_chunks(receiver, chunks, kind, None).await?;
             tokio::task::spawn_blocking(move || receiver.finish()).await??;
             self.run_mode
                 .reset_native_store(kind, self.version, root_hash)?;
         }
+        self.restore_hot_state(hot_root, manifest.hot_state).await?;
 
         tokio::task::spawn_blocking(move || receiver.finish()).await??;
         Ok(self.run_mode.finish()?)
@@ -208,8 +228,56 @@ impl StateSnapshotRestoreController {
         let Some(committed_root) = committed_root else {
             return Ok(None);
         };
+        let chunks = self.committed_chunks(
+            kind,
+            committed_root,
+            section.map(|section| (section.root_hash, section.chunks)),
+        )?;
+        Ok(Some((committed_root, chunks)))
+    }
+
+    /// Restores the hot state at the snapshot's version. Like a native tree,
+    /// it comes along only with a usable main tree.
+    async fn restore_hot_state(
+        &self,
+        committed_root: Option<HashValue>,
+        section: Option<HotStateSnapshotBackup>,
+    ) -> Result<()> {
+        match self.restore_mode {
+            StateSnapshotRestoreMode::KvOnly => return Ok(()),
+            StateSnapshotRestoreMode::Default | StateSnapshotRestoreMode::TreeOnly => (),
+        }
+        // TODO(HotState): overlay the hot state on the usage at the snapshot's version, like
+        // fast sync does, once writes to hot items can skip cold.
+        let Some(committed_root) = committed_root else {
+            // Later hot state commits still need a root to build on.
+            return Ok(self.run_mode.write_empty_hot_state(self.version)?);
+        };
+        let kind = SnapshotKind::HotState;
+        let chunks = self.committed_chunks(
+            kind,
+            committed_root,
+            section.map(|section| (section.root_hash, section.chunks)),
+        )?;
+        let receiver = self
+            .run_mode
+            .get_hot_state_restore_receiver(self.version, committed_root)?;
+        let receiver = self.add_chunks(receiver, chunks, kind, None).await?;
+        tokio::task::spawn_blocking(move || receiver.finish()).await??;
+        Ok(())
+    }
+
+    /// Returns the chunks of `section`, the `(root_hash, chunks)` the backup
+    /// carries for `kind`, which must match the root the transaction info
+    /// commits.
+    fn committed_chunks(
+        &self,
+        kind: SnapshotKind,
+        committed_root: HashValue,
+        section: Option<(HashValue, Vec<StateSnapshotChunk>)>,
+    ) -> Result<Vec<StateSnapshotChunk>> {
         let label = kind.label();
-        let section = section.ok_or_else(|| {
+        let (root_hash, chunks) = section.ok_or_else(|| {
             anyhow!(
                 "Transaction info at version {} commits {label} state root {}, but the backup \
                  carries no {label} snapshot. It predates {label} backups; restore from a \
@@ -219,20 +287,22 @@ impl StateSnapshotRestoreController {
             )
         })?;
         ensure!(
-            section.root_hash == committed_root,
+            root_hash == committed_root,
             "Root hash mismatch with that in proof for the {label} tree. root hash: {}, expected: {}",
-            section.root_hash,
+            root_hash,
             committed_root,
         );
-        Ok(Some((committed_root, section.chunks)))
+        Ok(chunks)
     }
 
-    async fn add_chunks(
+    /// `validate` runs on each chunk before it's added.
+    async fn add_chunks<V: Value + 'static>(
         &self,
-        receiver: StateSnapshotRestore<StateKey, StateValue>,
+        receiver: StateSnapshotRestore<StateKey, V>,
         chunks: Vec<StateSnapshotChunk>,
         kind: SnapshotKind,
-    ) -> Result<StateSnapshotRestore<StateKey, StateValue>> {
+        validate: Option<fn(&[(StateKey, V)])>,
+    ) -> Result<StateSnapshotRestore<StateKey, V>> {
         let receiver = Arc::new(Mutex::new(Some(receiver)));
 
         let (ver_gauge, tgt_leaf_idx, leaf_idx) = if self.run_mode.is_verify() {
@@ -293,9 +363,9 @@ impl StateSnapshotRestoreController {
             start = start.or_else(|| Some(Instant::now()));
             let _timer = OTHER_TIMERS_SECONDS.timer_with(&["add_state_chunk"]);
             let receiver = receiver.clone();
-            if self.validate_modules && kind == SnapshotKind::State {
+            if let Some(validate) = validate {
                 blobs = tokio::task::spawn_blocking(move || {
-                    Self::validate_modules(&blobs);
+                    validate(&blobs);
                     blobs
                 })
                 .await?;
@@ -343,10 +413,10 @@ impl StateSnapshotRestoreController {
         }
     }
 
-    async fn read_state_value(
+    async fn read_state_value<V: Value>(
         storage: &Arc<dyn BackupStorage>,
         file_handle: FileHandle,
-    ) -> Result<Vec<(StateKey, StateValue)>> {
+    ) -> Result<Vec<(StateKey, V)>> {
         let mut file = storage.open_for_read(&file_handle).await?;
 
         let mut chunk = vec![];

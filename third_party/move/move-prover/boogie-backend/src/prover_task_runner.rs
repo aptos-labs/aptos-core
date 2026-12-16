@@ -6,8 +6,13 @@
 //! Bounded execution of prover tasks, including racing multiple solver seeds.
 
 use crate::{
+    boogie_wrapper::{untagged_failures, UNTAGGED_ERROR},
     options::BoogieOptions,
     process_group::ProcessGroupChild,
+    split_outcomes::{
+        classify_printed_failures, has_printed_failure, PrintedFailure, PrintedKind, ProgramLines,
+        ReportFile, SplitProcedures, SplitReport,
+    },
     timeout_analysis::{
         analyze_selected_seed, boogie_output_has_timeout, prover_log_pattern, RawTimeoutAnalysis,
     },
@@ -17,7 +22,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use log::debug;
 use regex::Regex;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     process::{Output, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -25,10 +30,41 @@ use std::{
 use tokio::{
     process::Command,
     sync::{Notify, Semaphore},
-    time::{timeout, timeout_at},
+    time::timeout_at,
 };
 
 const MAX_PERMITS: usize = usize::MAX >> 4;
+
+/// What the result of one instance means for the race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Does not end the race.
+    Undecided,
+    /// Does not end the race, but holds a refutation: if no instance ends the race, the
+    /// latest such result is returned rather than a later one.
+    Refutation,
+    /// The task could not be run at all. Ends the race, but a refutation found before it is
+    /// returned instead.
+    FailedToRun,
+    /// Ends the race.
+    Decided,
+    /// Ends the race and holds a refutation.
+    DecidedRefutation,
+}
+
+impl Verdict {
+    pub fn ends_race(self) -> bool {
+        matches!(
+            self,
+            Self::FailedToRun | Self::Decided | Self::DecidedRefutation
+        )
+    }
+
+    /// Whether the result is kept when the hard timeout ends the race or its post-processing.
+    pub fn holds_refutation(self) -> bool {
+        matches!(self, Self::Refutation | Self::DecidedRefutation)
+    }
+}
 
 #[async_trait]
 pub trait ProverTask {
@@ -41,8 +77,14 @@ pub trait ProverTask {
     /// Run the task with `task_id` under the shared child-process limit.
     async fn run(&mut self, task_id: Self::TaskId, sem: Arc<Semaphore>) -> Self::TaskResult;
 
-    /// Returns whether the task result is considered successful.
-    fn is_success(&self, task_result: &Self::TaskResult) -> bool;
+    /// Returns what the task result means for the race.
+    fn verdict(&self, task_result: &Self::TaskResult) -> Verdict;
+
+    /// Whether a result that holds a refutation also shows a counterexample. A saved refutation
+    /// that does is not replaced by a later one that does not.
+    fn shows_counterexample(&self, _task_result: &Self::TaskResult) -> bool {
+        false
+    }
 
     /// Wait for the primary result even if another instance finishes first.
     fn prefer_primary(&self) -> bool {
@@ -68,15 +110,15 @@ pub trait ProverTask {
     /// Returns a task result used for representing a hard timeout.
     fn make_timeout(&self) -> (Self::TaskId, Self::TaskResult);
 
-    /// Post-process the result selected by the task race. Implementations can
-    /// acquire the same process semaphore for bounded follow-up work.
+    /// Post-process the result selected by the task race, in place. Implementations can
+    /// acquire the same process semaphore for bounded follow-up work. If the hard timeout
+    /// ends it, the selected result is kept as it is.
     async fn postprocess(
         &mut self,
         _task_id: Self::TaskId,
-        task_result: Self::TaskResult,
+        _task_result: &mut Self::TaskResult,
         _sem: Arc<Semaphore>,
-    ) -> Self::TaskResult {
-        task_result
+    ) {
     }
 }
 
@@ -84,7 +126,8 @@ pub struct ProverTaskRunner();
 
 impl ProverTaskRunner {
     /// Run seed instances for one prover task and return the first successful
-    /// result, or the last result if all instances fail.
+    /// result. If all instances fail, return the latest result that holds a
+    /// refutation, or else the last result.
     pub fn run_tasks<T>(
         task: T,
         num_instances: usize,
@@ -199,19 +242,62 @@ impl ProverTaskRunner {
         let prefer_primary = task.prefer_primary();
         let race_task = task.clone();
         let race_sem = process_sem.clone();
+        // The latest failed result that holds a refutation. It is kept outside the race, so a
+        // hard timeout that ends the race does not lose it either.
+        let refutation: Arc<std::sync::Mutex<Option<(T::TaskId, T::TaskResult)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let race_refutation = refutation.clone();
         let race = async move {
+            // Keeps a failed result if it holds a refutation; otherwise hands it back. A later
+            // refutation replaces a saved one unless only the saved one shows a counterexample.
+            let keep = |task_id: T::TaskId, result: T::TaskResult, verdict: Verdict| {
+                if verdict.holds_refutation() {
+                    let mut saved = race_refutation.lock().unwrap();
+                    let keep_saved = saved.as_ref().is_some_and(|(_, kept)| {
+                        race_task.shows_counterexample(kept)
+                            && !race_task.shows_counterexample(&result)
+                    });
+                    if !keep_saved {
+                        *saved = Some((task_id, result));
+                    }
+                    return None;
+                }
+                Some((task_id, result))
+            };
+            // The result when no instance succeeded: the latest refutation, else the last one.
+            let settle = |last: Option<(T::TaskId, T::TaskResult)>| {
+                race_refutation
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or(last)
+                    .expect("a prover task must initialize at least one instance")
+            };
+            // The result that ends the race: a failure to run gives way to a saved refutation.
+            // A decided run does not: a failed check is not final (the solver can report a
+            // condition it could not decide as failed), and a later seed's proof is sound.
+            let decide = |selected: (T::TaskId, T::TaskResult)| {
+                if race_task.verdict(&selected.1) == Verdict::FailedToRun {
+                    if let Some(refutation) = race_refutation.lock().unwrap().take() {
+                        debug!("an instance failed to run; keeping the refutation found before");
+                        return refutation;
+                    }
+                }
+                selected
+            };
             if sequential {
                 let mut last_result = None;
                 for task_id in task_ids {
                     let mut cloned_task = race_task.clone();
                     let result = cloned_task.run(task_id, race_sem.clone()).await;
-                    if race_task.is_success(&result) {
-                        return (task_id, result);
+                    let verdict = race_task.verdict(&result);
+                    if verdict.ends_race() {
+                        return decide((task_id, result));
                     }
-                    last_result = Some((task_id, result));
+                    last_result = keep(task_id, result, verdict).or(last_result);
                     debug!("previous instance failed, trying the next worker...");
                 }
-                return last_result.expect("a prover task must initialize at least one instance");
+                return settle(last_result);
             }
 
             let mut pending = FuturesUnordered::new();
@@ -229,59 +315,76 @@ impl ProverTaskRunner {
             let mut fallback_success = None;
             while let Some((index, task_id, result)) = pending.next().await {
                 remaining = remaining.saturating_sub(1);
-                let success = race_task.is_success(&result);
-                if !prefer_primary && (remaining == 0 || success) {
-                    return (task_id, result);
+                let verdict = race_task.verdict(&result);
+                let success = verdict.ends_race();
+                if success && (!prefer_primary || index == 0 || primary_failed) {
+                    return decide((task_id, result));
                 }
-                if prefer_primary {
-                    if index == 0 {
-                        if success {
-                            return (task_id, result);
-                        }
-                        primary_failed = true;
-                        if let Some(fallback) = fallback_success {
-                            return fallback;
-                        }
-                    } else if success {
-                        if primary_failed {
-                            return (task_id, result);
-                        }
-                        fallback_success.get_or_insert((task_id, result));
-                        if remaining == 0 {
-                            return fallback_success.expect("successful fallback");
-                        }
-                        continue;
-                    }
+                if success {
+                    // A fallback succeeded before the primary failed.
+                    fallback_success.get_or_insert((task_id, result));
                     if remaining == 0 {
-                        return fallback_success.unwrap_or((task_id, result));
+                        return decide(fallback_success.expect("successful fallback"));
                     }
+                    continue;
+                }
+                let failed = keep(task_id, result, verdict);
+                if prefer_primary && index == 0 {
+                    primary_failed = true;
+                    if let Some(fallback) = fallback_success.take() {
+                        return decide(fallback);
+                    }
+                }
+                if remaining == 0 {
+                    return match fallback_success.take() {
+                        Some(fallback) => decide(fallback),
+                        None => settle(failed),
+                    };
                 }
                 debug!("previous instance failed, waiting for another worker to report...");
             }
             unreachable!("a prover task must initialize at least one instance")
         };
-        let run = async {
-            let (task_id, task_result) = race.await;
-            let task_result = task
-                .postprocess(task_id, task_result, process_sem.clone())
-                .await;
-            (task_id, task_result)
-        };
 
-        if hard_timeout_secs == 0 {
-            run.await
-        } else {
-            match timeout(Duration::from_secs(hard_timeout_secs), run).await {
-                Ok(result) => result,
+        let deadline = (hard_timeout_secs != 0)
+            .then(|| tokio::time::Instant::now() + Duration::from_secs(hard_timeout_secs));
+        let (task_id, mut task_result) = match deadline {
+            None => race.await,
+            Some(deadline) => match timeout_at(deadline, race).await {
+                Ok(selected) => selected,
                 Err(_) => {
                     debug!(
                         "prover task exceeded hard timeout of {}s",
                         hard_timeout_secs
                     );
-                    task.make_timeout()
+                    return refutation
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| task.make_timeout());
                 },
-            }
+            },
+        };
+        // Follow-up work on the selected result is bounded by what is left of the hard
+        // timeout. When that runs out, a refutation is kept without it; any other result
+        // becomes the hard timeout, as for a task without refutations.
+        let postprocess = task.postprocess(task_id, &mut task_result, process_sem.clone());
+        match deadline {
+            None => postprocess.await,
+            Some(deadline) => {
+                if timeout_at(deadline, postprocess).await.is_err() {
+                    if !task.verdict(&task_result).holds_refutation() {
+                        debug!(
+                            "prover task exceeded hard timeout of {}s",
+                            hard_timeout_secs
+                        );
+                        return task.make_timeout();
+                    }
+                    debug!("post-processing exceeded the hard timeout; keeping the refutation");
+                }
+            },
         }
+        (task_id, task_result)
     }
 }
 
@@ -301,12 +404,100 @@ pub struct RunBoogieWithSeeds {
     pub seed_handoff_after: Option<Duration>,
     /// Signals that the primary process has acquired a process slot.
     pub primary_started: Arc<Notify>,
+    /// The procedures of `boogie_file` that Boogie checks one assertion at a time. Only if
+    /// there are any, Boogie writes its XML report.
+    pub(crate) split_procedures: SplitProcedures,
 }
 
 #[derive(Debug)]
 pub struct BoogieTaskOutput {
     pub output: Output,
     pub(crate) timeout_analysis: Vec<RawTimeoutAnalysis>,
+    /// The outcomes of the split procedures, if there are any.
+    pub(crate) split_report: Option<SplitReport>,
+    /// The failures Boogie printed, each classified once, for the race and the diagnostics.
+    /// `None` without split procedures, or if `boogie_file` could not be read.
+    pub(crate) printed: Option<Vec<PrintedFailure>>,
+    /// Where in the standard output Boogie printed an untagged failure that is the echo of a
+    /// timed-out or undecided check of a split procedure (`UntaggedFailure::is_echo`).
+    untagged_echoes: BTreeSet<usize>,
+}
+
+impl BoogieTaskOutput {
+    /// The output of a run, with the failures Boogie printed classified against the report and
+    /// the text of `boogie_file`. The file is read only when Boogie printed a failure.
+    pub(crate) fn new(
+        output: Output,
+        split_report: Option<SplitReport>,
+        boogie_file: &str,
+    ) -> Self {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let has_untagged = UNTAGGED_ERROR.is_match(&stdout);
+        let program = split_report
+            .as_ref()
+            .filter(|_| has_printed_failure(&stdout) || has_untagged)
+            .and_then(|_| std::fs::read_to_string(boogie_file).ok());
+        let printed = split_report.as_ref().and_then(|report| {
+            if !has_printed_failure(&stdout) {
+                return Some(vec![]);
+            }
+            Some(classify_printed_failures(
+                report,
+                program.as_ref()?,
+                &stdout,
+            ))
+        });
+        let untagged_echoes = match (&split_report, &program) {
+            (Some(report), Some(program)) if has_untagged => {
+                let lines = ProgramLines::new(program);
+                UNTAGGED_ERROR
+                    .find_iter(&stdout)
+                    .zip(untagged_failures(&stdout))
+                    .filter(|(_, failure)| {
+                        failure.is_echo(report, failure.procedure(report, &lines))
+                    })
+                    .map(|(found, _)| found.start())
+                    .collect()
+            },
+            _ => BTreeSet::new(),
+        };
+        Self {
+            output,
+            timeout_analysis: vec![],
+            split_report,
+            printed,
+            untagged_echoes,
+        }
+    }
+
+    fn classified_failures(&self) -> impl Iterator<Item = &PrintedFailure> {
+        self.printed.iter().flatten()
+    }
+
+    /// Whether the run has split procedures and a failed check of one, or a printed failure
+    /// that is not the failure Boogie prints for a timed-out check, in any procedure.
+    fn split_refutation(&self) -> bool {
+        self.split_report
+            .as_ref()
+            .is_some_and(SplitReport::has_failed_check)
+            || self.printed_counterexample()
+    }
+
+    /// Whether Boogie printed a failure that is not the failure of a timed-out check.
+    fn printed_counterexample(&self) -> bool {
+        self.classified_failures().any(|failure| {
+            !failure.is_expected_to_fail() && matches!(failure.kind, PrintedKind::Counterexample)
+        })
+    }
+
+    /// Whether a check of a split procedure, or the procedure, ran out of time or resources
+    /// or was undecided. Boogie's standard output can show this as a failed assertion or not
+    /// at all.
+    fn has_inconclusive_split_outcome(&self) -> bool {
+        self.split_report
+            .as_ref()
+            .is_some_and(SplitReport::has_inconclusive_outcome)
+    }
 }
 
 #[async_trait]
@@ -345,8 +536,15 @@ impl ProverTask for RunBoogieWithSeeds {
         {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
+        // The report file is created by this run before Boogie starts, and the verdict is read
+        // only from it.
+        let report_file = if self.split_procedures.is_empty() {
+            None
+        } else {
+            ReportFile::create(&self.boogie_file, task_id, self.options.keep_artifacts)
+        };
         let args = self
-            .get_boogie_command(task_id)
+            .get_boogie_command(task_id, report_file.as_ref().map(|file| file.path.as_str()))
             .map_err(std::io::Error::other)?;
         debug!("running Boogie command with seed {}", task_id);
         // Abandoning this future (deadline, lost seed race) kills Boogie's
@@ -376,25 +574,47 @@ impl ProverTask for RunBoogieWithSeeds {
         } else {
             process.await
         }
-        .map(|output| BoogieTaskOutput {
-            output,
-            timeout_analysis: vec![],
+        .map(|output| {
+            let split_report = report_file
+                .as_ref()
+                .map(|file| file.read(self.split_procedures.clone()));
+            BoogieTaskOutput::new(output, split_report, &self.boogie_file)
         })
     }
 
-    fn is_success(&self, task_result: &Self::TaskResult) -> bool {
+    /// A refutation exists only in runs with split procedures that Boogie completed: a failed
+    /// check of one, or a printed failure that is not the failure Boogie prints for a timed-out
+    /// check. The report of a run that did not complete may be partial. A refutation beside a
+    /// timeout does not decide the race, as on a run without split procedures: the solver can
+    /// report a condition it could not decide as failed, even with a model, and a later seed's
+    /// proof is sound. It is kept, so a later timeout or failure to run does not replace it.
+    fn verdict(&self, task_result: &Self::TaskResult) -> Verdict {
         match task_result {
             Ok(res) => {
-                if !res.output.status.success() {
-                    return false;
+                let completed = res.output.status.success();
+                let decided = completed && {
+                    let output = String::from_utf8_lossy(&res.output.stdout);
+                    self.contains_compilation_error(&output, &res.untagged_echoes)
+                        || !self.contains_timeout(&output) && !res.has_inconclusive_split_outcome()
+                };
+                match (decided, completed && res.split_refutation()) {
+                    (true, true) => Verdict::DecidedRefutation,
+                    (true, false) => Verdict::Decided,
+                    (false, true) => Verdict::Refutation,
+                    (false, false) => Verdict::Undecided,
                 }
-                let output = String::from_utf8_lossy(&res.output.stdout);
-                self.contains_compilation_error(&output) || !self.contains_timeout(&output)
             },
             // Infrastructure failures terminate the race, but a timed-out seed
             // leaves another deterministic seed a chance to complete.
-            Err(err) => err.kind() != std::io::ErrorKind::TimedOut,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Verdict::Undecided,
+            Err(_) => Verdict::FailedToRun,
         }
+    }
+
+    fn shows_counterexample(&self, task_result: &Self::TaskResult) -> bool {
+        task_result
+            .as_ref()
+            .is_ok_and(BoogieTaskOutput::printed_counterexample)
     }
 
     fn prefer_primary(&self) -> bool {
@@ -421,18 +641,18 @@ impl ProverTask for RunBoogieWithSeeds {
     async fn postprocess(
         &mut self,
         task_id: Self::TaskId,
-        mut task_result: Self::TaskResult,
+        task_result: &mut Self::TaskResult,
         sem: Arc<Semaphore>,
-    ) -> Self::TaskResult {
+    ) {
         if !self.options.timeout_analysis || self.options.stable_test_output {
-            return task_result;
+            return;
         }
         let Ok(result) = task_result.as_mut() else {
-            return task_result;
+            return;
         };
         let output = String::from_utf8_lossy(&result.output.stdout);
-        if !boogie_output_has_timeout(&output) {
-            return task_result;
+        if !boogie_output_has_timeout(&output) && !result.has_inconclusive_split_outcome() {
+            return;
         }
         match self.options.effective_z3_exe() {
             Ok(z3_exe) => {
@@ -454,16 +674,22 @@ impl ProverTask for RunBoogieWithSeeds {
                 )];
             },
         }
-        task_result
     }
 }
 
 impl RunBoogieWithSeeds {
-    /// Returns command line to call boogie.
-    pub fn get_boogie_command(&mut self, seed: usize) -> anyhow::Result<Vec<String>> {
+    /// Returns command line to call boogie, writing the XML report to `report` if given.
+    pub fn get_boogie_command(
+        &mut self,
+        seed: usize,
+        report: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
         self.options
             .boogie_flags
             .push(format!("-proverOpt:O:smt.random_seed={}", seed));
+        if let Some(report) = report {
+            self.options.boogie_flags.push(format!("-xml:{}", report));
+        }
         let prover_log = self
             .options
             .timeout_analysis
@@ -472,11 +698,16 @@ impl RunBoogieWithSeeds {
             .get_boogie_command_with_prover_log(&self.boogie_file, prover_log.as_deref())
     }
 
-    /// Returns whether the output string contains any Boogie compilation errors.
-    fn contains_compilation_error(&self, output: &str) -> bool {
+    /// Returns whether the output string contains any Boogie compilation errors, other than the
+    /// lines at `untagged_echoes`: the failures Boogie prints for timed-out or undecided checks
+    /// of split procedures, which the split report decides (`BoogieTaskOutput::new`). Both
+    /// patterns match from the start of a line, so a line is found at the same offset.
+    fn contains_compilation_error(&self, output: &str, untagged_echoes: &BTreeSet<usize>) -> bool {
         let regex =
             Regex::new(r"(?m)^.*\((?P<line>\d+),(?P<col>\d+)\).*(Error:|error:).*$").unwrap();
-        regex.is_match(output)
+        regex
+            .find_iter(output)
+            .any(|found| !untagged_echoes.contains(&found.start()))
     }
 
     /// Returns whether the output string contains any Boogie timeouts/inconclusiveness.
@@ -521,8 +752,8 @@ mod tests {
             self.job
         }
 
-        fn is_success(&self, _task_result: &Self::TaskResult) -> bool {
-            true
+        fn verdict(&self, _task_result: &Self::TaskResult) -> Verdict {
+            Verdict::Decided
         }
 
         fn make_timeout(&self) -> (Self::TaskId, Self::TaskResult) {
@@ -532,15 +763,14 @@ mod tests {
         async fn postprocess(
             &mut self,
             _task_id: Self::TaskId,
-            task_result: Self::TaskResult,
+            _task_result: &mut Self::TaskResult,
             sem: Arc<Semaphore>,
-        ) -> Self::TaskResult {
+        ) {
             let _permit = sem.acquire().await.expect("semaphore closed");
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(active, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(2)).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
-            task_result
         }
     }
 
@@ -618,8 +848,8 @@ mod tests {
             self.job
         }
 
-        fn is_success(&self, _task_result: &usize) -> bool {
-            true
+        fn verdict(&self, _task_result: &usize) -> Verdict {
+            Verdict::Decided
         }
 
         fn make_timeout(&self) -> (usize, usize) {
@@ -684,6 +914,7 @@ mod tests {
             process_deadline: None,
             seed_handoff_after: None,
             primary_started: Arc::new(Notify::new()),
+            split_procedures: SplitProcedures::new(),
         };
         assert_eq!(task.init(3), vec![7, 8, 9]);
     }
@@ -699,6 +930,7 @@ mod tests {
             process_deadline: None,
             seed_handoff_after: Some(Duration::from_millis(20)),
             primary_started: Arc::new(Notify::new()),
+            split_procedures: SplitProcedures::new(),
         };
         let started = task.primary_started.clone();
         tokio::runtime::Builder::new_current_thread()
@@ -738,8 +970,8 @@ mod tests {
             task_id
         }
 
-        fn is_success(&self, _result: &usize) -> bool {
-            true
+        fn verdict(&self, _result: &usize) -> Verdict {
+            Verdict::Decided
         }
 
         fn prefer_primary(&self) -> bool {
@@ -782,8 +1014,8 @@ mod tests {
             task_id
         }
 
-        fn is_success(&self, _result: &usize) -> bool {
-            true
+        fn verdict(&self, _result: &usize) -> Verdict {
+            Verdict::Decided
         }
 
         fn retry_delay(&self) -> Option<Duration> {
@@ -823,8 +1055,12 @@ mod tests {
             task_id
         }
 
-        fn is_success(&self, result: &usize) -> bool {
-            self.primary_succeeds || *result == 1
+        fn verdict(&self, result: &usize) -> Verdict {
+            if self.primary_succeeds || *result == 1 {
+                Verdict::Decided
+            } else {
+                Verdict::Undecided
+            }
         }
 
         fn make_timeout(&self) -> (usize, usize) {
@@ -862,9 +1098,549 @@ mod tests {
             process_deadline: None,
             seed_handoff_after: None,
             primary_started: Arc::new(Notify::new()),
+            split_procedures: SplitProcedures::new(),
         };
-        assert!(!task.is_success(&Err(std::io::Error::from(std::io::ErrorKind::TimedOut))));
-        assert!(task.is_success(&Err(std::io::Error::other("cannot start Boogie"))));
+        assert_eq!(
+            task.verdict(&Err(std::io::Error::from(std::io::ErrorKind::TimedOut))),
+            Verdict::Undecided
+        );
+        assert_eq!(
+            task.verdict(&Err(std::io::Error::other("cannot start Boogie"))),
+            Verdict::FailedToRun
+        );
+    }
+
+    fn boogie_task(split_procedures: SplitProcedures) -> RunBoogieWithSeeds {
+        RunBoogieWithSeeds {
+            options: BoogieOptions {
+                boogie_exe: "boogie".to_string(),
+                timeout_analysis: false,
+                ..Default::default()
+            },
+            boogie_file: "/tmp/out.bpl".to_string(),
+            prefer_primary: false,
+            process_timeout_secs: 0,
+            vc_timeout_secs: 40,
+            process_deadline: None,
+            seed_handoff_after: None,
+            primary_started: Arc::new(Notify::new()),
+            split_procedures,
+        }
+    }
+
+    #[test]
+    fn the_report_is_requested_only_at_a_given_path() {
+        use crate::split_outcomes::tests::procs;
+        let command = boogie_task(SplitProcedures::new())
+            .get_boogie_command(1, None)
+            .unwrap();
+        assert!(!command.iter().any(|arg| arg.starts_with("-xml")));
+        let report = "/tmp/out.bpl.7-0.seed3.xml";
+        let command = boogie_task(procs(&["p"]))
+            .get_boogie_command(3, Some(report))
+            .unwrap();
+        assert!(command.contains(&format!("-xml:{}", report)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inconclusive_split_outcome_is_not_a_success() {
+        use crate::split_outcomes::{CheckOutcome, ProcedureOutcome};
+        let result = |check: CheckOutcome, procedure: ProcedureOutcome| {
+            program_task(vec![(3, check)], procedure).1(
+                "Boogie program verifier finished with 1 error\n",
+            )
+        };
+        let task = program_task(vec![], ProcedureOutcome::Errors).0;
+        use CheckOutcome::*;
+        let ends_race = |result| task.verdict(&result).ends_race();
+        assert!(!ends_race(result(OutOfResources, ProcedureOutcome::Errors)));
+        assert!(!ends_race(result(
+            Inconclusive,
+            ProcedureOutcome::Inconclusive
+        )));
+        assert!(!ends_race(result(Valid, ProcedureOutcome::OutOfResources)));
+        assert!(ends_race(result(Invalid, ProcedureOutcome::Errors)));
+        assert!(ends_race(result(Valid, ProcedureOutcome::Correct)));
+    }
+
+    /// A program with a split procedure `p` (assertions with tags A, B and A on lines 3, 4
+    /// and 5) and a procedure `q` that is not split (an assertion with tag A on line 10).
+    const COUNTEREXAMPLE_PROGRAM: &str = "procedure {:timeLimit 3} p() returns ()\n{\n    \
+        assert {:msg \"assert_failed(1,2,3): post-condition does not hold\"} a;\n    \
+        assert {:msg \"assert_failed(1,4,5): post-condition does not hold\"} b;\n    \
+        assert {:msg \"assert_failed(1,2,3): post-condition does not hold\"} c;\n}\n\n\
+        procedure {:timeLimit 3} q() returns ()\n{\n    \
+        assert {:msg \"assert_failed(1,2,3): post-condition does not hold\"} a;\n}\n";
+
+    /// A printed failure, without a model, with tag A or B, found at a Boogie line.
+    fn printed_failure(tag: &str, line: u32) -> String {
+        let args = if tag == "A" { "1,2,3" } else { "1,4,5" };
+        format!(
+            "assert_failed({}): post-condition does not hold\nExecution trace:\n    \
+             out.bpl({},3): anon0\n",
+            args, line
+        )
+    }
+
+    /// As `printed_failure`, followed by a model.
+    fn printed_failure_with_model(tag: &str, line: u32) -> String {
+        printed_failure(tag, line) + "*** MODEL\n*** END_MODEL\n"
+    }
+
+    /// The task over `COUNTEREXAMPLE_PROGRAM`, where `p` is split and has the given checks
+    /// (the line of the assertion and the outcome) and procedure outcome, and a result with
+    /// the given output.
+    #[cfg(unix)]
+    fn program_task(
+        checks: Vec<(u32, crate::split_outcomes::CheckOutcome)>,
+        procedure: crate::split_outcomes::ProcedureOutcome,
+    ) -> (
+        RunBoogieWithSeeds,
+        impl Fn(&str) -> std::io::Result<BoogieTaskOutput> + Send + Sync + 'static,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.bpl").to_string_lossy().to_string();
+        std::fs::write(&file, COUNTEREXAMPLE_PROGRAM).unwrap();
+        let result = move |stdout: &str| {
+            let _keep = &dir;
+            Ok(program_result(&checks, procedure, stdout, &file))
+        };
+        (
+            boogie_task(crate::split_outcomes::tests::procs(&["p"])),
+            result,
+        )
+    }
+
+    /// A result whose output is `stdout`, with a report of the split procedure `p` with the
+    /// given checks and procedure outcome, over the Boogie file `file`.
+    #[cfg(unix)]
+    fn program_result(
+        checks: &[(u32, crate::split_outcomes::CheckOutcome)],
+        procedure: crate::split_outcomes::ProcedureOutcome,
+        stdout: &str,
+        file: &str,
+    ) -> BoogieTaskOutput {
+        use crate::split_outcomes::{tests::procs, ProcedureReport, SplitCheck};
+        use std::os::unix::process::ExitStatusExt;
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: vec![],
+        };
+        let report = SplitReport {
+            procedures: procs(&["p"]),
+            outcomes: Some(BTreeMap::from([("p".to_string(), ProcedureReport {
+                checks: checks
+                    .iter()
+                    .map(|(line, outcome)| SplitCheck {
+                        assertions: vec![(*line, 5)],
+                        outcome: *outcome,
+                    })
+                    .collect(),
+                outcome: procedure,
+            })])),
+        };
+        BoogieTaskOutput::new(output, Some(report), file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_boogie_file_is_read_for_printed_failures() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        // A failure printed in `q`, which is not split, beside a timed-out check of `p`.
+        let checks = [(3, OutOfResources)];
+        let in_q = printed_failure("A", 8);
+        // With the Boogie file, the failure is placed in `q` and refutes.
+        let (task, result) = program_task(checks.to_vec(), ProcedureOutcome::OutOfResources);
+        assert!(task.verdict(&result(&in_q)).holds_refutation());
+        // Without it, the failure cannot be placed: only a failed check of the report refutes.
+        let missing = "/nonexistent-dir/out.bpl";
+        let without =
+            |checks: &[_], procedure| Ok(program_result(checks, procedure, &in_q, missing));
+        let verdict = task.verdict(&without(&checks, ProcedureOutcome::OutOfResources));
+        assert!(!verdict.holds_refutation());
+        assert!(!verdict.ends_race());
+        assert!(task
+            .verdict(&without(
+                &[(3, Invalid), (4, OutOfResources)],
+                ProcedureOutcome::Errors
+            ))
+            .holds_refutation());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_printed_counterexample_beside_a_split_timeout_is_a_refutation() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        let (task, result) = program_task(
+            vec![(3, Invalid), (4, OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        // A failure of the failed check is kept but does not end the race, with or without a
+        // model, as on a run without split procedures.
+        let verdict = |out: &str| task.verdict(&result(out));
+        assert_eq!(verdict(&printed_failure("A", 2)), Verdict::Refutation);
+        assert_eq!(
+            verdict(&printed_failure_with_model("A", 2)),
+            Verdict::Refutation
+        );
+        // Without the timeout, it decides.
+        let (task, result) = program_task(vec![(3, Invalid)], ProcedureOutcome::Errors);
+        assert_eq!(
+            task.verdict(&result(&printed_failure_with_model("A", 2))),
+            Verdict::DecidedRefutation
+        );
+    }
+
+    /// A counterexample with a model beside a timeout gives way to a later seed's proof.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_proof_wins_over_a_counterexample_beside_a_timeout() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        let (task, result) = program_task(
+            vec![(3, Invalid), (5, OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        let (_, valid) = program_task(vec![(3, Valid), (5, Valid)], ProcedureOutcome::Correct);
+        let seeds = Seeds {
+            task,
+            result: Arc::new(result),
+            result2: Some(Arc::new(valid)),
+            seed1_output: printed_failure_with_model("A", 2),
+            seed2_output: Some(Ok(
+                "Boogie program verifier finished with 1 verified, 0 errors\n".to_string(),
+            )),
+            seed2_millis: 50,
+        };
+        let (seed, _) = ProverTaskRunner::run_tasks(seeds, 2, false, 0);
+        assert_eq!(seed, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_untagged_echo_of_a_timed_out_split_check_leaves_the_race_open() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        // An untagged failure at the condition on line 3 of `p`, found in `p` (trace on line 2)
+        // or in `q`, which is not split (trace on line 9), with or without a model.
+        let untagged = |trace_line: u32, model: bool| {
+            format!(
+                "out.bpl(3,5): Error: this assertion could not be proved\n\
+                 Execution trace:\n    out.bpl({},5): anon0\n{}",
+                trace_line,
+                if model {
+                    "*** MODEL\n*** END_MODEL\n"
+                } else {
+                    ""
+                }
+            )
+        };
+        let (task, timed_out) =
+            program_task(vec![(3, OutOfResources)], ProcedureOutcome::OutOfResources);
+        let ends_race = |out: &str| task.verdict(&timed_out(out)).ends_race();
+        // The echo of the timed-out check: the report decides, the race goes on.
+        let verdict = task.verdict(&timed_out(&untagged(2, false)));
+        assert!(!verdict.ends_race());
+        assert!(!verdict.holds_refutation());
+        // With a model, or found in `q`, it is not that echo and decides, as before.
+        assert!(ends_race(&untagged(2, true)));
+        assert!(ends_race(&untagged(9, true)));
+        assert!(ends_race(&untagged(9, false)));
+        // A failed check at that condition: the failure decides.
+        let (task, failed) = program_task(vec![(3, Invalid)], ProcedureOutcome::Errors);
+        assert!(task.verdict(&failed(&untagged(2, true))).ends_race());
+        // Without the Boogie file the failure cannot be placed, and decides, as before.
+        let without = |out: &str| {
+            Ok(program_result(
+                &[(3, OutOfResources)],
+                ProcedureOutcome::OutOfResources,
+                out,
+                "/nonexistent-dir/out.bpl",
+            ))
+        };
+        assert!(task.verdict(&without(&untagged(2, false))).ends_race());
+        // An error that rejects the program decides, also when it has the echo's position and a
+        // trace in `p`.
+        assert!(ends_race("out.bpl(3,5): Error: undeclared identifier: x\n"));
+        assert!(ends_race(
+            "out.bpl(3,5): Error: undeclared identifier: x\nExecution trace:\n    out.bpl(2,5): anon0\n"
+        ));
+    }
+
+    /// Seed 1 returns the given output over a result where the check of tag A on line 3
+    /// failed and the one on line 5 (also tag A) ran out of time; seed 2 ends after
+    /// `seed2_millis` with its output over the same result or with an error, or else running
+    /// out of time.
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct Seeds {
+        task: RunBoogieWithSeeds,
+        result: Arc<dyn Fn(&str) -> std::io::Result<BoogieTaskOutput> + Send + Sync>,
+        /// The result seed 2's output is read over, if not `result`'s.
+        result2: Option<Arc<dyn Fn(&str) -> std::io::Result<BoogieTaskOutput> + Send + Sync>>,
+        seed1_output: String,
+        seed2_output: Option<Result<String, std::io::ErrorKind>>,
+        seed2_millis: u64,
+    }
+
+    #[cfg(unix)]
+    #[async_trait]
+    impl ProverTask for Seeds {
+        type TaskId = usize;
+        type TaskResult = std::io::Result<BoogieTaskOutput>;
+
+        fn init(&mut self, num_instances: usize) -> Vec<usize> {
+            (1..=num_instances).collect()
+        }
+
+        async fn run(&mut self, task_id: usize, _sem: Arc<Semaphore>) -> Self::TaskResult {
+            if task_id == 1 {
+                (self.result)(&self.seed1_output)
+            } else {
+                tokio::time::sleep(Duration::from_millis(self.seed2_millis)).await;
+                match &self.seed2_output {
+                    Some(Ok(output)) => self.result2.as_ref().unwrap_or(&self.result)(output),
+                    Some(Err(kind)) => Err(std::io::Error::from(*kind)),
+                    None => Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                }
+            }
+        }
+
+        fn verdict(&self, task_result: &Self::TaskResult) -> Verdict {
+            self.task.verdict(task_result)
+        }
+
+        fn shows_counterexample(&self, task_result: &Self::TaskResult) -> bool {
+            self.task.shows_counterexample(task_result)
+        }
+
+        fn make_timeout(&self) -> (usize, Self::TaskResult) {
+            (0, Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+        }
+    }
+
+    /// Races `Seeds` with the given outputs and hard timeout, where `p`'s check on line 3
+    /// failed and the one on line 5 ran out of time; returns the selected seed and the Boogie
+    /// output of its result, if any.
+    #[cfg(unix)]
+    fn race_seeds(
+        seed1_output: String,
+        seed2_output: Option<Result<String, std::io::ErrorKind>>,
+        seed2_millis: u64,
+        hard_timeout_secs: u64,
+    ) -> (usize, Option<String>) {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        let (task, result) = program_task(
+            vec![(3, Invalid), (5, OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        let seeds = Seeds {
+            task,
+            result: Arc::new(result),
+            result2: None,
+            seed1_output,
+            seed2_output,
+            seed2_millis,
+        };
+        let (seed, output) = ProverTaskRunner::run_tasks(seeds, 2, false, hard_timeout_secs);
+        let stdout = output
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.output.stdout).to_string());
+        (seed, stdout)
+    }
+
+    /// A counterexample of seed 1 beside a timeout is kept when seed 2 runs out of time.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_seed_timeout_does_not_replace_a_counterexample() {
+        let (seed, output) = race_seeds(printed_failure_with_model("A", 2), None, 50, 0);
+        assert_eq!((seed, output.is_some()), (1, true));
+    }
+
+    /// A failed check that does not decide the race still wins over a later seed that runs
+    /// out of time, also when the hard timeout ends the race before that seed ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_refutation_is_kept_when_no_seed_succeeds() {
+        let (seed, output) = race_seeds(printed_failure("A", 2), None, 50, 0);
+        assert_eq!((seed, output.is_some()), (1, true));
+        let (seed, output) = race_seeds(printed_failure("A", 2), None, 10_000, 1);
+        assert_eq!((seed, output.is_some()), (1, true));
+    }
+
+    /// A saved refutation with a counterexample is not replaced by a later one without.
+    #[cfg(unix)]
+    #[test]
+    fn a_counterexample_is_not_replaced_by_a_refutation_without_one() {
+        let (seed, output) = race_seeds(
+            printed_failure_with_model("A", 2),
+            Some(Ok(
+                "Boogie program verifier finished with 1 error\n".to_string()
+            )),
+            50,
+            0,
+        );
+        assert_eq!(seed, 1);
+        assert!(output.unwrap().contains("*** MODEL"));
+    }
+
+    /// Of two seeds that both hold a refutation and do not decide the race, the later one is
+    /// returned: here only it printed the failure, with its trace (model printing off).
+    #[cfg(unix)]
+    #[test]
+    fn the_latest_refutation_is_returned() {
+        let (seed, output) = race_seeds(
+            "Boogie program verifier finished with 1 error\n".to_string(),
+            Some(Ok(printed_failure("A", 2))),
+            50,
+            0,
+        );
+        assert_eq!(seed, 2);
+        assert!(output.unwrap().contains("Execution trace:"));
+    }
+
+    /// In a file with a split procedure `p` that only timed out and a procedure `q` that is not
+    /// split, a failure Boogie printed for `q` is a refutation: a later seed that runs out of
+    /// time does not replace it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_of_a_procedure_that_is_not_split_is_kept_in_the_race() {
+        use crate::split_outcomes::{CheckOutcome, ProcedureOutcome};
+        let (task, result) = program_task(
+            vec![(4, CheckOutcome::OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        // Line 9 is in `q`; tag B is that of `p`'s timed-out check on line 4.
+        let in_q = printed_failure("A", 9);
+        assert_eq!(task.verdict(&result(&in_q)), Verdict::Refutation);
+        // The failure Boogie prints for the timed-out check itself is no refutation.
+        assert!(!task
+            .verdict(&result(&printed_failure("B", 2)))
+            .holds_refutation());
+        let seeds = Seeds {
+            task,
+            result: Arc::new(result),
+            result2: None,
+            seed1_output: in_q,
+            seed2_output: None,
+            seed2_millis: 50,
+        };
+        let (seed, output) = ProverTaskRunner::run_tasks(seeds, 2, false, 0);
+        assert_eq!(seed, 1);
+        assert!(output.is_ok());
+    }
+
+    /// A failed check that does not decide the race gives way to a later seed that proves every
+    /// check: the solver can report a condition it could not decide as failed, and the proof
+    /// is sound.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_proof_wins_over_a_refutation_that_does_not_decide() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        let (task, result) = program_task(
+            vec![(3, Invalid), (5, OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        let (_, valid) = program_task(vec![(3, Valid), (5, Valid)], ProcedureOutcome::Correct);
+        let verified = "Boogie program verifier finished with 1 verified, 0 errors\n".to_string();
+        assert_eq!(task.verdict(&valid(&verified)), Verdict::Decided);
+        let seeds = Seeds {
+            task,
+            result: Arc::new(result),
+            result2: Some(Arc::new(valid)),
+            seed1_output: printed_failure("A", 2),
+            seed2_output: Some(Ok(verified)),
+            seed2_millis: 50,
+        };
+        let (seed, _) = ProverTaskRunner::run_tasks(seeds, 2, false, 0);
+        assert_eq!(seed, 2);
+    }
+
+    /// The report of a run that did not complete may be partial: its failed check is no
+    /// refutation.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_did_not_complete_holds_no_refutation() {
+        use crate::split_outcomes::{CheckOutcome::*, ProcedureOutcome};
+        use std::os::unix::process::ExitStatusExt;
+        let (task, result) = program_task(
+            vec![(3, Invalid), (5, OutOfResources)],
+            ProcedureOutcome::Errors,
+        );
+        // Completed, the failed check is a refutation.
+        assert_eq!(
+            task.verdict(&result(&printed_failure("A", 2))),
+            Verdict::Refutation
+        );
+        // Killed by a signal, it is not.
+        let mut killed = result(&printed_failure("A", 2)).unwrap();
+        killed.output.status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(task.verdict(&Ok(killed)), Verdict::Undecided);
+    }
+
+    /// A seed that fails to run ends the race, but a refutation found before it is returned.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_to_run_does_not_replace_a_refutation() {
+        let (seed, output) = race_seeds(
+            printed_failure("A", 2),
+            Some(Err(std::io::ErrorKind::NotFound)),
+            50,
+            0,
+        );
+        assert_eq!(seed, 1);
+        assert!(output.unwrap().contains("Execution trace:"));
+    }
+
+    /// Follow-up work that outlasts the hard timeout keeps the selected result if it holds a
+    /// refutation; any other result becomes the hard timeout.
+    #[test]
+    fn slow_postprocessing_keeps_only_a_refutation() {
+        #[derive(Clone)]
+        struct Slow(bool);
+        #[async_trait]
+        impl ProverTask for Slow {
+            type TaskId = usize;
+            type TaskResult = usize;
+
+            fn init(&mut self, _num_instances: usize) -> Vec<usize> {
+                vec![1]
+            }
+
+            async fn run(&mut self, _task_id: usize, _sem: Arc<Semaphore>) -> usize {
+                42
+            }
+
+            fn verdict(&self, _task_result: &usize) -> Verdict {
+                if self.0 {
+                    Verdict::DecidedRefutation
+                } else {
+                    Verdict::Decided
+                }
+            }
+
+            fn make_timeout(&self) -> (usize, usize) {
+                (0, 0)
+            }
+
+            async fn postprocess(
+                &mut self,
+                _task_id: usize,
+                task_result: &mut usize,
+                _sem: Arc<Semaphore>,
+            ) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                *task_result = 7;
+            }
+        }
+        assert_eq!(
+            ProverTaskRunner::run_tasks(Slow(true), 1, false, 1),
+            (1, 42)
+        );
+        assert_eq!(
+            ProverTaskRunner::run_tasks(Slow(false), 1, false, 1),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -878,6 +1654,7 @@ mod tests {
             process_deadline: Some(Instant::now() - Duration::from_secs(1)),
             seed_handoff_after: None,
             primary_started: Arc::new(Notify::new()),
+            split_procedures: SplitProcedures::new(),
         };
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -898,6 +1675,7 @@ mod tests {
             process_deadline: Some(Instant::now() - Duration::from_secs(1)),
             seed_handoff_after: Some(Duration::from_millis(1)),
             primary_started: Arc::new(Notify::new()),
+            split_procedures: SplitProcedures::new(),
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_time()

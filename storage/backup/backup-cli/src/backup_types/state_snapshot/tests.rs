@@ -2,11 +2,16 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use crate::{
-    backup_types::state_snapshot::{
-        backup::{StateSnapshotBackupController, StateSnapshotBackupOpt},
-        manifest::{StateSnapshotBackup, StateSnapshotChunk},
-        restore::{StateSnapshotRestoreController, StateSnapshotRestoreOpt},
+    backup_types::{
+        state_snapshot::{
+            backup::{StateSnapshotBackupController, StateSnapshotBackupOpt},
+            manifest::{StateSnapshotBackup, StateSnapshotChunk},
+            restore::{StateSnapshotRestoreController, StateSnapshotRestoreOpt},
+        },
+        transaction::backup::{TransactionBackupController, TransactionBackupOpt},
     },
+    coordinators::restore::{RestoreCoordinator, RestoreCoordinatorOpt},
+    metadata::{cache::MetadataCacheOpt, Metadata},
     storage::{local_fs::LocalFs, BackupStorage, FileHandle},
     utils::{
         backup_service_client::BackupServiceClient,
@@ -21,7 +26,7 @@ use crate::{
         RocksdbOpt, TrustedWaypointOpt,
     },
 };
-use aptos_crypto::hash::CryptoHash;
+use aptos_crypto::hash::{CryptoHash, SPARSE_MERKLE_PLACEHOLDER_HASH};
 use aptos_db::{
     native_state_reader::NativeStateReader, state_restore::StateSnapshotRestoreMode, AptosDB,
 };
@@ -31,7 +36,9 @@ use aptos_temppath::TempPath;
 use aptos_types::{
     account_address::AccountAddress,
     proof::SparseMerkleRangeProof,
-    state_store::{hot_state::HotStateValue, state_key::StateKey, state_value::StateValue},
+    state_store::{
+        hot_state::HotStateValue, state_key::StateKey, state_value::StateValue, NUM_STATE_SHARDS,
+    },
     transaction::Version,
 };
 use std::{convert::TryInto, sync::Arc};
@@ -566,4 +573,323 @@ fn backup_without_hot_root_skips_hot_state() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let manifest = rt.block_on(load_manifest(&store, &manifest_handle));
     assert!(manifest.hot_state.is_none());
+}
+
+fn hot_state_at(db: &AptosDB, version: Version) -> Vec<(StateKey, HotStateValue)> {
+    db.get_hot_state_value_chunk_iter(version, 0, usize::MAX)
+        .unwrap()
+        .collect::<aptos_storage_interface::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn end_to_end_with_hot_state() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let tgt_db_dir = TempPath::new();
+    tgt_db_dir.create_as_dir().unwrap();
+
+    let version = backup_and_restore(
+        Arc::clone(&src_db),
+        Some(&tgt_db_dir),
+        RocksdbOpt::default(),
+    );
+
+    let expected = hot_state_at(&src_db, version);
+    assert!(!expected.is_empty(), "generated blocks write hot state");
+    let committed_root = src_db
+        .get_transactions(version, 1, version, false)
+        .unwrap()
+        .consume_transaction_list_with_proof()
+        .proof
+        .transaction_infos
+        .pop()
+        .unwrap()
+        .hot_state_checkpoint_hash()
+        .expect("checkpoint commits a hot root");
+    drop(src_db);
+
+    let tgt_db = AptosDB::new_readonly_for_test(&tgt_db_dir);
+    assert_eq!(hot_state_at(&tgt_db, version), expected);
+    // Opening the DB loads the restored hot state.
+    assert_eq!(
+        tgt_db
+            .get_persisted_state_summary()
+            .unwrap()
+            .hot_root_hash()
+            .unwrap(),
+        committed_root
+    );
+    let (_hot_state, state) = tgt_db.get_persisted_state().unwrap();
+    let num_hot_items: usize = (0..NUM_STATE_SHARDS)
+        .map(|shard_id| state.num_hot_items(shard_id))
+        .sum();
+    assert_eq!(num_hot_items, expected.len());
+}
+
+#[test]
+fn verify_with_hot_state() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    backup_and_restore(src_db, None, RocksdbOpt::default());
+}
+
+#[test]
+fn hot_state_restore_rejects_earlier_destination_before_loading_chunks() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let version = src_db.expect_synced_version();
+    let proof = src_db
+        .get_backup_handler()
+        .get_state_root_proof(version)
+        .unwrap();
+    let txn_info = proof.0.transaction_info();
+    assert_ne!(
+        txn_info.hot_state_checkpoint_hash().unwrap(),
+        *SPARSE_MERKLE_PLACEHOLDER_HASH
+    );
+
+    // Only the proof and manifest header should be needed to reject this destination.
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let manifest = serde_json::json!({
+        "version": version,
+        "epoch": proof.1.ledger_info().epoch(),
+        "root_hash": txn_info.ensure_state_checkpoint_hash().unwrap(),
+        "chunks": [],
+        "proof": "state.proof",
+    });
+    std::fs::write(
+        backup_dir.path().join("state.proof"),
+        bcs::to_bytes(&proof).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(backup_dir.path().join("manifest"), manifest.to_string()).unwrap();
+    let err = restore(
+        &backup_dir,
+        "manifest".into(),
+        0,
+        None,
+        RocksdbOpt::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("earlier version"), "{err}");
+}
+
+/// A snapshot whose transaction info commits no hot root comes with no hot
+/// state, so the restored DB starts with an empty one.
+#[test]
+fn restore_without_hot_root_starts_with_empty_hot_state() {
+    let (_src_db_dir, src_db, _blocks) = tmp_db_with_random_content();
+    let tgt_db_dir = TempPath::new();
+    tgt_db_dir.create_as_dir().unwrap();
+    let version = backup_and_restore(src_db, Some(&tgt_db_dir), RocksdbOpt::default());
+
+    let tgt_db = AptosDB::new_readonly_for_test(&tgt_db_dir);
+    assert_eq!(tgt_db.get_hot_state_item_count(version).unwrap(), 0);
+    assert_eq!(
+        tgt_db
+            .get_persisted_state_summary()
+            .unwrap()
+            .hot_root_hash()
+            .unwrap(),
+        *SPARSE_MERKLE_PLACEHOLDER_HASH
+    );
+}
+
+/// A restore interrupted partway through the hot state chunks resumes from
+/// where it stopped and ends with the same hot state.
+#[test]
+fn hot_state_restore_resumes() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let epoch = src_db
+        .get_latest_ledger_info()
+        .unwrap()
+        .ledger_info()
+        .next_block_epoch()
+        - 1;
+    // Force one record per chunk so the interruption test always has a later chunk.
+    let (manifest_handle, version) =
+        backup_at_epoch_with_chunk_size(Arc::clone(&src_db), &backup_dir, epoch, 1);
+    let expected = hot_state_at(&src_db, version);
+    drop(src_db);
+
+    let manifest: StateSnapshotBackup = serde_json::from_slice(
+        &std::fs::read(backup_dir.path().join(manifest_handle.as_str())).unwrap(),
+    )
+    .unwrap();
+    let hot_state_chunks = &manifest.hot_state.as_ref().unwrap().chunks;
+    assert!(hot_state_chunks.len() >= 2, "need a chunk to fail on");
+    let last_chunk = backup_dir
+        .path()
+        .join(hot_state_chunks.last().unwrap().blobs.as_str());
+    let stashed = std::fs::read(&last_chunk).unwrap();
+    std::fs::remove_file(&last_chunk).unwrap();
+
+    let tgt_db_dir = TempPath::new();
+    tgt_db_dir.create_as_dir().unwrap();
+    restore(
+        &backup_dir,
+        manifest_handle.clone(),
+        version,
+        Some(&tgt_db_dir),
+        RocksdbOpt::default(),
+    )
+    .expect_err("missing hot state chunk");
+    // The main tree is finished last, so a resumed run does not skip the
+    // snapshot and leave the hot state half-restored.
+    assert!(AptosDB::new_readonly_for_test(&tgt_db_dir)
+        .get_state_snapshot_before(version + 1)
+        .unwrap()
+        .is_none());
+
+    std::fs::write(&last_chunk, stashed).unwrap();
+    restore(
+        &backup_dir,
+        manifest_handle,
+        version,
+        Some(&tgt_db_dir),
+        RocksdbOpt::default(),
+    )
+    .unwrap();
+
+    let tgt_db = AptosDB::new_readonly_for_test(&tgt_db_dir);
+    assert_eq!(hot_state_at(&tgt_db, version), expected);
+}
+
+/// With several backups at the same version, a resumed restore sticks to the one
+/// it started with.
+#[test]
+fn coordinator_resumes_from_same_backup() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let store: Arc<dyn BackupStorage> = Arc::new(LocalFs::new(backup_dir.path().to_path_buf()));
+    let epoch = src_db
+        .get_latest_ledger_info()
+        .unwrap()
+        .ledger_info()
+        .next_block_epoch()
+        - 1;
+    // Force one record per chunk so there is a later chunk to fail on.
+    let (manifest_handle, version) =
+        backup_at_epoch_with_chunk_size(Arc::clone(&src_db), &backup_dir, epoch, 1);
+    let expected = hot_state_at(&src_db, version);
+
+    let (rt, port) = start_local_backup_service(src_db);
+    rt.block_on(
+        TransactionBackupController::new(
+            TransactionBackupOpt {
+                start_version: 0,
+                num_transactions: version as usize + 1,
+            },
+            GlobalBackupOpt {
+                max_chunk_size: 2048,
+                concurrent_data_requests: 2,
+            },
+            Arc::new(BackupServiceClient::new(format!("http://localhost:{port}"))),
+            Arc::clone(&store),
+        )
+        .run(),
+    )
+    .unwrap();
+
+    // Another backup at the same version predates hot state backups and sorts first.
+    let mut manifest = rt.block_on(load_manifest(&store, &manifest_handle));
+    let hot_state_chunks = manifest.hot_state.take().unwrap().chunks;
+    let old_manifest_handle = "0.manifest".to_string();
+    assert!(old_manifest_handle < manifest_handle);
+    std::fs::write(
+        backup_dir.path().join(&old_manifest_handle),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    rt.block_on(
+        store.save_metadata_line(
+            &"old_state_snapshot.meta".parse().unwrap(),
+            &Metadata::new_state_snapshot_backup(epoch, version, old_manifest_handle)
+                .to_text_line()
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let tgt_db_dir = TempPath::new();
+    tgt_db_dir.create_as_dir().unwrap();
+    let metadata_cache_dir = TempPath::new();
+    let run_coordinator = || {
+        rt.block_on(
+            RestoreCoordinator::new(
+                RestoreCoordinatorOpt {
+                    metadata_cache_opt: MetadataCacheOpt::new(Some(metadata_cache_dir.path())),
+                    replay_all: false,
+                    ledger_history_start_version: None,
+                    skip_epoch_endings: true,
+                },
+                GlobalRestoreOpt {
+                    dry_run: false,
+                    db_dir: Some(tgt_db_dir.path().to_path_buf()),
+                    target_version: None, // max
+                    trusted_waypoints: TrustedWaypointOpt::default(),
+                    rocksdb_opt: RocksdbOpt::default(),
+                    concurrent_downloads: ConcurrentDownloadsOpt::default(),
+                    replay_concurrency_level: ReplayConcurrencyLevelOpt::default(),
+                    enable_state_indices: false,
+                }
+                .try_into()
+                .unwrap(),
+                Arc::clone(&store),
+            )
+            .run(),
+        )
+    };
+
+    assert!(hot_state_chunks.len() >= 2, "need a chunk to fail on");
+    let last_chunk = backup_dir
+        .path()
+        .join(hot_state_chunks.last().unwrap().blobs.as_str());
+    let stashed = std::fs::read(&last_chunk).unwrap();
+    std::fs::remove_file(&last_chunk).unwrap();
+    run_coordinator().expect_err("missing hot state chunk");
+
+    std::fs::write(&last_chunk, stashed).unwrap();
+    run_coordinator().unwrap();
+
+    let tgt_db = AptosDB::new_readonly_for_test(&tgt_db_dir);
+    assert_eq!(hot_state_at(&tgt_db, version), expected);
+    rt.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// A backup from before hot state backups can't restore a snapshot whose
+/// transaction info commits a hot root.
+#[test]
+fn restore_fails_without_hot_state_section() {
+    let (_src_db_dir, src_db) = tmp_db_with_random_hot_state();
+    let backup_dir = TempPath::new();
+    backup_dir.create_as_dir().unwrap();
+    let (manifest_handle, version) = backup(src_db, &backup_dir);
+
+    let manifest_path = backup_dir.path().join(manifest_handle.as_str());
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("hot_state")
+        .expect("backup carries hot state");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    for tgt_db_dir in [Some(TempPath::new()), None] {
+        if let Some(dir) = &tgt_db_dir {
+            dir.create_as_dir().unwrap();
+        }
+        let err = restore(
+            &backup_dir,
+            manifest_handle.clone(),
+            version,
+            tgt_db_dir.as_ref(),
+            RocksdbOpt::default(),
+        )
+        .expect_err("no hot state to restore");
+        assert!(err.to_string().contains("carries no hot snapshot"), "{err}");
+    }
 }

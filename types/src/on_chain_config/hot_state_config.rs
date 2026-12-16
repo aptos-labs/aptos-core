@@ -37,11 +37,6 @@ impl OnChainHotStateConfig {
                     NUM_STATE_SHARDS,
                     config.max_bytes_per_shard.len(),
                 );
-                ensure!(
-                    config.max_items_per_shard.iter().all(|n| *n > 0),
-                    "max_items_per_shard must be positive: {:?}",
-                    config.max_items_per_shard,
-                );
             },
         }
         Ok(())
@@ -68,7 +63,7 @@ impl OnChainConfig for OnChainHotStateConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HotStateConfigV1 {
-    /// Max number of items in each shard, indexed by shard id.
+    /// Max number of items in each shard, indexed by shard id. Zero keeps the shard empty.
     pub max_items_per_shard: Vec<u64>,
     /// Max sum of key and value sizes in each shard, indexed by shard id. Each key counts as its
     /// 32-byte hash, which is all the hot state keeps. Values vary a lot in size, so capping the
@@ -129,7 +124,10 @@ mod tests {
         let valid = || vec![1; NUM_STATE_SHARDS];
 
         config(valid(), valid()).validate().unwrap();
-        // A zero byte cap is valid, if useless.
+        // A zero cap is valid, and keeps the hot state empty.
+        config(vec![0; NUM_STATE_SHARDS], valid())
+            .validate()
+            .unwrap();
         config(valid(), vec![0; NUM_STATE_SHARDS])
             .validate()
             .unwrap();
@@ -137,8 +135,5 @@ mod tests {
             config(vec![1; wrong_len], valid()).validate().unwrap_err();
             config(valid(), vec![1; wrong_len]).validate().unwrap_err();
         }
-        let mut with_zero = valid();
-        with_zero[3] = 0;
-        config(with_zero, valid()).validate().unwrap_err();
     }
 }

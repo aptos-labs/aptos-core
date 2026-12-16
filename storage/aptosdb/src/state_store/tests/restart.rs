@@ -138,7 +138,7 @@ proptest! {
                         Just(blocks),
                         proptest::collection::vec(any::<bool>(), len),
                         1usize..len,
-                        1usize..10,
+                        0usize..10,
                         // Entries are a 32-byte key hash plus an `AccountResource` (147 bytes) or a
                         // `CoinStoreResource` (105 bytes), so this ranges from fitting no entry to
                         // a few.

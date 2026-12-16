@@ -15,6 +15,10 @@ use crate::{
     },
     options::{BoogieOptions, VectorTheory},
     prover_task_runner::{BoogieTaskOutput, ProverTaskRunner, RunBoogieWithSeeds},
+    split_outcomes::{
+        classify_printed_failures, trace_start_line, CheckOutcome, PrintedFailure, PrintedKind,
+        ProcedureOutcome, ProgramLines, SplitProcedures, SplitReport,
+    },
     timeout_analysis::{cleanup_artifacts, normalize_vc_id, render_notes, RawTimeoutAnalysis},
 };
 use anyhow::anyhow;
@@ -112,6 +116,21 @@ pub struct BoogieWrapper<'env> {
     pub options: &'env BoogieOptions,
 }
 
+/// One Boogie job of the pipeline.
+pub struct BoogieJobSpec {
+    pub boogie_file: String,
+    /// Process deadline after acquiring a process permit; zero for none.
+    pub process_timeout_secs: u64,
+    /// The solver timeout of the verification root.
+    pub vc_timeout_secs: usize,
+    /// Delay before the fallback seed starts.
+    pub seed_handoff_after: Option<Duration>,
+    /// Absolute deadline for all seeds of the job.
+    pub process_deadline: Option<Instant>,
+    /// The procedures that Boogie checks one assertion at a time.
+    pub split_procedures: SplitProcedures,
+}
+
 /// Output of a boogie run.
 pub struct BoogieOutput {
     /// All errors which could be parsed from the output.
@@ -119,6 +138,10 @@ pub struct BoogieOutput {
 
     /// Full output as a string.
     pub all_output: String,
+
+    /// Whether the run has split procedures and a refutation: a failed check of a split
+    /// procedure that is not an inconsistency check, or a kept assertion failure.
+    pub has_split_refutation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +162,7 @@ impl BoogieRunStatus {
 }
 
 /// Kind of boogie error.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoogieErrorKind {
     Assertion,
     Inconclusive,
@@ -177,7 +200,7 @@ pub enum TraceEntry {
 }
 
 // Error message matching
-static VERIFICATION_DIAG_STARTS: Lazy<Regex> =
+pub(crate) static VERIFICATION_DIAG_STARTS: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?m)^assert_failed\((?P<args>[^)]*)\): (?P<msg>.*)$").unwrap());
 
 static INCONCLUSIVE_DIAG_STARTS: Lazy<Regex> = Lazy::new(|| {
@@ -193,12 +216,124 @@ static TIMEOUT_PROCEDURE: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// A located Boogie error without an `assert_failed` message.
-static UNTAGGED_ERROR: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)^\S+\(\d+,\d+\): Error: (?P<msg>.*)$").unwrap());
+pub(crate) static UNTAGGED_ERROR: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?m)^\S+\((?P<line>\d+),(?P<col>\d+)\): Error: (?P<msg>.*)$").unwrap()
+});
+
+/// What Boogie prints for an untagged assertion it could not prove, as opposed to an untagged
+/// error that rejects the program.
+pub(crate) const UNPROVED_ASSERTION: &str = "could not be proved";
+
+/// Where an untagged error was printed, to match it with the check in Boogie's report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UntaggedFailure {
+    /// The Boogie position of the failed condition, where the report puts the check. It is
+    /// not unique to a procedure: a condition of an inlined procedure is at the callee.
+    position: (u32, u32),
+    /// The Boogie line where the error's trace starts, in the procedure it was found in.
+    trace_start: Option<u32>,
+    has_model: bool,
+    /// Whether it is an assertion Boogie could not prove (`UNPROVED_ASSERTION`), as opposed to
+    /// an error that rejects the program.
+    unproved: bool,
+}
+
+impl UntaggedFailure {
+    /// The split procedure the failure was found in, if known.
+    pub(crate) fn procedure<'a>(
+        &self,
+        report: &SplitReport,
+        lines: &'a ProgramLines,
+    ) -> Option<&'a str> {
+        self.trace_start
+            .and_then(|line| lines.procedure_at(line))
+            .filter(|procedure| report.procedures.contains_key(*procedure))
+    }
+
+    /// Whether this is the failure Boogie prints, an unproved assertion without a model, for a
+    /// check of split `procedure` that ran out of time or was undecided: every check of the
+    /// procedure at its position that is not valid is one. Such a check gets its own
+    /// diagnostic, except in an inconsistency procedure, whose timeouts are not reported.
+    pub(crate) fn is_echo(&self, report: &SplitReport, procedure: Option<&str>) -> bool {
+        let (Some(procedure), Some(outcomes)) = (procedure, &report.outcomes) else {
+            return false;
+        };
+        let Some(outcome) = outcomes.get(procedure) else {
+            return false;
+        };
+        let mut undecided = outcome
+            .checks
+            .iter()
+            .filter(|check| {
+                check.outcome != CheckOutcome::Valid && check.assertions.contains(&self.position)
+            })
+            .map(|check| check.outcome.is_undecided())
+            .peekable();
+        self.unproved
+            && !self.has_model
+            && undecided.peek().is_some()
+            && undecided.all(|undecided| undecided)
+    }
+}
+
+/// The untagged errors in `out`, in the order of `extract_untagged_errors`.
+pub(crate) fn untagged_failures(out: &str) -> Vec<UntaggedFailure> {
+    UNTAGGED_ERROR
+        .captures_iter(out)
+        .map(|found| {
+            let end = found.get(0).unwrap().end();
+            let text = &out[end..error_text_end(out, end)];
+            UntaggedFailure {
+                position: (
+                    found["line"].parse().unwrap_or(0),
+                    found["col"].parse().unwrap_or(0),
+                ),
+                trace_start: trace_start_line(text),
+                has_model: text.contains("*** MODEL"),
+                unproved: found["msg"].contains(UNPROVED_ASSERTION),
+            }
+        })
+        .collect()
+}
+
+/// Where the text of an error printed by Boogie ends: at the start of the next error after
+/// `at`, tagged or untagged, or at the end of the output. An error's trace and model lie
+/// before this point.
+pub(crate) fn error_text_end(out: &str, at: usize) -> usize {
+    let tagged = VERIFICATION_DIAG_STARTS
+        .find(&out[at..])
+        .map_or(out.len(), |found| at + found.start());
+    // An untagged error is looked for only before the next tagged one, so that the
+    // output is not read to its end for every error.
+    UNTAGGED_ERROR
+        .find(&out[at..tagged])
+        .map_or(tagged, |found| at + found.start())
+}
 
 static ERROR_COUNT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?m)^Boogie program verifier finished with .*?(\d+) errors?").unwrap()
 });
+
+const INCONCLUSIVE: &str = "verification inconclusive";
+
+/// A failed check of a split procedure for which Boogie printed no counterexample.
+const SPLIT_FAILED: &str =
+    "verification failed: this condition does not hold; no counterexample was returned";
+
+/// As `SPLIT_FAILED`, for a check of several conditions, reported at the first.
+const SPLIT_FAILED_CONDITIONS: &str = "verification failed: one of the conditions checked \
+    together with this one does not hold; no counterexample was returned";
+
+/// The message of an `assert_failed(..): message` tag.
+fn tag_message(tag: &str) -> Option<&str> {
+    tag.split_once("): ").map(|(_, message)| message)
+}
+
+/// Whether two locations denote the same source text, ignoring where it was inlined from:
+/// the source map and the printed tags of a condition in an inlined body may differ there.
+fn same_place(a: &Loc, b: &Loc) -> bool {
+    a.file_id() == b.file_id() && a.span() == b.span()
+}
 
 static INCONSISTENCY_DIAG_STARTS: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?m)^inconsistency_detected\((?P<args>[^)]*)\)").unwrap());
@@ -212,14 +347,15 @@ impl BoogieWrapper<'_> {
         }
     }
 
-    fn make_boogie_task(
-        options: &BoogieOptions,
-        boogie_file: String,
-        process_timeout_secs: u64,
-        vc_timeout_secs: usize,
-        seed_handoff_after: Option<Duration>,
-        process_deadline: Option<Instant>,
-    ) -> RunBoogieWithSeeds {
+    fn make_boogie_task(options: &BoogieOptions, spec: BoogieJobSpec) -> RunBoogieWithSeeds {
+        let BoogieJobSpec {
+            boogie_file,
+            process_timeout_secs,
+            vc_timeout_secs,
+            seed_handoff_after,
+            process_deadline,
+            split_procedures,
+        } = spec;
         let mut options = options.clone();
         options.proc_cores = 1;
         if options.z3_trace_file.is_some() {
@@ -240,6 +376,7 @@ impl BoogieWrapper<'_> {
             process_deadline,
             seed_handoff_after,
             primary_started: Arc::new(Notify::new()),
+            split_procedures,
         }
     }
 
@@ -262,7 +399,7 @@ impl BoogieWrapper<'_> {
         consume: C,
     ) -> Result<(), E>
     where
-        P: FnMut(usize) -> Result<(String, u64, usize, Option<Duration>, Option<Instant>, M), E>,
+        P: FnMut(usize) -> Result<(BoogieJobSpec, M), E>,
         C: FnMut(usize, M, usize, std::io::Result<BoogieTaskOutput>, Duration) -> Result<(), E>,
     {
         // Preserve root-ordered diagnostics in snapshot tests.
@@ -279,25 +416,8 @@ impl BoogieWrapper<'_> {
             0,
             process_limit,
             |index| {
-                let (
-                    boogie_file,
-                    process_timeout_secs,
-                    vc_timeout_secs,
-                    seed_handoff_after,
-                    process_deadline,
-                    metadata,
-                ) = produce(index)?;
-                Ok((
-                    Self::make_boogie_task(
-                        options,
-                        boogie_file,
-                        process_timeout_secs,
-                        vc_timeout_secs,
-                        seed_handoff_after,
-                        process_deadline,
-                    ),
-                    metadata,
-                ))
+                let (spec, metadata) = produce(index)?;
+                Ok((Self::make_boogie_task(options, spec), metadata))
             },
             consume,
         )
@@ -305,7 +425,11 @@ impl BoogieWrapper<'_> {
 
     /// Calls boogie on the given file. On success, returns a struct representing the analyzed
     /// output of boogie.
-    pub fn call_boogie(&self, boogie_file: &str) -> anyhow::Result<BoogieOutput> {
+    pub fn call_boogie(
+        &self,
+        boogie_file: &str,
+        split_procedures: SplitProcedures,
+    ) -> anyhow::Result<BoogieOutput> {
         info!("running solver");
         let task = RunBoogieWithSeeds {
             options: self.options.clone(),
@@ -316,6 +440,7 @@ impl BoogieWrapper<'_> {
             process_deadline: None,
             seed_handoff_after: self.options.seed_handoff_after(self.options.vc_timeout),
             primary_started: Arc::new(Notify::new()),
+            split_procedures,
         };
         // When running on complicated formulas(especially those with quantifiers), SMT solvers
         // can suffer from the so-called butterfly effect, where minor changes such as using
@@ -358,6 +483,7 @@ impl BoogieWrapper<'_> {
                     return Ok(BoogieOutput {
                         errors: vec![err],
                         all_output: "".to_string(),
+                        has_split_refutation: false,
                     });
                 } else {
                     panic!("cannot execute boogie `{:?}`: {}", args, err)
@@ -368,6 +494,9 @@ impl BoogieWrapper<'_> {
         let BoogieTaskOutput {
             output,
             timeout_analysis,
+            split_report,
+            printed,
+            ..
         } = output;
         if self.options.num_instances > 1 {
             debug!("Boogie instance with seed {} finished first", seed);
@@ -422,32 +551,77 @@ impl BoogieWrapper<'_> {
                 out
             ));
         }
-        let mut errors = self.extract_verification_errors(&out);
-        errors.extend(self.extract_untagged_errors(&out));
-        errors.extend(self.extract_inconclusive_errors(&out, &timeout_analysis, boogie_file));
-        errors.extend(self.extract_inconsistency_errors(&out));
+        let mut errors = self.extract_errors(
+            &out,
+            &timeout_analysis,
+            boogie_file,
+            split_report.as_ref(),
+            printed.as_deref(),
+        );
         if self.options.stable_test_output {
             // Boogie can emit independent assertion failures in a different
             // order even with one solver core and a fixed seed. Diagnostics
             // are logically unordered, so canonicalize them for baselines.
             canonicalize_errors(&mut errors);
         }
+        let has_split_refutation = Self::has_split_refutation(split_report.as_ref(), &errors);
         Ok(BoogieOutput {
             errors,
             all_output: out,
+            has_split_refutation,
         })
     }
 
-    /// Calls boogie and analyzes output.
-    pub fn call_boogie_and_verify_output(&self, boogie_file: &str) -> anyhow::Result<()> {
-        let BoogieOutput { errors, all_output } = match self.call_boogie(boogie_file) {
+    /// Calls boogie and analyzes output. Returns whether the run has split procedures and a
+    /// refutation, which makes the run an error even beside timeouts.
+    pub fn call_boogie_and_verify_output(
+        &self,
+        boogie_file: &str,
+        split_procedures: SplitProcedures,
+    ) -> anyhow::Result<bool> {
+        let BoogieOutput {
+            errors,
+            all_output,
+            has_split_refutation,
+        } = match self.call_boogie(boogie_file, split_procedures) {
             Ok(output) => output,
             Err(err) => {
                 self.cleanup_timeout_artifacts(boogie_file);
                 return Err(err);
             },
         };
-        self.verify_output(boogie_file, errors, all_output)
+        self.verify_output(boogie_file, errors, all_output)?;
+        Ok(has_split_refutation)
+    }
+
+    /// Whether a run with split procedures has a refutation: a failed check of a split
+    /// procedure, or an assertion failure kept after the failures Boogie printed for
+    /// timed-out checks were dropped, in any procedure. Always false without split procedures.
+    fn has_split_refutation(split_report: Option<&SplitReport>, errors: &[BoogieError]) -> bool {
+        split_report.is_some_and(|report| {
+            report.has_failed_check()
+                || errors
+                    .iter()
+                    .any(|error| error.kind == BoogieErrorKind::Assertion)
+        })
+    }
+
+    /// The status of a run: timeout if it has a timeout or an inconclusive result, unless the
+    /// run has split procedures and a refutation, which makes it an error as a printed
+    /// counterexample does without splitting.
+    fn run_status(errors: &[BoogieError], has_split_refutation: bool) -> BoogieRunStatus {
+        if has_split_refutation {
+            BoogieRunStatus::Errors
+        } else if errors
+            .iter()
+            .any(|error| error.kind == BoogieErrorKind::Inconclusive)
+        {
+            BoogieRunStatus::Timeout
+        } else if errors.is_empty() {
+            BoogieRunStatus::Ok
+        } else {
+            BoogieRunStatus::Errors
+        }
     }
 
     /// Analyze and report one result returned by the bounded process queue.
@@ -457,24 +631,18 @@ impl BoogieWrapper<'_> {
         seed: usize,
         output_res: std::io::Result<BoogieTaskOutput>,
     ) -> anyhow::Result<BoogieRunStatus> {
-        let BoogieOutput { errors, all_output } =
-            match self.analyze_boogie_result(boogie_file, seed, output_res) {
-                Ok(output) => output,
-                Err(err) => {
-                    self.cleanup_timeout_artifacts(boogie_file);
-                    return Err(err);
-                },
-            };
-        let status = if errors
-            .iter()
-            .any(|error| error.kind == BoogieErrorKind::Inconclusive)
-        {
-            BoogieRunStatus::Timeout
-        } else if errors.is_empty() {
-            BoogieRunStatus::Ok
-        } else {
-            BoogieRunStatus::Errors
+        let BoogieOutput {
+            errors,
+            all_output,
+            has_split_refutation,
+        } = match self.analyze_boogie_result(boogie_file, seed, output_res) {
+            Ok(output) => output,
+            Err(err) => {
+                self.cleanup_timeout_artifacts(boogie_file);
+                return Err(err);
+            },
         };
+        let status = Self::run_status(&errors, has_split_refutation);
         self.verify_output(boogie_file, errors, all_output)?;
         Ok(status)
     }
@@ -799,6 +967,9 @@ impl BoogieWrapper<'_> {
 
             let args = cap.name("args").unwrap().as_str();
             let loc = self.report_error(self.extract_loc(args), self.env.unknown_loc());
+            // A failure printed without an augmented trace or a model must not take those of
+            // the next error.
+            let out = &out[..error_text_end(out, at)];
             let plain_trace = self.extract_execution_trace(out, &mut at);
             let mut execution_trace = self.extract_augmented_trace(out, &mut at);
             let mut model = Model::new(self);
@@ -831,14 +1002,23 @@ impl BoogieWrapper<'_> {
     /// or a rejection of the generated code. Each is located at the last source position of its
     /// trace.
     /// Any error still unaccounted for in Boogie's summary is reported without a location.
-    fn extract_untagged_errors(&self, out: &str) -> Vec<BoogieError> {
+    /// Returns with each error where it was printed if it is a failed assertion.
+    fn extract_untagged_errors(
+        &self,
+        out: &str,
+    ) -> (Vec<BoogieError>, Vec<Option<UntaggedFailure>>) {
         const HINT: &str = "this is usually a recursive call, direct or through function \
             values, to a function that is not opaque (mark it `pragma opaque` and give it a \
             specification)";
         let mut errors = vec![];
-        for untagged in UNTAGGED_ERROR.captures_iter(out) {
+        let mut failures = vec![];
+        for (untagged, failure) in UNTAGGED_ERROR
+            .captures_iter(out)
+            .zip(untagged_failures(out))
+        {
             let boogie_msg = untagged["msg"].trim();
             let mut at = untagged.get(0).unwrap().end();
+            let out = &out[..error_text_end(out, at)];
             self.extract_execution_trace(out, &mut at);
             let execution_trace = self.extract_augmented_trace(out, &mut at);
             let loc = execution_trace
@@ -851,7 +1031,7 @@ impl BoogieWrapper<'_> {
                 .unwrap_or_else(|| self.env.unknown_loc());
             // An assertion without a message is the inlining-depth check; any other untagged
             // error means Boogie rejected the encoding.
-            let (kind, message) = if boogie_msg.contains("could not be proved") {
+            let (kind, message) = if boogie_msg.contains(UNPROVED_ASSERTION) {
                 (
                     BoogieErrorKind::Assertion,
                     format!("verification failed: {}; {}", boogie_msg, HINT),
@@ -862,6 +1042,7 @@ impl BoogieWrapper<'_> {
                     format!("boogie rejected the generated code: {}", boogie_msg),
                 )
             };
+            failures.push((kind == BoogieErrorKind::Assertion).then_some(failure));
             errors.push(BoogieError {
                 kind,
                 loc,
@@ -888,8 +1069,9 @@ impl BoogieWrapper<'_> {
                 execution_trace: vec![],
                 model: None,
             });
+            failures.push(None);
         }
-        errors
+        (errors, failures)
     }
 
     fn report_error<A>(&self, res: Result<A, ModelParseError>, default: A) -> A {
@@ -1096,30 +1278,36 @@ impl BoogieWrapper<'_> {
         }
     }
 
-    /// Extracts inconclusive (timeout) errors.
+    /// Extracts inconclusive (timeout) errors, except those of the `skipped` procedures.
     fn extract_inconclusive_errors(
         &self,
         out: &str,
         timeout_analysis: &[RawTimeoutAnalysis],
         boogie_file: &str,
+        skipped: &BTreeSet<String>,
     ) -> Vec<BoogieError> {
         INCONCLUSIVE_DIAG_STARTS
             .captures_iter(out)
             .filter_map(|cap| {
                 let str = cap.name("str").unwrap().as_str();
+                let msg = cap.get(0).unwrap().as_str();
+                let procedure = TIMEOUT_PROCEDURE
+                    .captures(msg)
+                    .and_then(|capture| capture.name("procedure"))
+                    .map(|procedure| normalize_vc_id(procedure.as_str()));
                 if str.contains("$verify_inconsistency") {
                     // Masks the timeout from the negative test for the inconsistency checking, and
                     // skips the error report of this instance.
                     None
+                } else if procedure
+                    .as_ref()
+                    .is_some_and(|procedure| skipped.contains(procedure))
+                {
+                    None
                 } else {
                     let line = cap.name("line").unwrap().as_str();
                     let col = cap.name("col").unwrap().as_str();
-                    let msg = cap.get(0).unwrap().as_str();
                     let lower_msg = msg.to_ascii_lowercase();
-                    let procedure = TIMEOUT_PROCEDURE
-                        .captures(msg)
-                        .and_then(|capture| capture.name("procedure"))
-                        .map(|procedure| normalize_vc_id(procedure.as_str()));
                     let loc = self
                         .get_loc_from_pos(make_position(line, col))
                         .unwrap_or_else(|| self.env.unknown_loc());
@@ -1129,13 +1317,9 @@ impl BoogieWrapper<'_> {
                         message: if lower_msg.contains("out of resource")
                             || lower_msg.contains("timed out")
                         {
-                            let timeout = self.options.vc_timeout;
-                            format!(
-                                "verification out of resources/timeout (timeout set to {}s)",
-                                timeout
-                            )
+                            self.timeout_message()
                         } else {
-                            "verification inconclusive".to_string()
+                            INCONCLUSIVE.to_string()
                         },
                         notes: if self.options.timeout_analysis {
                             render_notes(
@@ -1174,6 +1358,332 @@ impl BoogieWrapper<'_> {
                 }
             })
             .collect_vec()
+    }
+
+    /// Extracts all errors from Boogie's output and, for procedures checked one assertion at a
+    /// time, from Boogie's report on them.
+    fn extract_errors(
+        &self,
+        out: &str,
+        timeout_analysis: &[RawTimeoutAnalysis],
+        boogie_file: &str,
+        split_report: Option<&SplitReport>,
+        printed: Option<&[PrintedFailure]>,
+    ) -> Vec<BoogieError> {
+        let mut errors = self.extract_verification_errors(out);
+        let program = split_report.map(|_| self.writer.process_result(|text| text.to_string()));
+        let lines = program.as_deref().map(ProgramLines::new);
+        // Classified by the run unless it could not read the Boogie file; this is its text.
+        let classified_here;
+        let classified = match (split_report, printed, &program) {
+            (Some(report), None, Some(program)) => {
+                classified_here = classify_printed_failures(report, program, out);
+                &classified_here
+            },
+            _ => printed.unwrap_or_default(),
+        };
+        let printed = Self::line_up(classified, &errors);
+        let (untagged, untagged_at) = self.extract_untagged_errors(out);
+        errors.extend(untagged);
+        self.add_inconclusive_errors(
+            out,
+            timeout_analysis,
+            boogie_file,
+            split_report.zip(lines.as_ref()),
+            &printed,
+            &untagged_at,
+            &mut errors,
+        );
+        errors.extend(self.extract_inconsistency_errors(out));
+        errors
+    }
+
+    /// The `printed` failures that are reported, lined up with the `errors` read from Boogie's
+    /// output, which come in the same order. None if they do not line up: then no printed
+    /// failure is taken for that of a timed-out check, and none is placed in a procedure.
+    fn line_up<'a>(
+        printed: &'a [PrintedFailure],
+        errors: &[BoogieError],
+    ) -> Vec<&'a PrintedFailure> {
+        let reported = printed
+            .iter()
+            .filter(|failure| !failure.is_expected_to_fail())
+            .collect_vec();
+        let lined_up = reported.len() == errors.len()
+            && reported.iter().zip(errors).all(|(failure, error)| {
+                error.kind == BoogieErrorKind::Assertion
+                    && tag_message(&failure.tag) == Some(error.message.as_str())
+            });
+        if lined_up {
+            reported
+        } else {
+            vec![]
+        }
+    }
+
+    /// Adds the timeouts and inconclusive results to the `errors` extracted from Boogie's
+    /// output, with the split report and the lines of the program if the run has split
+    /// procedures. The first errors are the `printed` failures, lined up; the last ones are
+    /// the untagged errors, with `untagged_at` where each was printed if it is a failure.
+    fn add_inconclusive_errors(
+        &self,
+        out: &str,
+        timeout_analysis: &[RawTimeoutAnalysis],
+        boogie_file: &str,
+        split: Option<(&SplitReport, &ProgramLines)>,
+        printed: &[&PrintedFailure],
+        untagged_at: &[Option<UntaggedFailure>],
+        errors: &mut Vec<BoogieError>,
+    ) {
+        let split_report = split.map(|(report, _)| report);
+        let reported = match split {
+            Some((report, lines)) => self.add_split_check_errors(
+                report,
+                lines,
+                timeout_analysis,
+                boogie_file,
+                printed,
+                untagged_at,
+                errors,
+            ),
+            None => BTreeSet::new(),
+        };
+        // A printed timeout is replaced only where the report's checks gave diagnostics.
+        errors.extend(self.extract_inconclusive_errors(
+            out,
+            timeout_analysis,
+            boogie_file,
+            &reported,
+        ));
+        if let Some(report) = split_report {
+            self.add_split_procedure_errors(report, &reported, errors);
+        }
+    }
+
+    fn timeout_message(&self) -> String {
+        format!(
+            "verification out of resources/timeout (timeout set to {}s)",
+            self.options.vc_timeout
+        )
+    }
+
+    /// Reports the checks of split procedures that are not valid. Boogie prints a check that
+    /// runs out of time or is undecided as a failed assertion without a model, or prints
+    /// nothing for it when another check of the procedure failed; such a check is reported
+    /// as a timeout or as inconclusive instead. A failed check that Boogie printed no error for
+    /// is reported as not verified. Checks of inconsistency procedures are not reported, as
+    /// their timeouts are not. Returns the procedures that got a diagnostic here.
+    fn add_split_check_errors(
+        &self,
+        report: &SplitReport,
+        lines: &ProgramLines,
+        timeout_analysis: &[RawTimeoutAnalysis],
+        boogie_file: &str,
+        printed: &[&PrintedFailure],
+        untagged_at: &[Option<UntaggedFailure>],
+        errors: &mut Vec<BoogieError>,
+    ) -> BTreeSet<String> {
+        // The `printed` failure of a timed-out or undecided check is dropped. Every check that
+        // is not valid then has exactly one diagnostic.
+        let Some(outcomes) = &report.outcomes else {
+            return BTreeSet::new();
+        };
+        // (check, procedure, location of the condition, message of the condition, position of
+        // the condition in the Boogie file, outcome)
+        let mut checks = vec![];
+        for (procedure, outcome) in outcomes {
+            let procedure_loc = &report.procedures[procedure].loc;
+            for check in &outcome.checks {
+                if check.outcome == CheckOutcome::Valid {
+                    continue;
+                }
+                let id = checks.len();
+                if check.assertions.is_empty() {
+                    checks.push((
+                        id,
+                        procedure,
+                        procedure_loc.clone(),
+                        None,
+                        None,
+                        check.outcome,
+                    ));
+                }
+                for &(line, col) in &check.assertions {
+                    let loc = lines
+                        .line_start(line)
+                        .and_then(|start| {
+                            self.writer
+                                .get_source_location(ByteIndex((start + col as usize) as u32))
+                        })
+                        .unwrap_or_else(|| procedure_loc.clone());
+                    // The message is not in the source map; it is in the assertion's tag.
+                    let message = lines
+                        .assertion_tag(line)
+                        .and_then(|tag| tag_message(&tag).map(str::to_string));
+                    checks.push((
+                        id,
+                        procedure,
+                        loc,
+                        message,
+                        Some((line, col)),
+                        check.outcome,
+                    ));
+                }
+            }
+        }
+        let first_untagged = errors.len().saturating_sub(untagged_at.len());
+        // The procedures (if known) and positions of the untagged failures that are kept.
+        let mut kept_untagged = vec![];
+        // A printed error's procedure is unknown for untagged errors and when not lined up.
+        let mut kept_procedures = vec![];
+        for (index, error) in std::mem::take(errors).into_iter().enumerate() {
+            let failure = printed.get(index);
+            if failure.is_some_and(|failure| failure.kind == PrintedKind::TimeoutEcho) {
+                continue;
+            }
+            if let Some(Some(untagged)) = index
+                .checked_sub(first_untagged)
+                .and_then(|i| untagged_at.get(i))
+            {
+                let procedure = untagged.procedure(report, lines);
+                if untagged.is_echo(report, procedure) {
+                    continue;
+                }
+                kept_untagged.push((procedure, untagged.position));
+            }
+            kept_procedures.push(failure.and_then(|failure| failure.procedure.clone()));
+            errors.push(error);
+        }
+        let printed = errors.len();
+        // A failed check is reported if a printed error of its procedure, or of an unknown one,
+        // has the condition of one of its assertions.
+        let reported_checks =
+            checks
+                .iter()
+                .filter(|(_, procedure, loc, message, position, outcome)| {
+                    *outcome == CheckOutcome::Invalid
+                        && match message {
+                            Some(message) => errors.iter().zip(&kept_procedures).any(
+                                |(error, error_procedure)| {
+                                    error_procedure.as_ref().is_none_or(|p| p == *procedure)
+                                        && same_place(&error.loc, loc)
+                                        && &error.message == message
+                                },
+                            ),
+                            None => kept_untagged.iter().any(|(untagged_procedure, at)| {
+                                *position == Some(*at)
+                                    && untagged_procedure.is_none_or(|p| p == procedure.as_str())
+                            }),
+                        }
+                })
+                .map(|(id, ..)| *id)
+                .collect::<BTreeSet<_>>();
+        let mut reported = BTreeSet::new();
+        let mut notes_of = BTreeSet::new();
+        // A failed check with several conditions (a loop invariant's two cases, say) is reported
+        // once, at its first condition: which one fails is not known.
+        let mut conditions_of: BTreeMap<usize, usize> = BTreeMap::new();
+        for (id, ..) in &checks {
+            *conditions_of.entry(*id).or_default() += 1;
+        }
+        let mut failed_reported = BTreeSet::new();
+        for (id, procedure, loc, _, _, outcome) in checks {
+            if report.procedures[procedure].inconsistency {
+                continue;
+            }
+            let (kind, diagnostic) = match outcome {
+                CheckOutcome::Valid => continue,
+                CheckOutcome::Invalid if reported_checks.contains(&id) => continue,
+                CheckOutcome::Invalid if !failed_reported.insert(id) => continue,
+                CheckOutcome::Invalid if conditions_of[&id] > 1 => (
+                    BoogieErrorKind::Assertion,
+                    SPLIT_FAILED_CONDITIONS.to_string(),
+                ),
+                CheckOutcome::Invalid => (BoogieErrorKind::Assertion, SPLIT_FAILED.to_string()),
+                CheckOutcome::Inconclusive => {
+                    (BoogieErrorKind::Inconclusive, INCONCLUSIVE.to_string())
+                },
+                CheckOutcome::OutOfResources => {
+                    (BoogieErrorKind::Inconclusive, self.timeout_message())
+                },
+            };
+            reported.insert(procedure.clone());
+            if errors[printed..]
+                .iter()
+                .any(|error| same_place(&error.loc, &loc) && error.message == diagnostic)
+            {
+                continue;
+            }
+            // The timeout analysis replays the procedure's timed-out checks together, so its notes
+            // go with the first of them only.
+            let notes = if outcome == CheckOutcome::OutOfResources
+                && self.options.timeout_analysis
+                && notes_of.insert(procedure)
+            {
+                render_notes(
+                    timeout_analysis,
+                    Some(&normalize_vc_id(procedure)),
+                    self.env,
+                    self.writer,
+                    boogie_file,
+                    self.options.stable_test_output,
+                )
+            } else {
+                vec![]
+            };
+            errors.push(BoogieError {
+                kind,
+                loc,
+                message: diagnostic,
+                notes,
+                execution_trace: vec![],
+                model: None,
+            });
+        }
+        reported
+    }
+
+    /// Invariant: a split procedure is accepted only if its outcome is correct and every
+    /// check is valid. Reports a procedure whose outcome is not correct and that has no
+    /// diagnostic from its checks and no failed check, at the procedure.
+    fn add_split_procedure_errors(
+        &self,
+        report: &SplitReport,
+        reported: &BTreeSet<String>,
+        errors: &mut Vec<BoogieError>,
+    ) {
+        for (procedure, outcome) in report.outcomes.iter().flatten() {
+            let split = &report.procedures[procedure];
+            if split.inconsistency
+                || outcome.outcome == ProcedureOutcome::Correct
+                || reported.contains(procedure)
+                || outcome
+                    .checks
+                    .iter()
+                    .any(|check| check.outcome != CheckOutcome::Valid)
+            {
+                continue;
+            }
+            let message = match outcome.outcome {
+                ProcedureOutcome::OutOfResources => self.timeout_message(),
+                _ => INCONCLUSIVE.to_string(),
+            };
+            if errors.iter().any(|error| {
+                error.kind == BoogieErrorKind::Inconclusive
+                    && same_place(&error.loc, &split.loc)
+                    && error.message == message
+            }) {
+                continue;
+            }
+            errors.push(BoogieError {
+                kind: BoogieErrorKind::Inconclusive,
+                loc: split.loc.clone(),
+                message,
+                notes: vec![],
+                execution_trace: vec![],
+                model: None,
+            });
+        }
     }
 
     /// Gets the code byte index and source location (if available) from a target line/column
@@ -2387,6 +2897,1013 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a", "z", "later"]
         );
+    }
+
+    #[test]
+    fn untagged_failures_have_position_trace_start_and_model() {
+        // As printed for two procedures inlining the same recursive one: the first check timed
+        // out, the second failed.
+        let out = "/d/x.bpl(6,5): Error: this assertion could not be proved\n\
+            Execution trace:\n    /d/x.bpl(11,5): anon0\n\
+            /d/x.bpl(6,5): Error: this assertion could not be proved\n\
+            Execution trace:\n    /d/x.bpl(18,3): anon0\n\
+            *** MODEL\n*** END_MODEL\n\
+            assert_failed(1,30,40): post-condition does not hold\n\
+            Execution trace:\n    /d/x.bpl(20,3): anon0\n\
+            *** MODEL\n*** END_MODEL\n\
+            /d/x.bpl(4550,7): Error: this assertion could not be proved\n\
+            /d/x.bpl(9,1): Error: undeclared identifier: x\n";
+        let failure = |position, trace_start, has_model, unproved| UntaggedFailure {
+            position,
+            trace_start,
+            has_model,
+            unproved,
+        };
+        assert_eq!(untagged_failures(out), vec![
+            failure((6, 5), Some(11), false, true),
+            failure((6, 5), Some(18), true, true),
+            failure((4550, 7), None, false, true),
+            failure((9, 1), None, false, false),
+        ]);
+    }
+
+    mod split {
+        use super::*;
+        use crate::split_outcomes::{
+            parse_report,
+            tests::{method, report},
+            SplitProcedure,
+        };
+        use BoogieErrorKind::*;
+
+        const POST: &str = "post-condition does not hold";
+        const BASE: &str = "base case of the loop invariant does not hold";
+        const INDUCTION: &str = "induction case of the loop invariant does not hold";
+        const UNTAGGED: &str = "verification failed";
+
+        /// Generated code of a split procedure `p` at span 100: assertions on line 3 (span 1),
+        /// line 4 (span 2), lines 5 and 6 (both span 3, a loop invariant), and an untagged
+        /// one on line 7 (span 4); then a procedure `g` on lines 9 to 11.
+        const PROGRAM: [(u32, &str); 11] = [
+            (100, "procedure {:timeLimit 3} p() returns ()"),
+            (100, "{"),
+            (1, "    assert {:msg \"assert_failed(0,1,2): post-condition does not hold\"} a;"),
+            (2, "    assert {:msg \"assert_failed(0,2,3): post-condition does not hold\"} b;"),
+            (3, "    assert {:msg \"assert_failed(0,3,4): base case of the loop invariant does not hold\"} c;"),
+            (3, "    assert {:msg \"assert_failed(0,3,4): induction case of the loop invariant does not hold\"} d;"),
+            (4, "    assert e;"),
+            (100, "}"),
+            (100, "procedure g() returns ()"),
+            (100, "{"),
+            (100, "}"),
+        ];
+
+        /// What Boogie prints for failures (span start, message, with a model) found in
+        /// procedure `printed_in` of `PROGRAM`.
+        fn printed_output(printed_in: &str, printed: &[(u32, &str, bool)]) -> String {
+            let line = trace_line(printed_in);
+            printed
+                .iter()
+                .map(|(start, message, with_model)| {
+                    format!(
+                        "assert_failed(0,{},{}): {}\nExecution trace:\n    x.bpl({},5): anon0\n{}",
+                        start,
+                        start + 1,
+                        message,
+                        line,
+                        if *with_model {
+                            "*** MODEL\n*** END_MODEL\n"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .collect()
+        }
+
+        fn loc_at(env: &GlobalEnv, start: u32) -> Loc {
+            Loc::new(
+                env.unknown_loc().file_id(),
+                Span::new(ByteIndex(start), ByteIndex(start + 1)),
+            )
+        }
+
+        /// The split report of `procedures`, read from a report with `methods`.
+        fn split_report(procedures: SplitProcedures, methods: &[String]) -> SplitReport {
+            SplitReport {
+                outcomes: parse_report(&report(methods), &procedures),
+                procedures,
+            }
+        }
+
+        /// An error without location, trace or model.
+        fn bare_error(kind: BoogieErrorKind, message: &str) -> BoogieError {
+            BoogieError {
+                kind,
+                loc: Loc::default(),
+                message: message.to_string(),
+                notes: vec![],
+                execution_trace: vec![],
+                model: None,
+            }
+        }
+
+        /// Runs the reporting of timeouts and inconclusive results on `PROGRAM` with the
+        /// given printed errors (span start, message, with a model), untagged errors after them
+        /// (span start, line in the Boogie file, procedure found in, with a model), printed
+        /// output and report; returns (kind, span start, message).
+        fn analyze(
+            printed: &[(u32, &str, bool)],
+            untagged: &[Untagged],
+            out: &str,
+            methods: &[String],
+        ) -> Vec<(BoogieErrorKind, u32, String)> {
+            analyze_with(false, false, "p", printed, untagged, out, methods)
+        }
+
+        type Untagged<'a> = (u32, u32, &'a str, bool);
+
+        /// The line where the trace of an error found in `procedure` starts.
+        fn trace_line(procedure: &str) -> u32 {
+            if procedure == "g" {
+                10
+            } else {
+                2
+            }
+        }
+
+        /// As `analyze`, where `p` is an inconsistency check if `inconsistency`, the printed
+        /// errors' locations are inlined from elsewhere if `inlined`, and the printed errors
+        /// were found in procedure `printed_in`.
+        fn analyze_with(
+            inconsistency: bool,
+            inlined: bool,
+            printed_in: &str,
+            printed: &[(u32, &str, bool)],
+            untagged: &[Untagged],
+            out: &str,
+            methods: &[String],
+        ) -> Vec<(BoogieErrorKind, u32, String)> {
+            analyze_split(
+                &[("p", inconsistency)],
+                inlined,
+                printed_in,
+                printed,
+                untagged,
+                out,
+                methods,
+            )
+        }
+
+        /// As `analyze_with`, with the split procedures given (name, is an inconsistency check).
+        fn analyze_split(
+            split: &[(&str, bool)],
+            inlined: bool,
+            printed_in: &str,
+            printed: &[(u32, &str, bool)],
+            untagged: &[Untagged],
+            out: &str,
+            methods: &[String],
+        ) -> Vec<(BoogieErrorKind, u32, String)> {
+            let env = GlobalEnv::new();
+            let writer = CodeWriter::new(env.internal_loc());
+            for (start, line) in PROGRAM {
+                writer.set_location(&loc_at(&env, start));
+                writer.emit_line(line);
+            }
+            let targets = FunctionTargetsHolder::default();
+            let options = BoogieOptions {
+                timeout_analysis: false,
+                ..Default::default()
+            };
+            let wrapper = BoogieWrapper {
+                env: &env,
+                targets: &targets,
+                writer: &writer,
+                options: &options,
+            };
+            let procedures = split
+                .iter()
+                .map(|(name, inconsistency)| {
+                    (name.to_string(), SplitProcedure {
+                        loc: loc_at(&env, 100),
+                        inconsistency: *inconsistency,
+                    })
+                })
+                .collect::<SplitProcedures>();
+            let split_report = split_report(procedures, methods);
+            assert!(
+                split_report.outcomes.is_some(),
+                "canned report must be readable"
+            );
+            let mut errors = printed
+                .iter()
+                .map(|(start, message, with_model)| BoogieError {
+                    kind: Assertion,
+                    loc: if inlined {
+                        loc_at(&env, *start).inlined_from(&loc_at(&env, 50))
+                    } else {
+                        loc_at(&env, *start)
+                    },
+                    message: message.to_string(),
+                    notes: vec![],
+                    execution_trace: vec![],
+                    model: with_model.then(|| Model::new(&wrapper)),
+                })
+                .collect_vec();
+            let program = writer.process_result(|text| text.to_string());
+            let classified = classify_printed_failures(
+                &split_report,
+                &program,
+                &printed_output(printed_in, printed),
+            );
+            let lined_up = BoogieWrapper::line_up(&classified, &errors);
+            assert_eq!(lined_up.len(), printed.len());
+            errors.extend(untagged.iter().map(|(start, ..)| BoogieError {
+                kind: Assertion,
+                loc: loc_at(&env, *start),
+                message: UNTAGGED.to_string(),
+                notes: vec![],
+                execution_trace: vec![],
+                model: None,
+            }));
+            let untagged_at = untagged
+                .iter()
+                .map(|(_, line, found_in, has_model)| {
+                    Some(UntaggedFailure {
+                        position: (*line, 5),
+                        trace_start: Some(trace_line(found_in)),
+                        has_model: *has_model,
+                        unproved: true,
+                    })
+                })
+                .collect_vec();
+            wrapper.add_inconclusive_errors(
+                out,
+                &[],
+                "x.bpl",
+                Some((&split_report, &ProgramLines::new(&program))),
+                &lined_up,
+                &untagged_at,
+                &mut errors,
+            );
+            errors
+                .into_iter()
+                .map(|error| (error.kind, error.loc.span().start().0, error.message))
+                .collect()
+        }
+
+        fn error(
+            kind: BoogieErrorKind,
+            start: u32,
+            message: &str,
+        ) -> (BoogieErrorKind, u32, String) {
+            (kind, start, message.to_string())
+        }
+
+        const TIMEOUT: &str = "verification out of resources/timeout (timeout set to 40s)";
+        const PRINTED_TIMEOUT: &str = "x.bpl(1,11): Verification of 'p' timed out after 3 seconds";
+
+        #[test]
+        fn a_timed_out_check_replaces_its_failure_without_model() {
+            let errors = analyze(&[(1, POST, false), (2, POST, true)], &[], "", &[method(
+                "p",
+                &[(&[3], "timeout"), (&[4], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 2, POST),
+                error(Inconclusive, 1, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn a_timed_out_check_that_boogie_did_not_print_is_reported() {
+            let errors = analyze(&[(1, POST, true)], &[], "", &[method(
+                "p",
+                &[(&[3], "invalid"), (&[4], "timeout")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 1, POST),
+                error(Inconclusive, 2, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn a_run_with_a_failed_split_check_is_an_error_beside_a_timeout() {
+            // The outcome of the previous test: a failed check and a timeout of `p`.
+            let report = split_report(crate::split_outcomes::tests::procs(&["p"]), &[method(
+                "p",
+                &[(&[3], "invalid"), (&[4], "timeout")],
+                "errors",
+            )]);
+            let errors = vec![
+                bare_error(Assertion, POST),
+                bare_error(Inconclusive, TIMEOUT),
+            ];
+            assert_eq!(
+                BoogieWrapper::run_status(&errors, report.has_failed_check()),
+                BoogieRunStatus::Errors
+            );
+            // Without a failed check of a split procedure, the status is as without the option.
+            assert_eq!(
+                BoogieWrapper::run_status(&errors, false),
+                BoogieRunStatus::Timeout
+            );
+            assert_eq!(BoogieWrapper::run_status(&[], false), BoogieRunStatus::Ok);
+        }
+
+        #[test]
+        fn two_conditions_at_one_location_are_each_reported_as_what_they_are() {
+            // The base case is refuted without a model, the induction case times out.
+            let errors = analyze(&[(3, BASE, false), (3, INDUCTION, false)], &[], "", &[
+                method("p", &[(&[5], "invalid"), (&[6], "timeout")], "errors"),
+            ]);
+            assert_eq!(errors, vec![
+                error(Assertion, 3, BASE),
+                error(Inconclusive, 3, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn an_undetermined_check_is_inconclusive() {
+            let errors = analyze(&[(1, POST, false)], &[], "", &[method(
+                "p",
+                &[(&[3], "undetermined")],
+                "inconclusive",
+            )]);
+            assert_eq!(errors, vec![error(
+                Inconclusive,
+                1,
+                "verification inconclusive"
+            )]);
+        }
+
+        #[test]
+        fn a_failed_check_without_a_printed_error_is_reported() {
+            // The printed error at the same location has another message; the untagged
+            // check has no printed untagged error at its position, though one at its location.
+            let errors = analyze(&[(3, INDUCTION, true)], &[(4, 9, "p", true)], "", &[
+                method("p", &[(&[5], "invalid"), (&[7], "invalid")], "errors"),
+            ]);
+            assert_eq!(errors, vec![
+                error(Assertion, 3, INDUCTION),
+                error(Assertion, 4, UNTAGGED),
+                error(Assertion, 3, SPLIT_FAILED),
+                error(Assertion, 4, SPLIT_FAILED),
+            ]);
+        }
+
+        #[test]
+        fn a_failed_check_of_several_conditions_is_reported_once() {
+            // The check covers both cases of the loop invariant (lines 5 and 6), neither printed.
+            let errors = analyze(&[], &[], "", &[method(
+                "p",
+                &[(&[5, 6], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![error(Assertion, 3, SPLIT_FAILED_CONDITIONS)]);
+        }
+
+        #[test]
+        fn reported_failed_checks_add_nothing() {
+            let errors = analyze(&[(2, POST, true)], &[(4, 7, "p", true)], "", &[method(
+                "p",
+                &[(&[3], "valid"), (&[4], "invalid"), (&[7], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 2, POST),
+                error(Assertion, 4, UNTAGGED)
+            ]);
+        }
+
+        #[test]
+        fn an_untagged_failure_is_matched_by_its_position_not_its_location() {
+            // The untagged error is placed at the end of its trace, not at its condition.
+            let errors = analyze(&[], &[(9, 7, "p", true)], "", &[method(
+                "p",
+                &[(&[7], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![error(Assertion, 9, UNTAGGED)]);
+        }
+
+        #[test]
+        fn a_timed_out_untagged_check_replaces_its_printed_failure() {
+            let errors = analyze(&[(2, POST, true)], &[(9, 7, "p", false)], "", &[method(
+                "p",
+                &[(&[4], "invalid"), (&[7], "timeout")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 2, POST),
+                error(Inconclusive, 4, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn an_untagged_failure_with_a_model_is_kept() {
+            let errors = analyze(&[], &[(9, 7, "p", true)], "", &[method(
+                "p",
+                &[(&[7], "timeout")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 9, UNTAGGED),
+                error(Inconclusive, 4, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn an_untagged_echo_of_an_inconsistency_check_is_not_reported() {
+            // The echo of a timed-out check is dropped; inconsistency timeouts are not reported.
+            let errors = analyze_with(true, false, "p", &[], &[(9, 7, "p", false)], "", &[method(
+                "p",
+                &[(&[7], "timeout")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![]);
+            // An untagged failure of a failed check is kept.
+            let errors = analyze_with(true, false, "p", &[], &[(9, 7, "p", false)], "", &[method(
+                "p",
+                &[(&[7], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![error(Assertion, 9, UNTAGGED)]);
+        }
+
+        #[test]
+        fn untagged_failures_at_one_position_are_told_apart_by_procedure() {
+            // Both procedures inline the condition on line 7. The check of `p` timed out; that
+            // of the inconsistency check `g` failed. Only the echo of `p`'s check is dropped.
+            let errors = analyze_split(
+                &[("p", false), ("g", true)],
+                false,
+                "p",
+                &[],
+                &[(9, 7, "p", false), (8, 7, "g", false)],
+                "",
+                &[
+                    method("p", &[(&[7], "timeout")], "errors"),
+                    method("g", &[(&[7], "invalid")], "errors"),
+                ],
+            );
+            assert_eq!(errors, vec![
+                error(Assertion, 8, UNTAGGED),
+                error(Inconclusive, 4, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn a_timeout_echo_is_not_matched_with_another_procedures_failure() {
+            // The check of `p` timed out and that of `g` failed, at one position: the echo of
+            // `p`'s check is dropped, `g`'s failure is kept and its check is reported.
+            let errors = analyze_split(
+                &[("p", false), ("g", false)],
+                false,
+                "p",
+                &[],
+                &[(9, 7, "p", false), (8, 7, "g", true)],
+                "",
+                &[
+                    method("p", &[(&[7], "timeout")], "errors"),
+                    method("g", &[(&[7], "invalid")], "errors"),
+                ],
+            );
+            assert_eq!(errors, vec![
+                error(Assertion, 8, UNTAGGED),
+                error(Inconclusive, 4, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn an_untagged_failure_of_an_unknown_procedure_is_kept() {
+            let errors = analyze(&[], &[(9, 7, "g", false)], "", &[method(
+                "p",
+                &[(&[7], "timeout")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![
+                error(Assertion, 9, UNTAGGED),
+                error(Inconclusive, 4, TIMEOUT)
+            ]);
+        }
+
+        #[test]
+        fn a_printed_timeout_with_only_valid_checks_is_kept() {
+            let errors = analyze(&[], &[], PRINTED_TIMEOUT, &[method(
+                "p",
+                &[(&[3], "valid"), (&[4], "valid")],
+                "timedout",
+            )]);
+            assert_eq!(errors, vec![error(Inconclusive, 100, TIMEOUT)]);
+        }
+
+        #[test]
+        fn a_printed_timeout_without_checks_is_kept() {
+            let errors = analyze(&[], &[], PRINTED_TIMEOUT, &[method("p", &[], "timedout")]);
+            assert_eq!(errors, vec![error(Inconclusive, 100, TIMEOUT)]);
+        }
+
+        #[test]
+        fn a_timed_out_procedure_without_a_failed_check_is_reported() {
+            let errors = analyze(&[], &[], "", &[method("p", &[(&[3], "valid")], "timedout")]);
+            assert_eq!(errors, vec![error(Inconclusive, 100, TIMEOUT)]);
+            let errors = analyze(&[], &[], "", &[method("p", &[(&[3], "valid")], "errors")]);
+            assert_eq!(errors, vec![error(
+                Inconclusive,
+                100,
+                "verification inconclusive"
+            )]);
+        }
+
+        #[test]
+        fn a_printed_timeout_is_replaced_by_the_timed_out_checks() {
+            let errors = analyze(&[(2, POST, false)], &[], PRINTED_TIMEOUT, &[method(
+                "p",
+                &[(&[3], "valid"), (&[4], "timeout")],
+                "timedout",
+            )]);
+            assert_eq!(errors, vec![error(Inconclusive, 2, TIMEOUT)]);
+        }
+
+        /// With real Boogie under the option: the report is written and read for the split
+        /// procedure, and its checks are matched to Boogie's printed failure.
+        #[test]
+        fn boogie_report_is_read_and_matched() {
+            let options = BoogieOptions {
+                timeout_analysis: false,
+                stable_test_output: true,
+                split_vcs_by_assert: true,
+                ..Default::default()
+            };
+            if options.boogie_exe.is_empty() || options.z3_exe.is_empty() {
+                eprintln!("BOOGIE_EXE or Z3_EXE not set; skipping");
+                return;
+            }
+            let env = GlobalEnv::new();
+            let writer = CodeWriter::new(env.internal_loc());
+            for (start, line) in [
+                (100, "procedure {:timeLimit 10} p(x: int) returns ()"),
+                (100, "{"),
+                (100, "    assume x > 0;"),
+                (1, "    assert {:msg \"assert_failed(0,1,2): post-condition does not hold\"} x > 1;"),
+                (2, "    assert {:msg \"assert_failed(0,2,3): post-condition does not hold\"} x > 0;"),
+                (100, "}"),
+            ] {
+                writer.set_location(&loc_at(&env, start));
+                writer.emit_line(line);
+            }
+            let file = std::env::temp_dir()
+                .join(format!("split_report_e2e_{}.bpl", std::process::id()))
+                .to_string_lossy()
+                .to_string();
+            writer
+                .process_result(|text| fs::write(&file, text))
+                .unwrap();
+            let procedures = SplitProcedures::from([("p".to_string(), SplitProcedure {
+                loc: loc_at(&env, 100),
+                inconsistency: false,
+            })]);
+            let task = BoogieWrapper::make_boogie_task(&options, BoogieJobSpec {
+                boogie_file: file.clone(),
+                process_timeout_secs: 0,
+                vc_timeout_secs: 10,
+                seed_handoff_after: None,
+                process_deadline: None,
+                split_procedures: procedures.clone(),
+            });
+            // Boogie writes its report into the file the run created, empty, before it started.
+            let reserved = crate::split_outcomes::ReportFile::create(&file, 9, false).unwrap();
+            assert_eq!(fs::read_to_string(&reserved.path).unwrap(), "");
+            let args = task
+                .clone()
+                .get_boogie_command(9, Some(&reserved.path))
+                .unwrap();
+            let run = std::process::Command::new(&args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            assert!(run.status.success());
+            assert!(!fs::read_to_string(&reserved.path).unwrap().is_empty());
+            assert!(reserved.read(procedures).outcomes.is_some());
+            drop(reserved);
+            let (seed, result) = ProverTaskRunner::run_tasks(task, 1, false, 0);
+            let output = result.unwrap();
+            let outcomes = output
+                .split_report
+                .as_ref()
+                .and_then(|report| report.outcomes.clone())
+                .expect("the report was read");
+            let checks = outcomes["p"]
+                .checks
+                .iter()
+                .map(|check| check.outcome)
+                .collect_vec();
+            assert_eq!(checks, vec![CheckOutcome::Invalid, CheckOutcome::Valid]);
+            assert_eq!(outcomes["p"].outcome, ProcedureOutcome::Errors);
+            let targets = FunctionTargetsHolder::default();
+            let wrapper = BoogieWrapper {
+                env: &env,
+                targets: &targets,
+                writer: &writer,
+                options: &options,
+            };
+            let errors = wrapper
+                .analyze_boogie_result(&file, seed, Ok(output))
+                .unwrap()
+                .errors
+                .into_iter()
+                .map(|error| (error.kind, error.loc.span().start().0, error.message))
+                .collect_vec();
+            assert_eq!(errors, vec![error(Assertion, 1, POST)]);
+            // The run's report was removed.
+            let name = Path::new(&file)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let left = fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|entry| entry.starts_with(&format!("{}.", name)) && entry.ends_with(".xml"))
+                .collect_vec();
+            assert_eq!(left, Vec::<String>::new());
+            fs::remove_file(&file).unwrap_or_default();
+        }
+
+        #[test]
+        fn a_timed_out_inconsistency_check_is_not_reported() {
+            // As an inconsistency check's timeout without splitting: no error at all.
+            let errors = analyze_with(true, false, "p", &[(1, POST, false)], &[], "", &[method(
+                "p",
+                &[(&[3], "timeout"), (&[4], "valid")],
+                "timedout",
+            )]);
+            assert_eq!(errors, vec![]);
+        }
+
+        #[test]
+        fn a_failure_of_another_procedure_is_not_dropped_for_a_timed_out_check() {
+            // A model-less failure found in procedure `g` at the condition where a check of the
+            // split inconsistency procedure `p` timed out is `g`'s own failure, and is kept.
+            let errors = analyze_with(true, false, "g", &[(1, POST, false)], &[], "", &[method(
+                "p",
+                &[(&[3], "timeout"), (&[4], "valid")],
+                "timedout",
+            )]);
+            assert_eq!(errors, vec![error(Assertion, 1, POST)]);
+        }
+
+        /// A file with a split procedure `p` and a procedure `g` that is not split: a failure
+        /// printed for `g` is kept beside `p`'s timeout, and the run is an error, not a timeout.
+        #[test]
+        fn a_failure_of_a_procedure_that_is_not_split_makes_the_run_an_error() {
+            let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+            let errors = analyze_with(false, false, "g", &[(1, POST, false)], &[], "", &methods);
+            assert_eq!(errors, vec![
+                error(Assertion, 1, POST),
+                error(Inconclusive, 1, TIMEOUT)
+            ]);
+            let split_report = split_report(crate::split_outcomes::tests::procs(&["p"]), &methods);
+            let errors = vec![
+                bare_error(Assertion, POST),
+                bare_error(Inconclusive, TIMEOUT),
+            ];
+            let refuted = BoogieWrapper::has_split_refutation(Some(&split_report), &errors);
+            assert!(refuted);
+            assert_eq!(
+                BoogieWrapper::run_status(&errors, refuted),
+                BoogieRunStatus::Errors
+            );
+            // Without split procedures, as without the option.
+            assert!(!BoogieWrapper::has_split_refutation(None, &errors));
+            assert_eq!(
+                BoogieWrapper::run_status(&errors, false),
+                BoogieRunStatus::Timeout
+            );
+        }
+
+        #[test]
+        fn a_failed_check_of_several_conditions_needs_one_printed_error() {
+            // One check holds the conditions at spans 1 and 2; Boogie printed the failure of one.
+            let errors = analyze(&[(1, POST, true)], &[], "", &[method(
+                "p",
+                &[(&[3, 4], "invalid")],
+                "errors",
+            )]);
+            assert_eq!(errors, vec![error(Assertion, 1, POST)]);
+        }
+
+        #[test]
+        fn conditions_in_inlined_code_match_their_printed_errors() {
+            // The printed errors carry where the code was inlined from; the source map does not.
+            let errors = analyze_with(
+                false,
+                true,
+                "p",
+                &[(1, POST, false), (2, POST, true)],
+                &[],
+                "",
+                &[method(
+                    "p",
+                    &[(&[3], "timeout"), (&[4], "invalid")],
+                    "errors",
+                )],
+            );
+            assert_eq!(errors, vec![
+                error(Assertion, 2, POST),
+                error(Inconclusive, 1, TIMEOUT)
+            ]);
+        }
+
+        /// Runs a canned Boogie run of `program` (span, line) with the given output and report
+        /// of the split procedure `p` through the race's verdict and through the diagnostics;
+        /// returns the verdict, whether the diagnostics found a refutation, and the errors.
+        #[cfg(unix)]
+        fn race_and_diagnostics(
+            program: &[(u32, &str)],
+            out: &str,
+            methods: &[String],
+        ) -> (
+            crate::prover_task_runner::Verdict,
+            bool,
+            Vec<(BoogieErrorKind, u32, String)>,
+        ) {
+            race_and_diagnostics_with(false, program, out, methods)
+        }
+
+        /// As `race_and_diagnostics`, where `p` is an inconsistency check if `inconsistency`.
+        #[cfg(unix)]
+        fn race_and_diagnostics_with(
+            inconsistency: bool,
+            program: &[(u32, &str)],
+            out: &str,
+            methods: &[String],
+        ) -> (
+            crate::prover_task_runner::Verdict,
+            bool,
+            Vec<(BoogieErrorKind, u32, String)>,
+        ) {
+            use crate::prover_task_runner::ProverTask;
+            use std::os::unix::process::ExitStatusExt;
+            let env = GlobalEnv::new();
+            let writer = CodeWriter::new(env.internal_loc());
+            for (start, line) in program {
+                writer.set_location(&loc_at(&env, *start));
+                writer.emit_line(line);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("x.bpl").to_string_lossy().to_string();
+            writer
+                .process_result(|text| fs::write(&file, text))
+                .unwrap();
+            let mut procedures = crate::split_outcomes::tests::procs(&["p"]);
+            procedures.get_mut("p").unwrap().inconsistency = inconsistency;
+            let options = BoogieOptions {
+                boogie_exe: "boogie".to_string(),
+                timeout_analysis: false,
+                ..Default::default()
+            };
+            let task = BoogieWrapper::make_boogie_task(&options, BoogieJobSpec {
+                boogie_file: file.clone(),
+                process_timeout_secs: 0,
+                vc_timeout_secs: 40,
+                seed_handoff_after: None,
+                process_deadline: None,
+                split_procedures: procedures.clone(),
+            });
+            let output = std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: out.as_bytes().to_vec(),
+                stderr: vec![],
+            };
+            let result = Ok(BoogieTaskOutput::new(
+                output,
+                Some(split_report(procedures, methods)),
+                &file,
+            ));
+            let verdict = task.verdict(&result);
+            let targets = FunctionTargetsHolder::default();
+            let wrapper = BoogieWrapper {
+                env: &env,
+                targets: &targets,
+                writer: &writer,
+                options: &options,
+            };
+            let output = wrapper.analyze_boogie_result(&file, 1, result).unwrap();
+            let errors = output
+                .errors
+                .into_iter()
+                .map(|error| (error.kind, error.loc.span().start().0, error.message))
+                .collect();
+            (verdict, output.has_split_refutation, errors)
+        }
+
+        /// The race and the diagnostics read one classification of the printed failures, so
+        /// they agree on whether a run with split procedures has a refutation.
+        #[cfg(unix)]
+        #[test]
+        fn the_race_and_the_diagnostics_agree_on_printed_failures() {
+            use crate::prover_task_runner::Verdict::*;
+            let timed_out = [method("p", &[(&[3], "timeout")], "timedout")];
+            let failed_and_timed_out = [method(
+                "p",
+                &[(&[3], "invalid"), (&[4], "timeout")],
+                "errors",
+            )];
+            let failure =
+                |printed_in, with_model| printed_output(printed_in, &[(1, POST, with_model)]);
+            for (out, methods, verdict, errors) in [
+                // The failure Boogie printed for the timed-out check: not reported.
+                (failure("p", false), &timed_out, Undecided, vec![error(
+                    Inconclusive,
+                    1,
+                    TIMEOUT,
+                )]),
+                // A failure found in `g`, which is not split.
+                (failure("g", false), &timed_out, Refutation, vec![
+                    error(Assertion, 1, POST),
+                    error(Inconclusive, 1, TIMEOUT),
+                ]),
+                // A counterexample of the failed check is a refutation beside the timeout, but
+                // does not decide: a later seed's proof would still win.
+                (
+                    failure("p", false),
+                    &failed_and_timed_out,
+                    Refutation,
+                    vec![error(Assertion, 1, POST), error(Inconclusive, 2, TIMEOUT)],
+                ),
+            ] {
+                let (actual, refuted, actual_errors) =
+                    race_and_diagnostics(&PROGRAM, &out, methods);
+                assert_eq!((actual, actual_errors), (verdict, errors));
+                assert_eq!(refuted, verdict.holds_refutation());
+            }
+        }
+
+        /// A failure with a model is no timed-out check's, even when its model is not read: here
+        /// Boogie printed no augmented trace. The report disagrees with the output here, as no
+        /// check failed; the failure is reported and the run is an error.
+        #[cfg(unix)]
+        #[test]
+        fn a_failure_with_a_model_is_kept_beside_a_timed_out_check() {
+            let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+            let out = printed_output("p", &[(1, POST, true)]);
+            let (verdict, refuted, errors) = race_and_diagnostics(&PROGRAM, &out, &methods);
+            assert_eq!(verdict, crate::prover_task_runner::Verdict::Refutation);
+            assert!(refuted);
+            assert_eq!(errors, vec![
+                error(Assertion, 1, POST),
+                error(Inconclusive, 1, TIMEOUT)
+            ]);
+        }
+
+        /// One timed-out check prints at most one failure; a second with its tag is kept. The
+        /// report disagrees with the output here: no other check failed.
+        #[cfg(unix)]
+        #[test]
+        fn more_failures_than_timed_out_checks_are_kept() {
+            let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+            let out = printed_output("p", &[(1, POST, false), (1, POST, false)]);
+            let (verdict, refuted, errors) = race_and_diagnostics(&PROGRAM, &out, &methods);
+            assert_eq!(verdict, crate::prover_task_runner::Verdict::Refutation);
+            assert!(refuted);
+            assert_eq!(errors, vec![
+                error(Assertion, 1, POST),
+                error(Assertion, 1, POST),
+                error(Inconclusive, 1, TIMEOUT)
+            ]);
+        }
+
+        /// A failure printed with a model is no timed-out check's; one with the same tag printed
+        /// without a model is that check's failure and is dropped.
+        #[cfg(unix)]
+        #[test]
+        fn a_failure_with_a_model_leaves_the_one_without_to_the_timed_out_check() {
+            let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+            let failure = printed_output("p", &[(1, POST, false)]);
+            let with_model = format!(
+                "{}Augmented execution trace:\n    $info(ok)\n*** MODEL\nx -> 1\n*** END_MODEL\n",
+                failure
+            );
+            for out in [
+                format!("{}{}", with_model, failure),
+                format!("{}{}", failure, with_model),
+            ] {
+                let (verdict, refuted, errors) = race_and_diagnostics(&PROGRAM, &out, &methods);
+                assert_eq!(verdict, crate::prover_task_runner::Verdict::Refutation);
+                assert!(refuted);
+                assert_eq!(errors, vec![
+                    error(Assertion, 1, POST),
+                    error(Inconclusive, 1, TIMEOUT)
+                ]);
+            }
+        }
+
+        /// A failure Boogie printed for a timed-out check has no augmented trace and no model;
+        /// the expected failure of an inconsistency check printed after it has both. The
+        /// timed-out check is reported whatever is read from the output after its failure:
+        /// as a timeout in a procedure that is not an inconsistency check, and not at all in
+        /// one that is, as any timeout of an inconsistency check.
+        #[cfg(unix)]
+        #[test]
+        fn a_timed_out_check_is_reported_whatever_follows_its_failure() {
+            use crate::prover_task_runner::Verdict::*;
+            let echo = format!(
+                "assert_failed(0,1,2): {}\nExecution trace:\n    x.bpl(2,5): anon0\n",
+                POST
+            );
+            // The expected failure, found on Boogie line `line`, with an augmented trace and a
+            // model if `with_model`.
+            let expected = |line: u32, with_model: bool| {
+                format!(
+                    "assert_failed(0,5,6): expected to fail\nExecution trace:\n    x.bpl({},5): anon0\n{}",
+                    line,
+                    if with_model {
+                        "Augmented execution trace:\n    $info(ok)\n*** MODEL\nx -> 1\n*** END_MODEL\n"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            let summary = "Boogie program verifier finished with 0 verified, 2 errors\n";
+            for with_model in [true, false] {
+                // `p` is not an inconsistency check; the expected failure is found in `g`.
+                let out = format!("{}{}{}", echo, expected(10, with_model), summary);
+                let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+                assert_eq!(
+                    race_and_diagnostics(&PROGRAM, &out, &methods),
+                    (Undecided, false, vec![error(Inconclusive, 1, TIMEOUT)])
+                );
+                // `p` is an inconsistency check whose expected failure, line 7 here, failed.
+                let out = format!("{}{}{}", echo, expected(2, with_model), summary);
+                let methods = [method(
+                    "p",
+                    &[(&[3], "timeout"), (&[7], "invalid")],
+                    "errors",
+                )];
+                assert_eq!(
+                    race_and_diagnostics_with(true, &PROGRAM, &out, &methods),
+                    (Decided, false, vec![])
+                );
+            }
+        }
+
+        /// A printed failure is matched to a check by the tag of the check's assertion, not by
+        /// the source location the code of the assertion was written for.
+        #[cfg(unix)]
+        #[test]
+        fn a_check_is_matched_to_its_printed_failure_by_tag() {
+            let mut program = PROGRAM;
+            program[2].0 = 9;
+            let methods = [method("p", &[(&[3], "timeout")], "timedout")];
+            let out = printed_output("p", &[(1, POST, false)]);
+            let (verdict, refuted, errors) = race_and_diagnostics(&program, &out, &methods);
+            assert_eq!(verdict, crate::prover_task_runner::Verdict::Undecided);
+            assert!(!refuted);
+            assert_eq!(errors, vec![error(Inconclusive, 9, TIMEOUT)]);
+        }
+
+        /// Printed failures that do not line up with the errors read from the output are not
+        /// taken for those of timed-out checks.
+        #[test]
+        fn printed_failures_that_do_not_line_up_are_kept() {
+            let failure = |procedure: &str, kind| PrintedFailure {
+                tag: format!("assert_failed(0,1,2): {}", POST),
+                procedure: Some(procedure.to_string()),
+                kind,
+            };
+            let printed = [failure("p", PrintedKind::TimeoutEcho), PrintedFailure {
+                tag: "assert_failed(0,5,6): expected to fail".to_string(),
+                procedure: Some("p".to_string()),
+                kind: PrintedKind::TimeoutEcho,
+            }];
+            let errors = [bare_error(Assertion, POST)];
+            assert_eq!(BoogieWrapper::line_up(&printed, &errors), vec![&printed[0]]);
+            // Another message, another kind of error, or another count.
+            for errors in [
+                vec![bare_error(Assertion, BASE)],
+                vec![bare_error(Internal, POST)],
+                vec![bare_error(Assertion, POST), bare_error(Assertion, POST)],
+                vec![],
+            ] {
+                assert!(BoogieWrapper::line_up(&printed, &errors).is_empty());
+            }
+        }
+
+        #[test]
+        fn a_verified_procedure_adds_nothing() {
+            let errors = analyze(&[], &[], "", &[method(
+                "p",
+                &[(&[3], "valid"), (&[7], "valid")],
+                "correct",
+            )]);
+            assert_eq!(errors, vec![]);
+        }
     }
 
     #[test]

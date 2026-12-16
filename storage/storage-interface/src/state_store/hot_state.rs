@@ -1,18 +1,18 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::state_store::state_view::hot_state_view::HotStateView;
+use crate::state_store::{state::HotStateMetadata, state_view::hot_state_view::HotStateView};
 use aptos_crypto::HashValue;
 use aptos_experimental_layered_map::LayeredMap;
 use aptos_types::{
     state_store::{hot_state::THotStateSlot, state_key::StateKey, state_slot::StateSlot},
     transaction::Version,
 };
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) struct HotStateLRU<'a> {
-    /// Max total number of items in the cache.
-    capacity: NonZeroUsize,
+    /// Max total number of items in the cache. Zero evicts everything.
+    capacity: usize,
     /// Max of `total_bytes()`.
     max_bytes: usize,
     /// The entire committed hot state. While this contains all the shards, this struct is supposed
@@ -34,14 +34,11 @@ pub(crate) struct HotStateLRU<'a> {
 
 impl<'a> HotStateLRU<'a> {
     pub fn new(
-        capacity: NonZeroUsize,
+        capacity: usize,
         max_bytes: usize,
         committed: Arc<dyn HotStateView>,
         overlay: &'a LayeredMap<HashValue, StateSlot>,
-        head: Option<HashValue>,
-        tail: Option<HashValue>,
-        num_items: usize,
-        total_value_bytes: usize,
+        metadata: HotStateMetadata,
     ) -> Self {
         Self {
             capacity,
@@ -49,27 +46,28 @@ impl<'a> HotStateLRU<'a> {
             committed,
             overlay,
             pending: HashMap::new(),
-            head,
-            tail,
-            num_items,
-            total_value_bytes,
+            head: metadata.latest,
+            tail: metadata.oldest,
+            num_items: metadata.num_items,
+            total_value_bytes: metadata.total_value_bytes,
         }
     }
 
     /// Takes effect at the next `maybe_evict`.
-    pub fn set_limits(&mut self, capacity: NonZeroUsize, max_bytes: usize) {
+    pub fn set_limits(&mut self, capacity: usize, max_bytes: usize) {
         self.capacity = capacity;
         self.max_bytes = max_bytes;
     }
 
-    /// Inserts a hot slot as the most recent entry. Returns the old `hot_since_version` if
-    /// replacing an existing hot entry.
+    /// Same as `insert_with_old_slot`, looking up the old slot.
+    #[cfg(test)]
     pub fn insert(&mut self, key: &StateKey, slot: StateSlot) -> Option<Version> {
         let old_slot = self.get_slot(key.crypto_hash_ref());
         self.insert_with_old_slot(key, slot, old_slot)
     }
 
-    /// Same as `insert`, for a caller that already has what `get_slot` returns for `key`.
+    /// Inserts a hot slot as the most recent entry, with `old_slot` being what `get_slot` returns
+    /// for `key`. Returns the old `hot_since_version` if replacing an existing hot entry.
     pub fn insert_with_old_slot(
         &mut self,
         key: &StateKey,
@@ -131,7 +129,7 @@ impl<'a> HotStateLRU<'a> {
         let mut evicted = Vec::new();
         // n.b. If the newest entry alone exceeds `max_bytes`, it gets evicted too, leaving the
         // cache empty.
-        while self.num_items > self.capacity.get() || self.total_bytes() > self.max_bytes {
+        while self.num_items > self.capacity || self.total_bytes() > self.max_bytes {
             let tail = self
                 .tail
                 .expect("There must be entries to evict when current size is above limit.");
@@ -209,22 +207,11 @@ impl<'a> HotStateLRU<'a> {
         slot
     }
 
-    pub fn into_updates(
-        self,
-    ) -> (
-        HashMap<HashValue, StateSlot>,
-        Option<HashValue>,
-        Option<HashValue>,
-        usize,
-        usize,
-    ) {
-        (
-            self.pending,
-            self.head,
-            self.tail,
-            self.num_items,
-            self.total_value_bytes,
-        )
+    /// Returns the slots changed, and the metadata of the hot state with them applied.
+    pub fn into_updates(self) -> (HashMap<HashValue, StateSlot>, HotStateMetadata) {
+        let metadata =
+            HotStateMetadata::new(self.head, self.tail, self.num_items, self.total_value_bytes);
+        (self.pending, metadata)
     }
 
     #[cfg(test)]
@@ -282,7 +269,7 @@ impl Iterator for Iter<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::HotStateLRU;
-    use crate::state_store::state_view::hot_state_view::HotStateView;
+    use crate::state_store::{state::HotStateMetadata, state_view::hot_state_view::HotStateView};
     use aptos_crypto::HashValue;
     use aptos_experimental_layered_map::{LayeredMap, MapLayer};
     use aptos_types::{
@@ -303,7 +290,6 @@ mod tests {
     };
     use std::{
         collections::HashMap,
-        num::NonZeroUsize,
         sync::{Arc, Mutex},
     };
 
@@ -413,33 +399,15 @@ mod tests {
     /// `naive_lru` oracle. Returns `into_updates()` so the caller can commit or stack the result
     /// per its own model.
     fn run_block(
-        capacity: NonZeroUsize,
+        capacity: usize,
         max_bytes: usize,
         committed: Arc<dyn HotStateView>,
         overlay: &LayeredMap<HashValue, StateSlot>,
-        head: Option<HashValue>,
-        tail: Option<HashValue>,
-        num_items: usize,
-        total_value_bytes: usize,
+        metadata: HotStateMetadata,
         updates: Vec<(StateKey, StateSlotKind)>,
         naive_lru: &mut LruCache<HashValue, StateSlot>,
-    ) -> (
-        HashMap<HashValue, StateSlot>,
-        Option<HashValue>,
-        Option<HashValue>,
-        usize,
-        usize,
-    ) {
-        let mut lru = HotStateLRU::new(
-            capacity,
-            max_bytes,
-            committed,
-            overlay,
-            head,
-            tail,
-            num_items,
-            total_value_bytes,
-        );
+    ) -> (HashMap<HashValue, StateSlot>, HotStateMetadata) {
+        let mut lru = HotStateLRU::new(capacity, max_bytes, committed, overlay, metadata);
         lru.validate();
 
         for (key, kind) in updates {
@@ -454,7 +422,7 @@ mod tests {
         let actual_evicted = lru.maybe_evict(0);
         let mut expected_evicted = Vec::new();
         let mut naive_value_bytes: usize = naive_lru.iter().map(|(_, s)| s.size()).sum();
-        while naive_lru.len() > capacity.get()
+        while naive_lru.len() > capacity
             || naive_lru.len() * HashValue::LENGTH + naive_value_bytes > max_bytes
         {
             let (key_hash, slot) = naive_lru.pop_lru().unwrap();
@@ -471,24 +439,17 @@ mod tests {
         lru.validate();
         assert_lru_equal(&lru, naive_lru);
 
-        let (new_items, new_head, new_tail, new_num_items, new_total_value_bytes) =
-            lru.into_updates();
+        let (new_items, new_metadata) = lru.into_updates();
 
-        assert_eq!(new_head, naive_lru.peek_mru().map(|(k, _)| *k));
-        assert_eq!(new_tail, naive_lru.peek_lru().map(|(k, _)| *k));
-        assert_eq!(new_num_items, naive_lru.len());
+        assert_eq!(new_metadata.latest, naive_lru.peek_mru().map(|(k, _)| *k));
+        assert_eq!(new_metadata.oldest, naive_lru.peek_lru().map(|(k, _)| *k));
+        assert_eq!(new_metadata.num_items, naive_lru.len());
         assert_eq!(
-            new_total_value_bytes,
+            new_metadata.total_value_bytes,
             naive_lru.iter().map(|(_, s)| s.size()).sum::<usize>(),
         );
 
-        (
-            new_items,
-            new_head,
-            new_tail,
-            new_num_items,
-            new_total_value_bytes,
-        )
+        (new_items, new_metadata)
     }
 
     /// Mirrors the overlay model in `State::update`: the committed (persisted) hot state lags
@@ -587,21 +548,18 @@ mod tests {
             HashMap::from([(a, slot_a), (b, slot_b), (c, slot_c)]);
 
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(3).unwrap(),
+            3,
             usize::MAX,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
-            Some(a),
-            Some(c),
-            3,
-            total_value_bytes,
+            HotStateMetadata::new(Some(a), Some(c), 3, total_value_bytes),
         );
         // Writing d touches a as the old head.
         lru.insert(
             &key_d,
             StateSlot::new(key_d.clone(), occupied(10, value(b"vd"))),
         );
-        // Refresh b the way `State::apply_one_update` does, starting from the slot in the base.
+        // Refresh b the way `State::update` does, starting from the slot in the base.
         let mut refreshed_b = lru.get_slot(&b).unwrap();
         assert!(refreshed_b.state_key().is_none());
         refreshed_b.refresh(11);
@@ -649,14 +607,11 @@ mod tests {
     fn evict_by_bytes(max_bytes: usize, kinds: Vec<StateSlotKind>) -> (Vec<usize>, Vec<usize>) {
         let test_obj = LRUTest::new_empty();
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(100).unwrap(),
+            100,
             max_bytes,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
-            None,
-            None,
-            0,
-            0,
+            HotStateMetadata::default(),
         );
         let keys: Vec<_> = (0..kinds.len())
             .map(|i| StateKey::raw(format!("key{i}").as_bytes()))
@@ -731,17 +686,57 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_capacity_evicts_everything() {
+        let test_obj = LRUTest::new_empty();
+        let committed = || Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>;
+        let key_a = StateKey::raw(b"a");
+        let key_b = StateKey::raw(b"b");
+        let [a, b] = [&key_a, &key_b].map(|k| *k.crypto_hash_ref());
+
+        let mut lru = HotStateLRU::new(
+            2,
+            usize::MAX,
+            committed(),
+            &test_obj.overlay,
+            HotStateMetadata::default(),
+        );
+        lru.insert(&key_a, StateSlot::new(key_a.clone(), hot_occupied(10)));
+        lru.insert(&key_b, StateSlot::new(key_b.clone(), hot_vacant()));
+        assert!(lru.maybe_evict(0).is_empty());
+        let (updates, metadata) = lru.into_updates();
+        test_obj.commit_updates(updates, 2);
+
+        // Lowering the capacity to zero empties what's already there.
+        let mut lru = HotStateLRU::new(2, usize::MAX, committed(), &test_obj.overlay, metadata);
+        lru.set_limits(0, usize::MAX);
+        let evicted: Vec<_> = lru.maybe_evict(1).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(evicted, vec![a, b]);
+        lru.validate();
+        let (updates, metadata) = lru.into_updates();
+        assert!(updates.values().all(StateSlot::is_cold));
+        assert_eq!(metadata.latest, None);
+        assert_eq!(metadata.oldest, None);
+        assert_eq!(metadata.num_items, 0);
+        assert_eq!(metadata.total_value_bytes, 0);
+        test_obj.commit_updates(updates, 0);
+
+        // Nothing inserted afterwards stays either.
+        let mut lru = HotStateLRU::new(0, usize::MAX, committed(), &test_obj.overlay, metadata);
+        lru.insert(&key_a, StateSlot::new(key_a.clone(), hot_occupied(10)));
+        assert_eq!(lru.maybe_evict(2).len(), 1);
+        lru.validate();
+        assert_eq!(lru.into_updates().1.num_items, 0);
+    }
+
+    #[test]
     fn test_evict_behind_cold_at_eviction_version() {
         let test_obj = LRUTest::new_empty();
         let mut lru = HotStateLRU::new(
-            NonZeroUsize::new(1).unwrap(),
+            1,
             usize::MAX,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
-            None,
-            None,
-            0,
-            0,
+            HotStateMetadata::default(),
         );
         let key_a = StateKey::raw(b"a");
         let key_b = StateKey::raw(b"b");
@@ -778,38 +773,28 @@ mod tests {
                     }
                     blocks
                 }),
-            capacity in (1..10usize).prop_map(|n| NonZeroUsize::new(n).unwrap()),
+            capacity in 0..10usize,
             max_bytes in arb_max_bytes(),
         ) {
             let test_obj = LRUTest::new_empty();
-            let mut head = None;
-            let mut tail = None;
-            let mut num_items = 0;
-            let mut total_value_bytes = 0;
+            let mut metadata = HotStateMetadata::default();
             // Use an unbounded cache because it can temporarily exceed the capacity in the middle
             // of the block.
             let mut naive_lru = LruCache::unbounded();
 
             for updates in blocks {
-                let (new_items, new_head, new_tail, new_num_items, new_total_value_bytes) =
-                    run_block(
-                        capacity,
-                        max_bytes,
-                        Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
-                        &test_obj.overlay,
-                        head,
-                        tail,
-                        num_items,
-                        total_value_bytes,
-                        updates,
-                        &mut naive_lru,
-                    );
+                let (new_items, new_metadata) = run_block(
+                    capacity,
+                    max_bytes,
+                    Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
+                    &test_obj.overlay,
+                    metadata,
+                    updates,
+                    &mut naive_lru,
+                );
 
-                test_obj.commit_updates(new_items, new_num_items);
-                head = new_head;
-                tail = new_tail;
-                num_items = new_num_items;
-                total_value_bytes = new_total_value_bytes;
+                test_obj.commit_updates(new_items, new_metadata.num_items);
+                metadata = new_metadata;
             }
         }
 
@@ -828,32 +813,25 @@ mod tests {
                         .collect();
                     (blocks, vec(any::<bool>(), num_blocks))
                 }),
-            capacity in (1..10usize).prop_map(|n| NonZeroUsize::new(n).unwrap()),
+            capacity in 0..10usize,
             max_bytes in arb_max_bytes(),
         ) {
             let (blocks, flushes) = blocks_and_flushes;
             let mut test_obj = OverlayTest::new_empty();
-            let mut head = None;
-            let mut tail = None;
-            let mut num_items = 0;
-            let mut total_value_bytes = 0;
+            let mut metadata = HotStateMetadata::default();
             // Unbounded oracle: a block can temporarily exceed capacity before eviction.
             let mut naive_lru = LruCache::unbounded();
 
             for (updates, flush) in itertools::zip_eq(blocks, flushes) {
-                let (new_items, new_head, new_tail, new_num_items, new_total_value_bytes) =
-                    run_block(
-                        capacity,
-                        max_bytes,
-                        test_obj.committed_view(),
-                        &test_obj.overlay,
-                        head,
-                        tail,
-                        num_items,
-                        total_value_bytes,
-                        updates,
-                        &mut naive_lru,
-                    );
+                let (new_items, new_metadata) = run_block(
+                    capacity,
+                    max_bytes,
+                    test_obj.committed_view(),
+                    &test_obj.overlay,
+                    metadata,
+                    updates,
+                    &mut naive_lru,
+                );
 
                 let new_items: Vec<_> = new_items.into_iter().collect();
                 test_obj.stack(&new_items);
@@ -862,14 +840,11 @@ mod tests {
                     // Once the committer fully catches up, committed holds exactly the live hot set.
                     assert_eq!(
                         test_obj.committed.lock().unwrap().inner.len(),
-                        new_num_items,
+                        new_metadata.num_items,
                     );
                 }
 
-                head = new_head;
-                tail = new_tail;
-                num_items = new_num_items;
-                total_value_bytes = new_total_value_bytes;
+                metadata = new_metadata;
             }
         }
     }

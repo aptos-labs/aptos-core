@@ -10,7 +10,7 @@ use crate::{
     module_id_interner::{InternedModuleId, InternedModuleIdPool},
     ty_interner::TypeId,
 };
-use derivative::Derivative;
+use educe::Educe;
 use itertools::Itertools;
 use move_binary_format::{
     errors::{excess_function_type_abilities_error, PartialVMError, PartialVMResult},
@@ -273,16 +273,16 @@ impl StructType {
 
 // `interned_module_id` is a pool-local cache key, not part of struct identity.
 // Equality, hashing, and ordering use the canonical `(module, name)` pair.
-#[derive(Derivative)]
-#[derivative(Debug, Clone, Eq, Hash, PartialEq, Ord, PartialOrd)]
+#[derive(Educe)]
+#[educe(Debug, Clone, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub struct StructIdentifier {
     module: ModuleId,
-    #[derivative(
-        Debug = "ignore",
-        PartialEq = "ignore",
-        Hash = "ignore",
-        Ord = "ignore",
-        PartialOrd = "ignore"
+    #[educe(
+        Debug(ignore),
+        PartialEq(ignore),
+        Hash(ignore),
+        Ord(ignore),
+        PartialOrd(ignore)
     )]
     interned_module_id: InternedModuleId,
     name: Identifier,
@@ -642,8 +642,7 @@ impl_interned_node!(FunctionNode);
 //
 // Compound variants must only be built through the `Type::*` constructors below, which compute
 // the cached metadata.
-#[derive(Derivative)]
-#[derivative(Debug, Clone, Eq, Hash, PartialEq)]
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub enum Type {
     Bool,
     U8,
@@ -735,23 +734,13 @@ impl<'a> Iterator for TypePreorderTraversalIterWithDepth<'a> {
 }
 
 // Cache for the ability of struct. They will be ignored when comparing equality or Ord as they are just used for caching purpose.
-#[derive(Derivative)]
-#[derivative(Debug, Clone, Eq, Hash, PartialEq, Ord, PartialOrd)]
+#[derive(Educe)]
+#[educe(Debug, Clone, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub struct AbilityInfo {
-    #[derivative(
-        PartialEq = "ignore",
-        Hash = "ignore",
-        Ord = "ignore",
-        PartialOrd = "ignore"
-    )]
+    #[educe(PartialEq(ignore), Hash(ignore), Ord(ignore), PartialOrd(ignore))]
     base_ability_set: AbilitySet,
 
-    #[derivative(
-        PartialEq = "ignore",
-        Hash = "ignore",
-        Ord = "ignore",
-        PartialOrd = "ignore"
-    )]
+    #[educe(PartialEq(ignore), Hash(ignore), Ord(ignore), PartialOrd(ignore))]
     phantom_ty_args_mask: SmallBitVec,
 }
 

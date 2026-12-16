@@ -219,6 +219,14 @@ spec aptos_framework::fungible_asset {
         ensures result == exists<Untransferable>(metadata.inner);
     }
 
+    /// Marks an asset untransferable, at most once.
+    spec set_untransferable(constructor_ref: &ConstructorRef) {
+        let addr = constructor_ref.self;
+        aborts_if !exists<Metadata>(addr);
+        aborts_if exists<Untransferable>(addr);
+        ensures exists<Untransferable>(addr);
+    }
+
     spec is_frozen<T: key>(store: Object<T>): bool {
         pragma opaque;
         aborts_if false;
@@ -240,6 +248,11 @@ spec aptos_framework::fungible_asset {
         ensures global<FungibleStore>(addr).balance == 0;
         ensures global<FungibleStore>(addr).frozen == false;
         ensures result.inner == addr;
+        // Only the resources at the store's address are written.
+        modifies global<FungibleStore>(addr);
+        modifies global<ConcurrentFungibleBalance>(addr);
+        modifies global<object::ObjectCore>(addr);
+        modifies global<object::Untransferable>(addr);
     }
 
     spec remove_store(delete_ref: &DeleteRef) {
@@ -463,6 +476,11 @@ spec aptos_framework::fungible_asset {
         include UncheckedWithdraw;
     }
 
+    spec mint_internal(metadata: Object<Metadata>, amount: u64): FungibleAsset {
+        modifies global<Supply>(metadata.inner);
+        modifies global<ConcurrentSupply>(metadata.inner);
+    }
+
     spec increase_supply<T: key>(metadata: &Object<T>, amount: u64) {
         pragma opaque;
         let metadata_addr = metadata.inner;
@@ -525,6 +543,17 @@ spec aptos_framework::fungible_asset {
         pragma opaque;
         let addr = metadata.inner;
         aborts_if addr != @aptos_fungible_asset && exists<DeriveSupply>(addr);
+        ensures result == if (exists<ConcurrentSupply>(addr) || exists<Supply>(addr)) {
+            option::spec_some(spec_supply(addr))
+        } else {
+            option::spec_none()
+        };
+    }
+
+    /// The raw supply, ignoring any supply hook; the ref must be of the asset.
+    spec supply_with_ref<T: key>(self: &RawSupplyRef, metadata: Object<T>): Option<u128> {
+        let addr = metadata.inner;
+        aborts_if self.metadata.inner != addr;
         ensures result == if (exists<ConcurrentSupply>(addr) || exists<Supply>(addr)) {
             option::spec_some(spec_supply(addr))
         } else {
@@ -635,6 +664,13 @@ spec aptos_framework::fungible_asset {
         ensures result == if (exists<FungibleStore>(addr)) { spec_balance(addr) } else { 0 };
     }
 
+    /// The raw balance, ignoring any balance hook; the ref must be of the store's asset.
+    spec balance_with_ref<T: key>(self: &RawBalanceRef, store: Object<T>): u64 {
+        let addr = store.inner;
+        aborts_if exists<FungibleStore>(addr) && self.metadata != global<FungibleStore>(addr).metadata;
+        ensures result == if (exists<FungibleStore>(addr)) { spec_balance(addr) } else { 0 };
+    }
+
     /// The store at `store_addr` holds at least `amount`; a missing store counts as an empty one.
     spec fun spec_is_address_balance_at_least(store_addr: address, amount: u64): bool {
         if (exists<FungibleStore>(store_addr)) { spec_balance(store_addr) >= amount } else { amount == 0 }
@@ -644,6 +680,14 @@ spec aptos_framework::fungible_asset {
         pragma opaque;
         aborts_if false;
         ensures result == spec_is_address_balance_at_least(store_addr, amount);
+    }
+
+    /// A deposit needs an unfrozen store and, when hooks are rejected, an asset without a deposit hook.
+    spec deposit_sanity_check<T: key>(store: Object<T>, abort_on_dispatch: bool) {
+        let fa_store = global<FungibleStore>(store.inner);
+        aborts_if !exists<FungibleStore>(store.inner);
+        aborts_if abort_on_dispatch && spec_has_deposit_dispatch_function(fa_store.metadata);
+        aborts_if fa_store.frozen;
     }
 
     /// Anyone can deposit an asset of the store's type into an unfrozen store.
