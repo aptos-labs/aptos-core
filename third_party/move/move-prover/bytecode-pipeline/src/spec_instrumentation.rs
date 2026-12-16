@@ -102,6 +102,9 @@ impl FunctionTargetProcessor for SpecInstrumentationProcessor {
         // bounded only because this check enforces its frame.
         let reached = reached_cache(env, targets, &usage);
         check_fun_arg_frames(env, targets, &usage, &reached);
+        // The Boogie backend bounds what a closure target writes by walking its code, which
+        // the instrumentation below clears or rewrites.
+        usage_analysis::record_calls_before_instrumentation(env, targets);
         *self.usage.lock().unwrap() = usage;
         *self.reached.lock().unwrap() = reached;
     }
@@ -429,6 +432,79 @@ impl SpecInstrumentationProcessor {
             targets.insert_target_data(&fun_env.get_qualified_id(), new_variant, forked);
         }
     }
+}
+
+/// Memory an opaque call may change between its entry and a state label that a behavioral
+/// predicate of the callee's specification defines, beyond what the predicate's target says:
+/// what the callee writes itself, and what the call havocs for the function value the
+/// predicate is over. `None` when that is not bounded. Keyed by the label, which is unique
+/// to the call. The Boogie backend counts this memory as changed at the label, so that it is
+/// not read from the label's pre-state.
+#[derive(Clone, Default)]
+pub struct CallLabelWrites(pub BTreeMap<MemoryLabel, Option<BTreeSet<QualifiedInstId<StructId>>>>);
+
+/// Records `CallLabelWrites` for the labels the behavioral predicates of `spec`, a callee's
+/// translated specification at a call, define. `writes_per_arg` is what the call havocs for
+/// each function-typed argument, `None` when unbounded.
+fn record_call_label_writes(
+    env: &GlobalEnv,
+    spec: &TranslatedSpec,
+    callee_writes: &BTreeSet<QualifiedInstId<StructId>>,
+    writes_per_arg: &BTreeMap<TempIndex, Option<BTreeSet<QualifiedInstId<StructId>>>>,
+) {
+    // The predicate's function value is the argument or its entry copy.
+    let arg_of = |temp: TempIndex| {
+        spec.saved_params
+            .iter()
+            .find(|(_, copy)| **copy == temp)
+            .map(|(arg, _)| *arg)
+            .unwrap_or(temp)
+    };
+    let mut recorded: BTreeMap<MemoryLabel, Option<BTreeSet<QualifiedInstId<StructId>>>> =
+        BTreeMap::new();
+    let exps = spec
+        .pre
+        .iter()
+        .chain(&spec.post)
+        .map(|(_, e)| e)
+        .chain(
+            spec.aborts
+                .iter()
+                .flat_map(|(_, e, c)| std::iter::once(e).chain(c)),
+        )
+        .chain(spec.lets.iter().map(|(_, _, _, e)| e));
+    for exp in exps {
+        exp.visit_pre_order(&mut |e| {
+            if let ExpData::Call(_, ast::Operation::Behavior(_, range), args) = e {
+                if let Some(label) = range.defined_label() {
+                    let arg_writes = match args.first().map(|a| a.as_ref()) {
+                        Some(ExpData::Temporary(_, temp)) => {
+                            writes_per_arg.get(&arg_of(*temp)).cloned()
+                        },
+                        _ => None,
+                    }
+                    .unwrap_or(Some(BTreeSet::new()));
+                    let entry = recorded
+                        .entry(label)
+                        .or_insert_with(|| Some(callee_writes.clone()));
+                    match (entry.as_mut(), arg_writes) {
+                        (Some(mems), Some(writes)) => mems.extend(writes),
+                        _ => *entry = None,
+                    }
+                }
+            }
+            true
+        });
+    }
+    if recorded.is_empty() {
+        return;
+    }
+    let mut writes = env
+        .clear_extension::<CallLabelWrites>()
+        .map(std::rc::Rc::unwrap_or_clone)
+        .unwrap_or_default();
+    writes.0.extend(recorded);
+    env.set_extension(writes);
 }
 
 /// Returns the set of labels DEFINED by a condition (all range.post labels).
@@ -1437,8 +1513,17 @@ impl<'a> Instrumenter<'a> {
             // Note: saved_memory and saved_spec_vars were already emitted above,
             // before the label defines and abort condition evaluation.
 
+            // What the callee itself writes: its frame and, where the frame omits a resource,
+            // its usage summary (havocked below).
+            let mut callee_writes = BTreeSet::new();
+
             // Emit precise, address-level memory havocs from the callee frame.
             for (_, exp) in std::mem::take(&mut callee_spec.modifies) {
+                if let Type::Struct(smid, sid, sinst) =
+                    env.get_node_type(exp.node_id()).skip_reference()
+                {
+                    callee_writes.insert(smid.qualified_inst(*sid, sinst.clone()));
+                }
                 self.emit_traces(&callee_spec, &exp);
                 self.builder.emit_with(|id| Prop(id, Modifies, exp));
             }
@@ -1460,6 +1545,7 @@ impl<'a> Instrumenter<'a> {
                 .filter(|mem| !framed_memory.contains(mem))
                 .map(|mem| mem.instantiate_ref(targs))
                 .collect_vec();
+            callee_writes.extend(unframed_memory.iter().cloned());
             self.emit_global_havocs(unframed_memory);
 
             // What a function-typed argument may modify: at least the frame the callee
@@ -1467,20 +1553,27 @@ impl<'a> Instrumenter<'a> {
             // everything the closure writes, in any module; where the frame check runs, it also
             // lies within that frame.
             let mut arg_writes = BTreeSet::new();
+            let mut writes_per_arg: BTreeMap<TempIndex, Option<BTreeSet<_>>> = BTreeMap::new();
             for (param, src) in callee_env.get_parameters().iter().zip(&srcs) {
                 if !param.1.skip_reference().is_function() {
                     continue;
                 }
+                let mut writes = BTreeSet::new();
                 let footprint = self.closure_footprints.get(src);
                 if let Some(footprint) = footprint {
-                    arg_writes.extend(footprint.writes.iter().cloned());
+                    writes.extend(footprint.writes.iter().cloned());
                 }
+                let mut bounded = true;
                 if !footprint.is_some_and(|f| f.known) {
                     let frame = DeclaredFrame::of_fun_param(&callee_env, param.0, targs);
-                    arg_writes.extend(frame.writes);
+                    bounded = !frame.modifies_all;
+                    writes.extend(frame.writes);
                 }
+                arg_writes.extend(writes.iter().cloned());
+                writes_per_arg.insert(*src, bounded.then_some(writes));
             }
             self.emit_global_havocs(arg_writes);
+            record_call_label_writes(env, &callee_spec, &callee_writes, &writes_per_arg);
 
             // Havoc all &mut parameters, their post-value are to be determined by the post
             // conditions.

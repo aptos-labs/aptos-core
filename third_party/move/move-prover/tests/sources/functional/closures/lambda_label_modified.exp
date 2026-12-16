@@ -1,0 +1,200 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `lambda_label_modified::inc` has an incomplete modifies frame; verification weakens its summary by havocing every address of 1 resource type
+   ┌─ tests/sources/functional/closures/lambda_label_modified.move:24:5
+   │
+24 │ ╭     spec inc {
+25 │ │         pragma opaque;
+26 │ │         aborts_if !exists<C>(@0x42);
+27 │ │         aborts_if C[@0x42].n + 1 > MAX_U64;
+   · │
+30 │ │         ensures v == old(v) + 1;
+31 │ │     }
+   │ ╰─────^
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:125:9
+    │
+125 │         ensures C[@0x42].n == old(C[@0x42].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:120: nomod_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:121: nomod_as_one
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:125: nomod_as_one (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:134:9
+    │
+134 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:129: nomod_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:130: nomod_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:134: nomod_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:155:9
+    │
+155 │         ensures S.. |~ ensures_of<inc>(x);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:149: named_once
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:150: named_once
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:151: named_once
+    =     at tests/sources/functional/closures/lambda_label_modified.move:154: named_once (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:155: named_once (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:169:9
+    │
+169 │         ensures C[@0x42].n == 6;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:160: branch_six
+    =     at tests/sources/functional/closures/lambda_label_modified.move:166: branch_six (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:167: branch_six (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:168: branch_six (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:160: branch_six
+    =         x = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:161: branch_six
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:162: branch_six
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:169: branch_six (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:182:9
+    │
+182 │         ensures C[@0x42].n == 7;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:173: branch_wrong
+    =     at tests/sources/functional/closures/lambda_label_modified.move:179: branch_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:180: branch_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:181: branch_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:173: branch_wrong
+    =         x = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:174: branch_wrong
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:175: branch_wrong
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:182: branch_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:195:9
+    │
+195 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:186: branch_false
+    =     at tests/sources/functional/closures/lambda_label_modified.move:192: branch_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:193: branch_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:194: branch_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:186: branch_false
+    =         x = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:187: branch_false
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:188: branch_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:195: branch_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:207:9
+    │
+207 │         ensures C[@0x42].n == 7;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:199: field_wrong
+    =     at tests/sources/functional/closures/lambda_label_modified.move:204: field_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:205: field_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:206: field_wrong (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:199: field_wrong
+    =         x = <redacted>
+    =         cb = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:200: field_wrong
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:207: field_wrong (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:217:9
+    │
+217 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:211: field_false
+    =     at tests/sources/functional/closures/lambda_label_modified.move:216: field_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:211: field_false
+    =         x = <redacted>
+    =         cb = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:212: field_false
+    =         x = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:217: field_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:229:9
+    │
+229 │         ensures result == 5;
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:221: gap_entry
+    =     at tests/sources/functional/closures/lambda_label_modified.move:226: gap_entry (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:227: gap_entry (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:228: gap_entry (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:221: gap_entry
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:222: gap_entry
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:229: gap_entry (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:241:9
+    │
+241 │         ensures result == 100;
+    │         ^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:233: gap_hundred
+    =     at tests/sources/functional/closures/lambda_label_modified.move:238: gap_hundred (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:239: gap_hundred (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:240: gap_hundred (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:233: gap_hundred
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:234: gap_hundred
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:241: gap_hundred (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:252:9
+    │
+252 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:245: gap_false
+    =     at tests/sources/functional/closures/lambda_label_modified.move:250: gap_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:251: gap_false (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:245: gap_false
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:246: gap_false
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:252: gap_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/lambda_label_modified.move:310:9
+    │
+310 │         ensures Counter[a].n == old(Counter[a].n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/lambda_label_modified.move:303: stamp_unchanged
+    =     at tests/sources/functional/closures/lambda_label_modified.move:308: stamp_unchanged (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:309: stamp_unchanged (spec)
+    =     at tests/sources/functional/closures/lambda_label_modified.move:303: stamp_unchanged
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/lambda_label_modified.move:304: stamp_unchanged
+    =     at tests/sources/functional/closures/lambda_label_modified.move:310: stamp_unchanged (spec)
