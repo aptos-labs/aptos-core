@@ -220,6 +220,9 @@ pub enum KeyType {
     /// SLH-DSA-SHA2-128s key used for signing
     #[value(name = "slh-dsa-sha2-128s")]
     SlhDsaSha2_128s,
+    /// ML-DSA-44 key used for signing
+    #[value(name = "ml-dsa-44")]
+    MlDsa44,
 }
 
 impl Display for KeyType {
@@ -229,6 +232,7 @@ impl Display for KeyType {
             KeyType::X25519 => "x25519",
             KeyType::Bls12381 => "bls12381",
             KeyType::SlhDsaSha2_128s => "slh-dsa-sha2-128s",
+            KeyType::MlDsa44 => "ml-dsa-44",
         };
         write!(f, "{}", str)
     }
@@ -243,8 +247,9 @@ impl FromStr for KeyType {
             "x25519" => Ok(KeyType::X25519),
             "bls12381" => Ok(KeyType::Bls12381),
             "slh-dsa-sha2-128s" => Ok(KeyType::SlhDsaSha2_128s),
+            "ml-dsa-44" => Ok(KeyType::MlDsa44),
             _ => Err(
-                "Invalid key type: Must be one of [ed25519, x25519, bls12381, slh-dsa-sha2-128s]",
+                "Invalid key type: Must be one of [ed25519, x25519, bls12381, slh-dsa-sha2-128s, ml-dsa-44]",
             ),
         }
     }

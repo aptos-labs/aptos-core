@@ -17,7 +17,7 @@ use serde_json::Value;
 fn decodes_without_signature(key: &AccountPublicKey) -> bool {
     match key {
         AccountPublicKey::Ed25519(_) => false,
-        AccountPublicKey::SlhDsaSha2_128s(_) => true,
+        AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => true,
     }
 }
 
