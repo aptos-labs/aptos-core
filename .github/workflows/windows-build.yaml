@@ -72,3 +72,6 @@ jobs:
         shell: bash
         env:
           TEST_BASE_REF: origin/${{ github.base_ref || 'main' }}
+          # Tests run on spawned threads, which do not get the 8 MB main-thread
+          # stack set in .cargo/config.toml. Give them the same.
+          RUST_MIN_STACK: "8000000"
