@@ -18,7 +18,9 @@
 /// - OKX
 module aptos_framework::solana_derivable_account {
     use aptos_framework::auth_data::AbstractionAuthData;
-    use aptos_framework::common_account_abstractions_utils::{construct_message, daa_authenticate};
+    use aptos_framework::common_account_abstractions_utils::{
+        assert_elliptic_curve_signatures_enabled, construct_message, daa_authenticate
+    };
     use aptos_std::ed25519::{
         Self,
         new_signature_from_bytes,
@@ -166,6 +168,7 @@ module aptos_framework::solana_derivable_account {
 
     /// Authorization function for domain account abstraction.
     public fun authenticate(account: signer, aa_auth_data: AbstractionAuthData): signer {
+        assert_elliptic_curve_signatures_enabled();
         daa_authenticate(account, aa_auth_data, |auth_data, entry_name| authenticate_auth_data(auth_data, entry_name))
     }
 

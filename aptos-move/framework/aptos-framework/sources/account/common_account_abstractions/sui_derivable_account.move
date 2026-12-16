@@ -19,7 +19,9 @@
 module aptos_framework::sui_derivable_account {
 
     use aptos_framework::auth_data::AbstractionAuthData;
-    use aptos_framework::common_account_abstractions_utils::{construct_message, daa_authenticate};
+    use aptos_framework::common_account_abstractions_utils::{
+        assert_elliptic_curve_signatures_enabled, construct_message, daa_authenticate
+    };
     use aptos_std::ed25519::{ Self, new_signature_from_bytes, new_validated_public_key_from_bytes, public_key_into_unvalidated };
     use std::bcs_stream::{ Self, deserialize_u8 };
     use std::bcs;
@@ -270,6 +272,7 @@ module aptos_framework::sui_derivable_account {
 
     /// Authorization function for domain account abstraction.
     public fun authenticate(account: signer, aa_auth_data: AbstractionAuthData): signer {
+        assert_elliptic_curve_signatures_enabled();
         daa_authenticate(account, aa_auth_data, |auth_data, entry_name| authenticate_auth_data_internal(auth_data, entry_name))
     }
 

@@ -88,15 +88,12 @@ module aptos_framework::common_account_abstractions_utils {
         );
     }
 
+    /// Each authenticator enforces the feature flags for its own signature scheme.
     public(friend) inline fun daa_authenticate(
         account: signer,
         aa_auth_data: AbstractionAuthData,
         auth_fn: |AbstractionAuthData, &vector<u8>|,
     ): signer {
-        // All derivable account abstractions (Ethereum, Solana, Sui) verify elliptic-curve
-        // signatures, so they are disabled together with the VM's elliptic-curve signatures.
-        assert_elliptic_curve_signatures_enabled();
-
         let maybe_entry_function_payload = transaction_context::entry_function_payload();
         if (maybe_entry_function_payload.is_some()) {
             let entry_function_payload = maybe_entry_function_payload.destroy_some();
@@ -112,6 +109,23 @@ module aptos_framework::common_account_abstractions_utils {
 
     #[test_only]
     use std::string::utf8;
+
+    // Unit tests have no transaction context. Generic dispatch should reach the payload
+    // lookup even when EC signatures are disabled.
+    #[test(framework = @0x1, account = @0xcafe)]
+    #[expected_failure(abort_code = 0x30001, location = aptos_framework::transaction_context)]
+    fun test_daa_dispatch_with_ec_signatures_disabled(framework: &signer, account: signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[
+                features::get_transaction_context_extension_feature(),
+                features::get_disable_elliptic_curve_account_signatures_feature()
+            ],
+            vector[]
+        );
+        let data = aptos_framework::auth_data::create_derivable_auth_data(vector[], vector[], vector[]);
+        daa_authenticate(account, data, |_data, _name| {});
+    }
 
     #[test(framework = @0x1)]
     fun test_elliptic_curve_signatures_enabled_by_default(framework: &signer) {
