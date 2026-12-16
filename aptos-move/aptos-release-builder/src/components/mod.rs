@@ -941,21 +941,34 @@ static MAX_ASYNC_RECONFIG_TIME: Lazy<Duration> = Lazy::new(|| Duration::from_sec
 mod tests {
     use super::{
         feature_flags::{FeatureFlag, Features},
-        ReleaseConfig, ReleaseEntry, GAS_VERSION_RE,
+        ExecutionMode, ReleaseConfig, ReleaseEntry, GAS_VERSION_RE,
     };
 
     /// The "go in the bunker" proposal is excluded from the forge framework upgrade test, which
-    /// would be locked out by it. So check here that it parses and that it changes exactly the
-    /// intended feature flags. In particular, it must not touch the ZK-less keyless path.
+    /// would be locked out by it. Verify that SLH-DSA is enabled and checked first and that
+    /// the ZK-less keyless path is left unchanged.
     #[test]
     fn go_in_the_bunker_proposal() {
         let config = ReleaseConfig::parse(include_str!("../../data/go-in-the-bunker.yaml"))
             .expect("go-in-the-bunker.yaml should parse");
         assert_eq!(config.name, "go-in-the-bunker");
         assert_eq!(config.proposals.len(), 1);
-        assert_eq!(config.proposals[0].update_sequence, vec![
+        let proposal = &config.proposals[0];
+        assert!(matches!(proposal.execution_mode, ExecutionMode::MultiStep));
+        assert_eq!(proposal.update_sequence, vec![
             ReleaseEntry::FeatureFlag(Features {
-                enabled: vec![FeatureFlag::DisableEllipticCurveAccountSignatures],
+                enabled: vec![FeatureFlag::SlhDsaSha2_128sSignature],
+                disabled: vec![],
+            }),
+            ReleaseEntry::RawScript(
+                "aptos-move/aptos-release-builder/data/proposals/ensure_slh_dsa_enabled.move"
+                    .into(),
+            ),
+            ReleaseEntry::FeatureFlag(Features {
+                enabled: vec![
+                    FeatureFlag::SlhDsaSha2_128sSignature,
+                    FeatureFlag::DisableEllipticCurveAccountSignatures,
+                ],
                 disabled: vec![FeatureFlag::KeylessAccounts, FeatureFlag::WebAuthnSignature],
             })
         ]);

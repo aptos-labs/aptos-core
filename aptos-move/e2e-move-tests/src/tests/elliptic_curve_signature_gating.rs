@@ -519,8 +519,13 @@ fn solana_derivable_account_rejected_when_flag_enabled() {
 /// with `aptos-move/aptos-release-builder/data/go-in-the-bunker.yaml`, whose contents are checked
 /// by the `go_in_the_bunker_proposal` test in `aptos-release-builder`.
 pub(super) fn go_in_the_bunker(h: &mut MoveHarness) {
+    h.enable_features(vec![FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE], vec![]);
+    assert!(on_chain_features(h).is_enabled(FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE));
     h.enable_features(
-        vec![FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES],
+        vec![
+            FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE,
+            FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES,
+        ],
         vec![
             FeatureFlag::KEYLESS_ACCOUNTS,
             FeatureFlag::WEBAUTHN_SIGNATURE,
@@ -528,12 +533,21 @@ pub(super) fn go_in_the_bunker(h: &mut MoveHarness) {
     );
 }
 
-/// In the bunker, elliptic-curve and passkey signatures are rejected, while a non-EC scheme like
-/// SLH-DSA keeps working. See `keyless_feature_gating.rs` for what happens to keyless.
+/// Start with SLH-DSA disabled so the proposal must enable it. See
+/// `keyless_feature_gating.rs` for what happens to keyless.
 #[test]
 fn go_in_the_bunker_rejects_ec_and_passkey_signatures() {
     let mut h = new_harness(false);
+    h.enable_features(vec![], vec![FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE]);
+    let slh_dsa = slh_dsa_txn(&mut h);
+    assert_outcome(
+        &mut h,
+        slh_dsa.clone(),
+        Some(StatusCode::FEATURE_UNDER_GATING),
+    );
+
     go_in_the_bunker(&mut h);
+    assert_outcome(&mut h, slh_dsa, None);
     for make_txn in [
         ed25519_txn,
         single_key_ed25519_txn,
@@ -545,7 +559,4 @@ fn go_in_the_bunker_rejects_ec_and_passkey_signatures() {
         let txn = make_txn(&mut h);
         assert_outcome(&mut h, txn, Some(StatusCode::FEATURE_UNDER_GATING));
     }
-
-    let txn = slh_dsa_txn(&mut h);
-    assert_outcome(&mut h, txn, None);
 }
