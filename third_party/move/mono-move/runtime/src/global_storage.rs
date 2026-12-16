@@ -800,6 +800,8 @@ impl ResourceReadWriteSet {
             }
         }
 
+        // The hash map is `Self::groups`; see the rationale there.
+        #[cfg_attr(dylint_lib = "aptos_lints", allow(no_std_hash_map))]
         let computed_groups = std::mem::take(&mut self.groups);
         self.collect_written_groups();
         for (group_key, computed) in &computed_groups {
