@@ -1,0 +1,161 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/fun_value_call_state.move:82:9
+   │
+82 │         ensures C[a].n == old(C[a].n) + 7;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/fun_value_call_state.move:75: f_write_then_call
+   =     at tests/sources/functional/closures/fun_value_call_state.move:81: f_write_then_call (spec)
+   =     at tests/sources/functional/closures/fun_value_call_state.move:75: f_write_then_call
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_call_state.move:76: f_write_then_call
+   =     at tests/sources/functional/closures/fun_value_call_state.move:77: f_write_then_call
+   =     at tests/sources/functional/closures/fun_value_call_state.move:82: f_write_then_call (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/fun_value_call_state.move:90:5
+   │
+88 │           t_apply(|x| add_other(x), a);
+   │           ---------------------------- abort happened here with code 0x0
+89 │       }
+90 │ ╭     spec f_write_then_call_aborts {
+91 │ │         requires exists<Other>(a) && Other[a].m == 0;
+92 │ │         aborts_if !exists<C>(a);
+93 │ │         aborts_if C[a].n + 0 > MAX_U64;
+94 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/fun_value_call_state.move:86: f_write_then_call_aborts
+   =     at tests/sources/functional/closures/fun_value_call_state.move:91: f_write_then_call_aborts (spec)
+   =     at tests/sources/functional/closures/fun_value_call_state.move:86: f_write_then_call_aborts
+   =         a = <redacted>
+   =     at tests/sources/functional/closures/fun_value_call_state.move:87: f_write_then_call_aborts
+   =     at tests/sources/functional/closures/fun_value_call_state.move:88: f_write_then_call_aborts
+   =         ABORTED
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:105:9
+    │
+105 │         aborts_if aborts_of<f>(a);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:97: f_unknown_after_write
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:98: f_unknown_after_write
+    =     at tests/sources/functional/closures/fun_value_call_state.move:99: f_unknown_after_write
+    =     at tests/sources/functional/closures/fun_value_call_state.move:104: f_unknown_after_write (spec)
+    =     at tests/sources/functional/closures/fun_value_call_state.move:105: f_unknown_after_write (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:101:5
+    │
+ 99 │           t_apply(f, a);
+    │           ------------- abort happened here with code 0x0
+100 │       }
+101 │ ╭     spec f_unknown_after_write {
+102 │ │         modifies_of<f>(x: address) C[x];
+103 │ │         reads_of<f> Other;
+104 │ │         aborts_if !exists<Other>(a);
+105 │ │         aborts_if aborts_of<f>(a);
+106 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:97: f_unknown_after_write
+    =         f = <redacted>
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:98: f_unknown_after_write
+    =     at tests/sources/functional/closures/fun_value_call_state.move:99: f_unknown_after_write
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:138:9
+    │
+138 │         ensures C[a].n == old(C[a].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:132: f_two_calls
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:133: f_two_calls
+    =     at tests/sources/functional/closures/fun_value_call_state.move:134: f_two_calls
+    =     at tests/sources/functional/closures/fun_value_call_state.move:138: f_two_calls (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:146:5
+    │
+144 │           t_apply(|x| bump_c(x), a);
+    │           ------------------------- abort happened here with code 0x0
+145 │       }
+146 │ ╭     spec f_two_calls_aborts {
+147 │ │         aborts_if !exists<C>(a);
+148 │ │         aborts_if C[a].n + 1 > MAX_U64;
+149 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:142: f_two_calls_aborts
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:143: f_two_calls_aborts
+    =     at tests/sources/functional/closures/fun_value_call_state.move:144: f_two_calls_aborts
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:173:9
+    │
+173 │         ensures C[a].n == old(C[a].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:165: f_branch
+    =         a = <redacted>
+    =         c = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:166: f_branch
+    =     at tests/sources/functional/closures/fun_value_call_state.move:167: f_branch
+    =     at tests/sources/functional/closures/fun_value_call_state.move:169: f_branch
+    =     at tests/sources/functional/closures/fun_value_call_state.move:173: f_branch (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:200:9
+    │
+200 │         ensures C[a].n == old(C[a].n) + 12;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:193: f_through_wrapper
+    =     at tests/sources/functional/closures/fun_value_call_state.move:199: f_through_wrapper (spec)
+    =     at tests/sources/functional/closures/fun_value_call_state.move:193: f_through_wrapper
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:194: f_through_wrapper
+    =     at tests/sources/functional/closures/fun_value_call_state.move:179: wrap
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:180: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:181: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:179: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:195: f_through_wrapper
+    =     at tests/sources/functional/closures/fun_value_call_state.move:179: wrap
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:180: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:181: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:179: wrap
+    =     at tests/sources/functional/closures/fun_value_call_state.move:200: f_through_wrapper (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_call_state.move:238:9
+    │
+238 │         ensures C[a].n == old(C[a].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_call_state.move:224: f_loop
+    =     at tests/sources/functional/closures/fun_value_call_state.move:237: f_loop (spec)
+    =     at tests/sources/functional/closures/fun_value_call_state.move:224: f_loop
+    =         a = <redacted>
+    =         k = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:225: f_loop
+    =         g = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:226: f_loop
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/fun_value_call_state.move:231: f_loop
+    =     at tests/sources/functional/closures/fun_value_call_state.move:232: f_loop
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/fun_value_call_state.move:227: f_loop
+    =     at tests/sources/functional/closures/fun_value_call_state.move:238: f_loop (spec)
