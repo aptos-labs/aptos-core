@@ -1,0 +1,223 @@
+Move prover returns: exiting with verification errors
+warning: opaque call to `re::f` has an incomplete modifies frame; verification weakens its summary by havocing every address of 2 resource types
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:205:5
+    │
+205 │     spec f { pragma opaque; aborts_if false; }
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: opaque call to `re::g` has an incomplete modifies frame; verification weakens its summary by havocing every address of 2 resource types
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:211:5
+    │
+211 │     spec g { pragma opaque; aborts_if false; }
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:21:25
+   │
+21 │     spec call_w_false { ensures false; }
+   │                         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:20: call_w_false
+   =     at tests/sources/functional/opaque_spec_var_usage.move:21: call_w_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:27:34
+   │
+27 │     spec call_silent_unchanged { ensures g == old(g); }
+   │                                  ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:26: call_silent_unchanged
+   =     at tests/sources/functional/opaque_spec_var_usage.move:27: call_silent_unchanged (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:40:29
+   │
+40 │     spec call_w_unchanged { ensures g == old(g); }
+   │                             ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:39: call_w_unchanged
+   =     at tests/sources/functional/opaque_spec_var_usage.move:40: call_w_unchanged (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:59:27
+   │
+59 │     spec call_mid_false { ensures false; }
+   │                           ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:58: call_mid_false
+   =     at tests/sources/functional/opaque_spec_var_usage.move:59: call_mid_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:65:38
+   │
+65 │     spec call_mid_silent_unchanged { ensures s<vector<u8>> == old(s<vector<u8>>); }
+   │                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:64: call_mid_silent_unchanged
+   =     at tests/sources/functional/opaque_spec_var_usage.move:65: call_mid_silent_unchanged (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:82:25
+   │
+82 │     spec call_f_false { ensures false; }
+   │                         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:81: call_f_false
+   =     at tests/sources/functional/opaque_spec_var_usage.move:82: call_f_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:85:25
+   │
+85 │     spec call_h_false { ensures false; }
+   │                         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:84: call_h_false
+   =     at tests/sources/functional/opaque_spec_var_usage.move:85: call_h_false (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_usage.move:99:29
+   │
+99 │     spec call_f_unchanged { ensures g == old(g); }
+   │                             ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_usage.move:98: call_f_unchanged
+   =     at tests/sources/functional/opaque_spec_var_usage.move:99: call_f_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:114:29
+    │
+114 │     spec call_f_unchanged { ensures g == old(g); }
+    │                             ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:113: call_f_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:114: call_f_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:130:44
+    │
+130 │     spec call_g_false { requires b == 255; ensures false; }
+    │                                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:129: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:130: call_g_false (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:129: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:126: g (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:130: call_g_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:147:44
+    │
+147 │     spec call_g_false { requires b == 255; ensures false; }
+    │                                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:146: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:147: call_g_false (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:146: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:141: g (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:147: call_g_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:165:42
+    │
+165 │     spec call_g_false { requires c == 5; ensures c == 6; }
+    │                                          ^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:164: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:165: call_g_false (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:164: call_g_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:161: g (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:165: call_g_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:179:29
+    │
+179 │     spec call_f_unchanged { ensures c2 == old(c2); }
+    │                             ^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:178: call_f_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:179: call_f_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:182:29
+    │
+182 │     spec call_g_unchanged { ensures c1 == old(c1); }
+    │                             ^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:181: call_g_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:182: call_g_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:193:25
+    │
+193 │     spec call_f_false { ensures false; }
+    │                         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:192: call_f_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:190: f (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:193: call_f_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:214:29
+    │
+214 │     spec call_f_unchanged { ensures global<R2>(@0x42) == old(global<R2>(@0x42)); }
+    │                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:213: call_f_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:214: call_f_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:217:29
+    │
+217 │     spec call_g_unchanged { ensures global<R1>(@0x42) == old(global<R1>(@0x42)); }
+    │                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:216: call_g_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:217: call_g_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:234:24
+    │
+234 │     spec maybe_false { ensures g == old(g) + 1; }
+    │                        ^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:233: maybe_false
+    =         b = <redacted>
+    =     at tests/sources/functional/opaque_spec_var_usage.move:233: maybe_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:234: maybe_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:254:26
+    │
+254 │     spec call_w1_false { ensures false; }
+    │                          ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:253: call_w1_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:254: call_w1_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:257:26
+    │
+257 │     spec call_w2_false { ensures false; }
+    │                          ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:256: call_w2_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:257: call_w2_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:263:37
+    │
+263 │     spec call_w1_silent_unchanged { ensures c == old(c); }
+    │                                     ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:262: call_w1_silent_unchanged
+    =     at tests/sources/functional/opaque_spec_var_usage.move:263: call_w1_silent_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_usage.move:266:25
+    │
+266 │     spec direct_false { ensures false; }
+    │                         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_usage.move:265: direct_false
+    =     at tests/sources/functional/opaque_spec_var_usage.move:242: tick_native (spec)
+    =     at tests/sources/functional/opaque_spec_var_usage.move:266: direct_false (spec)

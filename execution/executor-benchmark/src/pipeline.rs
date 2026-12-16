@@ -25,7 +25,7 @@ use aptos_types::{
     transaction::{Transaction, TransactionPayload, Version},
 };
 use aptos_vm::VMBlockExecutor;
-use derivative::Derivative;
+use educe::Educe;
 use move_core_types::language_storage::StructTag;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -39,8 +39,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Derivative)]
-#[derivative(Default)]
+#[derive(Debug, Educe)]
+#[educe(Default)]
 pub struct PipelineConfig {
     pub generate_then_execute: bool,
     pub split_stages: bool,
@@ -48,12 +48,12 @@ pub struct PipelineConfig {
     pub allow_aborts: bool,
     pub allow_discards: bool,
     pub allow_retries: bool,
-    #[derivative(Default(value = "0"))]
+    #[educe(Default = 0)]
     pub num_executor_shards: usize,
-    #[derivative(Default(value = "4"))]
+    #[educe(Default = 4)]
     pub num_generator_workers: usize,
     pub partitioner_config: PartitionerV2Config,
-    #[derivative(Default(value = "8"))]
+    #[educe(Default = 8)]
     pub num_sig_verify_threads: usize,
 
     pub print_transactions: bool,
@@ -63,7 +63,7 @@ pub struct PipelineConfig {
     /// for anything feature-gated at the executor (TransactionInfoV1, the
     /// position root). Off by default so existing runs don't shift.
     pub onchain_config_from_features: bool,
-    #[derivative(Default(value = "BENCHMARKS_BLOCK_EXECUTOR_ONCHAIN_CONFIG"))]
+    #[educe(Default(expression = BENCHMARKS_BLOCK_EXECUTOR_ONCHAIN_CONFIG))]
     pub onchain_config: BlockExecutorConfigFromOnchain,
     /// After each block commits, check the published in-memory position
     /// index against a replay of the committed write sets. Needs

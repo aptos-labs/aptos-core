@@ -136,6 +136,16 @@ pub struct TranslatedSpec {
     /// anchor label: their snapshot assignments are emitted at the matching
     /// marker rather than at function entry.
     pub anchored_saved_params: BTreeMap<MemoryLabel, BTreeMap<TempIndex, TempIndex>>,
+    /// For a specification translated at a call: the entry-state labels of the behavioral
+    /// predicates over a function value (a function-typed parameter, or a `let` bound to a
+    /// function value). `saved_memory` holds under them only what the specification itself
+    /// names, which is none of the closure's memory where the parameter's frame is left to
+    /// the call site or is `*`. The call site saves there, in addition, the memory of every
+    /// closure it passes for a function-typed parameter: a state the specification names
+    /// after the entry resolves back to the entry for memory the closure run into it does
+    /// not write, whichever parameter that memory belongs to. Labels written in the
+    /// specification are never entered here.
+    pub fun_param_entry_labels: BTreeSet<MemoryLabel>,
     pub debug_traces: Vec<(NodeId, TraceKind, Exp)>,
     pub pre: Vec<(Loc, Exp)>,
     pub post: Vec<(Loc, Exp)>,
@@ -339,6 +349,11 @@ impl TranslatedSpec {
         self.anchored_saved_params = std::mem::take(&mut self.anchored_saved_params)
             .into_iter()
             .map(|(l, params)| (map.get(&l).copied().unwrap_or(l), params))
+            .collect();
+        self.fun_param_entry_labels = self
+            .fun_param_entry_labels
+            .iter()
+            .map(|l| map.get(l).copied().unwrap_or(*l))
             .collect();
     }
 }
@@ -1261,6 +1276,14 @@ impl<'a, 'b, T: ExpGenerator<'a>> SpecTranslator<'a, 'b, T> {
         }
     }
 
+    /// Whether this specification is translated for a call and the translated `fun_exp` is a
+    /// temporary: the argument passed for a function-typed parameter, its entry copy, or a
+    /// specification `let` bound to a function value.
+    fn is_fun_value_at_call(&self, fun_exp: Option<&Exp>) -> bool {
+        self.param_substitution.is_some()
+            && matches!(fun_exp.map(|e| e.as_ref()), Some(ExpData::Temporary(..)))
+    }
+
     /// Bridge the user-facing behavioral-predicate syntax to the canonical
     /// form the Boogie backend consumes. Each stateful `&mut T` input gets
     /// `Old(...)`-wrapped (triggering `save_param` for the captured pre-state
@@ -1722,18 +1745,21 @@ impl<'a, T: ExpGenerator<'a>> ExpRewriterFunctions for SpecTranslator<'a, '_, T>
                     };
                     Some(Call(id, Behavior(*kind, new_range), args.to_owned()).into_exp())
                 } else {
-                    // Temporary (function parameter), let-bound local, etc.:
-                    // fall back to the enclosing function's spec_used_memory.
-                    // For function-typed parameters with `modifies_of` /
-                    // `reads_of` declarations, the env_pipeline spec rewriter
-                    // already propagates the parameter's access_of memory into
-                    // the function's spec_used_memory / spec_old_memory, so
-                    // this fallback covers the fun-param case too.
+                    // Any other function value: the enclosing function's spec_used_memory,
+                    // which includes the memory of a declared `modifies_of` / `reads_of`
+                    // frame. At a call, the call site also saves under this label the memory
+                    // of the closures passed for function-typed parameters; the label is kept
+                    // under a post label (`..S |~ ..`) too, where leaving the pre-state
+                    // unlabeled would read it from the memory after the call.
+                    let at_call = self.is_fun_value_at_call(args.first());
                     let used_memory = self.fun_env.get_spec_used_memory().clone();
-                    if range.post.is_some() && used_memory.is_empty() {
+                    if !at_call && range.post.is_some() && used_memory.is_empty() {
                         return None;
                     }
                     let label = self.save_memory_shared(&used_memory, self.type_args);
+                    if at_call {
+                        self.result.fun_param_entry_labels.insert(label);
+                    }
                     let new_range = MemoryRange {
                         pre: Some(label),
                         post: self.in_old.then_some(label).or(range.post),

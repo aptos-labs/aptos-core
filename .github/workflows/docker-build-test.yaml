@@ -1,29 +1,15 @@
 ## IMPORTANT NOTE TO EDITORS OF THIS FILE ##
 
-## Note that when you create a PR the jobs in this file are triggered off the
-## `pull_request_target` event instead of `pull_request` event. This is because
-## the `pull_request` event makes secrets only available to PRs from branches,
-## not from forks, and some of these jobs require secrets. So with `pull_request_target`
-## we're making secrets available to fork-based PRs too. Using `pull_request_target"
-## has a side effect, which is that the workflow execution will be driven by the
-## state of the <workflow>.yaml on the `main` (=target) branch, even if you edited
-## the <workflow>.yaml in your PR. So when you for example add a new job here, you
-## won't see that job appear in the PR itself. It will only become effective once
-## you merge the PR to main. Therefore, if you want to add a new job here and want
-## to test it's functionality prior to a merge to main, you have to to _temporarily_
-## change the trigger event from `pull_request_target` to `pull_request`.
-
-## Additionally, because `pull_request_target` gets secrets injected for forked PRs
-## we use `https://github.com/sushichop/action-repository-permission` to ensure these
-## jobs are only executed when a repo member with "write" permission has triggered
-## the workflow (directly through a push or indirectly by applying a label or enabling
-## auto_merge).
+## These jobs need secrets, so they run only for PRs from branches in this repository
+## (`pull_request` withholds secrets from forks). `permission-check` also requires the
+## triggering user to have "write" permission. To run these jobs for a fork PR, a
+## maintainer must review it and push its head commit to a branch in this repository.
 
 name: "Build+Test Docker Images"
 on: # build on main branch OR when a PR is labeled with `CICD:build-images`
   # Allow us to run this specific workflow without a PR
   workflow_dispatch:
-  pull_request_target:
+  pull_request:
     types: [labeled, opened, synchronize, reopened, auto_merge_enabled]
   push:
     branches:
@@ -66,13 +52,12 @@ env:
 
   # On PRs, only build and push to GCP
   # On push, build and push to all remote registries
-  TARGET_REGISTRY: ${{ github.event_name == 'pull_request_target' && 'remote' || 'remote-all' }}
+  TARGET_REGISTRY: ${{ github.event_name == 'pull_request' && 'remote' || 'remote-all' }}
 
+# Jobs that need GCP Workload Identity federation (id-token) or PR comments
+# (pull-requests) request them individually.
 permissions:
   contents: read
-  id-token: write #required for GCP Workload Identity federation which we use to login into Google Artifact Registry
-  issues: write
-  pull-requests: write
 
 # Note on the job-level `if` conditions:
 # This workflow is designed such that:
@@ -91,6 +76,11 @@ jobs:
       contains(github.event.pull_request.body, '#e2e')
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
+      - name: Reject pull requests from forks
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::This workflow does not run fork PR code with repository secrets. A maintainer must review the PR and push its head commit to a branch in ${GITHUB_REPOSITORY} to run these jobs."
+          exit 1
       - name: Check repository permission for user which triggered workflow
         uses: sushichop/action-repository-permission@13d208f5ae7a6a3fc0e5a7c2502c214983f0241c
         with:
@@ -128,6 +118,9 @@ jobs:
   # This is a PR required job. A PR skips the build only when the E2E selection
   # needs no images and no label requests an image build or an image consumer.
   rust-images:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, determine-docker-build-metadata, e2e-test-determinator]
     if: |
       !cancelled() &&
@@ -141,9 +134,12 @@ jobs:
       PROFILE: release
       BUILD_ADDL_TESTING_IMAGES: true
       TARGET_REGISTRY: ${{ needs.determine-docker-build-metadata.outputs.targetRegistry }}
-      SKIP_JOB: ${{ github.event_name == 'pull_request_target' && needs.e2e-test-determinator.outputs.docker_images == 'false' && !contains(join(github.event.pull_request.labels.*.name, ','), 'CICD:build-') && !contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-framework-upgrade-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-consensus-only-perf-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-multiregion-test') }}
+      SKIP_JOB: ${{ github.event_name == 'pull_request' && needs.e2e-test-determinator.outputs.docker_images == 'false' && !contains(join(github.event.pull_request.labels.*.name, ','), 'CICD:build-') && !contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-framework-upgrade-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-consensus-only-perf-test') && !contains(github.event.pull_request.labels.*.name, 'CICD:run-multiregion-test') }}
 
   rust-images-failpoints:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, determine-docker-build-metadata]
     uses: aptos-labs/aptos-core/.github/workflows/workflow-run-docker-rust-build.yaml@main
     if: |
@@ -160,6 +156,9 @@ jobs:
       TARGET_REGISTRY: ${{ needs.determine-docker-build-metadata.outputs.targetRegistry }}
 
   rust-images-performance:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, determine-docker-build-metadata]
     uses: aptos-labs/aptos-core/.github/workflows/workflow-run-docker-rust-build.yaml@main
     if: |
@@ -175,6 +174,9 @@ jobs:
       TARGET_REGISTRY: ${{ needs.determine-docker-build-metadata.outputs.targetRegistry }}
 
   rust-images-consensus-only-perf-test:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, determine-docker-build-metadata]
     if: |
       contains(github.event.pull_request.labels.*.name, 'CICD:build-consensus-only-image') ||
@@ -210,6 +212,9 @@ jobs:
 
   # This is a PR required job.
   node-api-compatibility-tests:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, rust-images, determine-docker-build-metadata, file_change_determinator, e2e-test-determinator] # runs with the default release docker build variant "rust-images"
     if: |
       !cancelled() && needs.permission-check.result == 'success' && needs.determine-docker-build-metadata.result == 'success' && needs.file_change_determinator.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.rust-images.result) && (
@@ -229,6 +234,9 @@ jobs:
 
   # This is a PR required job.
   cli-e2e-tests:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, rust-images, determine-docker-build-metadata, file_change_determinator, e2e-test-determinator] # runs with the default release docker build variant "rust-images"
     if: |
       !cancelled() && needs.permission-check.result == 'success' && needs.determine-docker-build-metadata.result == 'success' && needs.file_change_determinator.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.rust-images.result) && (
@@ -247,6 +255,9 @@ jobs:
       SKIP_JOB: ${{ (needs.file_change_determinator.outputs.only_docs_changed == 'true' && !contains(github.event.pull_request.labels.*.name, 'CICD:run-all-e2e-tests')) || !contains(fromJSON(needs.e2e-test-determinator.outputs.selected_e2e_tests || '[]'), 'cli-e2e') }}
 
   faucet-tests-main:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check, rust-images, determine-docker-build-metadata, file_change_determinator] # runs with the default release docker build variant "rust-images"
     if: |
       !cancelled() && needs.permission-check.result == 'success' && needs.determine-docker-build-metadata.result == 'success' && needs.file_change_determinator.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.rust-images.result) && (
@@ -265,6 +276,10 @@ jobs:
 
   # This is a PR required job.
   forge-e2e-test:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
     needs:
       - e2e-test-determinator
       - permission-check
@@ -309,6 +324,9 @@ jobs:
 
   # This job determines the last released docker image tag, which is used by forge compat test.
   fetch-last-released-docker-image-tag:
+    permissions:
+      contents: read
+      id-token: write
     needs:
       - permission-check
       - e2e-test-determinator
@@ -365,6 +383,10 @@ jobs:
 
   # Run e2e compat test against testnet branch. This is a PR required job.
   forge-compat-test:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
     needs:
       - e2e-test-determinator
       - permission-check
@@ -413,6 +435,10 @@ jobs:
   # PR labels, so SKIP_JOB would always be true and the job would only ever skip. Manual and
   # scheduled runs live in .github/workflows/forge-framework-upgrade.yaml instead.
   forge-framework-upgrade-test:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
     needs:
       - permission-check
       - fetch-last-released-docker-image-tag
@@ -450,6 +476,10 @@ jobs:
       SEND_RESULTS_TO_TRUNK: true
 
   forge-consensus-only-perf-test:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
     needs:
       - permission-check
       - determine-docker-build-metadata
@@ -478,6 +508,10 @@ jobs:
 
   # Run forge multiregion test. This test uses the multiregion forge cluster that deploys pods in three GCP regions.
   forge-multiregion-test:
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
     needs:
       - permission-check
       - determine-docker-build-metadata

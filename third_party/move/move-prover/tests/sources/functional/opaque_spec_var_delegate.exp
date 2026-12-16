@@ -1,0 +1,114 @@
+Move prover returns: exiting with verification errors
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_delegate.move:11:5
+   │
+11 │     invariant [suspendable] g <= 10;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:17: call_bump
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:11
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_delegate.move:24:5
+   │
+24 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= g;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:39: call_set_big
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:24
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_delegate.move:24:5
+   │
+24 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= g;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:41: call_set_big_post
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:24
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_delegate.move:49:5
+   │
+49 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= g;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:66: call_set_big
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:49
+
+error: global memory invariant does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_delegate.move:73:5
+   │
+73 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= g;
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:89: call_pre_big
+   =     at tests/sources/functional/opaque_spec_var_delegate.move:73
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:115:29
+    │
+115 │     spec call_reset_false { ensures false; }
+    │                             ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:114: call_reset_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:97
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:115: call_reset_false (spec)
+
+error: global memory invariant does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:122:5
+    │
+122 │     invariant [suspendable] exists<R>(@0x42) ==> global<R>(@0x42).n <= g;
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:124: set_big
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:125: set_big
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:122
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:151:29
+    │
+151 │     spec call_reset_false { ensures false; }
+    │                             ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:150: call_reset_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:145: reset (spec)
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:151: call_reset_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:166:29
+    │
+166 │     spec call_reset_false { ensures false; }
+    │                             ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:165: call_reset_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:160: reset (spec)
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:165: call_reset_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:160: reset (spec)
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:166: call_reset_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:181:32
+    │
+181 │     spec call_five_unchanged { ensures g == old(g); }
+    │                                ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:180: call_five_unchanged
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:181: call_five_unchanged (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:184:28
+    │
+184 │     spec call_five_false { ensures false; }
+    │                            ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:183: call_five_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:184: call_five_false (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/opaque_spec_var_delegate.move:211:27
+    │
+211 │     spec call_inc_false { ensures false; }
+    │                           ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:210: call_inc_false
+    =     at tests/sources/functional/opaque_spec_var_delegate.move:211: call_inc_false (spec)

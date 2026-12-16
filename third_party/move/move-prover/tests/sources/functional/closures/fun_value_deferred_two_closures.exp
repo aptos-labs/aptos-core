@@ -1,0 +1,48 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_deferred_two_closures.move:105:9
+    │
+105 │         ensures Other[a].m == old(Other[a].m);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:99: f_once_both
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:100: f_once_both
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:101: f_once_both
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:105: f_once_both (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_deferred_two_closures.move:121:9
+    │
+121 │         ensures C[a].n == old(C[a].n) + 1;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:116: f_twice_c
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:117: f_twice_c
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:121: f_twice_c (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_deferred_two_closures.move:129:9
+    │
+129 │         ensures false;
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:124: f_twice_absurd
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:125: f_twice_absurd
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:129: f_twice_absurd (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/fun_value_deferred_two_closures.move:157:9
+    │
+157 │         ensures result == old(C[a].n);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:151: f_get_after_write
+    =         a = <redacted>
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:152: f_get_after_write
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:153: f_get_after_write
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:151: f_get_after_write
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/fun_value_deferred_two_closures.move:157: f_get_after_write (spec)

@@ -10,6 +10,7 @@ use crate::{
         },
         AptosDB,
     },
+    get_restore_handler::GetRestoreHandler,
     pruner::{LedgerPrunerManager, PrunerManager, StateMerkle, StateMerklePrunerManager},
     schema::{
         epoch_by_version::EpochByVersionSchema,
@@ -23,6 +24,7 @@ use crate::{
         transaction_info::TransactionInfoSchema, version_data::VersionDataSchema,
         write_set::WriteSetSchema,
     },
+    state_kv_db::StateKvDb,
     utils::truncation_helper::num_frozen_nodes_in_accumulator,
 };
 use aptos_config::config::{
@@ -31,21 +33,30 @@ use aptos_config::config::{
     DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD, NO_OP_STORAGE_PRUNER_CONFIG,
 };
 use aptos_crypto::{hash::CryptoHash, HashValue};
-use aptos_storage_interface::{AptosDbError, DbReader, Order, StateKind};
+use aptos_schemadb::schema::Schema;
+use aptos_storage_interface::{AptosDbError, CheckpointStateReader, DbReader, Order, StateKind};
 use aptos_temppath::TempPath;
 use aptos_types::{
     ledger_info::LedgerInfoWithSignatures,
     proof::SparseMerkleLeafNode,
-    state_store::{state_key::StateKey, state_value::StateValue, NUM_STATE_SHARDS},
+    state_store::{
+        state_key::StateKey,
+        state_value::{StaleStateValueByKeyHashIndex, StateValue},
+        NUM_STATE_SHARDS,
+    },
     transaction::{
-        ExecutionStatus, PersistedAuxiliaryInfo, TransactionAuxiliaryData,
+        ExecutionStatus, PersistedAuxiliaryInfo, Transaction, TransactionAuxiliaryData,
         TransactionAuxiliaryDataV1, TransactionInfo, TransactionToCommit, VMErrorDetail, Version,
     },
+    validator_txn::ValidatorTransaction,
     vm_status::StatusCode,
     write_set::WriteSet,
 };
-use proptest::prelude::*;
-use std::{collections::HashSet, sync::Arc};
+use proptest::{collection::vec, option, prelude::*, sample::Index};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(10))]
@@ -296,6 +307,424 @@ fn test_get_latest_ledger_summary() {
     assert_eq!(bootstrapped.next_version(), 1);
     assert_eq!(bootstrapped.transaction_accumulator.root_hash(), root_hash,);
     assert_eq!(bootstrapped.state_summary.root_hash(), state_hash);
+}
+
+fn txn_to_commit(write_set: WriteSet, is_block_end: bool) -> TransactionToCommit {
+    let transaction = if is_block_end {
+        Transaction::StateCheckpoint(HashValue::zero())
+    } else {
+        Transaction::ValidatorTransaction(ValidatorTransaction::dummy(vec![]))
+    };
+    let txn_info = TransactionInfo::builder_v0()
+        .transaction_hash(HashValue::random())
+        .state_change_hash(HashValue::random())
+        .event_root_hash(HashValue::random())
+        .maybe_state_checkpoint_hash(is_block_end.then(HashValue::random))
+        .gas_used(0)
+        .status(ExecutionStatus::Success)
+        .build();
+    TransactionToCommit::new(
+        transaction,
+        txn_info,
+        write_set,
+        vec![],                              /* events */
+        false,                               /* is_reconfig */
+        TransactionAuxiliaryData::default(), /* transaction_auxiliary_data */
+    )
+}
+
+/// Checks reads of `keys` at every version (and past the last one) against the write sets of
+/// `txns`. Below `prune_version` reads must fail, and in the block containing it they may.
+fn check_state_reads(
+    db: &AptosDB,
+    txns: &[TransactionToCommit],
+    keys: &[StateKey],
+    block_starts: &[Version],
+    prune_version: Version,
+) {
+    for key in keys {
+        let mut expected = None;
+        for version in 0..txns.len() as Version + 2 {
+            if let Some(write_op) = txns
+                .get(version as usize)
+                .and_then(|txn| txn.write_set().get_write_op(key))
+            {
+                expected = write_op
+                    .as_state_value_opt()
+                    .map(|value| (version, value.clone()));
+            }
+
+            let result = db.get_state_value_with_version_by_version(key, version);
+            if version < prune_version {
+                assert!(result.is_err());
+                continue;
+            }
+            match result {
+                Ok(value) => {
+                    assert_eq!(value, expected, "{key:?} at version {version}");
+                    assert_eq!(
+                        db.get_state_value_by_version(key, version).unwrap(),
+                        value.map(|(_, value)| value),
+                    );
+                },
+                Err(err) => assert!(
+                    block_starts
+                        .get(version as usize)
+                        .is_some_and(|start| *start <= prune_version),
+                    "{key:?} at version {version}: {err}",
+                ),
+            }
+        }
+    }
+}
+
+/// Per block, per txn, writes as `(key index, value)`; `None` deletes.
+fn arb_state_kv_blocks() -> impl Strategy<Value = Vec<Vec<Vec<(u8, Option<u8>)>>>> {
+    vec(
+        vec(vec((0..3u8, option::of(any::<u8>())), 0..=2), 1..=5),
+        1..=8,
+    )
+}
+
+/// Turns the output of `arb_state_kv_blocks` into blocks of txns, returning the keys too.
+fn state_kv_blocks(
+    blocks: Vec<Vec<Vec<(u8, Option<u8>)>>>,
+) -> (Vec<StateKey>, Vec<Vec<TransactionToCommit>>) {
+    // Same shard, so seeks can run into a neighboring key's rows.
+    let keys: Vec<_> = (0..=u8::MAX)
+        .map(|i| StateKey::raw(&[i]))
+        .filter(|key| key.get_shard_id() == 0)
+        .take(3)
+        .collect();
+    assert_eq!(keys.len(), 3);
+    let blocks = blocks
+        .into_iter()
+        .map(|block| {
+            let num_txns = block.len();
+            block
+                .into_iter()
+                .enumerate()
+                .map(|(i, writes)| {
+                    let write_set =
+                        WriteSet::new_for_test(writes.into_iter().map(|(key, value)| {
+                            (
+                                keys[key as usize].clone(),
+                                value.map(|v| StateValue::from(vec![v])),
+                            )
+                        }));
+                    txn_to_commit(write_set, i + 1 == num_txns)
+                })
+                .collect()
+        })
+        .collect();
+    (keys, blocks)
+}
+
+/// Large enough that nothing is pruned until `prune_state_kv_test_db` asks for it.
+const STATE_KV_TEST_PRUNE_WINDOW: Version = 1_000_000;
+
+fn open_state_kv_test_db(db_dir: &TempPath, squash_state_kv_writes_per_block: bool) -> AptosDB {
+    AptosDB::open(
+        StorageDirPaths::from_path(db_dir.path()),
+        /*readonly=*/ false,
+        PrunerConfig {
+            ledger_pruner_config: LedgerPrunerConfig {
+                enable: true,
+                prune_window: STATE_KV_TEST_PRUNE_WINDOW,
+                batch_size: 1,
+                user_pruning_window_offset: 0,
+            },
+            ..NO_OP_STORAGE_PRUNER_CONFIG
+        },
+        RocksdbConfigs {
+            squash_state_kv_writes_per_block,
+            ..Default::default()
+        },
+        BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
+        DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
+        None,
+        HotStateConfig::default(),
+    )
+    .expect("Unable to open AptosDB")
+}
+
+/// Prunes the ledger and state KV so that `prune_version` is the min readable version.
+fn prune_state_kv_test_db(db: &AptosDB, prune_version: Version) {
+    let latest_version = prune_version + STATE_KV_TEST_PRUNE_WINDOW;
+    db.ledger_pruner
+        .wake_and_wait_pruner(latest_version)
+        .unwrap();
+    db.state_store
+        .state_pruner
+        .state_kv_pruner
+        .wake_and_wait_pruner(latest_version)
+        .unwrap();
+}
+
+/// Commits `blocks` starting at `first_version`, `blocks_per_chunk` blocks at a time, and returns
+/// the last version of each chunk.
+fn commit_blocks(
+    db: &AptosDB,
+    blocks: &[Vec<TransactionToCommit>],
+    first_version: Version,
+    blocks_per_chunk: usize,
+) -> Vec<Version> {
+    let mut version = first_version;
+    let mut chunk_ends = vec![];
+    for chunk in blocks.chunks(blocks_per_chunk) {
+        let chunk = chunk.concat();
+        db.save_transactions_for_test(&chunk, version, None, true)
+            .unwrap();
+        version += chunk.len() as Version;
+        chunk_ends.push(version - 1);
+    }
+    chunk_ends
+}
+
+type StateKvRows = BTreeMap<(HashValue, Version), Option<StateValue>>;
+/// `(stale_since_version, version, key_hash)`
+type StaleStateValueIndices = BTreeSet<(Version, Version, HashValue)>;
+
+/// The state KV contents expected after committing `txns` to an empty DB.
+fn expected_state_kv(
+    txns: &[TransactionToCommit],
+    squash_state_kv_writes_per_block: bool,
+) -> (StateKvRows, StaleStateValueIndices) {
+    let mut rows = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for (version, txn) in txns.iter().enumerate().rev() {
+        if txn.has_state_checkpoint_hash() {
+            seen.clear();
+        }
+        for (key, write_op) in txn.write_set().write_op_iter() {
+            if seen.insert(key) || !squash_state_kv_writes_per_block {
+                rows.insert(
+                    (key.hash(), version as Version),
+                    write_op.as_state_value_opt().cloned(),
+                );
+            }
+        }
+    }
+
+    let mut indices = BTreeSet::new();
+    // The previous row's key hash, and its version if it's not a tombstone.
+    let mut prev_row = None;
+    for (&(key_hash, version), value) in &rows {
+        let prev_version = match prev_row {
+            Some((prev_key_hash, Some(prev_version))) if prev_key_hash == key_hash => prev_version,
+            _ => StaleStateValueByKeyHashIndex::NO_PREV_VERSION,
+        };
+        indices.insert((version, prev_version, key_hash));
+        if value.is_none() {
+            indices.insert((version, version, key_hash));
+        }
+        prev_row = Some((key_hash, value.is_some().then_some(version)));
+    }
+    (rows, indices)
+}
+
+fn state_kv_contents(db: &AptosDB) -> (StateKvRows, StaleStateValueIndices) {
+    kv_contents::<StateValueByKeyHashSchema>(&db.state_kv_db)
+}
+
+/// The rows of the value schema `S` and the stale indices in `db`.
+fn kv_contents<S: Schema>(db: &StateKvDb) -> (BTreeMap<S::Key, S::Value>, StaleStateValueIndices)
+where
+    S::Key: Ord,
+{
+    let mut rows = BTreeMap::new();
+    let mut indices = BTreeSet::new();
+    for shard_id in 0..NUM_STATE_SHARDS {
+        let shard = db.db_shard(shard_id);
+        let mut iter = shard.iter::<S>().unwrap();
+        iter.seek_to_first();
+        for item in iter {
+            let (key, value) = item.unwrap();
+            rows.insert(key, value);
+        }
+        let mut iter = shard.iter::<StaleStateValueIndexByKeyHashSchema>().unwrap();
+        iter.seek_to_first();
+        for item in iter {
+            let (index, ()) = item.unwrap();
+            indices.insert((
+                index.stale_since_version,
+                index.version,
+                index.state_key_hash,
+            ));
+        }
+    }
+    (rows, indices)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(20))]
+
+    #[test]
+    fn test_get_state_value_mid_block(
+        blocks in arb_state_kv_blocks(),
+        blocks_per_chunk in 1..=3usize,
+        squash in any::<bool>(),
+        restart_index in any::<Index>(),
+        truncate_index in any::<Index>(),
+        prune_index in any::<Index>(),
+    ) {
+        let (keys, blocks) = state_kv_blocks(blocks);
+        let txns = blocks.concat();
+        let mut block_starts = vec![];
+        for block in &blocks {
+            block_starts.extend(std::iter::repeat_n(block_starts.len() as Version, block.len()));
+        }
+
+        // Flipping the flag on restart leaves blocks of both layouts.
+        let tmp_dir = TempPath::new();
+        let num_txns_before = |num_blocks: usize| {
+            blocks[..num_blocks].iter().map(Vec::len).sum::<usize>() as Version
+        };
+        let restart_block = restart_index.index(blocks.len() + 1);
+        let mut chunk_ends = commit_blocks(
+            &open_state_kv_test_db(&tmp_dir, squash),
+            &blocks[..restart_block],
+            0,
+            blocks_per_chunk,
+        );
+        let db = open_state_kv_test_db(&tmp_dir, !squash);
+        chunk_ends.extend(commit_blocks(
+            &db,
+            &blocks[restart_block..],
+            num_txns_before(restart_block),
+            blocks_per_chunk,
+        ));
+        check_state_reads(&db, &txns, &keys, &block_starts, 0);
+        drop(db);
+
+        // Truncate to a chunk end and commit the rest again with the flag flipped back. Truncation
+        // needs usage at the target, which is only written at chunk ends.
+        let target_version = chunk_ends[truncate_index.index(chunk_ends.len())];
+        let num_blocks_kept = (1..=blocks.len())
+            .find(|num_blocks| num_txns_before(*num_blocks) == target_version + 1)
+            .unwrap();
+        AptosDB::truncate_to_version(&StorageDirPaths::from_path(tmp_dir.path()), target_version)
+            .unwrap();
+        let db = open_state_kv_test_db(&tmp_dir, squash);
+        prop_assert_eq!(db.expect_synced_version(), target_version);
+        commit_blocks(
+            &db,
+            &blocks[num_blocks_kept..],
+            target_version + 1,
+            blocks_per_chunk,
+        );
+        check_state_reads(&db, &txns, &keys, &block_starts, 0);
+
+        let prune_version = prune_index.index(txns.len()) as Version;
+        prune_state_kv_test_db(&db, prune_version);
+        check_state_reads(&db, &txns, &keys, &block_starts, prune_version);
+    }
+
+    #[test]
+    fn test_state_kv_contents(
+        blocks in arb_state_kv_blocks(),
+        blocks_per_chunk in 2..=3usize,
+    ) {
+        let (_keys, blocks) = state_kv_blocks(blocks);
+        let txns = blocks.concat();
+        for squash in [false, true] {
+            let expected = expected_state_kv(&txns, squash);
+            // Rows and stale indices don't depend on how blocks are grouped into chunks.
+            for blocks_per_chunk in [1, blocks_per_chunk] {
+                let tmp_dir = TempPath::new();
+                let db = open_state_kv_test_db(&tmp_dir, squash);
+                commit_blocks(&db, &blocks, 0, blocks_per_chunk);
+                prop_assert_eq!(&state_kv_contents(&db), &expected);
+            }
+
+            // Restore's KV replay writes the same.
+            let tmp_dir = TempPath::new();
+            let db = Arc::new(
+                AptosDB::open_kv_only(
+                    StorageDirPaths::from_path(tmp_dir.path()),
+                    /*readonly=*/ false,
+                    NO_OP_STORAGE_PRUNER_CONFIG,
+                    RocksdbConfigs {
+                        squash_state_kv_writes_per_block: squash,
+                        ..Default::default()
+                    },
+                    BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
+                    DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
+                    None,
+                )
+                .unwrap(),
+            );
+            let restore_handler = db.get_restore_handler();
+            let mut version = 0;
+            for chunk in blocks.chunks(blocks_per_chunk) {
+                let chunk = chunk.concat();
+                restore_handler
+                    .save_transactions_and_replay_kv(
+                        version,
+                        &chunk.iter().map(|txn| txn.transaction().clone()).collect::<Vec<_>>(),
+                        &vec![PersistedAuxiliaryInfo::None; chunk.len()],
+                        &chunk
+                            .iter()
+                            .map(|txn| txn.transaction_info().clone())
+                            .collect::<Vec<_>>(),
+                        &chunk.iter().map(|txn| txn.events().to_vec()).collect::<Vec<_>>(),
+                        chunk.iter().map(|txn| txn.write_set().clone()).collect(),
+                    )
+                    .unwrap();
+                version += chunk.len() as Version;
+            }
+            prop_assert_eq!(&state_kv_contents(&db), &expected);
+        }
+    }
+
+    #[test]
+    fn test_hot_state_kv_contents(
+        blocks in arb_state_kv_blocks(),
+        make_hot in vec(0..8u8, 8),
+        blocks_per_chunk in 2..=3usize,
+    ) {
+        let (keys, mut blocks) = state_kv_blocks(blocks);
+        // Like a block epilogue, each block end promotes the keys in its bit mask.
+        for (block, mask) in blocks.iter_mut().zip(make_hot) {
+            block.last_mut().unwrap().write_set.add_hotness(
+                keys.iter()
+                    .enumerate()
+                    .filter(|(i, _key)| mask & (1 << i) != 0)
+                    .map(|(_i, key)| key.clone())
+                    .collect(),
+            );
+        }
+
+        // Rows and stale indices don't depend on how blocks are grouped into chunks.
+        let [expected, actual] = [1, blocks_per_chunk].map(|blocks_per_chunk| {
+            let tmp_dir = TempPath::new();
+            let db = open_hot_state_kv_test_db(&tmp_dir);
+            commit_blocks(&db, &blocks, 0, blocks_per_chunk);
+            kv_contents::<HotStateValueByKeyHashSchema>(&db.hot_state_kv_db)
+        });
+        prop_assert_eq!(actual, expected);
+    }
+}
+
+fn open_hot_state_kv_test_db(db_dir: &TempPath) -> AptosDB {
+    AptosDB::open(
+        StorageDirPaths::from_path(db_dir.path()),
+        /*readonly=*/ false,
+        NO_OP_STORAGE_PRUNER_CONFIG,
+        RocksdbConfigs::default(),
+        BUFFERED_STATE_TARGET_ITEMS_FOR_TEST,
+        DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
+        None,
+        HotStateConfig {
+            // The test keys share a shard, so they keep evicting each other.
+            max_items_per_shard: 2,
+            // Short enough that promotions mix refreshes and no-ops.
+            refresh_interval_versions: 2,
+            delete_on_restart: false,
+            ..HotStateConfig::default()
+        },
+    )
+    .expect("Unable to open AptosDB")
 }
 
 pub fn test_state_merkle_pruning_impl(

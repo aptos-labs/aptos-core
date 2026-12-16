@@ -17,7 +17,7 @@ mod value_display;
 
 pub use error::{ArithOp, GlobalStorageOp, ReportedIntValue, RuntimeError, RuntimeStatus, VecOp};
 pub use global_storage::{ResourceReadWriteSet, WriteClass};
-pub use heap::{FrozenHeap, Heap, SharedArena};
+pub use heap::{FrozenHeap, Heap, SegmentedArena};
 pub use interpreter::{
     CallBuilder, CallError, CompletedCall, InterpreterContext, InterpreterOptions, SessionEffects,
 };
@@ -26,8 +26,8 @@ pub use memory::{
     write_u64, MemoryRegion,
 };
 pub use mono_move_core::{
-    assert_verified, verify_function, verify_program, ObjectDescriptor, ObjectDescriptorTable,
-    VerificationError,
+    assert_function_well_formed, check_function_well_formedness, ConstantPoolProvider,
+    ObjectDescriptor, ObjectDescriptorTable, WellFormednessError,
 };
 pub use native_context::{
     LoaderAccess, ProductionContextFamily, ProductionNativeContext, ProductionNativeFunction,

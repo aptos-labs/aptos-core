@@ -48,9 +48,7 @@ pub use storage::{
         unsync_code_storage::{AsUnsyncCodeStorage, UnsyncCodeStorage},
         unsync_module_storage::{AsUnsyncModuleStorage, BorrowedOrOwned, UnsyncModuleStorage},
     },
-    layout_cache::{
-        ambassador_impl_LayoutCache, LayoutCache, LayoutCacheEntry, LayoutCacheKey, NoOpLayoutCache,
-    },
+    layout_cache::{LayoutCache, LayoutCacheEntry, LayoutCacheKey, NoOpLayoutCache},
     loader::{
         eager::EagerLoader,
         lazy::LazyLoader,

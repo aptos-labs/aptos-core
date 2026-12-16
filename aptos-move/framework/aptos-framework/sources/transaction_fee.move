@@ -47,10 +47,10 @@ module aptos_framework::transaction_fee {
     ///
     /// - Net charge or refund (not in the statement)
     ///    - total charge: total_charge_gas_units, matches `gas_used` in the on-chain `TransactionInfo`.
-    ///      This is the sum of the sub-items below. Notice that there's potential precision loss when
-    ///      the conversion between internal and external gas units and between native token and gas
-    ///      units, so it's possible that the numbers don't add up exactly. -- This number is the final
-    ///      charge, while the break down is merely informational.
+    ///      The total includes the itemized charges below and any authentication surcharge.
+    ///      Converting between internal gas, external gas, and native tokens can cause rounding
+    ///      differences. The total is authoritative for billing.
+    ///      TODO: Itemize authentication surcharges in the next version of the fee statement.
     ///        - gas charge for execution (CPU time): `execution_gas_units`
     ///        - gas charge for IO (storage random access): `io_gas_units`
     ///        - storage fee charge (storage space): `storage_fee_octas`, to be included in

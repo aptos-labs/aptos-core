@@ -486,7 +486,7 @@ fn delayed_field_try_add_delta_outcome_impl<T: Transaction>(
 // txn_idx is estimated to have a r/w dependency on dep_idx.
 // Returns after the dependency has been resolved, the returned indicator is true if
 // it is safe to continue, and false if the execution has been halted.
-fn wait_for_dependency(
+pub(crate) fn wait_for_dependency(
     wait_for: &dyn TWaitForDependency,
     txn_idx: TxnIndex,
     dep_idx: TxnIndex,
@@ -1131,7 +1131,9 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
     }
 
     #[cfg(test)]
-    fn get_read_summary(&self) -> HashSet<InputOutputKey<T::Key, T::Tag>> {
+    fn get_read_summary(
+        &self,
+    ) -> aptos_mvhashmap::types::FastHashSet<InputOutputKey<T::Key, T::Tag>> {
         match &self.latest_view {
             ViewState::Sync(state) => state.captured_reads.borrow().get_read_summary(),
             ViewState::Unsync(state) => state.read_set.borrow().get_read_summary(),
@@ -2042,7 +2044,7 @@ mod test {
         types::{DelayedFieldValue, DelayedFieldsSpeculativeError, ReadPosition},
     };
     use aptos_mvhashmap::{
-        types::{MVDelayedFieldsError, TxnIndex},
+        types::{FastHashSet, MVDelayedFieldsError, TxnIndex},
         unsync_map::UnsyncMap,
         versioned_delayed_fields::TVersionedDelayedFieldView,
         MVHashMap,
@@ -3199,8 +3201,14 @@ mod test {
             .unwrap()
             .is_some(),);
 
-        assert_eq!(views.latest_view_par.get_read_summary(), HashSet::new());
-        assert_eq!(views.latest_view_seq.get_read_summary(), HashSet::new());
+        assert_eq!(
+            views.latest_view_par.get_read_summary(),
+            FastHashSet::default()
+        );
+        assert_eq!(
+            views.latest_view_seq.get_read_summary(),
+            FastHashSet::default()
+        );
     }
 
     fn assert_fetch_eq<V: TransactionWrite>(

@@ -1,12 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::quorum_store::{
-    batch_store::{BatchStore, BatchWriter, QuotaManager},
-    quorum_store_db::QuorumStoreDB,
-    types::{PersistedValue, StorageMode},
+use crate::{
+    quorum_store::{
+        batch_store::{BatchStore, BatchWriter, QuotaManager},
+        quorum_store_db::{QuorumStoreDB, QuorumStoreStorage},
+        types::{Batch, PersistedValue, StorageMode},
+    },
+    test_utils::create_vec_signed_transactions,
 };
-use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt};
+use aptos_consensus_types::proof_of_store::{BatchInfo, BatchInfoExt, BatchKind, TBatchInfo};
 use aptos_crypto::HashValue;
 use aptos_temppath::TempPath;
 use aptos_types::{
@@ -288,7 +291,28 @@ async fn test_get_local_batch() {
 #[test]
 fn test_batch_store_bootstrap_gc_expiry() {
     let tmp_dir = TempPath::new();
-    let digest_1 = HashValue::random();
+    let batch = Batch::new(
+        BatchId::new_for_test(1),
+        create_vec_signed_transactions(1),
+        10,
+        50,
+        *TEST_REQUEST_ACCOUNT,
+        0,
+    );
+    let digest_1 = *batch.digest();
+    let incomplete_digest = HashValue::random();
+    let invalid_batch = Batch::new_v2(
+        BatchId::new_for_test(2),
+        create_vec_signed_transactions(2),
+        10,
+        50,
+        *TEST_REQUEST_ACCOUNT,
+        0,
+        BatchKind::Normal,
+    );
+    let invalid_v2_digest = *invalid_batch.digest();
+    let mut invalid_v2: PersistedValue<_> = invalid_batch.into();
+    invalid_v2.remove_payload();
     let memory_quota = 10;
     let tmp_dir_path = tmp_dir.path().to_path_buf();
     let tmp_dir_path_clone = tmp_dir_path.clone();
@@ -297,12 +321,15 @@ fn test_batch_store_bootstrap_gc_expiry() {
     runtime.block_on(async move {
         let db = Arc::new(QuorumStoreDB::new(&tmp_dir_path_clone));
         let (signers, _validator_verifier) = random_validator_verifier(4, None, false);
+        let incomplete = request_for_test(&incomplete_digest, 50, 20, None);
+        assert_ok!(db.save_batch(incomplete.try_into().unwrap()));
+        assert_ok!(db.save_batch_v2(invalid_v2));
 
         let store = BatchStore::new(
             10, // epoch
             false,
             10, // last committed round
-            db,
+            db.clone(),
             memory_quota, // memory_quota
             2001,         // db quota
             2001,         // batch quota
@@ -310,9 +337,13 @@ fn test_batch_store_bootstrap_gc_expiry() {
             0,
         );
 
-        let request_1 = request_for_test(&digest_1, 50, 20, Some(vec![]));
+        assert!(db.get_batch(&incomplete_digest).unwrap().is_none());
+        assert!(db.get_batch_v2(&invalid_v2_digest).unwrap().is_none());
+
         // Should be stored in memory and DB.
-        assert!(!store.persist(vec![request_1]).is_empty());
+        assert!(!store
+            .persist(vec![PersistedValue::from(batch).into()])
+            .is_empty());
     });
     drop(runtime);
 
@@ -325,7 +356,7 @@ fn test_batch_store_bootstrap_gc_expiry() {
             10, // epoch
             false,
             45, // last committed round
-            db,
+            db.clone(),
             memory_quota, // memory_quota
             2001,         // db quota
             2001,         // batch quota
@@ -333,6 +364,10 @@ fn test_batch_store_bootstrap_gc_expiry() {
             10,
         );
 
+        // Cleanup may run after a new write has repaired a record.
+        assert_ok!(db.delete_invalid_batch(&digest_1, false));
         store.get_batch_from_local(&digest_1).unwrap();
+        assert_err!(store.get_batch_from_local(&incomplete_digest));
+        assert_err!(store.get_batch_from_local(&invalid_v2_digest));
     });
 }

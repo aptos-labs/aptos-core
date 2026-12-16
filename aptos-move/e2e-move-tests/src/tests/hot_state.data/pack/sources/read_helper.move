@@ -1,5 +1,6 @@
 module 0xcafe::read_helper {
     use std::signer;
+    use std::vector;
     use aptos_std::table::{Self, Table};
     use aptos_framework::account;
     use aptos_framework::aggregator_v2::{Self, Aggregator};
@@ -44,6 +45,32 @@ module 0xcafe::read_helper {
     /// `exists<T>` loads the slot to answer, so even an absent resource is recorded as a read.
     public entry fun check_exists(target: address) {
         let _ = exists<Plain>(target);
+    }
+
+    /// Reads a plain resource and then aborts. The transaction is kept, so the read still counts.
+    public entry fun read_plain_then_abort(target: address) acquires Plain {
+        let _ = borrow_global<Plain>(target).value;
+        abort 77
+    }
+
+    /// Looks for a `Plain` under each of `targets` in order. Meant to run out of gas partway.
+    public entry fun check_exists_many(targets: vector<address>) {
+        let i = 0;
+        let len = vector::length(&targets);
+        while (i < len) {
+            let _ = exists<Plain>(*vector::borrow(&targets, i));
+            i = i + 1;
+        };
+    }
+
+    /// Looks for a `Plain` under `if_even` or `if_odd`, depending on the `Plain` of `source`.
+    public entry fun check_exists_by_parity(
+        source: address,
+        if_even: address,
+        if_odd: address
+    ) acquires Plain {
+        let value = borrow_global<Plain>(source).value;
+        let _ = exists<Plain>(if (value % 2 == 0) { if_even } else { if_odd });
     }
 
     /// Reads a single table item without writing it.

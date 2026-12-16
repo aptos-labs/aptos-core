@@ -5,7 +5,7 @@ use crate::{
     registered_dependencies::{
         check_lowest_dependency_idx, take_dependencies, RegisteredReadDependencies,
     },
-    types::{Incarnation, MVDataError, MVDataOutput, ShiftedTxnIndex, TxnIndex},
+    types::{FastBuildHasher, Incarnation, MVDataError, MVDataOutput, ShiftedTxnIndex, TxnIndex},
 };
 use anyhow::Result;
 use aptos_infallible::Mutex;
@@ -57,7 +57,7 @@ struct VersionedValue<V> {
 
 /// Maps each key (access path) to an internal versioned value representation.
 pub struct VersionedData<K, V> {
-    values: DashMap<K, VersionedValue<V>>,
+    values: DashMap<K, VersionedValue<V>, FastBuildHasher>,
     total_base_value_size: AtomicU64,
 }
 
@@ -236,7 +236,7 @@ impl<V: SpeculativeValue> VersionedValue<V> {
 impl<K: Hash + Clone + Debug + Eq, V: SpeculativeValue> VersionedData<K, V> {
     pub(crate) fn empty() -> Self {
         Self {
-            values: DashMap::new(),
+            values: DashMap::default(),
             total_base_value_size: AtomicU64::new(0),
         }
     }

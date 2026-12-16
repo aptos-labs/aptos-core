@@ -6,8 +6,10 @@
 // Instrumentation pass which injects global invariants into the bytecode.
 
 use crate::{
-    global_invariant_analysis, global_invariant_analysis::PerFunctionRelevance,
+    global_invariant_analysis,
+    global_invariant_analysis::PerFunctionRelevance,
     options::ProverOptions,
+    verification_analysis::{is_invariant_suspendable, InvariantAnalysisData},
 };
 use move_binary_format::file_format::CodeOffset;
 use move_model::{
@@ -24,6 +26,7 @@ use move_stackless_bytecode::{
         FunctionTargetProcessor, FunctionTargetsHolder, FunctionVariant, VerificationFlavor,
     },
     stackless_bytecode::{Bytecode, Operation, PropKind},
+    usage_analysis::has_no_own_proof,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,26 +226,83 @@ impl<'env> Instrumenter<'env> {
                 _ => break false,
             }
         };
+        // A run of havocs inside an opaque call stands for the callee's effect. An invariant
+        // may be re-assumed there only where the callee establishes it: on the state its body
+        // leaves (right after the run) if it checks the invariant throughout its body, on its
+        // final state (before the call end, after its declared updates) if it checks it at
+        // exit, and nowhere if it leaves the check to its caller. A callee without its own proof
+        // (native, intrinsic, unverified) keeps the re-assume after the run, as before.
+        let inv_analysis = self
+            .builder
+            .global_env()
+            .get_extension::<InvariantAnalysisData>()
+            .expect("verification analysis not performed");
+        let mut opaque_callee = None;
+        let mut reassume_at_call_end = BTreeMap::new();
+        let mut xlated_reassume_before: BTreeMap<CodeOffset, TranslatedSpec> = BTreeMap::new();
         for (i, bc) in old_code.iter().enumerate() {
+            match bc {
+                Bytecode::Call(_, _, Operation::OpaqueCallBegin(mid, fid, _), _, _) => {
+                    opaque_callee = Some(mid.qualified(*fid));
+                },
+                Bytecode::Call(_, _, Operation::OpaqueCallEnd(..), _, _) => {
+                    opaque_callee = None;
+                    if !reassume_at_call_end.is_empty() {
+                        let at_end = std::mem::take(&mut reassume_at_call_end);
+                        xlated_reassume_before
+                            .insert(i as CodeOffset, self.translate_invariants(&at_end));
+                    }
+                },
+                _ => {},
+            }
             if let Bytecode::Call(_, _, Operation::HavocGlobal(mid, sid, _), _, _) = bc {
                 havoc_run_mems.insert(mid.qualified(*sid));
                 if !another_havoc_follows(i + 1) {
                     let mems = std::mem::take(&mut havoc_run_mems);
-                    let relevant: BTreeMap<_, _> = {
-                        let env = self.builder.global_env();
-                        pack.entrypoint_assumptions
-                            .iter()
-                            .filter(|(inv_id, _)| !pack.exitpoint_assertions.contains_key(inv_id))
-                            .filter(|(inv_id, _)| {
-                                env.get_global_invariant(**inv_id).is_some_and(|inv| {
-                                    inv.mem_usage
-                                        .iter()
-                                        .any(|mem| mems.contains(&mem.to_qualified_id()))
-                                })
+                    let env = self.builder.global_env();
+                    let mut relevant: BTreeMap<_, _> = pack
+                        .entrypoint_assumptions
+                        .iter()
+                        .filter(|(inv_id, _)| !pack.exitpoint_assertions.contains_key(inv_id))
+                        .filter(|(inv_id, _)| {
+                            env.get_global_invariant(**inv_id).is_some_and(|inv| {
+                                inv.mem_usage
+                                    .iter()
+                                    .any(|mem| mems.contains(&mem.to_qualified_id()))
                             })
-                            .map(|(inv_id, insts)| (*inv_id, insts.clone()))
-                            .collect()
-                    };
+                        })
+                        .map(|(inv_id, insts)| (*inv_id, insts.clone()))
+                        .collect();
+                    if let Some(callee) = opaque_callee {
+                        let unproved = has_no_own_proof(&env.get_function(callee));
+                        relevant.retain(|inv_id, insts| {
+                            // A callee without its own proof keeps the trust it had: the
+                            // re-assume after the havocs only. A suspendable invariant is checked
+                            // only at exit in the E set and not at all in the N set; any other
+                            // is checked after every write.
+                            let (body_left, at_end) = if unproved {
+                                (true, false)
+                            } else if !is_invariant_suspendable(env, *inv_id) {
+                                (true, true)
+                            } else if inv_analysis
+                                .fun_set_with_inv_check_on_exit
+                                .contains(&callee)
+                            {
+                                (false, true)
+                            } else if inv_analysis.fun_set_with_no_inv_check.contains(&callee) {
+                                (false, false)
+                            } else {
+                                (true, true)
+                            };
+                            if at_end {
+                                reassume_at_call_end
+                                    .entry(*inv_id)
+                                    .or_default()
+                                    .extend(insts.iter().cloned());
+                            }
+                            body_left
+                        });
+                    }
                     if !relevant.is_empty() {
                         xlated_havoc_reassume
                             .insert(i as CodeOffset, self.translate_invariants(&relevant));
@@ -281,6 +341,10 @@ impl<'env> Instrumenter<'env> {
             // for the return bytecode, the assertion comes before the bytecode
             if matches!(bc, Bytecode::Ret(..)) {
                 self.assert_or_assume_translated_invariants(&xlated_exitpoint, PropKind::Assert);
+            }
+
+            if let Some(xlated) = xlated_reassume_before.get(&code_offset) {
+                self.assert_or_assume_translated_invariants(xlated, PropKind::Assume);
             }
 
             // the bytecode itself

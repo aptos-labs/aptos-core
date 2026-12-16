@@ -9,7 +9,7 @@ use crate::{
     number_operation::BvInternalBoundaryProps, options::ProverOptions, verification_analysis,
 };
 use itertools::Itertools;
-use move_core_types::function::ClosureMask;
+use move_core_types::{account_address::AccountAddress, function::ClosureMask};
 use move_model::{
     ast,
     ast::{Exp, ExpData, MemoryLabel, QuantKind, RewriteResult, TempIndex, Value},
@@ -64,6 +64,12 @@ const CHOICE_WITNESS_FAILS_MESSAGE: &str = "choice expression requires a witness
 // ================================================================================================
 // # Spec Instrumenter
 
+/// Where a call saves the state under the entry labels of predicates over function-typed
+/// parameters of the callee: at the `Nop` with this attribute in the function's code. The Boogie
+/// backend saves there every memory it reads at these labels.
+#[derive(Clone, Default)]
+pub struct CallEntrySavePoints(pub BTreeMap<(QualifiedId<FunId>, AttrId), BTreeSet<MemoryLabel>>);
+
 pub struct SpecInstrumentationProcessor {
     /// Memory usage of every function, taken before instrumentation changes the code.
     usage: Mutex<BTreeMap<QualifiedId<FunId>, UsageState>>,
@@ -102,6 +108,10 @@ impl FunctionTargetProcessor for SpecInstrumentationProcessor {
         // bounded only because this check enforces its frame.
         let reached = reached_cache(env, targets, &usage);
         check_fun_arg_frames(env, targets, &usage, &reached);
+        // The Boogie backend bounds what a closure target writes by walking its code, which
+        // the instrumentation below clears or rewrites.
+        usage_analysis::record_calls_before_instrumentation(env, targets);
+        env.set_extension(CallEntrySavePoints::default());
         *self.usage.lock().unwrap() = usage;
         *self.reached.lock().unwrap() = reached;
     }
@@ -431,7 +441,80 @@ impl SpecInstrumentationProcessor {
     }
 }
 
-/// Returns the set of labels DEFINED by a condition (all range.post labels).
+/// Memory an opaque call may change between its entry and a state label that a behavioral
+/// predicate of the callee's specification defines, beyond what the predicate's target says:
+/// what the callee writes itself, and what the call havocs for the function value the
+/// predicate is over. `None` when that is not bounded. Keyed by the label, which is unique
+/// to the call. The Boogie backend counts this memory as changed at the label, so that it is
+/// not read from the label's pre-state.
+#[derive(Clone, Default)]
+pub struct CallLabelWrites(pub BTreeMap<MemoryLabel, Option<BTreeSet<QualifiedInstId<StructId>>>>);
+
+/// Records `CallLabelWrites` for the labels the behavioral predicates of `spec`, a callee's
+/// translated specification at a call, define. `writes_per_arg` is what the call havocs for
+/// each function-typed argument, `None` when unbounded.
+fn record_call_label_writes(
+    env: &GlobalEnv,
+    spec: &TranslatedSpec,
+    callee_writes: &BTreeSet<QualifiedInstId<StructId>>,
+    writes_per_arg: &BTreeMap<TempIndex, Option<BTreeSet<QualifiedInstId<StructId>>>>,
+) {
+    // The predicate's function value is the argument or its entry copy.
+    let arg_of = |temp: TempIndex| {
+        spec.saved_params
+            .iter()
+            .find(|(_, copy)| **copy == temp)
+            .map(|(arg, _)| *arg)
+            .unwrap_or(temp)
+    };
+    let mut recorded: BTreeMap<MemoryLabel, Option<BTreeSet<QualifiedInstId<StructId>>>> =
+        BTreeMap::new();
+    let exps = spec
+        .pre
+        .iter()
+        .chain(&spec.post)
+        .map(|(_, e)| e)
+        .chain(
+            spec.aborts
+                .iter()
+                .flat_map(|(_, e, c)| std::iter::once(e).chain(c)),
+        )
+        .chain(spec.lets.iter().map(|(_, _, _, e)| e));
+    for exp in exps {
+        exp.visit_pre_order(&mut |e| {
+            if let ExpData::Call(_, ast::Operation::Behavior(_, range), args) = e {
+                if let Some(label) = range.defined_label() {
+                    let arg_writes = match args.first().map(|a| a.as_ref()) {
+                        Some(ExpData::Temporary(_, temp)) => {
+                            writes_per_arg.get(&arg_of(*temp)).cloned()
+                        },
+                        _ => None,
+                    }
+                    .unwrap_or(Some(BTreeSet::new()));
+                    let entry = recorded
+                        .entry(label)
+                        .or_insert_with(|| Some(callee_writes.clone()));
+                    match (entry.as_mut(), arg_writes) {
+                        (Some(mems), Some(writes)) => mems.extend(writes),
+                        _ => *entry = None,
+                    }
+                }
+            }
+            true
+        });
+    }
+    if recorded.is_empty() {
+        return;
+    }
+    let mut writes = env
+        .clear_extension::<CallLabelWrites>()
+        .map(std::rc::Rc::unwrap_or_clone)
+        .unwrap_or_default();
+    writes.0.extend(recorded);
+    env.set_extension(writes);
+}
+
+/// Returns the set of labels DEFINED by a condition (`MemoryRange::defined_label`).
 pub fn defined_state_labels(exp: &Exp) -> BTreeSet<MemoryLabel> {
     let mut labels = BTreeSet::new();
     exp.visit_pre_order(&mut |node| {
@@ -446,7 +529,7 @@ pub fn defined_state_labels(exp: &Exp) -> BTreeSet<MemoryLabel> {
                 | ast::Operation::SpecFunction(_, _, range)
                 | ast::Operation::SpecPublish(range)
                 | ast::Operation::SpecRemove(range)
-                | ast::Operation::SpecUpdate(range) => labels.extend(range.post),
+                | ast::Operation::SpecUpdate(range) => labels.extend(range.defined_label()),
                 _ => {},
             }
         }
@@ -508,7 +591,7 @@ fn state_label_defining_fragment_in_context<'env>(
                     .into_exp(),
                 ),
                 Op::SpecPublish(range) | Op::SpecRemove(range) | Op::SpecUpdate(range)
-                    if positive && range.post.is_some() =>
+                    if positive && range.defined_label().is_some() =>
                 {
                     let exists_node = bool_node();
                     env.set_node_instantiation(exists_node, env.get_node_instantiation(*id));
@@ -529,7 +612,7 @@ fn state_label_defining_fragment_in_context<'env>(
                     };
                     and(term_children(), generator.mk_implies(enabled, exp.clone()))
                 },
-                Op::Behavior(kind, range) if range.post.is_some() => {
+                Op::Behavior(kind, range) if range.defined_label().is_some() => {
                     let definition = match kind {
                         BehaviorKind::ResultOf => {
                             let node = bool_node();
@@ -592,7 +675,9 @@ fn state_label_defining_fragment_in_context<'env>(
                     and(term_children(), definition)
                 },
                 Op::SpecFunction(_, _, range)
-                    if positive && range.post.is_some() && env.get_node_type(*id) == BOOL_TYPE =>
+                    if positive
+                        && range.defined_label().is_some()
+                        && env.get_node_type(*id) == BOOL_TYPE =>
                 {
                     and(term_children(), exp.clone())
                 },
@@ -643,6 +728,9 @@ struct Instrumenter<'a> {
     mem_info: &'a BTreeSet<QualifiedInstId<StructId>>,
     /// Transitive memory effects of opaque callees in the original bytecode.
     opaque_callee_modifies: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
+    /// Spec variables the bodies of opaque callees may write, before call-site type
+    /// substitution.
+    opaque_callee_body_spec_vars: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
     /// Resource types explicitly framed by opaque callees before call-site type
     /// substitution.
     opaque_callee_framed_memory: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedInstId<StructId>>>,
@@ -711,29 +799,35 @@ impl<'a> Instrumenter<'a> {
                 _ => None,
             })
             .collect();
-        let opaque_callee_modifies = data
-            .code
-            .iter()
-            .filter_map(|bc| match bc {
-                Bytecode::Call(_, _, Operation::Function(mid, fid, _), _, _) => {
-                    let callee = fun_env.module_env.env.get_module(*mid).into_function(*fid);
-                    callee.is_opaque().then(|| {
-                        let callee_usage = &usage[&mid.qualified(*fid)];
-                        (
-                            mid.qualified(*fid),
-                            callee_usage
-                                .modified
-                                .all
-                                .iter()
-                                .chain(callee_usage.invoke_frame_other.iter())
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                },
-                _ => None,
-            })
-            .collect();
+        let mut opaque_callee_modifies = BTreeMap::new();
+        let mut opaque_callee_body_spec_vars = BTreeMap::new();
+        for bc in &data.code {
+            if let Bytecode::Call(_, _, Operation::Function(mid, fid, _), _, _) = bc {
+                let callee = fun_env.module_env.env.get_module(*mid).into_function(*fid);
+                if callee.is_opaque() {
+                    let callee_id = mid.qualified(*fid);
+                    let callee_usage = &usage[&callee_id];
+                    opaque_callee_modifies.insert(
+                        callee_id,
+                        callee_usage
+                            .modified
+                            .all
+                            .iter()
+                            .chain(callee_usage.invoke_frame_other.iter())
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                    );
+                    opaque_callee_body_spec_vars.insert(
+                        callee_id,
+                        callee_usage
+                            .body_modified_spec_vars
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                    );
+                }
+            }
+        }
         let opaque_callee_framed_memory = data
             .code
             .iter()
@@ -880,6 +974,7 @@ impl<'a> Instrumenter<'a> {
             can_abort: false,
             mem_info: &mem_info,
             opaque_callee_modifies,
+            opaque_callee_body_spec_vars,
             opaque_callee_framed_memory,
             memory_free_callees,
             opaque_closure_modifies,
@@ -1190,7 +1285,7 @@ impl<'a> Instrumenter<'a> {
                         let binding = self.builder.fun_env.get_spec();
                         let cond_opt = binding.update_map.get(&prop.node_id());
                         if cond_opt.is_some() {
-                            self.emit_updates(translated_spec, Some(prop));
+                            self.emit_updates(translated_spec, Some(prop), PropKind::Assert);
                         } else {
                             self.emit_traces(translated_spec, exp);
                             self.builder.emit(Prop(id, kind, exp.clone()));
@@ -1251,6 +1346,26 @@ impl<'a> Instrumenter<'a> {
 
         if ProverOptions::get(self.builder.global_env()).inline_spec_lets {
             self.inline_lets(&mut callee_spec, true);
+        }
+
+        // The state at the call, under each entry label of a predicate over a function-typed
+        // parameter (`fun_param_entry_labels`), before the pre-state lets and preconditions,
+        // which may read it. Which memory is read there is known only to the Boogie backend
+        // (through the evaluator, every closure of the value's type in the program), so a
+        // marker records where the state is saved, and the backend saves there all memory it
+        // reads at these labels (`CallEntrySavePoints`).
+        let entry_labels = &callee_spec.fun_param_entry_labels;
+        if !entry_labels.is_empty() {
+            let marker = self.builder.new_attr();
+            self.builder.emit(Nop(marker));
+            let fun_id = self.builder.fun_env.get_qualified_id();
+            env.update_extension(|points: &mut CallEntrySavePoints| {
+                points
+                    .0
+                    .entry((fun_id, marker))
+                    .or_default()
+                    .extend(entry_labels.iter().copied())
+            });
         }
 
         // Emit `let` assignments.
@@ -1437,8 +1552,17 @@ impl<'a> Instrumenter<'a> {
             // Note: saved_memory and saved_spec_vars were already emitted above,
             // before the label defines and abort condition evaluation.
 
+            // What the callee itself writes: its frame and, where the frame omits a resource,
+            // its usage summary (havocked below).
+            let mut callee_writes = BTreeSet::new();
+
             // Emit precise, address-level memory havocs from the callee frame.
             for (_, exp) in std::mem::take(&mut callee_spec.modifies) {
+                if let Type::Struct(smid, sid, sinst) =
+                    env.get_node_type(exp.node_id()).skip_reference()
+                {
+                    callee_writes.insert(smid.qualified_inst(*sid, sinst.clone()));
+                }
                 self.emit_traces(&callee_spec, &exp);
                 self.builder.emit_with(|id| Prop(id, Modifies, exp));
             }
@@ -1460,27 +1584,56 @@ impl<'a> Instrumenter<'a> {
                 .filter(|mem| !framed_memory.contains(mem))
                 .map(|mem| mem.instantiate_ref(targs))
                 .collect_vec();
+            callee_writes.extend(unframed_memory.iter().cloned());
             self.emit_global_havocs(unframed_memory);
+
+            // A spec variable the callee's body writes holds, after the havoc, the value the
+            // body left; the declared updates below then apply to it, as in the proof of the body.
+            // A callee without its own proof is trusted to do what its specification says.
+            let callee_unproved = usage_analysis::has_no_own_proof(&callee_env);
+            let body_spec_vars = if callee_unproved {
+                vec![]
+            } else {
+                self.opaque_callee_body_spec_vars
+                    .get(&callee_qid)
+                    .into_iter()
+                    .flatten()
+                    .map(|mem| mem.instantiate_ref(targs))
+                    .collect_vec()
+            };
+            for mem in body_spec_vars {
+                self.emit_global_havoc(mem.clone());
+                self.emit_ghost_memory_exists(&mem);
+                // Like the memory above, it may differ at a state label of the call.
+                callee_writes.insert(mem);
+            }
 
             // What a function-typed argument may modify: at least the frame the callee
             // declares for the parameter. A known closure footprint may replace it: it covers
             // everything the closure writes, in any module; where the frame check runs, it also
             // lies within that frame.
             let mut arg_writes = BTreeSet::new();
+            let mut writes_per_arg: BTreeMap<TempIndex, Option<BTreeSet<_>>> = BTreeMap::new();
             for (param, src) in callee_env.get_parameters().iter().zip(&srcs) {
                 if !param.1.skip_reference().is_function() {
                     continue;
                 }
+                let mut writes = BTreeSet::new();
                 let footprint = self.closure_footprints.get(src);
                 if let Some(footprint) = footprint {
-                    arg_writes.extend(footprint.writes.iter().cloned());
+                    writes.extend(footprint.writes.iter().cloned());
                 }
+                let mut bounded = true;
                 if !footprint.is_some_and(|f| f.known) {
                     let frame = DeclaredFrame::of_fun_param(&callee_env, param.0, targs);
-                    arg_writes.extend(frame.writes);
+                    bounded = !frame.modifies_all;
+                    writes.extend(frame.writes);
                 }
+                arg_writes.extend(writes.iter().cloned());
+                writes_per_arg.insert(*src, bounded.then_some(writes));
             }
             self.emit_global_havocs(arg_writes);
+            record_call_label_writes(env, &callee_spec, &callee_writes, &writes_per_arg);
 
             // Havoc all &mut parameters, their post-value are to be determined by the post
             // conditions.
@@ -1531,7 +1684,10 @@ impl<'a> Instrumenter<'a> {
             self.emit_choice_wellformedness(&callee_spec, true);
 
             // Emit spec var updates.
-            self.emit_updates(&callee_spec, None);
+            // A callee's own proof checked the range of its updates on the state its body left,
+            // which the caller may not know; for a callee without one the call checks it.
+            let range_check = if callee_unproved { Assert } else { Assume };
+            self.emit_updates(&callee_spec, None, range_check);
 
             // Emit post conditions as assumptions.
             for (_, cond) in std::mem::take(&mut callee_spec.post) {
@@ -1804,7 +1960,7 @@ impl<'a> Instrumenter<'a> {
     /// is a local or parameter, possibly a mutable reference: the value is
     /// rebuilt via `UpdateField` and stored back — a plain assignment for an
     /// owned local, a `WriteRef` through a reference.
-    fn emit_ghost_field_update(&mut self, lhs: &Exp, rhs: &Exp) {
+    fn emit_ghost_field_update(&mut self, lhs: &Exp, rhs: &Exp, range_check: PropKind) {
         let (sel_node, mid, sid, fid, base) =
             if let ExpData::Call(id, ast::Operation::Select(mid, sid, fid), args) = lhs.as_ref() {
                 (*id, *mid, *sid, *fid, args[0].clone())
@@ -1857,7 +2013,7 @@ impl<'a> Instrumenter<'a> {
                 "ghost field update value is out of the field type's value domain",
             );
             self.builder
-                .emit_with(|id| Bytecode::Prop(id, PropKind::Assert, wf_exp));
+                .emit_with(|id| Bytecode::Prop(id, range_check, wf_exp));
             rhs_temp_exp
         } else {
             rhs.clone()
@@ -1893,7 +2049,14 @@ impl<'a> Instrumenter<'a> {
             .emit_with(|id| Bytecode::Call(id, vec![], Operation::PackRef, vec![base_idx], None));
     }
 
-    fn emit_updates(&mut self, spec: &TranslatedSpec, prop_rhs_opt: Option<Exp>) {
+    /// `range_check` is how the value domain of each updated variable or ghost field is
+    /// stated: asserted where the update is proved, assumed where a proof already checked it.
+    fn emit_updates(
+        &mut self,
+        spec: &TranslatedSpec,
+        prop_rhs_opt: Option<Exp>,
+        range_check: PropKind,
+    ) {
         for (loc, lhs, rhs) in &spec.updates {
             // Emit update of lhs, which is guaranteed to represent a ghost memory access.
             // We generate the actual byte code operations which would appear on a regular
@@ -1934,9 +2097,9 @@ impl<'a> Instrumenter<'a> {
                         fresh_rhs.as_ref(),
                         rhs,
                     );
-                    self.emit_ghost_field_update(fresh_lhs, &subst_rhs);
+                    self.emit_ghost_field_update(fresh_lhs, &subst_rhs, range_check);
                 } else {
-                    self.emit_ghost_field_update(lhs, new_rhs);
+                    self.emit_ghost_field_update(lhs, new_rhs, range_check);
                 }
                 continue;
             }
@@ -1984,7 +2147,7 @@ impl<'a> Instrumenter<'a> {
                         "spec variable update value is out of the variable type's value domain",
                     );
                     self.builder
-                        .emit_with(|id| Bytecode::Prop(id, PropKind::Assert, wf_exp));
+                        .emit_with(|id| Bytecode::Prop(id, range_check, wf_exp));
                     rhs_val_exp
                 } else {
                     new_rhs.clone()
@@ -2664,7 +2827,7 @@ impl<'a> Instrumenter<'a> {
         // function variants, as the evolution of state updates is always the same.
         let lets_emitted = if !spec.updates.is_empty() {
             self.emit_lets(spec, true, self.self_is_bv_internal);
-            self.emit_updates(spec, None);
+            self.emit_updates(spec, None, PropKind::Assert);
             true
         } else {
             false
@@ -2937,21 +3100,40 @@ impl<'a> Instrumenter<'a> {
             !env.is_wellknown_event_handle_type(&Type::Struct(mem.module_id, mem.id, vec![]))
                 && !env.get_struct_qid(mem.to_qualified_id()).is_ghost_memory()
         }) {
-            let op = Operation::HavocGlobal(mem.module_id, mem.id, mem.inst.clone());
+            self.emit_global_havoc(mem);
+        }
+    }
+
+    /// Assume the ghost memory `mem` of a spec variable exists, as at function entry: a
+    /// havoc of the memory forgets it, and an update of a missing value aborts.
+    fn emit_ghost_memory_exists(&mut self, mem: &QualifiedInstId<StructId>) {
+        let zero_addr = self.builder.mk_address_const(AccountAddress::ZERO);
+        let exists = self.builder.mk_call_with_inst(
+            &BOOL_TYPE,
+            vec![mem.to_type()],
+            ast::Operation::Exists(None),
+            vec![zero_addr],
+        );
+        self.builder
+            .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exists));
+    }
+
+    /// Havoc `mem` and assume its contents well-formed.
+    fn emit_global_havoc(&mut self, mem: QualifiedInstId<StructId>) {
+        let op = Operation::HavocGlobal(mem.module_id, mem.id, mem.inst.clone());
+        self.builder
+            .emit_with(|id| Bytecode::Call(id, vec![], op, vec![], None));
+        if let Some(exp) = self
+            .builder
+            .mk_inst_mem_quant_opt(QuantKind::Forall, &mem, &mut |val| {
+                Some(
+                    self.builder
+                        .mk_call(&BOOL_TYPE, ast::Operation::WellFormed, vec![val]),
+                )
+            })
+        {
             self.builder
-                .emit_with(|id| Bytecode::Call(id, vec![], op, vec![], None));
-            if let Some(exp) =
-                self.builder
-                    .mk_inst_mem_quant_opt(QuantKind::Forall, &mem, &mut |val| {
-                        Some(
-                            self.builder
-                                .mk_call(&BOOL_TYPE, ast::Operation::WellFormed, vec![val]),
-                        )
-                    })
-            {
-                self.builder
-                    .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exp));
-            }
+                .emit_with(|id| Bytecode::Prop(id, PropKind::Assume, exp));
         }
     }
 }

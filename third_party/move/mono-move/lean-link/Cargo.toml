@@ -12,6 +12,9 @@ publish = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 aptos-move-stdlib = { workspace = true }
 bytes = { workspace = true }
@@ -30,6 +33,3 @@ move-model = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-
-[lib]
-crate-type = ["rlib", "staticlib"]

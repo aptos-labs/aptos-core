@@ -1,0 +1,90 @@
+Move prover returns: exiting with verification errors
+warning: Unused value of parameter `a`. Consider removing the parameter, or prefixing with an underscore (e.g., `_a`), or binding to `_`
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:13:24
+   │
+13 │     fun t_forall_chain(a: address) {}
+   │                        ^
+
+warning: Unused value of parameter `a`. Consider removing the parameter, or prefixing with an underscore (e.g., `_a`), or binding to `_`
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:20:24
+   │
+20 │     fun f_forall_chain(a: address) {}
+   │                        ^
+
+warning: Unused value of parameter `a`. Consider removing the parameter, or prefixing with an underscore (e.g., `_a`), or binding to `_`
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:27:23
+   │
+27 │     fun f_self_exists(a: address) {}
+   │                       ^
+
+warning: Unused value of parameter `a`. Consider removing the parameter, or prefixing with an underscore (e.g., `_a`), or binding to `_`
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:34:25
+   │
+34 │     fun f_exists_forall(a: address) {}
+   │                         ^
+
+warning: Unused value of parameter `a`. Consider removing the parameter, or prefixing with an underscore (e.g., `_a`), or binding to `_`
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:41:21
+   │
+41 │     fun f_same_name(a: address) {}
+   │                     ^
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:22:9
+   │
+22 │ ╭         ensures forall S in *: (S..S2 |~ update<Other>(a, Other { m: 1 })) ==>
+23 │ │             (S2 |~ global<C>(a).n) == global<C>(a).n;
+   │ ╰─────────────────────────────────────────────────────^
+   │
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:20: f_forall_chain
+   =         a = <redacted>
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:22: f_forall_chain (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:29:9
+   │
+29 │ ╭         ensures (exists S in *: (S..S2 |~ update<Other>(a, Other { m: 1 })) && (S2 |~ global<C>(a).n == 1))
+30 │ │             ==> (forall S in *: (S..S2 |~ update<Other>(a, Other { m: 1 })) ==> (S2 |~ global<C>(a).n == 1));
+   │ ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────^
+   │
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:27: f_self_exists
+   =         a = <redacted>
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:29: f_self_exists (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:37:9
+   │
+37 │         ensures forall S in *: (S..S2 |~ update<Other>(a, Other { m: 1 })) ==> (S2 |~ global<C>(a).n == 1);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:34: f_exists_forall
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:36: f_exists_forall (spec)
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:34: f_exists_forall
+   =         a = <redacted>
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:37: f_exists_forall (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:45:9
+   │
+45 │         ensures false;
+   │         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:41: f_same_name
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:43: f_same_name (spec)
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:44: f_same_name (spec)
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:41: f_same_name
+   =         a = <redacted>
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:45: f_same_name (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/state_labels/state_quant_chained_labels.move:55:9
+   │
+55 │         ensures global<C>(a).n == 1;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:49: f_exists_is_current
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:54: f_exists_is_current (spec)
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:49: f_exists_is_current
+   =         a = <redacted>
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:50: f_exists_is_current
+   =     at tests/sources/functional/state_labels/state_quant_chained_labels.move:55: f_exists_is_current (spec)

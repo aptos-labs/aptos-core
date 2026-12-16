@@ -1,0 +1,24 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_label.move:57:9
+   │
+57 │         ensures result;
+   │         ^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_label.move:54: call_native_update_invalid
+   =     at tests/sources/functional/opaque_spec_var_label.move:56: call_native_update_invalid (spec)
+   =     at tests/sources/functional/opaque_spec_var_label.move:54: call_native_update_invalid
+   =         result = <redacted>
+   =     at tests/sources/functional/opaque_spec_var_label.move:57: call_native_update_invalid (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/opaque_spec_var_label.move:63:9
+   │
+63 │         ensures result;
+   │         ^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/opaque_spec_var_label.move:60: call_body_update_invalid
+   =     at tests/sources/functional/opaque_spec_var_label.move:62: call_body_update_invalid (spec)
+   =     at tests/sources/functional/opaque_spec_var_label.move:60: call_body_update_invalid
+   =         result = <redacted>
+   =     at tests/sources/functional/opaque_spec_var_label.move:63: call_body_update_invalid (spec)

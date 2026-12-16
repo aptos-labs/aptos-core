@@ -8,8 +8,15 @@ use codespan_reporting::term::termcolor::Buffer;
 use itertools::Itertools;
 use libtest_mimic::{Arguments, Trial};
 use log::{info, warn};
-use move_command_line_common::{env::read_env_var, testing::EXP_EXT};
+use move_command_line_common::{
+    env::read_env_var,
+    testing::{read_env_update_baseline, EXP_EXT},
+};
 use move_model::metadata::LanguageVersion;
+use move_model_exchange::{
+    overlay::{self, LeanBaseline},
+    roots,
+};
 use move_prover::{cli::Options, run_move_prover_v2, verex};
 use move_prover_test_utils::{baseline_test::verify_or_update_baseline, extract_test_directives};
 use once_cell::sync::OnceCell;
@@ -29,6 +36,53 @@ const ENV_TEST_ON_CI: &str = "MVP_TEST_ON_CI";
 const ENV_VEREX_MOVE_EXE: &str = "VEREX_MOVE_EXE";
 
 static NOT_CONFIGURED_WARNED: AtomicBool = AtomicBool::new(false);
+
+struct LeanRoots {
+    verex_root: PathBuf,
+    aptos_core_root: PathBuf,
+}
+
+static LEAN_ROOTS: OnceCell<LeanRoots> = OnceCell::new();
+
+enum Baseline {
+    Plain(PathBuf),
+    Lean(LeanBaseline),
+}
+
+fn aptos_core_workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Validates `VEREX_ROOT` and `APTOS_CORE_ROOT` for the `lean` feature and
+/// sets canonical `APTOS_CORE_ROOT` for child `verex-move` processes.
+///
+/// Must be called from `main()` before `libtest_mimic::run` spawns threads.
+fn init_lean_roots() -> anyhow::Result<&'static LeanRoots> {
+    LEAN_ROOTS.get_or_try_init(|| {
+        let verex_root = roots::verex_root()?;
+        let aptos_core_root = roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
+        // SAFETY: called from `main()` before `libtest_mimic::run` spawns
+        // worker threads.
+        unsafe {
+            std::env::set_var(roots::APTOS_CORE_ROOT_ENV, &aptos_core_root);
+        }
+        Ok(LeanRoots {
+            verex_root,
+            aptos_core_root,
+        })
+    })
+}
+
+fn lean_roots() -> anyhow::Result<&'static LeanRoots> {
+    LEAN_ROOTS.get_or_try_init(|| {
+        let verex_root = roots::verex_root()?;
+        let aptos_core_root = roots::aptos_core_root_for_workspace(&aptos_core_workspace_root())?;
+        Ok(LeanRoots {
+            verex_root,
+            aptos_core_root,
+        })
+    })
+}
 
 /// A struct to describe a feature to test.
 struct Feature {
@@ -130,7 +184,7 @@ fn test_runner_for_feature(path: &Path, feature: &Feature) -> anyhow::Result<()>
 
     let temp_dir = TempDir::new()?;
     std::fs::create_dir_all(temp_dir.path())?;
-    let (mut args, baseline_path) = get_flags_and_baseline(temp_dir.path(), path, feature)?;
+    let (mut args, baseline) = get_flags_and_baseline(temp_dir.path(), path, feature)?;
 
     args.insert(0, "mvp_test".to_owned());
     args.push("--verbose=warn".to_owned());
@@ -145,18 +199,6 @@ fn test_runner_for_feature(path: &Path, feature: &Feature) -> anyhow::Result<()>
     let mut options = Options::create_from_args(&args)?;
     options.setup_logging_for_test();
     let baseline_valid = if options.lean {
-        if !verex::verifier_available() {
-            if NOT_CONFIGURED_WARNED
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                warn!(
-                    "The Verex Move verifier is not built, its tests will be skipped. Build it \
-            with `cd third_party/move/lean/verex-move && lake build verex-move`."
-                );
-            }
-            return Ok(());
-        }
         true
     } else {
         let no_tools = read_env_var("BOOGIE_EXE").is_empty()
@@ -200,13 +242,24 @@ fn test_runner_for_feature(path: &Path, feature: &Feature) -> anyhow::Result<()>
     };
     if baseline_valid {
         diags += &String::from_utf8_lossy(&error_writer.into_inner());
-        if let Some(ref path) = baseline_path {
-            verify_or_update_baseline(path.as_path(), &diags)?
-        } else if !diags.is_empty() {
-            return Err(anyhow!(
-                "Unexpected prover output (expected none): {}",
-                diags
-            ));
+        match baseline {
+            Some(Baseline::Plain(ref path)) => verify_or_update_baseline(path.as_path(), &diags)?,
+            Some(Baseline::Lean(ref lean_baseline)) => {
+                if read_env_update_baseline() {
+                    lean_baseline.update_with(diags.is_empty(), |path| {
+                        verify_or_update_baseline(path, &diags)
+                    })?;
+                } else {
+                    verify_or_update_baseline(lean_baseline.path.as_path(), &diags)?;
+                }
+            },
+            None if !diags.is_empty() => {
+                return Err(anyhow!(
+                    "Unexpected prover output (expected none): {}",
+                    diags
+                ));
+            },
+            None => {},
         }
     }
 
@@ -218,7 +271,7 @@ fn get_flags_and_baseline(
     temp_dir: &Path,
     path: &Path,
     feature: &Feature,
-) -> anyhow::Result<(Vec<String>, Option<PathBuf>)> {
+) -> anyhow::Result<(Vec<String>, Option<Baseline>)> {
     // Determine the way how to configure tests based on directory of the path.
     let path_str = path.to_string_lossy();
 
@@ -236,22 +289,31 @@ fn get_flags_and_baseline(
         dep_flags.push("--dependency=../extensions/move-table-extension/sources");
     }
 
-    let (base_flags, baseline_path) =
+    let (base_flags, baseline) =
         if path_str.contains("diem-framework/") || path_str.contains("move-stdlib/") {
             (dep_flags, None)
+        } else if feature.name == "lean" {
+            let roots = lean_roots()?;
+            let lean_baseline = overlay::resolve_lean_baseline(
+                path,
+                &roots.aptos_core_root,
+                &roots.verex_root,
+                read_env_update_baseline(),
+            )?;
+            (dep_flags, Some(Baseline::Lean(lean_baseline)))
         } else {
             let feature_name = feature.name.to_string();
             let separate_baseline = feature.separate_baseline
                 || extract_test_directives(path, "// separate_baseline: ")?.contains(&feature_name);
             (
                 dep_flags,
-                Some(path.with_extension(
+                Some(Baseline::Plain(path.with_extension(
                     if separate_baseline {
                         format!("{}_exp", feature.name)
                     } else {
                         EXP_EXT.to_string()
                     },
-                )),
+                ))),
             )
         };
     let mut flags = base_flags.iter().map(|s| (*s).to_string()).collect_vec();
@@ -278,7 +340,7 @@ fn get_flags_and_baseline(
     let base_name = format!("{}.bpl", path.file_stem().unwrap().to_str().unwrap());
     let output = temp_dir.join(base_name).to_str().unwrap().to_string();
     flags.push(format!("--output={}", output));
-    Ok((flags, baseline_path))
+    Ok((flags, baseline))
 }
 
 /// Collects the enabled tests.
@@ -324,13 +386,17 @@ fn collect_enabled_tests(tests: &mut Vec<Trial>, group: &str, feature: &Feature,
 
     for (name, files) in test_groups {
         let feature = get_feature_by_name(name);
+        let ignore_lean = feature.name == "lean" && !verex::verifier_configured();
         for file in files {
             let prompt = format!("prover {}[{}]::{}", group, feature.name, file);
             let runner = feature.runner;
             let path = PathBuf::from(file);
-            tests.push(Trial::test(prompt, move || {
-                runner(&path).map_err(|err| format!("{:?}", err).into())
-            }))
+            tests.push(
+                Trial::test(prompt, move || {
+                    runner(&path).map_err(|err| format!("{:?}", err).into())
+                })
+                .with_ignored_flag(ignore_lean),
+            )
         }
     }
 }
@@ -338,15 +404,14 @@ fn collect_enabled_tests(tests: &mut Vec<Trial>, group: &str, feature: &Feature,
 /// Takes the private copy of the Verex verifier the `lean` tests run, into
 /// a directory under `target/tmp` that lives as long as the returned guard:
 /// a concurrent build of the live Lean packages cannot change what the tests
-/// load. The user's own `VEREX_MOVE_EXE` is run as is, and without the
-/// verifier's package the tests skip as they would anyway.
+/// load. When `VEREX_MOVE_EXE` is set, the caller's executable is run as is
+/// instead of snapshotting `$VEREX_ROOT/verex-move` (`VEREX_ROOT` is still
+/// required for overlay lookup, validated by `init_lean_roots`).
 fn snapshot_verifier() -> anyhow::Result<Option<TempDir>> {
-    if std::env::var_os(ENV_VEREX_MOVE_EXE).is_some() {
+    if std::env::var_os(ENV_VEREX_MOVE_EXE).is_some_and(|value| !value.is_empty()) {
         return Ok(None);
     }
-    let Some(package) = verex::package(Path::new(".")) else {
-        return Ok(None);
-    };
+    let package = verex::package()?;
     let dir = tempfile::Builder::new()
         .prefix("verex-gate-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
@@ -404,16 +469,34 @@ fn main() {
             name.contains(filter)
         }
     };
+    let lean_ignored = feature_narrow == "lean" && !verex::verifier_configured();
+    let lean_selected_by_ignore = if args.ignored {
+        lean_ignored
+    } else if args.include_ignored {
+        true
+    } else {
+        !lean_ignored
+    };
     let will_run = !args.list
-        && !args.ignored
         && !args.bench
+        && lean_selected_by_ignore
         && tests.iter().any(|test| {
             args.filter
                 .as_ref()
                 .is_none_or(|filter| selected(test.name(), filter))
                 && !args.skip.iter().any(|filter| selected(test.name(), filter))
         });
+    if lean_ignored && !args.list && !args.ignored && !args.include_ignored {
+        eprintln!(
+            "ignoring Verex lean tests: {}",
+            move_model_exchange::roots::VEREX_ROOT_UNSET_MESSAGE
+        );
+    }
     let snapshot = if feature_narrow == "lean" && will_run {
+        if let Err(err) = init_lean_roots() {
+            eprintln!("cannot configure Verex roots: {:#}", err);
+            std::process::exit(1);
+        }
         match snapshot_verifier() {
             Ok(snapshot) => snapshot,
             Err(err) => {

@@ -3,7 +3,7 @@
 
 //! Loader subsystem error types.
 
-use mono_move_core::{ExecutionErrorKind, IntoExecutionError, VerificationError};
+use mono_move_core::{ExecutionErrorKind, IntoExecutionError, WellFormednessError};
 use move_binary_format::errors::VMError;
 use move_core_types::account_address::AccountAddress;
 use thiserror::Error;
@@ -23,6 +23,27 @@ pub enum LoaderError {
         name: String,
     },
 
+    /// A function was named with a different number of type arguments than it
+    /// declares, as an untrusted caller such as a closure decoded from storage
+    /// or a script's transaction can.
+    #[error("Function {address}::{module}::{name} takes {expected} type arguments, got {got}")]
+    TypeArgumentCountMismatch {
+        address: AccountAddress,
+        module: String,
+        name: String,
+        expected: usize,
+        got: usize,
+    },
+
+    /// A function was named with type arguments that do not satisfy its
+    /// declared constraints, as a closure decoded from bytes can.
+    #[error("Type arguments of {address}::{module}::{name} do not satisfy its constraints")]
+    TypeArgumentConstraintNotSatisfied {
+        address: AccountAddress,
+        module: String,
+        name: String,
+    },
+
     /// TODO(completeness): temporary until natives are loadable as functions.
     #[error("Function {address}::{module}::{name} is a native and cannot be loaded as code")]
     NativeFunctionNotLoadable {
@@ -31,7 +52,7 @@ pub enum LoaderError {
         name: String,
     },
 
-    /// TODO(completeness): temporary until nominal types are supported.
+    /// TODO(completeness): temporary until lowering no longer skips any function.
     #[error("Failed to lower function: {reason}")]
     LoweringSkipped { reason: &'static str },
 
@@ -70,9 +91,11 @@ impl IntoExecutionError for LoaderError {
     fn kind(&self) -> ExecutionErrorKind {
         use LoaderError::*;
         match self {
-            ModuleNotFound { .. } | FunctionNotFound { .. } | NativeFunctionNotLoadable { .. } => {
-                ExecutionErrorKind::LinkingError
-            },
+            ModuleNotFound { .. }
+            | FunctionNotFound { .. }
+            | TypeArgumentCountMismatch { .. }
+            | TypeArgumentConstraintNotSatisfied { .. }
+            | NativeFunctionNotLoadable { .. } => ExecutionErrorKind::LinkingError,
 
             // TODO(cleanup): delegate once GlobalContext has its own error type.
             GlobalContext(_) | LoweringSkipped { .. } | ResourceLayoutNotDerivable => {
@@ -91,8 +114,8 @@ impl IntoExecutionError for LoaderError {
     }
 }
 
-/// Joins the verifier's findings into a single diagnostic line.
-fn format_verification_errors(errors: &[VerificationError]) -> String {
+/// Joins the checker's findings into a single diagnostic line.
+fn format_well_formedness_errors(errors: &[WellFormednessError]) -> String {
     errors
         .iter()
         .map(ToString::to_string)
@@ -138,12 +161,6 @@ pub enum LoaderInvariantViolation {
     #[error("All modules in the read-set must be loaded")]
     ReadSetEntryNotLoaded,
 
-    #[error("Target module is not loaded")]
-    TargetModuleNotLoaded,
-
-    #[error("Target module is not metered and ready")]
-    TargetModuleNotReady,
-
     #[error("All modules must be present in the read-set")]
     UnexpectedReadSetMiss,
 
@@ -155,15 +172,12 @@ pub enum LoaderInvariantViolation {
     #[error("Mandatory dependencies must be set")]
     MandatoryDepsNotSet,
 
-    #[error("Mandatory dependencies must always be lazy")]
-    MandatoryDepsNotLazy,
-
     // ---- lowering ----
-    /// The specializer produced a function the micro-op verifier rejects.
+    /// The specializer produced a function the well-formedness checker rejects.
     /// The bytecode already passed the Move bytecode verifier, so this is a
     /// bug in the lowering pipeline, not in the user's code.
-    #[error("Lowered function failed micro-op verification: {}", format_verification_errors(.errors))]
-    MicroOpVerificationFailed { errors: Vec<VerificationError> },
+    #[error("Lowered function is not well-formed: {}", format_well_formedness_errors(.errors))]
+    NotWellFormed { errors: Vec<WellFormednessError> },
 }
 
 /// Returns from the enclosing function with a [`LoaderError::InvariantViolation`]

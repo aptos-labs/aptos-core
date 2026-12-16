@@ -598,6 +598,10 @@ module aptos_framework::jwks {
                 found = comparison.is_equal();
                 break
             }
+        } spec {
+            invariant index <= num_entries;
+            invariant !found;
+            invariant spec_issuers_below(jwks.entries, provider_jwks.issuer, index);
         };
 
         // Now if `found == true`, `index` points to the JWK we want to update/remove; otherwise, `index` points to
@@ -646,6 +650,12 @@ module aptos_framework::jwks {
                 found = comparison.is_equal();
                 break
             }
+        } spec {
+            invariant index <= num_entries;
+            invariant num_entries == len(set.jwks);
+            invariant !found;
+            invariant index > 0 ==> spec_jwk_id_decodable(jwk);
+            invariant spec_jwk_ids_below(set.jwks, spec_jwk_id(jwk), index);
         };
 
         // Now if `found == true`, `index` points to the JWK we want to update/remove; otherwise, `index` points to

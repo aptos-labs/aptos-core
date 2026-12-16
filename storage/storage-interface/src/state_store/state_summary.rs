@@ -8,9 +8,9 @@ use crate::{
         state::LedgerState,
         state_update_refs::{BatchedStateUpdateRefs, StateUpdateRefs},
         state_with_summary::LedgerWithSummary,
-        HotStateShardUpdates, HotStateUpdates,
+        ColdStateUpdates, HotStateUpdates,
     },
-    DbReader,
+    CheckpointStateReader, DbReader,
 };
 use anyhow::{bail, Result};
 use aptos_crypto::{
@@ -20,12 +20,11 @@ use aptos_crypto::{
 use aptos_logger::warn;
 use aptos_metrics_core::TimerHelper;
 use aptos_scratchpad::{ProofRead, SparseMerkleTree};
-use aptos_types::{
-    proof::SparseMerkleProofExt, state_store::NUM_STATE_SHARDS, transaction::Version,
-};
+use aptos_types::{proof::SparseMerkleProofExt, transaction::Version};
 use derive_more::Deref;
 use itertools::Itertools;
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 /// The data structure through which the entire state at a given
 /// version can be summarized to a concise digest (the root hash).
@@ -103,7 +102,8 @@ impl StateSummary {
     fn update(
         &self,
         persisted: &ProvableStateSummary,
-        hot_updates: &[HotStateShardUpdates; NUM_STATE_SHARDS],
+        hot_updates: &HotStateUpdates,
+        cold_updates: &ColdStateUpdates,
         updates: &BatchedStateUpdateRefs,
     ) -> Result<Self> {
         let _timer = TIMER.timer_with(&["state_summary__update"]);
@@ -134,7 +134,7 @@ impl StateSummary {
 
         let (hot_smt_result, smt_result) = rayon::join(
             || self.update_hot_state_summary(persisted, hot_updates),
-            || self.update_global_state_summary(persisted, updates),
+            || self.update_global_state_summary(persisted, cold_updates),
         );
 
         Ok(Self {
@@ -147,7 +147,7 @@ impl StateSummary {
     fn update_hot_state_summary(
         &self,
         persisted: &ProvableStateSummary,
-        hot_updates: &[HotStateShardUpdates; NUM_STATE_SHARDS],
+        hot_updates: &HotStateUpdates,
     ) -> Result<SparseMerkleTree> {
         let current_hot = self.hot_state_summary.as_ref().ok_or_else(|| {
             anyhow::anyhow!("update_hot_state_summary on a StateSummary with no hot half")
@@ -158,13 +158,18 @@ impl StateSummary {
             .expect("hot half present on self implies same on persisted");
 
         let hot_smt_updates = hot_updates
+            .shards
             .par_iter()
-            .flat_map(|shard| {
-                shard
-                    .insertions
-                    .iter()
-                    .map(|(k, op)| (k, Some(op.value.hash())))
-                    .chain(shard.evictions.keys().map(|k| (k, None)))
+            .flat_map(|blocks| {
+                // A later block overrides an earlier one, like `HotStateShardUpdates::merge`.
+                let mut latest = HashMap::new();
+                for block in blocks {
+                    latest.extend(block.insertions.iter().map(|(k, op)| (k, Some(&op.value))));
+                    latest.extend(block.evictions.keys().map(|k| (k, None)));
+                }
+                latest
+                    .into_iter()
+                    .map(|(k, value)| (k, value.map(|v| v.hash())))
                     .sorted_by_key(|(k, _)| *k)
                     .collect_vec()
             })
@@ -179,26 +184,33 @@ impl StateSummary {
     fn update_global_state_summary(
         &self,
         persisted: &ProvableStateSummary,
-        updates: &BatchedStateUpdateRefs,
+        cold_updates: &ColdStateUpdates,
     ) -> Result<SparseMerkleTree> {
-        let smt_updates = updates
+        let smt_updates = cold_updates
             .shards
             .par_iter() // clone hashes and sort items in parallel
             // TODO(aldenhu): smt per shard?
-            .flat_map(|shard| {
-                shard
+            .flat_map(|blocks| {
+                let mut writes = blocks
                     .iter()
-                    .filter_map(|(k, u)| {
-                        // Filter out `MakeHot` ops.
-                        u.state_op
-                            .as_state_value_opt()
-                            .map(|value_opt| (k, value_opt))
+                    .flatten()
+                    .map(|write| (&write.key_hash, &write.value))
+                    .collect_vec();
+                // Shards are ordered by the first nibble of the key hash.
+                // `batch_update_sorted_uniq` can be called if within each shard items are
+                // sorted by key hash. The sort is stable, so the last write to a key, the one that
+                // counts, ends its run.
+                writes.sort_by_key(|(key_hash, _value)| *key_hash);
+                writes
+                    .into_iter()
+                    .coalesce(|prev, next| {
+                        if prev.0 == next.0 {
+                            Ok(next)
+                        } else {
+                            Err((prev, next))
+                        }
                     })
-                    .map(|(k, value_opt)| (*k, value_opt.map(|v| v.hash())))
-                    // The keys in the shard are already unique, and shards are ordered by the
-                    // first nibble of the key hash. `batch_update_sorted_uniq` can be
-                    // called if within each shard items are sorted by key hash.
-                    .sorted_by_key(|(k, _v)| k.crypto_hash_ref())
+                    .map(|(key_hash, value)| (key_hash, value.as_ref().map(|v| v.hash())))
                     .collect_vec()
             })
             .collect::<Vec<_>>();
@@ -244,14 +256,24 @@ impl LedgerStateSummary {
         &self,
         persisted: &ProvableStateSummary,
         hot_state_updates: &HotStateUpdates,
+        cold_state_updates: &ColdStateUpdates,
         updates: &StateUpdateRefs,
     ) -> Result<Self> {
         let _timer = TIMER.timer_with(&["ledger_state_summary__update"]);
 
         let last_checkpoint = if let Some(updates) = updates.for_last_checkpoint_batched() {
+            debug_assert!(
+                hot_updates_cover_writes(hot_state_updates, updates),
+                "Hot state updates don't match the chunk.",
+            );
+            debug_assert!(
+                cold_updates_cover_writes(cold_state_updates, updates),
+                "Cold state updates don't match the chunk.",
+            );
             self.last_checkpoint.update(
                 persisted,
-                hot_state_updates.for_last_checkpoint.as_ref().unwrap(),
+                hot_state_updates,
+                cold_state_updates,
                 updates,
             )?
         } else {
@@ -260,6 +282,53 @@ impl LedgerStateSummary {
 
         Ok(Self::new(last_checkpoint))
     }
+}
+
+/// A key written in the chunk ends up either hot or evicted, so it must show up in the hot
+/// updates from the same chunk.
+fn hot_updates_cover_writes(
+    hot_updates: &HotStateUpdates,
+    updates: &BatchedStateUpdateRefs,
+) -> bool {
+    hot_updates
+        .shards
+        .iter()
+        .zip(updates.shards.iter())
+        .all(|(blocks, shard)| {
+            shard
+                .iter()
+                .filter(|(_k, u)| u.state_op.as_state_value_opt().is_some())
+                .all(|(k, _u)| {
+                    let key_hash = k.crypto_hash_ref();
+                    blocks.iter().any(|block| {
+                        block.insertions.contains_key(key_hash)
+                            || block.evictions.contains_key(key_hash)
+                    })
+                })
+        })
+}
+
+/// Every value write in the chunk is a cold write, so it must show up in the cold updates from
+/// the same chunk.
+fn cold_updates_cover_writes(
+    cold_updates: &ColdStateUpdates,
+    updates: &BatchedStateUpdateRefs,
+) -> bool {
+    cold_updates
+        .shards
+        .iter()
+        .zip(updates.shards.iter())
+        .all(|(blocks, shard)| {
+            let written: HashSet<_> = blocks
+                .iter()
+                .flatten()
+                .map(|write| &write.key_hash)
+                .collect();
+            shard
+                .iter()
+                .filter(|(_k, u)| u.state_op.as_state_value_opt().is_some())
+                .all(|(k, _u)| written.contains(k.crypto_hash_ref()))
+        })
 }
 
 struct HotProvableStateSummary<'a, 'db> {
@@ -286,7 +355,8 @@ impl<'a, 'db> ColdProvableStateSummary<'a, 'db> {
 pub struct ProvableStateSummary<'db> {
     #[deref]
     state_summary: StateSummary,
-    db: &'db (dyn DbReader + Sync),
+    db: &'db (dyn CheckpointStateReader + Sync),
+    full_proof_one_in: usize,
 }
 
 impl<'db> ProvableStateSummary<'db> {
@@ -294,8 +364,20 @@ impl<'db> ProvableStateSummary<'db> {
         Ok(Self::new(db.get_persisted_state_summary()?, db))
     }
 
-    pub fn new(state_summary: StateSummary, db: &'db (dyn DbReader + Sync)) -> Self {
-        Self { state_summary, db }
+    pub fn new(state_summary: StateSummary, db: &'db (dyn CheckpointStateReader + Sync)) -> Self {
+        Self {
+            state_summary,
+            db,
+            full_proof_one_in: 10000,
+        }
+    }
+
+    /// Lets tests exercise the full proof path more often.
+    pub fn with_full_proof_one_in(self, full_proof_one_in: usize) -> Self {
+        Self {
+            full_proof_one_in,
+            ..self
+        }
     }
 
     fn get_proof(
@@ -305,8 +387,8 @@ impl<'db> ProvableStateSummary<'db> {
         root_depth: usize,
         use_hot_state: bool,
     ) -> Result<SparseMerkleProofExt> {
-        if rand::random::<usize>().is_multiple_of(10000) {
-            // 1 out of 10000 times, verify a full proof from the root.
+        if rand::random::<usize>().is_multiple_of(self.full_proof_one_in) {
+            // Occasionally verify a full proof from the root.
             if use_hot_state {
                 let (hot_value_opt, proof) =
                     self.db.get_hot_state_value_with_proof_by_version_ext(
@@ -364,7 +446,7 @@ impl ProofRead for ColdProvableStateSummary<'_, '_> {
 }
 
 /// Reads a native tree's proof at a version: the tree's analog of
-/// `DbReader::get_state_proof_by_version_ext`.
+/// `CheckpointStateReader::get_state_proof_by_version_ext`.
 type NativeProofFn = fn(
     &(dyn DbReader + Sync),
     &HashValue,

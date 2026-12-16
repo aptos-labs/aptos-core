@@ -6,9 +6,7 @@ use aptos_gas_algebra::{Gas, GasExpression, InternalGas};
 use aptos_gas_meter::{StandardGasAlgebra, StandardGasMeter};
 use aptos_gas_schedule::{
     gas_feature_versions::{RELEASE_V1_13, RELEASE_V1_45},
-    gas_params::txn::{
-        ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST, SLH_DSA_SHA2_128S_BASE_COST,
-    },
+    gas_params::txn::{ENCRYPTED_TXN_DECRYPTION_BASE_COST, KEYLESS_BASE_COST},
     AptosGasParameters, VMGasParameters,
 };
 use aptos_logger::{enabled, Level};
@@ -156,7 +154,7 @@ pub(crate) fn check_gas(
         InternalGas::zero()
     };
     let slh_dsa_sha2_128s = if txn_metadata.is_slh_dsa_sha2_128s() {
-        SLH_DSA_SHA2_128S_BASE_COST.evaluate(gas_feature_version, &gas_params.vm)
+        txn_gas_params.slh_dsa_verification_cost(gas_feature_version)
     } else {
         InternalGas::zero()
     };

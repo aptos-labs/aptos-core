@@ -11,6 +11,7 @@ use aptos_block_executor::txn_provider::default::DefaultTxnProvider;
 #[cfg(feature = "consensus-only-perf-test")]
 use aptos_block_executor::txn_provider::TxnProvider;
 use aptos_crypto::HashValue;
+use aptos_drop_helper::DEFAULT_DROPPER;
 use aptos_executor_service::{
     local_executor_helper::SHARDED_BLOCK_EXECUTOR,
     remote_executor_client::{get_remote_addresses, REMOTE_SHARDED_BLOCK_EXECUTOR},
@@ -29,6 +30,7 @@ use aptos_storage_interface::state_store::{
     orders::OrderParent,
     positions::PositionParent,
     state::LedgerState,
+    state_update_refs::StateUpdateRefs,
     state_view::cached_state_view::{CachedStateView, PrimingPolicy},
 };
 #[cfg(feature = "consensus-only-perf-test")]
@@ -51,7 +53,6 @@ use aptos_types::{
         AuxiliaryInfoTrait, BlockOutput, PersistedAuxiliaryInfo, Transaction, TransactionOutput,
         TransactionStatus, Version,
     },
-    write_set::{TransactionWrite, WriteSet},
 };
 use aptos_vm::VMBlockExecutor;
 use itertools::Itertools;
@@ -446,7 +447,7 @@ impl Parser {
             let _timer = OTHER_TIMERS.timer_with(&["parse_raw_output__next_epoch_state"]);
             to_commit
                 .is_reconfig()
-                .then(|| Self::ensure_next_epoch_state(&to_commit))
+                .then(|| Self::ensure_next_epoch_state(&to_commit, &base_state_view))
                 .transpose()?
         };
 
@@ -465,13 +466,15 @@ impl Parser {
             },
         )?;
 
-        let (result_state, hot_state_updates) = parent_state.update_with_memorized_reads(
-            base_state_view.persisted_hot_state(),
-            base_state_view.persisted_state(),
-            to_commit.state_update_refs(),
-            base_state_view.memorized_reads(),
-        )?;
-        let state_reads = base_state_view.into_memorized_reads();
+        let (result_state, hot_state_updates, cold_state_updates) = parent_state
+            .update_with_memorized_reads(
+                base_state_view.persisted_hot_state(),
+                base_state_view.persisted_state(),
+                to_commit.state_update_refs(),
+                base_state_view.memorized_reads(),
+            )?;
+        // Dropping the read cache is slow, so leave it to the dropper threads.
+        DEFAULT_DROPPER.schedule_drop(base_state_view.into_memorized_reads());
         // Beside `result_state`: same inputs, same chaining off the parent,
         // and the same split at the inner state checkpoint.
         let positions = DoPositions::run(&to_commit, first_version, parent_positions)?;
@@ -489,8 +492,8 @@ impl Parser {
             .maybe_positions(positions)
             .maybe_orders(orders)
             .maybe_collateral(collateral)
-            .state_reads(state_reads)
             .hot_state_updates(hot_state_updates)
+            .cold_state_updates(cold_state_updates)
             .maybe_block_end_info(block_end_info)
             .maybe_next_epoch_state(next_epoch_state)
             .subscribable_events(Planned::place_holder())
@@ -576,21 +579,33 @@ impl Parser {
         (to_retry, to_discard)
     }
 
-    fn ensure_next_epoch_state(to_commit: &TransactionsWithOutput) -> Result<EpochState> {
+    fn ensure_next_epoch_state(
+        to_commit: &TransactionsToKeep,
+        base_state_view: &CachedStateView,
+    ) -> Result<EpochState> {
+        // The epoch must be bumped by the last transaction, which ends the epoch.
         let last_write_set = to_commit
             .transaction_outputs
             .last()
             .ok_or_else(|| anyhow!("to_commit is empty."))?
             .write_set();
+        let configuration_key = StateKey::on_chain_config::<ConfigurationResource>()?;
+        ensure!(
+            last_write_set.get_write_op(&configuration_key).is_some(),
+            "Configuration resource not written by the last transaction on epoch change"
+        );
 
         let write_set_view = WriteSetStateView {
-            write_set: last_write_set,
+            updates: to_commit.state_update_refs(),
+            base_state_view,
         };
 
         let validator_set = ValidatorSet::fetch_config(&write_set_view)?
-            .ok_or_else(|| anyhow!("ValidatorSet not touched on epoch change"))?;
-        let configuration = ConfigurationResource::fetch_config(&write_set_view)?
-            .ok_or_else(|| anyhow!("Configuration resource not touched on epoch change"))?;
+            .ok_or_else(|| anyhow!("ValidatorSet not found in state at the end of the block"))?;
+        let configuration =
+            ConfigurationResource::fetch_config(&write_set_view)?.ok_or_else(|| {
+                anyhow!("Configuration resource not found in state at the end of the block")
+            })?;
 
         Ok(EpochState::new(
             configuration.epoch(),
@@ -599,8 +614,13 @@ impl Parser {
     }
 }
 
+/// The state at the end of the committed transactions: the latest update to a key across all of
+/// them, falling back to the parent state for keys none of them updated. A VM need not emit a
+/// write for a value it left unchanged (e.g. an unchanged `ValidatorSet` on epoch change), so
+/// looking only at the last transaction's write set is not enough.
 struct WriteSetStateView<'a> {
-    write_set: &'a WriteSet,
+    updates: &'a StateUpdateRefs<'a>,
+    base_state_view: &'a CachedStateView,
 }
 
 impl TStateView for WriteSetStateView<'_> {
@@ -610,10 +630,15 @@ impl TStateView for WriteSetStateView<'_> {
         &self,
         state_key: &Self::Key,
     ) -> aptos_types::state_store::StateViewResult<Option<StateValue>> {
-        Ok(self
-            .write_set
-            .get_write_op(state_key)
-            .and_then(|write_op| write_op.as_state_value()))
+        // `None` for no update or a hotness-only update, which leaves the value unchanged.
+        match self
+            .updates
+            .latest_update(state_key)
+            .and_then(|update| update.state_op.as_state_value_opt())
+        {
+            Some(value) => Ok(value.cloned()),
+            None => self.base_state_view.get_state_value(state_key),
+        }
     }
 
     fn get_usage(&self) -> aptos_types::state_store::StateViewResult<StateStorageUsage> {

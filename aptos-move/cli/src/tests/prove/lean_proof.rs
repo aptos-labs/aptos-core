@@ -7,11 +7,9 @@ use crate::tests::common;
 /// by the `verify` item of the proof file beside its source; a second
 /// function of the file verifies automatically.
 #[test]
+#[ignore = "needs VEREX_ROOT (a verex checkout)"]
 fn prove_lean_proof() {
-    if !move_prover::verex::verifier_available() {
-        eprintln!("skipping prove --lean test: the Verex Move verifier is not built");
-        return;
-    }
+    move_prover::verex::runner().unwrap_or_else(|err| panic!("{err:#}"));
 
     let pkg = common::make_package("lean_proof", &[(
         "lean_proof",
@@ -39,9 +37,6 @@ verex proofs where
 verify square_of_sum by lean =>
   verex_obligations
   all_goals (first | verex_decide | (verex_prepare; all_goals try verex_decide))
-  case aborts_if_1_3 =>
-    have := Int.mul_nonneg ‹0 ≤ a.val + b.val› ‹0 ≤ a.val + b.val›
-    omega
   case ensures_1 =>
     rw [Int.add_mul, Int.mul_add, Int.mul_add, Int.mul_comm b.val a.val, Int.mul_assoc]
     omega

@@ -110,6 +110,17 @@ pub fn run_prover_for_pkg_with_baseline(test_file: &str, path_to_pkg: impl Into<
 /// `move-prover/tests/testsuite.rs`: error message (if any) first, then the
 /// captured diagnostic buffer. An empty baseline means clean verification.
 fn prove_against_baseline(test_file: &str, pkg_path: &Path, options: ProverOptions, tool: &str) {
+    let ordinary_baseline = exp_path(test_file);
+    let baseline = if options.lean {
+        let aptos_core_root = options
+            .aptos_core_root
+            .as_deref()
+            .expect("Verex framework baseline checks have the paired aptos-core root");
+        move_prover::verex::resolve_expectation_baseline(&ordinary_baseline, aptos_core_root)
+            .unwrap_or_else(|err| panic!("failed to resolve Verex baseline: {err:#}"))
+    } else {
+        ordinary_baseline
+    };
     let (mut writer, buf) = DiagWriter::new_buffer();
     let result = options.prove_to(
         &mut writer,
@@ -128,7 +139,7 @@ fn prove_against_baseline(test_file: &str, pkg_path: &Path, options: ProverOptio
         Err(err) => format!("{tool} returns: {err}\n"),
     };
     diags += &String::from_utf8_lossy(buf.lock().unwrap().as_slice());
-    check_baseline(test_file, &diags);
+    check_baseline(test_file, &baseline, &diags);
 }
 
 /// Compute the `.exp` baseline path for a test source file. Pass `file!()`
@@ -157,12 +168,11 @@ fn sanitize_output(s: &str) -> String {
     s.to_string()
 }
 
-/// Compare `output` against the `.exp` baseline next to the given test source.
+/// Compare `output` against the selected `.exp` baseline.
 /// When `UB` (or `UPBL` / `UPDATE_BASELINE`) is set, updates the baseline.
-fn check_baseline(test_file: &str, output: &str) {
-    let baseline = exp_path(test_file);
+fn check_baseline(test_file: &str, baseline: &Path, output: &str) {
     let sanitized = sanitize_output(output);
-    verify_or_update_baseline(&baseline, &sanitized)
+    verify_or_update_baseline(baseline, &sanitized)
         .unwrap_or_else(|e| panic!("baseline mismatch for {}: {}", test_file, e));
 }
 
@@ -197,20 +207,24 @@ fn move_stdlib_prover_tests() {
 }
 
 /// Verify `path_to_pkg` with the Verex verifier (`prove --lean`) and compare
-/// its messages against the `.exp` baseline next to `test_file`. Skips where
-/// the verifier is not built (`third_party/move/lean/verex-move`).
+/// its messages against the `.exp` baseline next to `test_file`. Fails with
+/// the resolver's standard message when `VEREX_ROOT` is unset or invalid, or
+/// when `APTOS_CORE_ROOT` disagrees with this checkout.
 pub fn run_lean_prover_for_pkg_with_baseline(test_file: &str, path_to_pkg: impl Into<String>) {
-    if !move_prover::verex::verifier_available() {
-        eprintln!("skipping Verex prover test: the Verex Move verifier is not built");
-        return;
-    }
+    move_prover::verex::package().unwrap_or_else(|err| panic!("{err:#}"));
+    move_prover::verex::runner().unwrap_or_else(|err| panic!("{err:#}"));
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let aptos_core_root = move_prover::verex::aptos_core_root_for_workspace(&workspace_root)
+        .unwrap_or_else(|err| panic!("{err:#}"));
     let pkg_path = path_in_crate(path_to_pkg);
     let mut options = ProverOptions::default_for_test();
     options.lean = true;
+    options.aptos_core_root = Some(aptos_core_root);
     prove_against_baseline(test_file, &pkg_path, options, "Verex verifier");
 }
 
 #[test]
+#[ignore = "needs VEREX_ROOT (a verex checkout)"]
 fn move_stdlib_lean_prover_tests() {
     run_lean_prover_for_pkg_with_baseline(file!(), "move-stdlib");
 }
