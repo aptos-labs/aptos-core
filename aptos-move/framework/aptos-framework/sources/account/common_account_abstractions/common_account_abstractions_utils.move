@@ -128,7 +128,7 @@ module aptos_framework::common_account_abstractions_utils {
     }
 
     #[test(framework = @0x1)]
-    fun test_elliptic_curve_signatures_enabled_by_default(framework: &signer) {
+    fun test_elliptic_curve_signatures_enabled_when_flag_off(framework: &signer) {
         features::change_feature_flags_for_testing(
             framework,
             vector[],

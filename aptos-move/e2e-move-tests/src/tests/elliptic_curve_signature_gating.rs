@@ -22,7 +22,7 @@ use aptos_language_e2e_tests::{
 };
 use aptos_sdk::types::LocalAccount;
 use aptos_types::{
-    on_chain_config::FeatureFlag,
+    on_chain_config::{FeatureFlag, Features, OnChainConfig},
     transaction::{
         authenticator::{
             AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, MultiKey,
@@ -49,6 +49,12 @@ static AUTHENTICATOR_DATA: &[u8] = &[
     73, 150, 13, 229, 136, 14, 140, 104, 116, 52, 23, 15, 100, 118, 96, 91, 143, 228, 174, 185,
     162, 134, 50, 199, 153, 92, 243, 186, 131, 29, 151, 99, 29, 0, 0, 0, 0,
 ];
+
+fn on_chain_features(h: &MoveHarness) -> Features {
+    Features::fetch_config(h.executor.get_state_view())
+        .expect("failed to read feature flags")
+        .expect("genesis must publish the Features resource")
+}
 
 fn new_harness(disable_ec_sigs: bool) -> MoveHarness {
     let flags = vec![
@@ -229,6 +235,15 @@ fn slh_dsa_sender_with_ed25519_fee_payer_txn(h: &mut MoveHarness) -> SignedTrans
         *fee_payer.address(),
         AccountAuthenticator::ed25519(fee_payer_pk, fee_payer_sig),
     )
+}
+
+#[test]
+fn ec_signatures_enabled_at_genesis() {
+    // Check fresh genesis before the other tests override the flag in new_harness.
+    let h = MoveHarness::new();
+    assert!(
+        !on_chain_features(&h).is_enabled(FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES)
+    );
 }
 
 #[test]
