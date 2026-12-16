@@ -16,8 +16,8 @@ use crate::{
 };
 use aptos_config::config::{Peer, PeerRole};
 use aptos_crypto::{
-    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType, slh_dsa_sha2_128s,
-    x25519, PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
+    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType, ml_dsa_44,
+    slh_dsa_sha2_128s, x25519, PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
 };
 use aptos_genesis::config::HostAndPort;
 use aptos_types::account_address::{
@@ -169,16 +169,16 @@ impl NetworkKeyInputOptions {
     }
 }
 
-/// Generates a `x25519`, `ed25519`, `bls12381` or `slh-dsa-sha2-128s` key.
+/// Generates a `x25519`, `ed25519`, `bls12381`, `slh-dsa-sha2-128s` or `ml-dsa-44` key.
 ///
 /// This can be used for generating an identity.  Two files will be created
 /// `output_file` and `output_file.pub`.  `output_file` will contain the private
 /// key encoded with the `encoding` and `output_file.pub` will contain the public
-/// key encoded with the `encoding`. A `slh-dsa-sha2-128s` key is saved in
-/// AIP-80 form, which requires the `hex` encoding.
+/// key encoded with the `encoding`. A `slh-dsa-sha2-128s` or `ml-dsa-44` key is
+/// saved in AIP-80 form, which requires the `hex` encoding.
 #[derive(Debug, Parser)]
 pub struct GenerateKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s]
+    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s, ml-dsa-44]
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
     /// Vanity prefix that resultant account address should start with, e.g. 0xaceface or d00d. Each
@@ -270,6 +270,10 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for GenerateKey {
                 self.save_params
                     .save_aip_80_key(&private_key, "slh-dsa-sha2-128s")
             },
+            KeyType::MlDsa44 => {
+                let private_key = keygen.generate_ml_dsa_44_private_key();
+                self.save_params.save_aip_80_key(&private_key, "ml-dsa-44")
+            },
         }
     }
 }
@@ -329,7 +333,7 @@ impl GenerateKey {
 /// ```
 #[derive(Debug, Parser)]
 pub struct ExtractPublicKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s]
+    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s, ml-dsa-44]
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
     #[clap(flatten)]
@@ -409,6 +413,21 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for ExtractPublicKey {
                 vec![self.save_params.save_aip_80_material(
                     &key.public_key(),
                     "slh-dsa-sha2-128s public key",
+                    PUBLIC_KEY_EXTENSION,
+                )?]
+            },
+            KeyType::MlDsa44 => {
+                let key = self
+                    .save_params
+                    .encoding_options
+                    .encoding
+                    .decode_key::<ml_dsa_44::PrivateKey>(
+                        "ml-dsa-44 private key",
+                        private_key_bytes,
+                    )?;
+                vec![self.save_params.save_aip_80_material(
+                    &key.public_key(),
+                    "ml-dsa-44 public key",
                     PUBLIC_KEY_EXTENSION,
                 )?]
             },

@@ -4,8 +4,8 @@
 use super::{ed25519_only_error, strip_aip_80_prefix, AccountPublicKey};
 use crate::{CliTypedResult, KeyType};
 use aptos_crypto::{
-    ed25519::Ed25519PrivateKey, encoding_type::EncodingType, slh_dsa_sha2_128s, PrivateKey,
-    ValidCryptoMaterial, ValidCryptoMaterialStringExt,
+    ed25519::Ed25519PrivateKey, encoding_type::EncodingType, ml_dsa_44, slh_dsa_sha2_128s,
+    PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
 };
 use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -17,6 +17,7 @@ use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serializ
 pub enum AccountPrivateKey {
     Ed25519(Ed25519PrivateKey),
     SlhDsaSha2_128s(slh_dsa_sha2_128s::PrivateKey),
+    MlDsa44(ml_dsa_44::PrivateKey),
 }
 
 impl AccountPrivateKey {
@@ -32,6 +33,9 @@ impl AccountPrivateKey {
                 encoding.decode_key(name, key.to_vec())?,
             ));
         }
+        if let Some(key) = strip_aip_80_prefix(&data, ml_dsa_44::PrivateKey::AIP_80_PREFIX) {
+            return Ok(Self::MlDsa44(encoding.decode_key(name, key.to_vec())?));
+        }
         Ok(Self::Ed25519(encoding.decode_key(name, data)?))
     }
 
@@ -44,6 +48,7 @@ impl AccountPrivateKey {
         match self {
             Self::Ed25519(key) => key.to_aip_80_string(),
             Self::SlhDsaSha2_128s(key) => key.to_aip_80_string(),
+            Self::MlDsa44(key) => key.to_aip_80_string(),
         }
     }
 
@@ -51,6 +56,7 @@ impl AccountPrivateKey {
         match self {
             Self::Ed25519(_) => KeyType::Ed25519,
             Self::SlhDsaSha2_128s(_) => KeyType::SlhDsaSha2_128s,
+            Self::MlDsa44(_) => KeyType::MlDsa44,
         }
     }
 
@@ -58,6 +64,7 @@ impl AccountPrivateKey {
         match self {
             Self::Ed25519(key) => AccountPublicKey::Ed25519(key.public_key()),
             Self::SlhDsaSha2_128s(key) => AccountPublicKey::SlhDsaSha2_128s(key.public_key()),
+            Self::MlDsa44(key) => AccountPublicKey::MlDsa44(key.public_key()),
         }
     }
 
@@ -65,7 +72,9 @@ impl AccountPrivateKey {
     pub fn try_into_ed25519(self, purpose: &str) -> CliTypedResult<Ed25519PrivateKey> {
         match self {
             Self::Ed25519(key) => Ok(key),
-            Self::SlhDsaSha2_128s(_) => Err(ed25519_only_error(purpose, self.key_type())),
+            Self::SlhDsaSha2_128s(_) | Self::MlDsa44(_) => {
+                Err(ed25519_only_error(purpose, self.key_type()))
+            },
         }
     }
 }

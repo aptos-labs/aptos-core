@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use super::{assert_private_key_parses, assert_public_key_parses, slh_dsa_key};
+use super::{assert_private_key_parses, assert_public_key_parses, ml_dsa_key, slh_dsa_key};
 use crate::{AccountPrivateKey, AccountPublicKey, CliError};
 use aptos_crypto::PrivateKey;
 use aptos_types::transaction::authenticator::AnyPublicKey;
@@ -17,6 +17,20 @@ fn slh_dsa_public_key_parses_by_aip_80_prefix() {
     assert_public_key_parses(
         AccountPublicKey::SlhDsaSha2_128s(public_key.clone()),
         AnyPublicKey::slh_dsa_sha2_128s(public_key),
+    );
+}
+
+#[test]
+fn ml_dsa_44_private_key_parses_by_aip_80_prefix() {
+    assert_private_key_parses(AccountPrivateKey::MlDsa44(ml_dsa_key()));
+}
+
+#[test]
+fn ml_dsa_44_public_key_parses_by_aip_80_prefix() {
+    let public_key = ml_dsa_key().public_key();
+    assert_public_key_parses(
+        AccountPublicKey::MlDsa44(public_key.clone()),
+        AnyPublicKey::ml_dsa_44(public_key),
     );
 }
 

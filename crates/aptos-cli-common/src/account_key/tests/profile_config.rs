@@ -1,13 +1,18 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use super::{assert_profile_round_trips, slh_dsa_key};
+use super::{assert_profile_round_trips, ml_dsa_key, slh_dsa_key};
 use crate::{AccountPrivateKey, AccountPublicKey, ProfileConfig};
 use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey, ValidCryptoMaterialStringExt};
 
 #[test]
 fn slh_dsa_profile_round_trips() {
     assert_profile_round_trips(AccountPrivateKey::SlhDsaSha2_128s(slh_dsa_key()));
+}
+
+#[test]
+fn ml_dsa_44_profile_round_trips() {
+    assert_profile_round_trips(AccountPrivateKey::MlDsa44(ml_dsa_key()));
 }
 
 #[test]

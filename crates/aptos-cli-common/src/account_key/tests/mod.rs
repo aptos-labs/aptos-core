@@ -5,12 +5,17 @@ mod parse;
 mod profile_config;
 
 use crate::{AccountPrivateKey, AccountPublicKey, PrivateKeyInputOptions, ProfileConfig};
-use aptos_crypto::{encoding_type::EncodingType, slh_dsa_sha2_128s};
+use aptos_crypto::{encoding_type::EncodingType, ml_dsa_44, slh_dsa_sha2_128s};
 use aptos_types::transaction::authenticator::{AnyPublicKey, AuthenticationKey};
 
 fn slh_dsa_key() -> slh_dsa_sha2_128s::PrivateKey {
     let bytes = [7u8; slh_dsa_sha2_128s::PRIVATE_KEY_LENGTH];
     slh_dsa_sha2_128s::PrivateKey::try_from(bytes.as_slice()).unwrap()
+}
+
+fn ml_dsa_key() -> ml_dsa_44::PrivateKey {
+    let bytes = [7u8; ml_dsa_44::PRIVATE_KEY_LENGTH];
+    ml_dsa_44::PrivateKey::try_from(bytes.as_slice()).unwrap()
 }
 
 /// Asserts that `--private-key` with the AIP-80 string of `key` parses to `key`.

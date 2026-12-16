@@ -3,7 +3,7 @@
 
 use crate::smoke_test_environment::SwarmBuilder;
 use aptos::Tool;
-use aptos_crypto::{slh_dsa_sha2_128s, ValidCryptoMaterialStringExt};
+use aptos_crypto::{ml_dsa_44, slh_dsa_sha2_128s, ValidCryptoMaterialStringExt};
 use aptos_forge::{AptosPublicInfo, Swarm};
 use aptos_types::transaction::authenticator::{AnyPublicKey, AuthenticationKey};
 use clap::Parser;
@@ -21,6 +21,15 @@ async fn test_slh_dsa_sha2_128s_account_transfer() {
         AnyPublicKey::slh_dsa_sha2_128s(
             slh_dsa_sha2_128s::PublicKey::from_encoded_string(encoded).unwrap(),
         )
+    })
+    .await
+}
+
+// `--local` simulation blocks on tasks that it spawns, so it needs worker threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ml_dsa_44_account_transfer() {
+    single_key_account_transfer("ml-dsa-44", |encoded| {
+        AnyPublicKey::ml_dsa_44(ml_dsa_44::PublicKey::from_encoded_string(encoded).unwrap())
     })
     .await
 }

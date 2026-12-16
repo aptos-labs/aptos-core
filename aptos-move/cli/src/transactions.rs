@@ -194,6 +194,9 @@ pub fn local_account(
         AccountPrivateKey::SlhDsaSha2_128s(key) => {
             LocalAccount::new_single_key(address, key, sequence_number)
         },
+        AccountPrivateKey::MlDsa44(key) => {
+            LocalAccount::new_single_key(address, key, sequence_number)
+        },
     }
 }
 

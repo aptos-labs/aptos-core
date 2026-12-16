@@ -6,7 +6,7 @@ use crate::{account_address_from_auth_key, CliTypedResult, KeyType};
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature, ED25519_SIGNATURE_LENGTH},
     encoding_type::EncodingType,
-    slh_dsa_sha2_128s, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
+    ml_dsa_44, slh_dsa_sha2_128s, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
 };
 use aptos_types::transaction::{
     authenticator::{AnyPublicKey, AuthenticationKey},
@@ -20,6 +20,7 @@ use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serializ
 pub enum AccountPublicKey {
     Ed25519(Ed25519PublicKey),
     SlhDsaSha2_128s(slh_dsa_sha2_128s::PublicKey),
+    MlDsa44(ml_dsa_44::PublicKey),
 }
 
 impl AccountPublicKey {
@@ -31,6 +32,11 @@ impl AccountPublicKey {
             let key = encoding.decode_key("public key", key.to_vec())?;
             return Ok(Self::SlhDsaSha2_128s(key));
         }
+        if let Some(key) = strip_aip_80_prefix(data, ml_dsa_44::PublicKey::AIP_80_PREFIX) {
+            return Ok(Self::MlDsa44(
+                encoding.decode_key("public key", key.to_vec())?,
+            ));
+        }
         Ok(Self::Ed25519(
             encoding.decode_key("public key", data.to_vec())?,
         ))
@@ -40,6 +46,7 @@ impl AccountPublicKey {
         match self {
             Self::Ed25519(key) => key.to_aip_80_string(),
             Self::SlhDsaSha2_128s(key) => key.to_aip_80_string(),
+            Self::MlDsa44(key) => key.to_aip_80_string(),
         }
     }
 
@@ -47,6 +54,7 @@ impl AccountPublicKey {
         match self {
             Self::Ed25519(_) => KeyType::Ed25519,
             Self::SlhDsaSha2_128s(_) => KeyType::SlhDsaSha2_128s,
+            Self::MlDsa44(_) => KeyType::MlDsa44,
         }
     }
 
@@ -58,6 +66,7 @@ impl AccountPublicKey {
             Self::SlhDsaSha2_128s(key) => {
                 AuthenticationKey::any_key(AnyPublicKey::slh_dsa_sha2_128s(key.clone()))
             },
+            Self::MlDsa44(key) => AuthenticationKey::any_key(AnyPublicKey::ml_dsa_44(key.clone())),
         }
     }
 
@@ -70,7 +79,9 @@ impl AccountPublicKey {
     pub fn try_into_ed25519(self, purpose: &str) -> CliTypedResult<Ed25519PublicKey> {
         match self {
             Self::Ed25519(key) => Ok(key),
-            Self::SlhDsaSha2_128s(_) => Err(ed25519_only_error(purpose, self.key_type())),
+            Self::SlhDsaSha2_128s(_) | Self::MlDsa44(_) => {
+                Err(ed25519_only_error(purpose, self.key_type()))
+            },
         }
     }
 
@@ -90,6 +101,11 @@ impl AccountPublicKey {
                 let signature = [0u8; slh_dsa_sha2_128s::SIGNATURE_LENGTH];
                 let signature = slh_dsa_sha2_128s::Signature::try_from(signature.as_ref())?;
                 SignedTransaction::new_slh_dsa_sha2_128s(raw_txn, key.clone(), signature)
+            },
+            Self::MlDsa44(key) => {
+                let signature = [0u8; ml_dsa_44::SIGNATURE_LENGTH];
+                let signature = ml_dsa_44::Signature::try_from(signature.as_ref())?;
+                SignedTransaction::new_ml_dsa_44(raw_txn, key.clone(), signature)
             },
         })
     }
