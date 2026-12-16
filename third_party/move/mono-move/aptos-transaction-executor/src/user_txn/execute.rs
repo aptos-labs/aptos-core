@@ -79,51 +79,43 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         .with_extensions(extensions);
 
         // ========================== Session run =============================
-        // `run_session` may fail, but the session is finished either way: the
-        // read set `finish` returns is what Block-STM validates a parallel
-        // transaction against, so a discard that skipped it would drop the
-        // transaction's dependencies. Finishing also parks the worker's stack
-        // and heap for reuse.
-        //
-        // TODO(perf): an interrupted session still evacuates its heap; it
-        // could be abandoned instead.
-        let (result, creation_time_usecs) =
-            match read_creation_time_usecs(&mut interp, guard, self.symbols) {
-                Ok(time) => (self.run_session(&mut interp, txn, &txn_data, time), time),
-                Err(ResourceProviderError::Interrupted) => (Err(DiscardReason::Interrupted), 0),
-                Err(e) => (
-                    Err(DiscardReason::InvariantViolation(format!(
-                        "the chain's time is unreadable: {e}"
-                    ))),
-                    0,
-                ),
-            };
-        // A session that ran to its epilogue ran the fee pass. Any other
-        // session's effects are dropped.
-        let finish_mode = match &result {
-            Ok(_) => FinishMode::AfterFeePass,
-            Err(_) => FinishMode::NoFeePass {
-                creation_time_usecs,
+        // A session that commits is finished, which publishes its effects. Any
+        // other session is discarded, which keeps only its reads: Block-STM
+        // validates a discarded parallel transaction against them. Both park
+        // the worker's stack and heap for reuse.
+        match self.run_session(&mut interp, txn, &txn_data) {
+            Ok((status, fee_statement)) => match interp.finish(FinishMode::AfterFeePass) {
+                Ok(effects) => TxnOutcome::Executed {
+                    status,
+                    fee_statement,
+                    effects,
+                },
+                Err(e) => TxnOutcome::Panic(e),
             },
-        };
-        match (result, interp.finish(finish_mode)) {
-            (_, Err(e)) => TxnOutcome::Panic(e),
-            (Err(DiscardReason::Interrupted), Ok(_)) => TxnOutcome::Interrupted,
-            (Ok((status, fee_statement)), Ok(effects)) => TxnOutcome::Executed {
-                status,
-                fee_statement,
-                effects,
+            Err(DiscardReason::Interrupted) => {
+                interp.discard();
+                TxnOutcome::Interrupted
             },
-            (Err(reason), Ok(effects)) => TxnOutcome::Discarded {
+            Err(
+                reason @ (DiscardReason::InvalidSignature
+                | DiscardReason::KeylessValidationFailure(_)
+                | DiscardReason::Unsupported(_)
+                | DiscardReason::Deprecated(_)
+                | DiscardReason::EmptyPayload
+                | DiscardReason::PreExecutionCheck(_)
+                | DiscardReason::InvalidTypeArgument(_)
+                | DiscardReason::Failure { .. }
+                | DiscardReason::InvariantViolation(_)),
+            ) => TxnOutcome::Discarded {
                 reason,
-                effects: Some(effects),
+                effects: Some(interp.discard()),
             },
         }
     }
 
     /// Runs the pre-execution checks, the prologue, the payload, and the
     /// epilogue in one session. Slots the session creates are stamped with
-    /// `creation_time_usecs`.
+    /// the chain's time before the transaction.
     ///
     /// Returns the transaction's status and fee on any path that commits, and a
     /// discard reason on any path that does not. The caller closes the session.
@@ -132,10 +124,17 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         interp: &mut InterpreterContext<'guard>,
         txn: &SignedTransaction,
         txn_data: &TxnMetadata,
-        creation_time_usecs: u64,
     ) -> Result<(ExecutionStatus, FeeStatement), DiscardReason> {
         let guard = self.guard;
         let max_gas = txn_data.max_gas_amount;
+        let creation_time_usecs =
+            read_creation_time_usecs(interp, guard, self.symbols).map_err(|e| match e {
+                ResourceProviderError::Interrupted => DiscardReason::Interrupted,
+                ResourceProviderError::InvariantViolation(_)
+                | ResourceProviderError::VMInternal(_) => DiscardReason::InvariantViolation(
+                    format!("the chain's time is unreadable: {e}"),
+                ),
+            })?;
 
         // ======================== Pre-execution checks ========================
         // Reject what this executor cannot execute, before any Move code runs.

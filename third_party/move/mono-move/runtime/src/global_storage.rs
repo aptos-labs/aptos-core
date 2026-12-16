@@ -841,6 +841,20 @@ impl ResourceReadWriteSet {
         Ok(())
     }
 
+    /// Drops every write, keeping the reads. Nothing in the set points into
+    /// the session heap afterwards.
+    pub(crate) fn clear_writes(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.write = StorageWrite::NotModified;
+            entry.write_bcs_size = 0;
+            entry.state_value_info = StateValueInfo::NotComputed;
+        }
+        self.groups.clear();
+        self.journal.clear();
+        self.checkpoints.clear();
+        self.current_epoch = 0;
+    }
+
     /// Yields each resource group this transaction wrote, by the group's own
     /// key. Final once the session ended. Callers must not depend on the
     /// order.
@@ -1952,6 +1966,49 @@ mod tests {
 
         rws.rollback(1).unwrap();
         assert_eq!(rws.groups.keys().collect::<Vec<_>>(), vec![&group_key(1)]);
+    }
+
+    #[test]
+    fn clear_writes_keeps_only_the_reads() {
+        static GROUP_TY: Type = Type::U8;
+        let (old, new) = (7u64, 8u64);
+        let [modified, created, read] = [1, 2, 3].map(item);
+        let mut rws = read_only([
+            (modified.clone(), stored(&old, metadata(100, 50, 5))),
+            (created.clone(), StorageRead::DoesNotExist { version: None }),
+            (read.clone(), stored(&old, StateValueMetadata::none())),
+        ]);
+        write(&mut rws, &modified, &new);
+        priced_fee_pass(&mut rws);
+        rws.checkpoint();
+        write(&mut rws, &modified, &old);
+        publish(&mut rws, &created, &new);
+        rws.groups.insert(
+            InMemoryStorageKey::resource_group(addr(1), GlobalArenaPtr::from_static(&GROUP_TY)),
+            GroupEntry::default(),
+        );
+        let reads_before = rws.reads_unordered().count();
+
+        rws.clear_writes();
+        assert_eq!(rws.writes_unordered().count(), 0);
+        assert_eq!(rws.reads_unordered().count(), reads_before);
+        assert!(rws.groups.is_empty());
+        assert_eq!(
+            (
+                rws.journal_len(),
+                rws.checkpoint_depth(),
+                rws.current_epoch()
+            ),
+            (0, 0, 0)
+        );
+        for entry in rws.entries.values() {
+            assert!(matches!(entry.write, StorageWrite::NotModified));
+            assert_eq!(entry.write_bcs_size, 0);
+            assert!(matches!(
+                entry.state_value_info,
+                StateValueInfo::NotComputed
+            ));
+        }
     }
 
     #[test]

@@ -101,9 +101,7 @@ impl<'a> AptosTransactionExecutor<'a> {
         match read_creation_time_usecs(&mut interp, self.guard, self.symbols) {
             Ok(creation_time_usecs) => Ok((interp, creation_time_usecs)),
             Err(e) => {
-                // Closing the session is what returns the worker's stack and
-                // heap. The read's failure is the one reported.
-                let _ = discard_system_session(interp);
+                discard_system_session(interp);
                 Err(invariant_violation(format!(
                     "the chain's time is unreadable: {e}"
                 )))
@@ -129,21 +127,10 @@ pub(super) fn system_txn_outcome(
     }
 }
 
-/// Closes a system session whose effects are not published. The block either
-/// aborts or absorbs the failure, so the effects are dropped; finishing is what
-/// returns the worker's stack and heap.
-///
-/// Closing can still fail on its own — evacuation runs here — so the caller
-/// decides what a second failure means.
-pub(super) fn discard_system_session(
-    interp: InterpreterContext<'_>,
-) -> Result<(), VMInternalError> {
-    // The effects are dropped, so the creation time does not matter.
-    interp
-        .finish(FinishMode::NoFeePass {
-            creation_time_usecs: 0,
-        })
-        .map(drop)
+/// Closes a system session whose effects are not published: the block either
+/// aborts or absorbs the failure.
+pub(super) fn discard_system_session(interp: InterpreterContext<'_>) {
+    interp.discard();
 }
 
 /// Calls `0x1::block::<function>` as the VM, with `place` filling the call

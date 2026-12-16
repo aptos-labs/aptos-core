@@ -322,6 +322,8 @@ The fee pass only computes metadata. Charging the fee and paying the refund are 
 
 A session with no fee pass, such as a system transaction, computes metadata once at its end and charges nothing: a new slot has zero deposits, and an existing slot keeps its metadata.
 
+A session whose writes are dropped (a discarded or interrupted transaction, a failed system transaction) is not finished at all. It is discarded: its writes are cleared without being sized, and only its reads are kept.
+
 ## Extensions
 
 This design has three explicit decisions:

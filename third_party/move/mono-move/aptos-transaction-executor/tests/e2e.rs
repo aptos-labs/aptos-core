@@ -2222,6 +2222,52 @@ fn execute_v2_interrupting<S: StateView>(
     (interrupted, output)
 }
 
+/// A transaction the prologue rejects is discarded with its reads, which
+/// Block-STM validates, and with none of its writes.
+#[test]
+fn discarded_transaction_keeps_only_its_reads() {
+    fn check<S: StateView>(state: &S, txn: SignedTransaction) {
+        let global_ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = global_ctx
+            .try_execution_context(0)
+            .expect("execution context is available");
+        let natives = production_natives();
+        let module_provider = StateViewModuleProvider::new(state);
+        let data_provider = StateViewResourceProvider::new(&guard, state);
+        let env = AptosEnvironment::new(state);
+        let usage = state.get_usage().expect("usage is readable");
+        let executor = AptosTransactionExecutor::new(
+            &guard,
+            natives,
+            &module_provider,
+            &data_provider,
+            &NoInterrupts,
+            &env,
+            usage,
+        );
+        let outcome = executor.execute_transaction(
+            &Transaction::UserTransaction(txn),
+            &AuxiliaryInfo::new(PersistedAuxiliaryInfo::None, None),
+        );
+
+        let TxnOutcome::Discarded {
+            effects: Some(effects),
+            ..
+        } = &outcome
+        else {
+            panic!("the transaction was not discarded with effects");
+        };
+        assert!(effects.read_write_set().reads_unordered().count() > 0);
+        assert_eq!(effects.writes_unordered().count(), 0);
+        assert_eq!(effects.written_groups_unordered().count(), 0);
+    }
+
+    let (fx, alice, _bob) = setup();
+    // The sequence number is older than the account's.
+    let txn = script_txn(&alice, "script\n\npublic fun main()\n    ret\n", vec![], 0);
+    check(fx.get_state_view(), txn);
+}
+
 /// A transaction that runs past one interrupt interval is interrupted when the
 /// source asks, and nothing of it can be materialized.
 #[test]

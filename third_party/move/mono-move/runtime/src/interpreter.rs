@@ -260,10 +260,10 @@ pub enum FinishMode {
     /// The session ran the storage fee pass, which computed the metadata of
     /// the slots it wrote. Writes after the pass may not create a slot.
     AfterFeePass,
-    /// The session ran no storage fee pass: a system transaction, or a
-    /// session whose effects are dropped. Nothing is charged. A slot the
-    /// session created has zero deposits and is stamped with
-    /// `creation_time_usecs`, and an existing slot keeps its metadata.
+    /// The session ran no storage fee pass, as a system transaction does.
+    /// Nothing is charged. A slot the session created has zero deposits and is
+    /// stamped with `creation_time_usecs`, and an existing slot keeps its
+    /// metadata.
     NoFeePass { creation_time_usecs: u64 },
 }
 
@@ -1277,6 +1277,44 @@ impl<'guard> InterpreterContext<'guard> {
             #[allow(clippy::arc_with_non_send_sync)]
             heap: std::sync::Arc::new(FrozenHeap::new(evacuated)),
         })
+    }
+
+    /// Consumes the context of a session whose writes are dropped. The
+    /// returned effects hold the session's reads, and no writes or extensions.
+    pub fn discard(self) -> SessionEffects {
+        let Self {
+            loader,
+            read_set: _,
+            gas_meter: _,
+            natives: _,
+            extensions,
+            resource_provider: _,
+            registers: _,
+            stack,
+            heap,
+            root_pool: _,
+            mut read_write_set,
+            reentrancy: _,
+            rng: _,
+            enable_debugging: _,
+        } = self;
+
+        // Writes and extensions are the only pointers into the session heap
+        // that outlive the session.
+        read_write_set.clear_writes();
+        drop(extensions);
+
+        let guard = loader.guard();
+        guard.return_region(heap.into_region());
+        guard.return_region(stack);
+
+        let empty_heap = Heap::from_region(guard.take_region(MAX_ALIGN));
+        SessionEffects {
+            read_write_set,
+            extensions: NativeExtensions::new(),
+            #[allow(clippy::arc_with_non_send_sync)]
+            heap: std::sync::Arc::new(FrozenHeap::new(empty_heap)),
+        }
     }
 
     /// Runs `f` with gas metering suspended: the meter is swapped for an
