@@ -548,6 +548,34 @@ impl Client {
         self.json(response).await
     }
 
+    /// Like `simulate_with_gas_estimation`, but returns the API's JSON without
+    /// decoding it.
+    pub async fn simulate_with_gas_estimation_json(
+        &self,
+        txn: &SignedTransaction,
+        estimate_max_gas_amount: bool,
+        estimate_max_gas_unit_price: bool,
+    ) -> AptosResult<Response<serde_json::Value>> {
+        let txn_payload = bcs::to_bytes(txn)?;
+
+        let url = self.build_path(&format!(
+            "transactions/simulate?estimate_max_gas_amount={}&estimate_gas_unit_price={}",
+            estimate_max_gas_amount, estimate_max_gas_unit_price
+        ))?;
+
+        let response = self
+            .http
+            .send(
+                self.http
+                    .post(url)
+                    .header(CONTENT_TYPE, BCS_SIGNED_TRANSACTION)
+                    .body(txn_payload),
+            )
+            .await?;
+
+        self.json(response).await
+    }
+
     pub async fn simulate_bcs(
         &self,
         txn: &SignedTransaction,
@@ -1106,6 +1134,16 @@ impl Client {
         &self,
         version: u64,
     ) -> AptosResult<Response<Transaction>> {
+        self.json(self.get_transaction_by_version_inner(version).await?)
+            .await
+    }
+
+    /// Like `get_transaction_by_version`, but returns the API's JSON without
+    /// decoding it.
+    pub async fn get_transaction_by_version_json(
+        &self,
+        version: u64,
+    ) -> AptosResult<Response<serde_json::Value>> {
         self.json(self.get_transaction_by_version_inner(version).await?)
             .await
     }

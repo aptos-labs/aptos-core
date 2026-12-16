@@ -7,15 +7,11 @@ use crate::{local_simulation, MoveDebugger, MoveEnv};
 // Re-export from aptos-cli-common to eliminate the duplicate definition.
 pub use aptos_cli_common::ReplayProtectionType;
 use aptos_cli_common::{
-    format_txn_status, get_account_with_state, CliError, CliTypedResult, EncodingOptions,
-    GasOptions, PrivateKeyInputOptions, ProfileOptions, PromptOptions, RestOptions,
-    TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    format_txn_status, get_account_with_state, simulate_with_gas_estimation, AccountPrivateKey,
+    CliError, CliTypedResult, EncodingOptions, GasOptions, PrivateKeyInputOptions, ProfileOptions,
+    PromptOptions, RestOptions, TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
 };
-use aptos_crypto::{
-    ed25519::{Ed25519PrivateKey, Ed25519Signature},
-    hash::CryptoHash,
-    PrivateKey,
-};
+use aptos_crypto::hash::CryptoHash;
 use aptos_resource_viewer::AptosValueAnnotator;
 use aptos_rest_client::Client;
 use aptos_sdk::{transaction_builder::TransactionFactory, types::LocalAccount};
@@ -187,6 +183,20 @@ fn local_materialize_output(vm_output: VMOutput) -> CliTypedResult<TransactionOu
         .map_err(|err| CliError::UnexpectedError(err.to_string()))
 }
 
+/// A local account at `address` that signs with `private_key`.
+pub fn local_account(
+    address: AccountAddress,
+    private_key: AccountPrivateKey,
+    sequence_number: u64,
+) -> LocalAccount {
+    match private_key {
+        AccountPrivateKey::Ed25519(key) => LocalAccount::new(address, key, sequence_number),
+        AccountPrivateKey::SlhDsaSha2_128s(key) => {
+            LocalAccount::new_single_key(address, key, sequence_number)
+        },
+    }
+}
+
 /// Transaction options for the `Simulate` and `Replay` commands.
 ///
 /// A lighter-weight alternative to `TransactionOptions` that provides local
@@ -230,7 +240,7 @@ impl TxnOptions {
 
     /// Retrieves the private key and the associated address
     /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
+    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
         self.private_key_options.extract_private_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
@@ -296,23 +306,18 @@ impl TxnOptions {
         }
         let unsigned_transaction = txn_builder.build();
 
-        let signed_transaction = SignedTransaction::new(
-            unsigned_transaction,
-            sender_public_key,
-            Ed25519Signature::try_from([0u8; 64].as_ref()).unwrap(),
-        );
+        let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let simulated_txn = client
-            .simulate_with_gas_estimation(&signed_transaction, true, false)
-            .await?
-            .into_inner()
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                CliError::UnexpectedError(
-                    "Simulation returned an empty transaction list".to_string(),
-                )
-            })?;
+        let simulated_txn =
+            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    CliError::UnexpectedError(
+                        "Simulation returned an empty transaction list".to_string(),
+                    )
+                })?;
 
         let replay_protector = simulated_txn.request.replay_protector();
         let sequence_number = match &replay_protector {
@@ -396,7 +401,7 @@ impl TxnOptions {
             .with_gas_unit_price(gas_unit_price)
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
-        let sender_account = &mut LocalAccount::new(sender_address, sender_key, sequence_number);
+        let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
         let transaction =
             sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
         let hash = transaction.committed_hash();
