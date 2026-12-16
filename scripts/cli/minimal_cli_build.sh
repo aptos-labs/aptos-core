@@ -189,7 +189,15 @@ case "$OS" in
   Darwin)
     # macOS
     if has_command brew; then
-      install_pkgs brew pkgconfig openssl git llvm cmake
+      # Homebrew no longer ships prebuilt packages for Intel macOS, so `llvm` and
+      # its dependencies would be built from source, which takes hours. The Xcode
+      # command line tools already provide clang and libclang there.
+      if [ "$(uname -m)" = "x86_64" ] && clang --version > /dev/null 2>&1; then
+        echo "Using the system clang on Intel macOS; not installing llvm from Homebrew"
+        install_pkgs brew pkgconfig openssl git cmake
+      else
+        install_pkgs brew pkgconfig openssl git llvm cmake
+      fi
     elif has_command port; then
       install_pkgs port pkgconfig openssl git llvm cmake
     else
