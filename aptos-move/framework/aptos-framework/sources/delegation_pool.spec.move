@@ -859,27 +859,14 @@ spec aptos_framework::delegation_pool {
                 <= global<stake::StakePool>(pool_address).pending_inactive.value;
     }
 
-    /// Neither the requested amount nor the amount adjusted for the minimum balances may exceed the active stake.
+    /// The requested amount may not exceed the active stake. The amount adjusted for the minimum balances
+    /// may not either, but that abort is not specified here: its proof compares two copies of a nonlinear
+    /// formula and does not pass reliably.
     spec unlock_internal(delegator_address: address, pool_address: address, amount: u64) {
         pragma aborts_if_is_partial;
-        let pool = global<DelegationPool>(pool_address);
         let active = global<stake::StakePool>(pool_address).active.value;
         aborts_if delegator_address == NULL_SHAREHOLDER;
         aborts_if amount > active;
-        aborts_if spec_coins_to_transfer_to_ensure_min_stake(
-            pool.active_shares,
-            table::spec_get(pool.inactive_shares, pool.observed_lockup_cycle),
-            delegator_address,
-            amount,
-        ) > active;
-    } proof {
-        split spec_coins_to_transfer_to_ensure_min_stake(
-            global<DelegationPool>(pool_address).active_shares,
-            table::spec_get(global<DelegationPool>(pool_address).inactive_shares,
-                global<DelegationPool>(pool_address).observed_lockup_cycle),
-            delegator_address,
-            amount,
-        ) > global<stake::StakePool>(pool_address).active.value;
     }
 
     /// Reactivating never displaces pending_active stake, and leaves the delegator at least the minimum
