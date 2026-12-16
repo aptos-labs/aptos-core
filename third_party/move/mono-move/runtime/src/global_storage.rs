@@ -281,8 +281,7 @@ impl Entry {
                             metadata: metadata.clone(),
                         }
                     },
-                    // Unreachable once the session ended: a new slot always
-                    // has metadata computed for it.
+                    // A new resource group member has no slot of its own.
                     (
                         StorageRead::DoesNotExist { .. },
                         StateValueInfo::NotComputed | StateValueInfo::Deleted,
@@ -664,6 +663,11 @@ impl ResourceReadWriteSet {
     /// the refund and take them from the gas budget, and pass both to the
     /// epilogue. When the budget does not cover the fee, the caller discards
     /// the transaction after the prologue and rolls back after the payload.
+    ///
+    /// TODO(security): the entries are walked in hash order, so which error
+    /// is returned first differs between nodes when two writes fail. The
+    /// error becomes the transaction's status. Make the order deterministic,
+    /// or map every failure of the pass to one status.
     ///
     /// TODO(correctness): a payload can write a closure whose captured layout
     /// exceeds V1's bounds. Serializing it fails here. V1 fails the payload
@@ -1183,6 +1187,7 @@ mod tests {
     #[derive(Default)]
     struct Provider {
         external: UnorderedMap<InMemoryStorageKey, NonNull<u8>>,
+        group_slots: UnorderedMap<InMemoryStorageKey, GroupSlot>,
     }
 
     impl Provider {
@@ -1193,7 +1198,19 @@ mod tests {
         fn with(key: &InMemoryStorageKey, ptr: NonNull<u8>) -> Self {
             let mut external = UnorderedMap::new();
             external.insert(key.clone(), ptr);
-            Self { external }
+            Self {
+                external,
+                ..Self::default()
+            }
+        }
+
+        fn with_group_slot(group_key: &InMemoryStorageKey, slot: GroupSlot) -> Self {
+            let mut group_slots = UnorderedMap::new();
+            group_slots.insert(group_key.clone(), slot);
+            Self {
+                group_slots,
+                ..Self::default()
+            }
         }
     }
 
@@ -1211,9 +1228,9 @@ mod tests {
 
         fn get_resource_group_slot(
             &self,
-            _group_key: &InMemoryStorageKey,
+            group_key: &InMemoryStorageKey,
         ) -> Result<GroupSlot, ResourceProviderError> {
-            Ok(GroupSlot::default())
+            Ok(self.group_slots.get(group_key).cloned().unwrap_or_default())
         }
     }
 
@@ -2018,7 +2035,7 @@ mod tests {
         let [priced, unpriced, reverted] = [1, 2, 3].map(item);
         let mut rws = read_only([
             (priced.clone(), stored(&old, StateValueMetadata::none())),
-            (unpriced.clone(), stored(&old, stored_metadata.clone())),
+            (unpriced.clone(), stored(&old, StateValueMetadata::none())),
             (reverted.clone(), stored(&old, stored_metadata.clone())),
         ]);
         write(&mut rws, &priced, &new);
@@ -2043,11 +2060,12 @@ mod tests {
             Some(WriteClass::Modification { ptr, bcs_size: 8, metadata: written })
                 if ptr == u64_ptr(&newer) && written == metadata(0, 0, 0)
         ));
-        // Written only after the pass: the metadata in storage.
+        // Written only after the pass: the metadata in storage, which the
+        // pass would have upgraded.
         assert!(matches!(
             class(&rws, &unpriced),
             Some(WriteClass::Modification { bcs_size: 8, metadata: written, .. })
-                if written == stored_metadata
+                if written == StateValueMetadata::none()
         ));
         // Set back to the value in storage: not a write.
         assert!(class(&rws, &reverted).is_none());
@@ -2090,6 +2108,113 @@ mod tests {
             slot: Some(GroupSlot::absent()),
         });
         assert!(finalize(&mut rws).is_err());
+    }
+
+    #[test]
+    fn group_slot_follows_member_deletions_around_the_fee_pass() {
+        let ctx = GlobalContext::with_num_execution_workers(1);
+        let guard = ctx.try_execution_context(0).unwrap();
+        let [group_ty, a_ty, b_ty, c_ty] = ["Group", "A", "B", "C"].map(|name| {
+            let tag = TypeTag::Struct(Box::new(StructTag {
+                address: AccountAddress::ONE,
+                module: Identifier::new("m").unwrap(),
+                name: Identifier::new(name).unwrap(),
+                type_args: vec![],
+            }));
+            intern_type_tag(&tag, &guard).unwrap()
+        });
+        let [a, b, c] = [a_ty, b_ty, c_ty].map(|ty| InMemoryStorageKey::Resource {
+            address: addr(1),
+            ty,
+        });
+        let tag_len = |key: &InMemoryStorageKey| {
+            bcs::serialized_size(&nominal_tag(key.value_ty()).unwrap()).unwrap()
+        };
+        let group_key = InMemoryStorageKey::resource_group(addr(1), group_ty);
+        let size_of = |members: &[(&InMemoryStorageKey, usize)]| {
+            GroupSize::from_members(members.iter().map(|(key, size)| (tag_len(key), *size)))
+        };
+        let stored_group = GroupSlot::stored(
+            size_of(&[(&a, 5), (&b, 4), (&c, 6)]),
+            StateValueMetadata::none(),
+        );
+        let provider = Provider::with_group_slot(&group_key, stored_group.clone());
+
+        // Members read from the group, none written.
+        let members_read = || {
+            let mut rws = ResourceReadWriteSet::new();
+            for (key, size) in [(&a, 5), (&b, 4), (&c, 6)] {
+                rws.entries.insert(key.clone(), Entry {
+                    group: Some(group_ty),
+                    ..entry(
+                        sized_ext_read(fake_ptr(0x80), size),
+                        StorageWrite::NotModified,
+                    )
+                });
+            }
+            rws
+        };
+        let delete = |rws: &mut ResourceReadWriteSet, key: &InMemoryStorageKey| {
+            rws.entries.get_mut(key).unwrap().write = StorageWrite::Deleted { epoch: 0 };
+        };
+        let layouts = ValueLayoutTable::new();
+        // SAFETY (for both helpers): no entry holds a local copy.
+        let pass = |rws: &mut ResourceReadWriteSet, provider: &Provider| {
+            unsafe { rws.record_fee_pass(&layouts, provider, StorageFeeMode::Priced(&PRICES), 9) }
+                .unwrap();
+        };
+        let end = |rws: &mut ResourceReadWriteSet, provider: &Provider| unsafe {
+            rws.finalize_writes(&layouts, provider)
+        };
+
+        // Written by the pass and again after it: the final size, with the
+        // metadata the pass computed.
+        let mut rws = members_read();
+        delete(&mut rws, &a);
+        pass(&mut rws, &provider);
+        let upgraded = GroupSlot::stored(size_of(&[(&b, 4), (&c, 6)]), metadata(0, 0, 0));
+        assert_eq!(rws.groups[&group_key].slot, Some(upgraded));
+        delete(&mut rws, &b);
+        end(&mut rws, &provider).unwrap();
+        let group = &rws.groups[&group_key];
+        assert_eq!(group.slot_before, stored_group);
+        assert_eq!(
+            group.slot,
+            Some(GroupSlot::stored(size_of(&[(&c, 6)]), metadata(0, 0, 0)))
+        );
+
+        // Written only after the pass: the metadata in storage.
+        let mut rws = members_read();
+        pass(&mut rws, &provider);
+        assert!(rws.groups.is_empty());
+        delete(&mut rws, &a);
+        end(&mut rws, &provider).unwrap();
+        let group = &rws.groups[&group_key];
+        assert_eq!(group.slot_before, stored_group);
+        assert_eq!(
+            group.slot,
+            Some(GroupSlot::stored(
+                size_of(&[(&b, 4), (&c, 6)]),
+                StateValueMetadata::none()
+            ))
+        );
+
+        // Emptied after the pass: deleted.
+        let mut rws = members_read();
+        delete(&mut rws, &a);
+        pass(&mut rws, &provider);
+        delete(&mut rws, &b);
+        delete(&mut rws, &c);
+        end(&mut rws, &provider).unwrap();
+        assert_eq!(rws.groups[&group_key].slot, Some(GroupSlot::absent()));
+
+        // The slot served does not hold the members read: no slot is computed.
+        let mut rws = members_read();
+        delete(&mut rws, &a);
+        pass(&mut rws, &Provider::empty());
+        assert_eq!(rws.groups[&group_key].slot, None);
+        end(&mut rws, &Provider::empty()).unwrap();
+        assert_eq!(rws.groups[&group_key].slot, None);
     }
 
     #[test]
