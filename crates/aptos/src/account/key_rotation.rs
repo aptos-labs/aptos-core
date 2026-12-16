@@ -155,7 +155,7 @@ impl CliCommand<RotateSummary> for RotateKey {
         } else {
             let (current_private_key, current_address) = self.txn_options.get_key_and_address()?;
             (
-                Some(current_private_key),
+                Some(current_private_key.try_into_ed25519("Key rotation")?),
                 current_address,
                 self.txn_options.get_public_key()?,
             )
@@ -301,9 +301,9 @@ impl CliCommand<RotateSummary> for RotateKey {
 
         // Create new config.
         let mut new_profile_config = ProfileConfig {
-            public_key: Some(new_public_key),
+            public_key: Some(new_public_key.into()),
             account: Some(current_address),
-            private_key: new_private_key,
+            private_key: new_private_key.map(Into::into),
             derivation_path: new_derivation_path,
             ..self.txn_options.profile_options.profile()?
         };

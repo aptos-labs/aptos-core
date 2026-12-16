@@ -4,7 +4,7 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 
 # Unreleased
 
-- _No changes yet._
+- Add `slh-dsa-sha2-128s` accounts. `aptos key generate --key-type slh-dsa-sha2-128s` writes an AIP-80 key pair, and a `slh-dsa-sha2-128s-priv-` key from a profile, `--private-key` or `--private-key-file` signs transactions, including simulation and `--local`. The account address is derived from the SingleKey authentication key, so `aptos init` accepts such a key. Key rotation, Ledger and other commands that need an Ed25519 key return an error for it.
 
 ## [9.7.0]
 - Deprecate macOS x86_64 (Intel) CLI builds. This release still publishes an Intel binary and prints a deprecation warning on startup. The next macOS CLI release will be Apple Silicon (arm64) only.
