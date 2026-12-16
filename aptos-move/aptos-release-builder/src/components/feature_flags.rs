@@ -183,6 +183,7 @@ pub enum FeatureFlag {
     DisableEagerModuleInitialization,
     CheckPhantomParamsBehindReferences,
     CheckBorrowFieldHandleShape,
+    DisableEllipticCurveAccountSignatures,
 }
 
 fn generate_features_blob(writer: &CodeWriter, data: &[u64]) {
@@ -481,6 +482,9 @@ impl From<FeatureFlag> for AptosFeatureFlag {
             FeatureFlag::CheckBorrowFieldHandleShape => {
                 AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE
             },
+            FeatureFlag::DisableEllipticCurveAccountSignatures => {
+                AptosFeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES
+            },
         }
     }
 }
@@ -705,6 +709,9 @@ impl From<AptosFeatureFlag> for FeatureFlag {
             },
             AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE => {
                 FeatureFlag::CheckBorrowFieldHandleShape
+            },
+            AptosFeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES => {
+                FeatureFlag::DisableEllipticCurveAccountSignatures
             },
         }
     }

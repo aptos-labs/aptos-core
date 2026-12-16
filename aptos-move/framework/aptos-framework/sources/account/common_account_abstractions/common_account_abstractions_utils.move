@@ -1,6 +1,8 @@
 module aptos_framework::common_account_abstractions_utils {
     use aptos_framework::auth_data::AbstractionAuthData;
     use std::chain_id;
+    use std::error;
+    use std::features;
     use std::string_utils;
     use std::transaction_context::{Self, EntryFunctionPayload};
 
@@ -10,6 +12,9 @@ module aptos_framework::common_account_abstractions_utils {
 
     /// Entry function payload is missing.
     const EMISSING_ENTRY_FUNCTION_PAYLOAD: u64 = 1;
+    /// Elliptic-curve account signatures are disabled via the
+    /// `DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES` feature flag.
+    const EELLIPTIC_CURVE_SIGNATURES_DISABLED: u64 = 2;
 
     public(friend) fun network_name(): vector<u8> {
         let chain_id = chain_id::get();
@@ -74,6 +79,16 @@ module aptos_framework::common_account_abstractions_utils {
         *message
     }
 
+    /// Aborts if elliptic-curve account signatures are disabled. Not inlined, so the abort is
+    /// attributed to this module rather than to the calling DAA module.
+    public(friend) fun assert_elliptic_curve_signatures_enabled() {
+        assert!(
+            !features::is_elliptic_curve_account_signatures_disabled(),
+            error::invalid_state(EELLIPTIC_CURVE_SIGNATURES_DISABLED)
+        );
+    }
+
+    /// Each authenticator enforces the feature flags for its own signature scheme.
     public(friend) inline fun daa_authenticate(
         account: signer,
         aa_auth_data: AbstractionAuthData,
@@ -94,6 +109,44 @@ module aptos_framework::common_account_abstractions_utils {
 
     #[test_only]
     use std::string::utf8;
+
+    // Unit tests have no transaction context. Generic dispatch should reach the payload
+    // lookup even when EC signatures are disabled.
+    #[test(framework = @0x1, account = @0xcafe)]
+    #[expected_failure(abort_code = 0x30001, location = aptos_framework::transaction_context)]
+    fun test_daa_dispatch_with_ec_signatures_disabled(framework: &signer, account: signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[
+                features::get_transaction_context_extension_feature(),
+                features::get_disable_elliptic_curve_account_signatures_feature()
+            ],
+            vector[]
+        );
+        let data = aptos_framework::auth_data::create_derivable_auth_data(vector[], vector[], vector[]);
+        daa_authenticate(account, data, |_data, _name| {});
+    }
+
+    #[test(framework = @0x1)]
+    fun test_elliptic_curve_signatures_enabled_by_default(framework: &signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[],
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()]
+        );
+        assert_elliptic_curve_signatures_enabled();
+    }
+
+    #[test(framework = @0x1)]
+    #[expected_failure(abort_code = 0x30002, location = Self)]
+    fun test_elliptic_curve_signatures_disabled(framework: &signer) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()],
+            vector[]
+        );
+        assert_elliptic_curve_signatures_enabled();
+    }
 
     #[test(framework = @0x1)]
     fun test_network_name_mainnet(framework: &signer) {

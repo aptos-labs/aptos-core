@@ -21,6 +21,7 @@ mod confidential_asset;
 mod constructor_args;
 mod cryptoalgebra;
 mod dependencies;
+mod elliptic_curve_signature_gating;
 mod enum_upgrade;
 mod enum_upgrade_fv;
 mod enum_variant_count;

@@ -300,6 +300,24 @@ pub struct AptosVM {
     async_runtime_checks_enabled: bool,
 }
 
+/// Returns true if `signature` is an elliptic-curve account signature that is rejected when
+/// [`FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES`] is enabled.
+///
+/// Passkeys (WebAuthn) and keyless signatures are deliberately excluded, even though they use
+/// elliptic curves too (e.g., secp256r1 ECDSA for passkeys; an ephemeral signature and, for ZK
+/// keyless, a BN254 Groth16 proof). They already have their own feature flags
+/// ([`FeatureFlag::WEBAUTHN_SIGNATURE`], [`FeatureFlag::KEYLESS_ACCOUNTS`] and
+/// [`FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS`]), so they can be turned off separately, and
+/// leaving them out keeps this check simple.
+fn is_disableable_elliptic_curve_signature(signature: &AnySignature) -> bool {
+    match signature {
+        AnySignature::Ed25519 { .. } | AnySignature::Secp256k1Ecdsa { .. } => true,
+        AnySignature::WebAuthn { .. }
+        | AnySignature::Keyless { .. }
+        | AnySignature::SlhDsa_Sha2_128s { .. } => false,
+    }
+}
+
 impl AptosVM {
     /// Creates a new VM instance based on the runtime environment. The VM can then be used by
     /// block executor to create multiple tasks sharing the same execution configurations extracted
@@ -448,7 +466,12 @@ impl AptosVM {
         let slh_dsa_enabled = self
             .features()
             .is_enabled(FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE);
-        if !webauthn_enabled || !slh_dsa_enabled {
+        let ec_sigs_enabled = !self
+            .features()
+            .is_enabled(FeatureFlag::DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES);
+        if !webauthn_enabled || !slh_dsa_enabled || !ec_sigs_enabled {
+            // Note: this also covers the legacy `Ed25519` and `MultiEd25519` account
+            // authenticators, which are converted into `AnySignature::Ed25519` signatures.
             let sk_authenticators = authenticator
                 .to_single_key_authenticators()
                 .map_err(|_| VMStatus::error(StatusCode::INVALID_SIGNATURE, None))?;
@@ -459,6 +482,9 @@ impl AptosVM {
                 if !slh_dsa_enabled
                     && matches!(auth.signature(), AnySignature::SlhDsa_Sha2_128s { .. })
                 {
+                    return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
+                }
+                if !ec_sigs_enabled && is_disableable_elliptic_curve_signature(auth.signature()) {
                     return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
                 }
             }

@@ -1004,6 +1004,20 @@ module std::features {
         is_enabled(DISABLE_EAGER_MODULE_INITIALIZATION)
     }
 
+    /// When enabled, elliptic-curve account signatures are rejected: Ed25519, MultiEd25519 and
+    /// Secp256k1 ECDSA transaction signatures in the VM, and the Ethereum, Solana and Sui
+    /// derivable account abstractions. Passkeys and keyless accounts are not affected.
+    /// Lifetime: permanent
+    const DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES: u64 = 133;
+
+    public fun get_disable_elliptic_curve_account_signatures_feature(): u64 {
+        DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES
+    }
+
+    public fun is_elliptic_curve_account_signatures_disabled(): bool {
+        is_enabled(DISABLE_ELLIPTIC_CURVE_ACCOUNT_SIGNATURES)
+    }
+
     // ============================================================================================
     // Feature Flag Implementation
 

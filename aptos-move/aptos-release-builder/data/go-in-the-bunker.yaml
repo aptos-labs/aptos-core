@@ -1,0 +1,37 @@
+---
+# "Go in the bunker": an emergency proposal for when elliptic-curve cryptography can no longer be
+# trusted (e.g., against a quantum adversary). It changes three feature flags at once:
+#
+#   - enables `disable_elliptic_curve_account_signatures`, which rejects Ed25519, MultiEd25519 and
+#     Secp256k1 ECDSA account signatures, as well as the Ethereum, Solana and Sui derivable
+#     account abstractions;
+#   - disables `keyless_accounts`, i.e., the ZK (Groth16) path of keyless accounts;
+#   - disables `web_authn_signature`, i.e., passkey (WebAuthn) account signatures.
+#
+# It deliberately does not touch `keyless_but_zkless_accounts`: the ZK-less keyless path stays
+# exactly as it was (on or off).
+#
+# WARNING: once this takes effect, only accounts that authenticate in some other way can send
+# transactions, e.g., SLH-DSA, ZK-less keyless or (non-derivable) account abstraction, and each of
+# those only if its own feature flag is enabled. That includes the transactions needed to vote on
+# and execute a governance proposal that undoes this one.
+#
+# This file is excluded from the forge framework upgrade test, which executes every other release
+# YAML in this directory with Ed25519 accounts (see `IGNORED_YAMLS` in
+# testsuite/testcases/src/framework_upgrade.rs).
+remote_endpoint: ~
+name: "go-in-the-bunker"
+proposals:
+  - name: step_1_go_in_the_bunker
+    metadata:
+      title: "Go in the bunker"
+      description: "Emergency: disable elliptic-curve account signatures, the ZK path of keyless accounts and WebAuthn passkey signatures. The ZK-less keyless path is left as is."
+      discussion_url: "https://github.com/aptos-foundation/AIPs/discussions/<?>"
+    execution_mode: MultiStep
+    update_sequence:
+      - FeatureFlag:
+          enabled:
+            - disable_elliptic_curve_account_signatures
+          disabled:
+            - keyless_accounts
+            - web_authn_signature

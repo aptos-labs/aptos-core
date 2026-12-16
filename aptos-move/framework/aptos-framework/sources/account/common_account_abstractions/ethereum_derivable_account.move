@@ -25,7 +25,9 @@
 
 module aptos_framework::ethereum_derivable_account {
     use aptos_framework::auth_data::AbstractionAuthData;
-    use aptos_framework::common_account_abstractions_utils::{network_name, daa_authenticate};
+    use aptos_framework::common_account_abstractions_utils::{
+        assert_elliptic_curve_signatures_enabled, network_name, daa_authenticate
+    };
     use aptos_framework::base16::base16_utf8_to_vec_u8;
     use aptos_std::secp256k1;
     use aptos_std::aptos_hash;
@@ -278,6 +280,7 @@ module aptos_framework::ethereum_derivable_account {
 
     /// Authorization function for domain account abstraction.
     public fun authenticate(account: signer, aa_auth_data: AbstractionAuthData): signer {
+        assert_elliptic_curve_signatures_enabled();
         daa_authenticate(account, aa_auth_data, |auth_data, entry_name| authenticate_auth_data(auth_data, entry_name))
     }
 
@@ -585,5 +588,23 @@ module aptos_framework::ethereum_derivable_account {
             b"localhost:3001"
         );
         deserialize_abstract_public_key(&abstract_public_key);
+    }
+
+    #[test_only]
+    use std::features;
+
+    #[test(framework = @0x1, account = @0xcafe)]
+    #[expected_failure(abort_code = 0x30002, location = aptos_framework::common_account_abstractions_utils)]
+    fun test_authenticate_aborts_when_elliptic_curve_signatures_disabled(
+        framework: &signer,
+        account: signer
+    ) {
+        features::change_feature_flags_for_testing(
+            framework,
+            vector[features::get_disable_elliptic_curve_account_signatures_feature()],
+            vector[]
+        );
+        let auth_data = create_derivable_auth_data(vector[], vector[], vector[]);
+        authenticate(account, auth_data);
     }
 }
