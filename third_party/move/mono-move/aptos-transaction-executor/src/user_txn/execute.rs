@@ -33,7 +33,7 @@ use mono_move_core::{
 };
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_natives::TransactionContextExtension;
-use mono_move_runtime::InterpreterContext;
+use mono_move_runtime::{FinishMode, InterpreterContext};
 use move_core_types::language_storage::TypeTag;
 
 impl<'guard> AptosTransactionExecutor<'guard> {
@@ -89,7 +89,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         // could be abandoned instead.
         let (result, creation_time_usecs) =
             match read_creation_time_usecs(&mut interp, guard, self.symbols) {
-                Ok(time) => (self.run_session(&mut interp, txn, &txn_data), time),
+                Ok(time) => (self.run_session(&mut interp, txn, &txn_data, time), time),
                 Err(ResourceProviderError::Interrupted) => (Err(DiscardReason::Interrupted), 0),
                 Err(e) => (
                     Err(DiscardReason::InvariantViolation(format!(
@@ -98,7 +98,15 @@ impl<'guard> AptosTransactionExecutor<'guard> {
                     0,
                 ),
             };
-        match (result, interp.finish(creation_time_usecs)) {
+        // A session that ran to its epilogue ran the fee pass. Any other
+        // session's effects are dropped.
+        let finish_mode = match &result {
+            Ok(_) => FinishMode::AfterFeePass,
+            Err(_) => FinishMode::NoFeePass {
+                creation_time_usecs,
+            },
+        };
+        match (result, interp.finish(finish_mode)) {
             (_, Err(e)) => TxnOutcome::Panic(e),
             (Err(DiscardReason::Interrupted), Ok(_)) => TxnOutcome::Interrupted,
             (Ok((status, fee_statement)), Ok(effects)) => TxnOutcome::Executed {
@@ -114,7 +122,8 @@ impl<'guard> AptosTransactionExecutor<'guard> {
     }
 
     /// Runs the pre-execution checks, the prologue, the payload, and the
-    /// epilogue in one session.
+    /// epilogue in one session. Slots the session creates are stamped with
+    /// `creation_time_usecs`.
     ///
     /// Returns the transaction's status and fee on any path that commits, and a
     /// discard reason on any path that does not. The caller closes the session.
@@ -123,6 +132,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         interp: &mut InterpreterContext<'guard>,
         txn: &SignedTransaction,
         txn_data: &TxnMetadata,
+        creation_time_usecs: u64,
     ) -> Result<(ExecutionStatus, FeeStatement), DiscardReason> {
         let guard = self.guard;
         let max_gas = txn_data.max_gas_amount;
@@ -206,9 +216,6 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         // a failed payload. A failure here discards, as in AptosVM: the
         // epilogue needs the account to bump the sequence number.
         //
-        // TODO(metering): eagarly charge a created slot's storage fee here,
-        // so the payload cannot spend that part of the budget.
-        //
         // TODO(correctness): right now the metered prologue only does account
         // creation, so the transaction is discarded when there is an error.
         //
@@ -222,20 +229,35 @@ impl<'guard> AptosTransactionExecutor<'guard> {
             run_metered_prologue(interp, self.symbols, &signers, txn_data)
         })
         .map_err(|failure| stage_failure(ExecutionStage::MeteredPrologue, failure))?;
+
+        // ===================== Prologue storage fees ========================
+        // The prologue's writes commit whether or not the payload succeeds,
+        // so they are priced here, before the checkpoint. A failure discards
+        // the transaction.
+        self.process_storage_fees(interp, creation_time_usecs)
+            .map_err(|failure| stage_failure(ExecutionStage::MeteredPrologue, failure))?;
+
         // A failed payload rolls back to here, so the effects of both prologue
-        // halves (e.g. nonce insertion, the created account) survive.
+        // halves (e.g. nonce insertion, the created account) survive, with
+        // the sizes and metadata computed above.
         checkpoint(interp)?;
 
         // ========================== User payload ============================
         // An unmetered payload leaves the balance untouched, making the
         // epilogue charge nothing.
-        let payload_result = self.run_metered(interp, |interp| {
-            self.execute_payload(interp, txn_data, &executable, ty_args)
-        });
+        //
+        // The storage fee pass then runs over all writes, the prologue's
+        // included, since the payload may have changed them. If it fails, the
+        // payload failed.
+        let payload_result = self
+            .run_metered(interp, |interp| {
+                self.execute_payload(interp, txn_data, &executable, ty_args)
+            })
+            .and_then(|()| self.process_storage_fees(interp, creation_time_usecs));
         let gas_remaining = interp.gas_balance();
         let gas_used = max_gas.saturating_sub(gas_remaining);
 
-        // TODO(metering): charge gas for global storage writes and events.
+        // TODO(metering): charge gas for events.
 
         // A failed payload keeps only the prologue's effects; the epilogue below
         // still charges the fee.
@@ -340,6 +362,17 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         };
 
         call_result(status)
+    }
+
+    /// Runs the storage fee pass at the executor's prices.
+    fn process_storage_fees(
+        &self,
+        interp: &mut InterpreterContext<'guard>,
+        creation_time_usecs: u64,
+    ) -> Result<(), MoveExecutionFailure> {
+        interp
+            .process_storage_fees(&self.storage_prices, creation_time_usecs)
+            .map_err(MoveExecutionFailure::RuntimeError)
     }
 
     /// Runs `f` metered against the transaction's budget, or unmetered if the

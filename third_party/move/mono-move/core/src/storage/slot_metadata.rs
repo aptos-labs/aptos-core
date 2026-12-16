@@ -7,11 +7,10 @@ use aptos_types::{
     on_chain_config::CurrentTimeMicroseconds, state_store::state_value::StateValueMetadata,
 };
 
-/// Deposit prices for the storage slots transactions write.
+/// Deposit prices for the storage slots transactions write. Zero by default.
 //
-// TODO(metering): the prices are placeholders. Take them from the gas
-// schedule.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// TODO(metering): take the prices from the gas schedule.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SlotMetadataContext {
     /// Deposit for a new slot.
     pub slot_deposit_price: u64,
@@ -19,21 +18,12 @@ pub struct SlotMetadataContext {
     pub byte_deposit_price: u64,
 }
 
-impl Default for SlotMetadataContext {
-    fn default() -> Self {
-        Self {
-            slot_deposit_price: 400_000,
-            byte_deposit_price: 400,
-        }
-    }
-}
-
 impl SlotMetadataContext {
     /// The metadata of a slot written with a value of `new_size` bytes. `old`
     /// is the slot's metadata and value size as read, or [`None`] if the slot
     /// did not exist. A new slot takes a deposit for itself and for its bytes.
-    /// An existing slot keeps its metadata, and its bytes deposit grows with
-    /// the value, up to what its new size costs.
+    /// An existing slot keeps its deposits and creation time, and its bytes
+    /// deposit grows with the value, up to what its new size costs.
     pub fn written_metadata(
         &self,
         old: Option<(&StateValueMetadata, u64)>,
@@ -58,11 +48,9 @@ impl SlotMetadataContext {
             .saturating_sub(old_size)
             .saturating_mul(self.byte_deposit_price);
         let top_up = growth.min(bytes_deposit.saturating_sub(old.bytes_deposit()));
-        if top_up > 0 {
-            metadata
-                .maybe_upgrade()
-                .set_bytes_deposit(old.bytes_deposit().saturating_add(top_up));
-        }
+        metadata
+            .maybe_upgrade()
+            .set_bytes_deposit(old.bytes_deposit().saturating_add(top_up));
         metadata
     }
 }
@@ -112,9 +100,18 @@ mod tests {
         assert_eq!(written(&covered, 20, 24), covered);
         // Grows past a deposit that covers part of the growth.
         assert_eq!(written(&stored(1000, 100, 5), 20, 24), stored(1000, 102, 5));
-        // A slot without metadata gets it once it takes a deposit.
+        // A slot without metadata gets it once it is written.
         let none = StateValueMetadata::none();
         assert_eq!(written(&none, 20, 24), stored(0, 12, 0));
-        assert!(written(&none, 20, 20).is_none());
+        assert_eq!(written(&none, 20, 20), stored(0, 0, 0));
+    }
+
+    #[test]
+    fn default_prices_are_zero() {
+        let ctx = SlotMetadataContext::default();
+        assert_eq!(
+            ctx.written_metadata(None, 20, KEY_SIZE, 77),
+            stored(0, 0, 77)
+        );
     }
 }

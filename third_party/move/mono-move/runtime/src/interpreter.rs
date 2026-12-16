@@ -9,7 +9,7 @@ use crate::{
         ArithOp, ReportedIntValue, RuntimeError, RuntimeInvariantViolation, RuntimeStatus,
         Signedness, VecOp,
     },
-    global_storage::{EntryPtr, GroupEntry, ResourceReadWriteSet, WriteClass},
+    global_storage::{EntryPtr, GroupEntry, ResourceReadWriteSet, StorageFeeMode, WriteClass},
     heap::{
         alloc_or_gc, deep_copy_batch_or_gc, deep_copy_or_gc, deserialize_or_gc,
         evacuate_session_roots,
@@ -58,8 +58,8 @@ use mono_move_core::{
     ErrorLocation, FrameOffset, Function, FunctionDefinitionIndex, FunctionRef, GasMeter,
     IntBinaryOp, IntCastOp, IntNegateOp, IntOperand, IntShiftOp, IntTy, LayoutId, LayoutKind,
     LayoutProvider, MicroOp, PackClosureOp, PreparedModule, ResourceProvider, ShiftOperand,
-    VMInternalError, VMResult, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
-    CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
+    SlotMetadataContext, VMInternalError, VMResult, VecPackOp, VecUnpackOp,
+    CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DESCRIPTOR_ID, CLOSURE_FUNC_REF_OFFSET,
@@ -253,6 +253,18 @@ pub(crate) unsafe fn saved_return_pc(fp: *mut u8) -> (usize, FrameFlag) {
         FrameFlag::Checked
     };
     ((saved_pc & !CHECKED_FRAME_FLAG) as usize, flag)
+}
+
+/// How a session ends.
+pub enum FinishMode {
+    /// The session ran the storage fee pass, which computed the metadata of
+    /// the slots it wrote. Writes after the pass may not create a slot.
+    AfterFeePass,
+    /// The session ran no storage fee pass: a system transaction, or a
+    /// session whose effects are dropped. Nothing is charged. A slot the
+    /// session created has zero deposits and is stamped with
+    /// `creation_time_usecs`, and an existing slot keeps its metadata.
+    NoFeePass { creation_time_usecs: u64 },
 }
 
 /// What a finished transaction leaves behind: the frozen heap, the
@@ -1150,21 +1162,49 @@ impl<'guard> InterpreterContext<'guard> {
         self.gas_meter.balance()
     }
 
+    /// The storage fee pass: computes the size of every value the session has
+    /// written so far, and the metadata of every slot written, with deposits
+    /// at `prices`. Slots the session created are stamped with
+    /// `creation_time_usecs`.
+    ///
+    /// Runs again after more writes, recomputing everything. A rollback
+    /// restores what the pass computed before the checkpoint.
+    ///
+    /// Fails on a written value that cannot be serialized, or if reading the
+    /// slot of a resource group the session wrote fails, which a speculative
+    /// read can cause.
+    pub fn process_storage_fees(
+        &mut self,
+        prices: &SlotMetadataContext,
+        creation_time_usecs: u64,
+    ) -> VMResult<()> {
+        // SAFETY: every read-write-set entry holds initialized values of the
+        // type at its key.
+        unsafe {
+            self.read_write_set.record_fee_pass(
+                self.loader.guard(),
+                self.resource_provider,
+                StorageFeeMode::Priced(prices),
+                creation_time_usecs,
+            )
+        }
+    }
+
     /// Consumes the context, returning the transaction's side effects for
-    /// publication. Slots the session created are stamped with
-    /// `creation_time_usecs`. The effects are copied out of the session heap into a
+    /// publication. The effects are copied out of the session heap into a
     /// buffer sized to what the session allocated, which is then frozen into
     /// them, so every heap pointer they hold stays valid for as long as they
     /// live. Their interned types are not: the effects do not borrow the guard,
     /// so the caller must keep the global arena alive until the effects are
     /// dropped.
     ///
-    /// Fails on a VM bug, on a written value that cannot be serialized, or if
-    /// reading the slot of a resource group the transaction wrote fails, which
-    /// a speculative read can cause. A VM bug during the copy leaves the
-    /// session heap half-forwarded, so nothing is recoverable afterwards and
-    /// the block has to be aborted.
-    pub fn finish(self, creation_time_usecs: u64) -> VMResult<SessionEffects> {
+    /// Fails on a VM bug, on a written value that cannot be serialized, if a
+    /// slot was created after the fee pass, or if reading the slot of a
+    /// resource group the transaction wrote fails, which a speculative read
+    /// can cause. A VM bug during the copy leaves the session heap
+    /// half-forwarded, so nothing is recoverable afterwards and the block has
+    /// to be aborted.
+    pub fn finish(self, mode: FinishMode) -> VMResult<SessionEffects> {
         let Self {
             loader,
             read_set: _,
@@ -1216,12 +1256,19 @@ impl<'guard> InterpreterContext<'guard> {
         // type at its key, now in the evacuated heap, and nothing mutates a
         // written value from here on.
         unsafe {
-            read_write_set.compute_write_sizes_and_metadata(
-                guard,
-                resource_provider,
-                guard.slot_metadata_context(),
-                creation_time_usecs,
-            )
+            match mode {
+                FinishMode::AfterFeePass => {
+                    read_write_set.finalize_writes(guard, resource_provider)
+                },
+                FinishMode::NoFeePass {
+                    creation_time_usecs,
+                } => read_write_set.compute_state_value_infos(
+                    guard,
+                    resource_provider,
+                    StorageFeeMode::Free,
+                    creation_time_usecs,
+                ),
+            }
         }?;
 
         Ok(SessionEffects {

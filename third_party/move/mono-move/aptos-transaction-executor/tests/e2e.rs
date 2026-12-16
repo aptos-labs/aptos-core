@@ -21,7 +21,10 @@ use aptos_language_e2e_tests::{
 };
 use aptos_types::{
     secret_sharing::EvalProof,
-    state_store::StateView,
+    state_store::{
+        state_key::{inner::StateKeyInner, StateKey},
+        StateView,
+    },
     transaction::{
         encrypted_payload::{
             DecryptedPlaintext, DecryptionFailureReason, EncryptedInner, EncryptedPayload,
@@ -36,6 +39,7 @@ use mono_move_aptos_state_view_providers::{StateViewModuleProvider, StateViewRes
 use mono_move_aptos_transaction_executor::{
     production_natives, AptosTransactionExecutor, InterruptSource, NoInterrupts, TxnOutcome,
 };
+use mono_move_core::SlotMetadataContext;
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use move_core_types::{transaction_argument::TransactionArgument, vm_status::StatusCode};
 use std::collections::BTreeMap;
@@ -95,6 +99,21 @@ fn execute_v2_with<S: StateView>(
     execute_v2_in(&guard, state, run)
 }
 
+/// The deposit prices V1 charges, so that the two VMs' metadata can be
+/// compared.
+fn v1_storage_prices(env: &AptosEnvironment) -> SlotMetadataContext {
+    let txn_gas_params = &env
+        .gas_params()
+        .as_ref()
+        .expect("gas parameters are on chain")
+        .vm
+        .txn;
+    SlotMetadataContext {
+        slot_deposit_price: txn_gas_params.storage_fee_per_state_slot.into(),
+        byte_deposit_price: txn_gas_params.storage_fee_per_state_byte.into(),
+    }
+}
+
 /// Like `execute_v2_with`, in an existing execution context.
 fn execute_v2_in<S: StateView>(
     guard: &ExecutionGuard<'_>,
@@ -114,7 +133,8 @@ fn execute_v2_in<S: StateView>(
         &NoInterrupts,
         &env,
         usage,
-    );
+    )
+    .with_storage_prices(v1_storage_prices(&env));
     run(&executor)
         .materialize(
             guard,
@@ -171,6 +191,17 @@ fn compare_outputs(
     v2: &TransactionOutput,
     fee_payer: move_core_types::account_address::AccountAddress,
 ) {
+    compare_outputs_except_metadata_of(v1, v2, fee_payer, |_| false)
+}
+
+/// Like `compare_outputs`, but does not compare the metadata of the slots
+/// `metadata_may_differ` selects.
+fn compare_outputs_except_metadata_of(
+    v1: &TransactionOutput,
+    v2: &TransactionOutput,
+    fee_payer: move_core_types::account_address::AccountAddress,
+    metadata_may_differ: impl Fn(&StateKey) -> bool,
+) {
     let v1_writes: BTreeMap<_, _> = v1.write_set().write_op_iter().collect();
     let v2_writes: BTreeMap<_, _> = v2.write_set().write_op_iter().collect();
 
@@ -196,11 +227,13 @@ fn compare_outputs(
             v2_op.write_op_kind(),
             "write kinds differ for {key:?}"
         );
-        assert_eq!(
-            v1_op.metadata(),
-            v2_op.metadata(),
-            "state value metadata differs for {key:?}"
-        );
+        if !metadata_may_differ(key) {
+            assert_eq!(
+                v1_op.metadata(),
+                v2_op.metadata(),
+                "state value metadata differs for {key:?}"
+            );
+        }
         if v1_op.bytes() == v2_op.bytes() {
             continue;
         }
@@ -296,6 +329,65 @@ fn p2p_transfer_insufficient_balance_aborts_like_v1() {
     assert_eq!(v1_location, v2_location, "abort locations differ");
 
     compare_outputs(&v1_output, &v2_output, *alice.address());
+}
+
+/// A failed orderless transaction keeps the nonce its prologue inserted. The
+/// two VMs agree on everything but that slot's metadata: this executor prices
+/// every write a user transaction commits, and the legacy VM commits a failed
+/// transaction's prologue writes without a storage fee.
+#[test]
+fn failed_orderless_transaction_prices_its_nonce() {
+    let (fx, alice, bob) = setup();
+
+    let payload =
+        aptos_cached_packages::aptos_stdlib::aptos_account_transfer(*bob.address(), u64::MAX)
+            .upgrade_payload_with_fn(true, Some(|| 42));
+    let txn = alice
+        .account()
+        .transaction()
+        .payload(payload)
+        .sequence_number(u64::MAX)
+        // An orderless transaction has to expire soon.
+        .ttl(30)
+        .gas_unit_price(100)
+        .max_gas_amount(1_000_000)
+        .sign();
+
+    let v1_output = fx.execute_transaction(txn.clone());
+    assert!(
+        matches!(
+            v1_output.status(),
+            TransactionStatus::Keep(ExecutionStatus::MoveAbort { .. })
+        ),
+        "v1 did not abort: {:?}",
+        v1_output.status()
+    );
+    let v2_output = execute_v2(fx.get_state_view(), &txn);
+    assert_eq!(
+        without_abort_info(v1_output.status()),
+        without_abort_info(v2_output.status())
+    );
+
+    let is_nonce_slot = |key: &StateKey| matches!(key.inner(), StateKeyInner::TableItem { .. });
+    compare_outputs_except_metadata_of(&v1_output, &v2_output, *alice.address(), is_nonce_slot);
+
+    let nonce_metadata = |output: &TransactionOutput| {
+        let metadata = output
+            .write_set()
+            .write_op_iter()
+            .filter(|(key, _)| is_nonce_slot(key))
+            .map(|(_, op)| op.metadata().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(metadata.len(), 1, "expected one nonce slot");
+        metadata[0].clone()
+    };
+    let (v1_nonce, v2_nonce) = (nonce_metadata(&v1_output), nonce_metadata(&v2_output));
+    assert_eq!(v1_nonce.total_deposit(), 0);
+    assert!(v2_nonce.total_deposit() > 0);
+    assert_eq!(
+        v1_nonce.creation_time_usecs(),
+        v2_nonce.creation_time_usecs()
+    );
 }
 
 /// A transfer that drains the fee payer's entire balance: the payload

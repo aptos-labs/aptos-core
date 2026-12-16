@@ -19,8 +19,8 @@ use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
 use mono_move_natives::{make_all_test_natives, make_all_test_only_and_production_natives};
 use mono_move_runtime::{
-    CallBuilder, CompletedCall, InterpreterContext, InterpreterOptions, ProductionContextFamily,
-    ProductionNativeRegistry, RuntimeStatus, SessionEffects,
+    CallBuilder, CompletedCall, FinishMode, InterpreterContext, InterpreterOptions,
+    ProductionContextFamily, ProductionNativeRegistry, RuntimeStatus, SessionEffects,
 };
 use move_core_types::{
     account_address::AccountAddress, identifier::IdentStr, vm_status::AbortLocation,
@@ -66,7 +66,9 @@ impl<'guard> MonoRunner<'guard> {
     pub fn finish(self) -> VMResult<SessionEffects> {
         // TODO(cleanup): tests have no `0x1::timestamp`, so the slots they
         // create are stamped with time 0.
-        self.interp.finish(0)
+        self.interp.finish(FinishMode::NoFeePass {
+            creation_time_usecs: 0,
+        })
     }
 
     /// Run the entry function once, filling its parameters in order: signer
