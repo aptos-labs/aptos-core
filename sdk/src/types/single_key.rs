@@ -4,7 +4,7 @@
 //! Keys of accounts that sign with a `SingleKey` authenticator.
 
 use crate::{
-    crypto::{hash::CryptoHash, slh_dsa_sha2_128s, PrivateKey, SigningKey},
+    crypto::{hash::CryptoHash, ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, SigningKey},
     types::transaction::authenticator::{
         AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, SingleKeyAuthenticator,
     },
@@ -16,18 +16,21 @@ use serde::Serialize;
 #[derive(Debug)]
 pub enum SingleKeyPrivateKey {
     SlhDsaSha2_128s(slh_dsa_sha2_128s::PrivateKey),
+    MlDsa44(ml_dsa_44::PrivateKey),
 }
 
 impl SingleKeyPrivateKey {
     pub fn public_key(&self) -> AnyPublicKey {
         match self {
             Self::SlhDsaSha2_128s(key) => AnyPublicKey::slh_dsa_sha2_128s(key.public_key()),
+            Self::MlDsa44(key) => AnyPublicKey::ml_dsa_44(key.public_key()),
         }
     }
 
     pub fn sign<T: CryptoHash + Serialize>(&self, message: &T) -> Result<AnySignature> {
         Ok(match self {
             Self::SlhDsaSha2_128s(key) => AnySignature::slh_dsa_sha2_128s(key.sign(message)?),
+            Self::MlDsa44(key) => AnySignature::ml_dsa_44(key.sign(message)?),
         })
     }
 }
@@ -35,6 +38,12 @@ impl SingleKeyPrivateKey {
 impl From<slh_dsa_sha2_128s::PrivateKey> for SingleKeyPrivateKey {
     fn from(key: slh_dsa_sha2_128s::PrivateKey) -> Self {
         Self::SlhDsaSha2_128s(key)
+    }
+}
+
+impl From<ml_dsa_44::PrivateKey> for SingleKeyPrivateKey {
+    fn from(key: ml_dsa_44::PrivateKey) -> Self {
+        Self::MlDsa44(key)
     }
 }
 
@@ -95,9 +104,17 @@ mod tests {
     };
     use rand::rngs::OsRng;
 
-    fn slh_dsa_account() -> LocalAccount {
-        let key = SingleKeyAccountKey::from(slh_dsa_sha2_128s::PrivateKey::generate(&mut OsRng));
+    fn single_key_account<T: Into<SingleKeyPrivateKey>>(key: T) -> LocalAccount {
+        let key = SingleKeyAccountKey::from(key);
         LocalAccount::new_single_key(key.authentication_key().account_address(), key, 0)
+    }
+
+    fn slh_dsa_account() -> LocalAccount {
+        single_key_account(slh_dsa_sha2_128s::PrivateKey::generate(&mut OsRng))
+    }
+
+    fn ml_dsa_account() -> LocalAccount {
+        single_key_account(ml_dsa_44::PrivateKey::generate(&mut OsRng))
     }
 
     fn signer_auth_keys(txn: &SignedTransaction) -> Vec<Option<AuthenticationKey>> {
@@ -126,10 +143,27 @@ mod tests {
     }
 
     #[test]
-    fn slh_dsa_account_signs_multi_agent_and_fee_payer() {
+    fn ml_dsa_44_account_signs_with_single_key_authenticator() {
+        let account = ml_dsa_account();
+        let factory = TransactionFactory::new(ChainId::test());
+        let txn = account.sign_with_transaction_builder(factory.transfer(account.address(), 1));
+
+        txn.verify_signature().unwrap();
+        assert!(matches!(
+            txn.authenticator_ref().sender(),
+            AccountAuthenticator::SingleKey { authenticator }
+                if matches!(authenticator.public_key(), AnyPublicKey::MlDsa44 { .. })
+        ));
+        assert_eq!(signer_auth_keys(&txn), vec![Some(
+            account.authentication_key()
+        )]);
+    }
+
+    #[test]
+    fn single_key_accounts_sign_multi_agent_and_fee_payer() {
         let sender = slh_dsa_account();
         let secondary = LocalAccount::generate(&mut OsRng);
-        let fee_payer = slh_dsa_account();
+        let fee_payer = ml_dsa_account();
         let factory = TransactionFactory::new(ChainId::test());
         let builder = || factory.transfer(sender.address(), 1);
 
