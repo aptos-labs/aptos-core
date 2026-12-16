@@ -19356,6 +19356,7 @@ dependencies = [
  "base64 0.23.1",
  "bcs 0.1.4 (git+https://github.com/aptos-labs/bcs.git?rev=b641d94fd00c7014eb28b48d5649d4db2edfe983)",
  "blake2-rfc",
+ "clap 4.6.7",
  "digest 0.9.0",
  "ethers",
  "futures",

@@ -110,7 +110,8 @@ impl CreateAccountCommand {
         let network_identifier = self.network_args.network_identifier();
         let private_key = self
             .private_key_options
-            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?;
+            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?
+            .try_into_ed25519("Rosetta")?;
 
         client
             .create_account(
@@ -169,7 +170,8 @@ impl TransferCommand {
         let network_identifier = self.network_args.network_identifier();
         let private_key = self
             .private_key_options
-            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?;
+            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?
+            .try_into_ed25519("Rosetta")?;
 
         client
             .transfer(
@@ -223,7 +225,8 @@ impl SetOperatorCommand {
         let network_identifier = self.network_args.network_identifier();
         let private_key = self
             .private_key_options
-            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?;
+            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?
+            .try_into_ed25519("Rosetta")?;
 
         client
             .set_operator(
@@ -276,7 +279,8 @@ impl SetVoterCommand {
         let network_identifier = self.network_args.network_identifier();
         let private_key = self
             .private_key_options
-            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?;
+            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?
+            .try_into_ed25519("Rosetta")?;
 
         client
             .set_voter(
@@ -335,7 +339,8 @@ impl CreateStakePoolCommand {
         let network_identifier = self.network_args.network_identifier();
         let private_key = self
             .private_key_options
-            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?;
+            .extract_private_key(self.encoding_options.encoding, &self.profile_options)?
+            .try_into_ed25519("Rosetta")?;
 
         client
             .create_stake_pool(
