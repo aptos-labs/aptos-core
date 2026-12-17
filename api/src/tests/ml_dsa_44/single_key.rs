@@ -47,7 +47,7 @@ async fn transfer_from_single_key_account(mut context: TestContext) {
     let ed25519_txn = context.account_transfer(&mut account, &other, 5);
     let ml_dsa_txn = ed25519_txn
         .into_raw_transaction()
-        .sign_ml_dsa_44(&private_key, public_key.clone())
+        .sign_ml_dsa_44(&private_key)
         .unwrap()
         .into_inner();
     submit_transfer(&mut context, &ml_dsa_txn, &other).await;
