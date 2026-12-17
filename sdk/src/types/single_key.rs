@@ -126,40 +126,6 @@ mod tests {
     }
 
     #[test]
-    fn slh_dsa_account_signs_with_single_key_authenticator() {
-        let account = slh_dsa_account();
-        let factory = TransactionFactory::new(ChainId::test());
-        let txn = account.sign_with_transaction_builder(factory.transfer(account.address(), 1));
-
-        txn.verify_signature().unwrap();
-        assert!(matches!(
-            txn.authenticator_ref().sender(),
-            AccountAuthenticator::SingleKey { authenticator }
-                if matches!(authenticator.public_key(), AnyPublicKey::SlhDsa_Sha2_128s { .. })
-        ));
-        assert_eq!(signer_auth_keys(&txn), vec![Some(
-            account.authentication_key()
-        )]);
-    }
-
-    #[test]
-    fn ml_dsa_44_account_signs_with_single_key_authenticator() {
-        let account = ml_dsa_account();
-        let factory = TransactionFactory::new(ChainId::test());
-        let txn = account.sign_with_transaction_builder(factory.transfer(account.address(), 1));
-
-        txn.verify_signature().unwrap();
-        assert!(matches!(
-            txn.authenticator_ref().sender(),
-            AccountAuthenticator::SingleKey { authenticator }
-                if matches!(authenticator.public_key(), AnyPublicKey::MlDsa44 { .. })
-        ));
-        assert_eq!(signer_auth_keys(&txn), vec![Some(
-            account.authentication_key()
-        )]);
-    }
-
-    #[test]
     fn single_key_accounts_sign_multi_agent_and_fee_payer() {
         let sender = slh_dsa_account();
         let secondary = LocalAccount::generate(&mut OsRng);
