@@ -327,7 +327,7 @@ pub trait ParseEd25519PrivateKey {
 }
 
 /// Parses a private key from a file or a string, typed by its AIP-80 prefix.
-fn parse_account_private_key(
+pub fn parse_account_private_key(
     encoding: EncodingType,
     private_key_file: Option<PathBuf>,
     private_key: Option<String>,

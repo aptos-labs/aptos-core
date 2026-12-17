@@ -1,14 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+use super::{generate_key, run};
 use crate::smoke_test_environment::SwarmBuilder;
-use aptos::Tool;
 use aptos_crypto::{ml_dsa_44, slh_dsa_sha2_128s, ValidCryptoMaterialStringExt};
 use aptos_forge::{AptosPublicInfo, Swarm};
 use aptos_types::transaction::authenticator::{AnyPublicKey, AuthenticationKey};
-use clap::Parser;
 use move_core_types::account_address::AccountAddress;
-use serde_json::Value;
 use std::str::FromStr;
 use tempfile::TempDir;
 
@@ -82,27 +80,11 @@ async fn create_account(
     key_file: &str,
     parse_public_key: fn(&str) -> AnyPublicKey,
 ) -> AccountAddress {
-    run(&format!(
-        "key generate --key-type {key_type} --output-file {key_file} --assume-yes"
-    ))
-    .await;
-    let encoded_public_key = std::fs::read_to_string(format!("{key_file}.pub")).unwrap();
-    let public_key = parse_public_key(&encoded_public_key);
+    let public_key = parse_public_key(&generate_key(key_type, key_file).await);
     let address = AuthenticationKey::any_key(public_key.clone()).account_address();
     info.create_user_account_with_any_key(&public_key)
         .await
         .unwrap();
     info.mint(address, 10_000_000_000).await.unwrap();
     address
-}
-
-/// Runs `aptos <args>` and returns the `Result` of its JSON output.
-async fn run(args: &str) -> Value {
-    let tool = Tool::try_parse_from(["aptos"].into_iter().chain(args.split_whitespace())).unwrap();
-    let output = tool
-        .execute()
-        .await
-        .unwrap_or_else(|err| panic!("`aptos {args}` failed: {err}"));
-    let mut output: Value = serde_json::from_str(&output).unwrap();
-    output["Result"].take()
 }
