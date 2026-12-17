@@ -648,12 +648,13 @@ impl RawTransaction {
     /// Signs the given `RawTransaction` using ML-DSA-44. Note that this consumes the `RawTransaction` and turns it
     /// into a `SignatureCheckedTransaction`.
     ///
-    /// For a transaction that has just been signed, its signature is expected to be valid.
+    /// For a transaction that has just been signed, its signature is expected to be valid. The
+    /// public key comes from `private_key`, so the two always match.
     pub fn sign_ml_dsa_44(
         self,
         private_key: &ml_dsa_44::PrivateKey,
-        public_key: ml_dsa_44::PublicKey,
     ) -> Result<SignatureCheckedTransaction> {
+        let public_key = ml_dsa_44::PublicKey::from(private_key);
         let signature = private_key.sign(&self)?;
         Ok(SignatureCheckedTransaction(
             SignedTransaction::new_ml_dsa_44(self, public_key, signature),
