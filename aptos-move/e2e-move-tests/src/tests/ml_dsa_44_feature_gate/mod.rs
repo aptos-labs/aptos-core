@@ -4,11 +4,13 @@
 //! The `ML_DSA_44_SIGNATURE` gate on both paths a transaction takes through the VM: validation, as
 //! in mempool, and execution. Execution is checked separately because it repeats the check: a block
 //! can contain a transaction that validation never saw. Each sender is a fresh account that sends 1
-//! octa back to the account that funded it: a SingleKey ML-DSA-44 account, or a 2-of-2 MultiKey
-//! [Ed25519, ML-DSA-44] account that signs with both keys.
+//! octa back to the account that funded it: a SingleKey ML-DSA-44 account, a 2-of-2 MultiKey
+//! [Ed25519, ML-DSA-44] account that signs with both keys, or a 1-of-2 one that signs only with
+//! Ed25519.
 
 mod multi_key;
 mod single_key;
+mod unsigned_key;
 
 use crate::{assert_success, MoveHarness};
 use aptos_cached_packages::aptos_stdlib;

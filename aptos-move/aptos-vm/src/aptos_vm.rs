@@ -77,7 +77,8 @@ use aptos_types::{
     state_store::{state_key::StateKey, StateView, TStateView},
     transaction::{
         authenticator::{
-            AbstractAuthenticationData, AnySignature, AuthenticationProof, TransactionAuthenticator,
+            AbstractAuthenticationData, AccountAuthenticator, AnyPublicKey, AnySignature,
+            AuthenticationProof, TransactionAuthenticator,
         },
         block_epilogue::{BlockEpiloguePayload, FeeDistribution},
         signature_verified_transaction::SignatureVerifiedTransaction,
@@ -443,6 +444,7 @@ impl AptosVM {
                 return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
             }
         }
+        self.check_ml_dsa_44_public_keys(authenticator)?;
 
         let webauthn_enabled = self.features().is_enabled(FeatureFlag::WEBAUTHN_SIGNATURE);
         let slh_dsa_enabled = self
@@ -468,6 +470,40 @@ impl AptosVM {
             }
         }
 
+        Ok(())
+    }
+
+    /// While `ML_DSA_44_SIGNATURE` is off, rejects every ML-DSA-44 public key, including keys
+    /// that do not sign: a MultiKey authenticator carries all keys in its set, and nodes on
+    /// releases without ML-DSA-44 cannot decode them.
+    fn check_ml_dsa_44_public_keys(
+        &self,
+        authenticator: &TransactionAuthenticator,
+    ) -> Result<(), VMStatus> {
+        if self.features().is_enabled(FeatureFlag::ML_DSA_44_SIGNATURE) {
+            return Ok(());
+        }
+        let is_ml_dsa_44 = |key: &AnyPublicKey| matches!(key, AnyPublicKey::MlDsa44 { .. });
+        let has_ml_dsa_44_key = authenticator
+            .all_signers()
+            .iter()
+            .any(|signer| match signer {
+                AccountAuthenticator::SingleKey { authenticator } => {
+                    is_ml_dsa_44(authenticator.public_key())
+                },
+                AccountAuthenticator::MultiKey { authenticator } => authenticator
+                    .public_keys()
+                    .public_keys()
+                    .iter()
+                    .any(is_ml_dsa_44),
+                AccountAuthenticator::Ed25519 { .. }
+                | AccountAuthenticator::MultiEd25519 { .. }
+                | AccountAuthenticator::NoAccountAuthenticator
+                | AccountAuthenticator::Abstract { .. } => false,
+            });
+        if has_ml_dsa_44_key {
+            return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
+        }
         Ok(())
     }
 
