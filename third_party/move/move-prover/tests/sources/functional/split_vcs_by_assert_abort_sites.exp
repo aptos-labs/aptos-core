@@ -1,0 +1,165 @@
+Move prover returns: exiting with verification errors
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:48:5
+   │
+44 │           let s = x + y;
+   │                   ----- abort happened here with execution failure
+   ·
+48 │ ╭     spec two_missing {
+49 │ │         pragma split_vcs_by_assert;
+50 │ │         aborts_if x == 0 with 1;
+51 │ │         aborts_if (x + y) / x + R[a].v > MAX_U64;
+52 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:42: two_missing
+   =         a = <redacted>
+   =         x = <redacted>
+   =         y = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:43: two_missing
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:44: two_missing
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:48:5
+   │
+45 │           let r = borrow_global<R>(a);
+   │                   ------------------- abort happened here with execution failure
+   ·
+48 │ ╭     spec two_missing {
+49 │ │         pragma split_vcs_by_assert;
+50 │ │         aborts_if x == 0 with 1;
+51 │ │         aborts_if (x + y) / x + R[a].v > MAX_U64;
+52 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:42: two_missing
+   =         a = <redacted>
+   =         x = <redacted>
+   =         y = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:43: two_missing
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:44: two_missing
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:45: two_missing
+   =         ABORTED
+
+error: abort code not covered by any of the `aborts_if` or `aborts_with` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:59:5
+   │
+57 │           assert!(x < 10, 2);
+   │           ------ abort happened here with code 0x2
+58 │       }
+59 │ ╭     spec wrong_code {
+60 │ │         pragma split_vcs_by_assert;
+61 │ │         aborts_if x == 0 with 1;
+62 │ │         aborts_if x >= 10 with 5;
+63 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:55: wrong_code
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:56: wrong_code
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:57: wrong_code
+   =         ABORTED
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:90:9
+   │
+90 │         aborts_if x == 3;
+   │         ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:85: never_aborts
+   =         x = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:86: never_aborts
+   =         result = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:90: never_aborts (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:100:5
+    │
+ 98 │           inner(x) + 2
+    │           ------------ abort happened here with execution failure
+ 99 │       }
+100 │ ╭     spec outer_missing {
+101 │ │         pragma split_vcs_by_assert;
+102 │ │         aborts_if x * 2 > MAX_U64;
+103 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:97: outer_missing
+    =         x = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:98: outer_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:94: inner
+    =         x = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:95: inner
+    =         result = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:98: outer_missing
+    =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:109:5
+    │
+107 │           callee(x)
+    │           --------- abort happened here with code 0x0
+108 │       }
+109 │ ╭     spec opaque_missing {
+110 │ │         pragma split_vcs_by_assert;
+111 │ │         aborts_if x == 7 with 3;
+112 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:106: opaque_missing
+    =         x = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:107: opaque_missing
+    =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:127:5
+    │
+119 │               s = s + 100;
+    │                   ------- abort happened here with execution failure
+    ·
+127 │ ╭     spec loop_missing {
+128 │ │         pragma split_vcs_by_assert;
+129 │ │         aborts_if d == 0;
+130 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:115: loop_missing
+    =         n = <redacted>
+    =         d = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:116: loop_missing
+    =         i = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:117: loop_missing
+    =         s = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:121: loop_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:122: loop_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:123: loop_missing
+    =     enter loop, variable(s) i, s havocked and reassigned
+    =         i = <redacted>
+    =         s = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:122: loop_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:123: loop_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:118: loop_missing
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:119: loop_missing
+    =         ABORTED
+
+error: abort code not covered by any of the `aborts_if` or `aborts_with` clauses
+    ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites.move:138:5
+    │
+135 │           assert!(y > 0, 2);
+    │           ------ abort happened here with code 0x2
+    ·
+138 │ ╭     spec codes_only {
+139 │ │         pragma split_vcs_by_assert;
+140 │ │         pragma aborts_if_is_partial;
+141 │ │         aborts_with 1, EXECUTION_FAILURE;
+142 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:133: codes_only
+    =         x = <redacted>
+    =         y = <redacted>
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:134: codes_only
+    =     at tests/sources/functional/split_vcs_by_assert_abort_sites.move:135: codes_only
+    =         ABORTED

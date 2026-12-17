@@ -69,6 +69,10 @@ pub struct ProverOptions {
     /// Whether to consider a function that abort unconditionally as an inconsistency violation
     #[arg(long)]
     pub unconditional_abort_as_inconsistency: bool,
+    /// Whether every function is verified one assertion at a time. Mirrors the backend
+    /// option of the same name, for passes that shape the assertions.
+    #[arg(skip)]
+    pub split_vcs_by_assert: bool,
     /// Whether to run the transformation passes for concrete interpretation (instead of proving)
     #[arg(skip)]
     pub for_interpretation: bool,
@@ -138,6 +142,7 @@ impl Default for ProverOptions {
             sequential_task: false,
             check_inconsistency: false,
             unconditional_abort_as_inconsistency: false,
+            split_vcs_by_assert: false,
             for_interpretation: false,
             skip_loop_analysis: false,
             inference: false,
