@@ -15,10 +15,9 @@ use aptos_types::transaction::{
 fn single_key_transfer(h: &mut MoveHarness) -> SignedTransaction {
     let private_key = ml_dsa_44::PrivateKey::generate_for_testing();
     let public_key = ml_dsa_44::PublicKey::from(&private_key);
-    let sender =
-        AuthenticationKey::any_key(AnyPublicKey::ml_dsa_44(public_key.clone())).account_address();
+    let sender = AuthenticationKey::any_key(AnyPublicKey::ml_dsa_44(public_key)).account_address();
     fund_and_transfer_back(h, sender)
-        .sign_ml_dsa_44(&private_key, public_key)
+        .sign_ml_dsa_44(&private_key)
         .expect("ML-DSA-44 signing must succeed")
         .into_inner()
 }
