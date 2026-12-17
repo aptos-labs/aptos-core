@@ -254,7 +254,7 @@ jobs:
       # mislav/bump-homebrew-formula-action#340, no patch released).
       # dawidd6/action-homebrew-bump-formula wraps `brew bump-formula-pr`,
       # which handles redirects correctly.
-      - uses: dawidd6/action-homebrew-bump-formula@1446dca236b0440c6f02723a3f14f13be2c04ab0 # pin@v7
+      - uses: dawidd6/action-homebrew-bump-formula@346ef10bbd55df1c9c70fbaa6b016d26876eefb1 # pin@v11
         with:
           token: ${{ secrets.APTOS_BOT_GH_PAT_APTOS_CORE_HOMEBREW_BUMPER }}
           formula: aptos
