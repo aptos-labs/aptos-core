@@ -23,6 +23,7 @@ use move_model::{
     pragmas::{
         ABORTS_IF_IS_PARTIAL_PRAGMA, BV_INTERNAL_PRAGMA, CONDITION_ABSTRACT_PROP,
         CONDITION_CONCRETE_PROP, EMITS_IS_PARTIAL_PRAGMA, EMITS_IS_STRICT_PRAGMA,
+        SPLIT_VCS_BY_ASSERT_PRAGMA,
     },
     spec_derivation,
     spec_translator::{ProofAction, SpecTranslator, TranslatedSpec},
@@ -724,6 +725,10 @@ struct Instrumenter<'a> {
     ret_locals: Vec<TempIndex>,
     abort_local: TempIndex,
     abort_label: Label,
+    /// Whether the abort-coverage check is made at each abort site: see `abort_target`.
+    per_site_abort_check: bool,
+    /// The labels handed out by `abort_target`, one per abort site.
+    abort_sites: Vec<Label>,
     can_abort: bool,
     mem_info: &'a BTreeSet<QualifiedInstId<StructId>>,
     /// Transitive memory effects of opaque callees in the original bytecode.
@@ -971,6 +976,8 @@ impl<'a> Instrumenter<'a> {
             ret_locals,
             abort_local,
             abort_label,
+            per_site_abort_check: false,
+            abort_sites: vec![],
             can_abort: false,
             mem_info: &mem_info,
             opaque_callee_modifies,
@@ -1013,6 +1020,12 @@ impl<'a> Instrumenter<'a> {
         if ProverOptions::get(instrumenter.builder.global_env()).inline_spec_lets {
             instrumenter.inline_lets(&mut spec, false);
         }
+        // Inference expects a single abort exit, and interpretation makes no checks.
+        instrumenter.per_site_abort_check = instrumenter.is_verified()
+            && !options.inference
+            && !options.for_interpretation
+            && instrumenter.splits_vcs_by_assert()
+            && instrumenter.abort_verify_asserts(&spec);
         instrumenter.instrument(&spec, &inlined_props);
 
         // Extract split points before consuming the instrumenter.
@@ -1033,6 +1046,35 @@ impl<'a> Instrumenter<'a> {
 
     fn is_verified(&self) -> bool {
         self.builder.data.variant.is_verified()
+    }
+
+    /// Whether this function is verified one assertion at a time: by its pragma, else by the
+    /// option.
+    fn splits_vcs_by_assert(&self) -> bool {
+        let fun_env = self.builder.fun_env;
+        fun_env
+            .module_env
+            .env
+            .is_property_true(&fun_env.get_spec().properties, SPLIT_VCS_BY_ASSERT_PRAGMA)
+            .unwrap_or(self.options.split_vcs_by_assert)
+    }
+
+    /// The label an abort site jumps to.
+    ///
+    /// Normally this is the shared abort exit, where one assertion covers every way the
+    /// function can abort. For a function with many arithmetic abort sites the solver may
+    /// not finish that assertion although it settles each site quickly. So in a function
+    /// that is verified one assertion at a time, and whose abort check asserts something,
+    /// each site gets a label of its own, and
+    /// `generate_abort_block` makes the check there. The obligations are the same.
+    fn abort_target(&mut self) -> Label {
+        if self.per_site_abort_check {
+            let label = self.builder.new_label();
+            self.abort_sites.push(label);
+            label
+        } else {
+            self.abort_label
+        }
     }
 
     fn instrument(
@@ -1210,7 +1252,7 @@ impl<'a> Instrumenter<'a> {
             Abort(id, code, _) => {
                 self.builder.set_loc_from_attr(id);
                 let abort_local = self.abort_local;
-                let abort_label = self.abort_label;
+                let abort_label = self.abort_target();
                 self.builder
                     .emit_with(|id| Assign(id, abort_local, code, AssignKind::Move));
                 self.builder.emit_with(|id| Jump(id, abort_label));
@@ -1223,22 +1265,24 @@ impl<'a> Instrumenter<'a> {
                 // Havoc before `$apply` so the closure's postconditions remain
                 // available after the invocation.
                 self.emit_global_havocs(self.opaque_closure_modifies.clone());
+                let abort_label = self.abort_target();
                 self.builder.emit(Call(
                     id,
                     dests,
                     Invoke,
                     srcs,
-                    Some(AbortAction(self.abort_label, self.abort_local)),
+                    Some(AbortAction(abort_label, self.abort_local)),
                 ));
                 self.can_abort = true;
             },
             Call(id, dests, oper, srcs, _) if oper.can_abort() => {
+                let abort_label = self.abort_target();
                 self.builder.emit(Call(
                     id,
                     dests,
                     oper,
                     srcs,
-                    Some(AbortAction(self.abort_label, self.abort_local)),
+                    Some(AbortAction(abort_label, self.abort_local)),
                 ));
                 self.can_abort = true;
             },
@@ -1411,12 +1455,13 @@ impl<'a> Instrumenter<'a> {
 
         // From here on code differs depending on whether the callee is opaque or not.
         if !callee_env.is_opaque() || self.options.for_interpretation || self.options.inference {
+            let abort_label = self.abort_target();
             self.builder.emit(Call(
                 id,
                 dests,
                 Operation::Function(mid, fid, targs.clone()),
                 srcs,
-                Some(AbortAction(self.abort_label, self.abort_local)),
+                Some(AbortAction(abort_label, self.abort_local)),
             ));
             self.can_abort = true;
         } else {
@@ -1510,7 +1555,7 @@ impl<'a> Instrumenter<'a> {
             );
             if let Some(abort_cond_temp) = abort_cond_temp_opt {
                 let abort_local = self.abort_local;
-                let abort_label = self.abort_label;
+                let abort_label = self.abort_target();
                 let no_abort_label = self.builder.new_label();
                 let abort_here_label = self.builder.new_label();
                 self.builder
@@ -2709,11 +2754,32 @@ impl<'a> Instrumenter<'a> {
         use Bytecode::*;
         // Set the location to the function and emit label.
         let fun_loc = self.builder.fun_env.get_loc().at_end();
-        self.builder.set_loc(fun_loc);
+        self.builder.set_loc(fun_loc.clone());
         let abort_label = self.abort_label;
+
+        if self.per_site_abort_check {
+            // Soundness rests on this: an abort which reached the shared exit directly would
+            // not be checked at all.
+            assert!(
+                !self
+                    .builder
+                    .data
+                    .code
+                    .iter()
+                    .any(|bc| bc.branch_dests().contains(&abort_label)),
+                "abort site bypasses its abort-coverage check"
+            );
+        }
+        for site_label in std::mem::take(&mut self.abort_sites) {
+            self.builder.emit_with(|id| Label(id, site_label));
+            self.generate_abort_verify(spec);
+            self.builder.set_loc(fun_loc.clone());
+            self.builder.emit_with(|id| Jump(id, abort_label));
+        }
+
         self.builder.emit_with(|id| Label(id, abort_label));
 
-        if self.is_verified() {
+        if self.is_verified() && !self.per_site_abort_check {
             self.generate_abort_verify(spec);
         }
 
@@ -2722,8 +2788,24 @@ impl<'a> Instrumenter<'a> {
         self.builder.emit_with(|id| Abort(id, abort_local, None));
     }
 
+    /// Whether `generate_abort_verify` asserts anything for `spec`. Mirrors its two guards:
+    /// `aborts_condition` is `Some` iff `aborts` is non-empty, and `aborts_code_condition`
+    /// is `Some` iff `aborts` or some `aborts_with` code list is non-empty.
+    fn abort_verify_asserts(&self, spec: &TranslatedSpec) -> bool {
+        let is_partial = self
+            .builder
+            .fun_env
+            .is_pragma_true(ABORTS_IF_IS_PARTIAL_PRAGMA, || false);
+        let asserts_coverage = !is_partial && !spec.aborts.is_empty();
+        let asserts_code = spec.has_aborts_code_specs()
+            && (!spec.aborts.is_empty()
+                || spec.aborts_with.iter().any(|(_, codes)| !codes.is_empty()));
+        asserts_coverage || asserts_code
+    }
+
     /// Generates verification conditions for abort block.
     fn generate_abort_verify(&mut self, spec: &TranslatedSpec) {
+        let mut asserted = false;
         // The aggregate is a disjunction over all `aborts_if`; it is boundary language
         // only when some clause travels, i.e. is not `[concrete]`.
         let aborts_travel = spec
@@ -2756,6 +2838,7 @@ impl<'a> Instrumenter<'a> {
                 self.builder.set_loc_and_vc_info(loc, ABORT_NOT_COVERED);
                 self.builder.emit_with(move |id| Prop(id, Assert, cond));
                 self.tag_contract_prop(tag);
+                asserted = true;
             }
         }
 
@@ -2770,8 +2853,10 @@ impl<'a> Instrumenter<'a> {
                 self.builder
                     .emit_with(move |id| Prop(id, Assert, code_cond));
                 self.tag_contract_prop(tag);
+                asserted = true;
             }
         }
+        debug_assert_eq!(asserted, self.abort_verify_asserts(spec));
     }
 
     /// Generates an abort condition for assumption in opaque calls. This returns a temporary

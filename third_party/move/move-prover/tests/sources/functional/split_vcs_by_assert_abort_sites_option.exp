@@ -1,0 +1,58 @@
+Move prover returns: exiting with verification errors
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:16:5
+   │
+14 │           (x + y) / x + z
+   │           ------- abort happened here with execution failure
+15 │       }
+16 │ ╭     spec by_option {
+17 │ │         aborts_if x == 0 with 1;
+18 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:12: by_option
+   =         x = <redacted>
+   =         y = <redacted>
+   =         z = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:13: by_option
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:14: by_option
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:16:5
+   │
+14 │           (x + y) / x + z
+   │           --------------- abort happened here with execution failure
+15 │       }
+16 │ ╭     spec by_option {
+17 │ │         aborts_if x == 0 with 1;
+18 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:12: by_option
+   =         x = <redacted>
+   =         y = <redacted>
+   =         z = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:13: by_option
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:14: by_option
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:35:5
+   │
+33 │           (x + y) / x + z
+   │           --------------- abort happened here with execution failure
+34 │       }
+35 │ ╭     spec turned_off {
+36 │ │         pragma split_vcs_by_assert = false;
+37 │ │         aborts_if x == 0 with 1;
+38 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:31: turned_off
+   =         x = <redacted>
+   =         y = <redacted>
+   =         z = <redacted>
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:32: turned_off
+   =     at tests/sources/functional/split_vcs_by_assert_abort_sites_option.move:33: turned_off
+   =         ABORTED

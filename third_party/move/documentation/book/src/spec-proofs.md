@@ -295,6 +295,8 @@ spec drain {
 
 Each condition is checked assuming the conditions before it (in program order), unless Boogie's `/subsumption` option is set to a value other than its default. What must be proved does not change.
 
+Abort coverage is checked once for each place where the function can abort, such as an `abort`, an arithmetic operation, or a call. Each place whose abort is not covered by the `aborts_if` clauses, or whose abort code is not listed, is reported as an error of its own. Without the pragma, all these places are checked together, and one error is reported.
+
 `proof { split e; }` divides the inputs into cases and checks all conditions for each case. The pragma divides the conditions. The two can be combined.
 
 Use it when a function verifies slowly or unreliably and has many conditions. It does not help when a single condition is hard. Do not use it on a function that verifies reliably without it.
