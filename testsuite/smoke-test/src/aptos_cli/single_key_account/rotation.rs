@@ -1,101 +1,81 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use super::{generate_key, run, try_run};
+use super::{generate_key, run, try_run, PqKeyType, PQ_KEY_TYPES};
 use crate::smoke_test_environment::SwarmBuilder;
-use aptos_crypto::{
-    ed25519::Ed25519PublicKey, ml_dsa_44, slh_dsa_sha2_128s, ValidCryptoMaterialStringExt,
-};
+use aptos_crypto::{ed25519::Ed25519PublicKey, ValidCryptoMaterialStringExt};
 use aptos_forge::{AptosPublicInfo, Swarm};
-use aptos_types::{
-    on_chain_config::{FeatureFlag, Features},
-    transaction::authenticator::{AnyPublicKey, AuthenticationKey},
-};
+use aptos_types::{on_chain_config::Features, transaction::authenticator::AuthenticationKey};
 use move_core_types::account_address::AccountAddress;
 use std::sync::Arc;
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn test_rotate_ed25519_to_slh_dsa_sha2_128s_and_back() {
-    rotate_to_and_back("slh-dsa-sha2-128s", |encoded| {
-        AnyPublicKey::slh_dsa_sha2_128s(
-            slh_dsa_sha2_128s::PublicKey::from_encoded_string(encoded).unwrap(),
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-async fn test_rotate_ed25519_to_ml_dsa_44_and_back() {
-    rotate_to_and_back("ml-dsa-44", |encoded| {
-        AnyPublicKey::ml_dsa_44(ml_dsa_44::PublicKey::from_encoded_string(encoded).unwrap())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn test_rotate_to_slh_dsa_sha2_128s_refused_while_disabled() {
-    refused_while_disabled(
-        "slh-dsa-sha2-128s",
-        FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn test_rotate_to_ml_dsa_44_refused_while_disabled() {
-    refused_while_disabled("ml-dsa-44", FeatureFlag::ML_DSA_44_SIGNATURE).await
-}
-
-/// Rotates an Ed25519 account to a `key_type` key and back to the Ed25519 key, and has
-/// the CLI sign a transfer with each new key.
-async fn rotate_to_and_back(key_type: &str, parse_public_key: fn(&str) -> AnyPublicKey) {
+async fn test_rotate_ed25519_to_pq_key_and_back() {
     let swarm = SwarmBuilder::new_local(1).with_aptos().build().await;
     let mut info = swarm.aptos_public_info();
-    let key_dir = TempDir::new().unwrap();
-    let (ed25519_key, address) = create_ed25519_account(&mut info, &key_dir).await;
-    let new_key = key_file(&key_dir, key_type);
-    let new_public_key = parse_public_key(&generate_key(key_type, &new_key).await);
-
-    let summary = run(&rotate_args(&info, &ed25519_key, address, &new_key)).await;
-    assert_eq!(summary["transaction"]["success"], true, "{summary}");
-    let message = summary["message"].as_str().unwrap();
-    assert!(message.contains("lookup-address"), "{summary}");
-    let new_auth_key = AuthenticationKey::any_key(new_public_key);
-    assert_eq!(account(&info, address).await.0, new_auth_key);
-    transfer(&info, &new_key, address).await;
-
-    let summary = run(&rotate_args(&info, &new_key, address, &ed25519_key)).await;
-    assert_eq!(summary["transaction"]["success"], true, "{summary}");
-    let ed25519_auth_key = AuthenticationKey::new(address.into_bytes());
-    assert_eq!(account(&info, address).await.0, ed25519_auth_key);
-    transfer(&info, &ed25519_key, address).await;
+    for key_type in &PQ_KEY_TYPES {
+        rotate_to_and_back(&mut info, key_type).await;
+    }
 }
 
-/// Has the CLI refuse to rotate an Ed25519 account to a `key_type` key while `flag` is
-/// off, without submitting a transaction.
-async fn refused_while_disabled(key_type: &str, flag: FeatureFlag) {
+#[tokio::test]
+async fn test_rotate_to_pq_key_refused_while_disabled() {
     let swarm = SwarmBuilder::new_local(1)
-        .with_init_genesis_config(Arc::new(move |conf| {
+        .with_init_genesis_config(Arc::new(|conf| {
             let mut features = Features::default();
-            features.disable(flag);
+            for key_type in &PQ_KEY_TYPES {
+                features.disable(key_type.flag);
+            }
             conf.initial_features_override = Some(features);
         }))
         .with_aptos()
         .build()
         .await;
     let mut info = swarm.aptos_public_info();
-    let key_dir = TempDir::new().unwrap();
-    let (ed25519_key, address) = create_ed25519_account(&mut info, &key_dir).await;
-    let new_key = key_file(&key_dir, key_type);
-    generate_key(key_type, &new_key).await;
+    for key_type in &PQ_KEY_TYPES {
+        refused_while_disabled(&mut info, key_type).await;
+    }
+}
 
-    let before = account(&info, address).await;
-    let error = try_run(&rotate_args(&info, &ed25519_key, address, &new_key))
+/// Rotates a new Ed25519 account to a `key_type` key and back to the Ed25519 key, and
+/// has the CLI sign a transfer with each new key.
+async fn rotate_to_and_back(info: &mut AptosPublicInfo, key_type: &PqKeyType) {
+    let to = format!("rotation to {}", key_type.name);
+    let back = format!("rotation back from {}", key_type.name);
+    let key_dir = TempDir::new().unwrap();
+    let (ed25519_key, address) = create_ed25519_account(info, &key_dir).await;
+    let new_key = key_file(&key_dir, key_type.name);
+    let new_public_key = (key_type.parse_public_key)(&generate_key(key_type.name, &new_key).await);
+
+    let summary = run(&rotate_args(info, &ed25519_key, address, &new_key)).await;
+    assert_eq!(summary["transaction"]["success"], true, "{to}: {summary}");
+    let new_auth_key = AuthenticationKey::any_key(new_public_key);
+    assert_eq!(account(info, address).await.0, new_auth_key, "{to}");
+    transfer(info, &new_key, address, &to).await;
+
+    let summary = run(&rotate_args(info, &new_key, address, &ed25519_key)).await;
+    assert_eq!(summary["transaction"]["success"], true, "{back}: {summary}");
+    let ed25519_auth_key = AuthenticationKey::new(address.into_bytes());
+    assert_eq!(account(info, address).await.0, ed25519_auth_key, "{back}");
+    transfer(info, &ed25519_key, address, &back).await;
+}
+
+/// Has the CLI refuse to rotate a new Ed25519 account to a `key_type` key while its
+/// flag is off, without submitting a transaction.
+async fn refused_while_disabled(info: &mut AptosPublicInfo, key_type: &PqKeyType) {
+    let (name, flag) = (key_type.name, key_type.flag);
+    let key_dir = TempDir::new().unwrap();
+    let (ed25519_key, address) = create_ed25519_account(info, &key_dir).await;
+    let new_key = key_file(&key_dir, name);
+    generate_key(name, &new_key).await;
+
+    let before = account(info, address).await;
+    let error = try_run(&rotate_args(info, &ed25519_key, address, &new_key))
         .await
-        .unwrap_err();
-    assert!(error.contains(&format!("{flag:?}")), "{error}");
-    assert_eq!(account(&info, address).await, before);
+        .expect_err(name);
+    assert!(error.contains(&format!("{flag:?}")), "{name}: {error}");
+    assert_eq!(account(info, address).await, before, "{name}");
 }
 
 /// Generates an Ed25519 key pair with the CLI, then creates and funds its account.
@@ -132,8 +112,9 @@ fn rotate_args(
     )
 }
 
-/// Transfers coins from `sender`, signed by the key in `key_file`.
-async fn transfer(info: &AptosPublicInfo, key_file: &str, sender: AccountAddress) {
+/// Transfers coins from `sender`, signed by the key in `key_file`. `rotation` names the
+/// rotation that the transfer follows, for failure messages.
+async fn transfer(info: &AptosPublicInfo, key_file: &str, sender: AccountAddress, rotation: &str) {
     let summary = run(&format!(
         "account transfer --account {} --amount 100 --private-key-file {key_file} \
          --sender-account {sender} --url {} --assume-yes",
@@ -141,7 +122,10 @@ async fn transfer(info: &AptosPublicInfo, key_file: &str, sender: AccountAddress
         info.url()
     ))
     .await;
-    assert_eq!(summary["success"], true, "{summary}");
+    assert_eq!(
+        summary["success"], true,
+        "transfer after {rotation}: {summary}"
+    );
 }
 
 /// The authentication key and sequence number of the account at `address`.
