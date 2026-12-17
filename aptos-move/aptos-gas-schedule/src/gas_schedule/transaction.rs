@@ -8,7 +8,7 @@ use crate::{
     gas_schedule::VMGasParameters,
     ver::gas_feature_versions::{
         RELEASE_V1_10, RELEASE_V1_11, RELEASE_V1_12, RELEASE_V1_13, RELEASE_V1_15, RELEASE_V1_26,
-        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50,
+        RELEASE_V1_41, RELEASE_V1_45, RELEASE_V1_50, RELEASE_V1_50_2_SLH_DSA,
     },
 };
 use aptos_gas_algebra::{
@@ -293,6 +293,14 @@ crate::gas_schedule::macros::define_gas_parameters!(
             138_000_000,
         ],
         [
+            slh_dsa_sha2_128s_surcharge: InternalGas,
+            { RELEASE_V1_50_2_SLH_DSA.. => "slh_dsa_sha2_128s.surcharge" },
+            // At 100 octas per gas unit, this adds 1 APT to the execution charge above.
+            // It scales with the submitted gas unit price and follows the same burn and proposer
+            // reward rules as other gas charges.
+            1_000_000 * GAS_SCALING_FACTOR,
+        ],
+        [
             encrypted_txn_decryption_base_cost: InternalGas,
             { RELEASE_V1_45.. => "encrypted_txn_decryption.base" },
             // 120ms e2e decryption latency amortized over 32 txns * 100M internal gas/ms.
@@ -318,6 +326,23 @@ crate::gas_schedule::macros::define_gas_parameters!(
 use gas_params::*;
 
 impl TransactionGasParameters {
+    /// Total gas budget needed to cover SLH-DSA verification.
+    pub fn slh_dsa_verification_cost(&self, gas_feature_version: u64) -> InternalGas {
+        if gas_feature_version < RELEASE_V1_41 {
+            return InternalGas::zero();
+        }
+        self.slh_dsa_sha2_128s_base_cost + self.slh_dsa_verification_surcharge(gas_feature_version)
+    }
+
+    /// The additional SLH-DSA charge outside the execution limit at this gas feature version.
+    pub fn slh_dsa_verification_surcharge(&self, gas_feature_version: u64) -> InternalGas {
+        if gas_feature_version >= RELEASE_V1_50_2_SLH_DSA {
+            self.slh_dsa_sha2_128s_surcharge
+        } else {
+            InternalGas::zero()
+        }
+    }
+
     // TODO(Gas): Right now we are relying on this to avoid div by zero errors when using the all-zero
     //            gas parameters. See if there's a better way we can handle this.
     pub fn scaling_factor(&self) -> GasScalingFactor {
@@ -349,7 +374,39 @@ impl ToUnitWithParams<TransactionGasParameters, InternalGasUnit> for GasUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InitialGasSchedule;
+    use crate::{
+        AptosGasParameters, FromOnChainGasSchedule, InitialGasSchedule, ToOnChainGasSchedule,
+    };
+
+    #[test]
+    fn slh_dsa_surcharge_starts_in_v1_50_2() {
+        let params = AptosGasParameters::initial();
+        for (version, expected_surcharge) in [
+            (RELEASE_V1_50, None),
+            (
+                RELEASE_V1_50_2_SLH_DSA,
+                Some(1_000_000 * GAS_SCALING_FACTOR),
+            ),
+        ] {
+            let entries = params
+                .to_on_chain_gas_schedule(version)
+                .into_iter()
+                .collect();
+            let decoded =
+                AptosGasParameters::from_on_chain_gas_schedule(&entries, version).unwrap();
+            assert_eq!(entries["txn.slh_dsa_sha2_128s.base"], 138_000_000);
+            assert_eq!(
+                entries.get("txn.slh_dsa_sha2_128s.surcharge").copied(),
+                expected_surcharge
+            );
+            assert!(!entries.contains_key("aptos_framework.reflect.resolve_per_byte"));
+            let total = 138_000_000 + expected_surcharge.unwrap_or_default();
+            assert_eq!(
+                decoded.vm.txn.slh_dsa_verification_cost(version),
+                total.into()
+            );
+        }
+    }
 
     /// Encrypted transactions must pay at least 2x the base minimum gas unit price
     /// to reflect their block priority. If governance raises `min_price_per_gas_unit`
