@@ -175,6 +175,7 @@ impl PackageData {
             .iter()
             .map(|(name, addr)| (name.clone(), addr.into_inner()))
             .collect();
+        let experiments = crate::experiment::with_prover_experiments(args.experiments.clone());
         aptos_framework::build_model(
             args.dev_mode,
             // test_mode off: test code is handled separately by run_move_unit_tests.
@@ -189,7 +190,7 @@ impl PackageData {
             Some(args.language_version),
             false,
             aptos_framework::extended_checks::get_all_attribute_names().clone(),
-            args.experiments.clone(),
+            experiments,
             true,  // always build with bytecode
             false, // all_files_as_targets
         )

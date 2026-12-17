@@ -2967,11 +2967,28 @@ fn build_model_for_implementation_comparison(path: &Path) -> Result<GlobalEnv> {
     )])
 }
 
+/// Adds the compiler experiments the Move Prover enables when it builds a model itself.
+///
+/// A model built here is handed to the Boogie pipeline, which accounts for the effects of a
+/// closure whose frame an opaque callee leaves to its call sites. Without the experiment the
+/// model is built under the stricter rule, and a package the prover accepts fails to compile.
+pub(crate) fn with_prover_experiments(mut experiments: Vec<String>) -> Vec<String> {
+    let deferred = move_compiler_v2::Experiment::DEFERRED_CLOSURE_FRAMES;
+    if !experiments
+        .iter()
+        .any(|e| e.split('=').next() == Some(deferred))
+    {
+        experiments.push(deferred.to_string());
+    }
+    experiments
+}
+
 fn build_model_filtered_with_experiments(
     path: &Path,
     target_filter: Option<String>,
     experiments: Vec<String>,
 ) -> Result<GlobalEnv> {
+    let experiments = with_prover_experiments(experiments);
     aptos_framework::build_model(
         true,
         false,
