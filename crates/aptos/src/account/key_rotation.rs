@@ -1,25 +1,33 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::common::types::{
-    account_address_from_auth_key, account_address_from_public_key, AuthenticationKeyInputOptions,
-    CliCommand, CliConfig, CliError, CliTypedResult, ConfigSearchMode, EncodingOptions,
-    ExtractEd25519PublicKey, HardwareWalletOptions, ParseEd25519PrivateKey, ProfileConfig,
-    ProfileOptions, PublicKeyInputOptions, RestOptions, TransactionOptions, TransactionOptionsExt,
-    TransactionSummary,
+use crate::common::{
+    types::{
+        account_address_from_auth_key, account_address_from_public_key,
+        AuthenticationKeyInputOptions, CliCommand, CliConfig, CliError, CliTypedResult,
+        ConfigSearchMode, EncodingOptions, ExtractEd25519PublicKey, HardwareWalletOptions,
+        ProfileConfig, ProfileOptions, PublicKeyInputOptions, RestOptions, TransactionOptions,
+        TransactionOptionsExt, TransactionSummary,
+    },
+    utils::get_feature_flag,
 };
 use aptos_cached_packages::aptos_stdlib;
+use aptos_cli_common::{parse_account_private_key, AccountPrivateKey, AccountPublicKey};
 use aptos_crypto::{
-    ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
+    ed25519::{Ed25519PublicKey, Ed25519Signature},
     encoding_type::EncodingType,
-    PrivateKey, SigningKey,
+    SigningKey,
 };
 use aptos_ledger;
 use aptos_rest_client::{error::RestError, Client};
 use aptos_types::{
     account_address::AccountAddress,
     account_config::{RotationProofChallenge, CORE_CODE_ADDRESS},
-    transaction::authenticator::AuthenticationKey,
+    on_chain_config::FeatureFlag,
+    transaction::{
+        authenticator::{AnyPublicKey, AuthenticationKey, Scheme},
+        TransactionPayload,
+    },
 };
 use async_trait::async_trait;
 use clap::{Args, Parser};
@@ -37,6 +45,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// If you wish to rotate from a ledger wallet, it must have its own
 /// profile. If you wish to rotate to a ledger wallet, specify the new
 /// derivation path or index accordingly.
+///
+/// The new key can be an Ed25519, an SLH-DSA-SHA2-128s or an ML-DSA-44
+/// key. The CLI refuses a key whose signatures the network does not
+/// accept yet.
 #[derive(Debug, Parser)]
 pub struct RotateKey {
     #[clap(flatten)]
@@ -53,10 +65,16 @@ pub struct RotateKey {
 #[group(required = true, multiple = false)]
 pub(crate) struct NewAuthKeyOptions {
     /// File name that contains the new private key encoded in the type from `--encoding`
+    ///
+    /// An AIP-80 prefix such as `slh-dsa-sha2-128s-priv-` may precede the key.
+    /// Without a prefix, the key is Ed25519.
     #[clap(long, value_parser)]
     pub(crate) new_private_key_file: Option<PathBuf>,
 
     /// New private key encoded in the type from `--encoding`
+    ///
+    /// An AIP-80 prefix such as `slh-dsa-sha2-128s-priv-` may precede the key.
+    /// Without a prefix, the key is Ed25519.
     #[clap(long)]
     pub(crate) new_private_key: Option<String>,
 
@@ -86,15 +104,13 @@ pub(crate) struct NewProfileOptions {
     pub(crate) save_to_profile: Option<String>,
 }
 
-impl ParseEd25519PrivateKey for RotateKey {}
-
 impl RotateKey {
     /// Extract private key from CLI args
     pub fn extract_private_key(
         &self,
         encoding: EncodingType,
-    ) -> CliTypedResult<Option<Ed25519PrivateKey>> {
-        self.parse_private_key(
+    ) -> CliTypedResult<Option<AccountPrivateKey>> {
+        parse_account_private_key(
             encoding,
             self.new_auth_key_options.new_private_key_file.clone(),
             self.new_auth_key_options.new_private_key.clone(),
@@ -108,6 +124,13 @@ pub struct RotateSummary {
     transaction: TransactionSummary,
 }
 
+/// A key of the account, held as a private key or on a Ledger device.
+struct RotationKey {
+    public_key: AccountPublicKey,
+    private_key: Option<AccountPrivateKey>,
+    derivation_path: Option<String>,
+}
+
 #[async_trait]
 impl CliCommand<RotateSummary> for RotateKey {
     fn command_name(&self) -> &'static str {
@@ -117,6 +140,57 @@ impl CliCommand<RotateSummary> for RotateKey {
     async fn execute(self) -> CliTypedResult<RotateSummary> {
         // Verify profile name before executing rotation operation, to avoid erroring out in a
         // manner that results in corrupted config state.
+        self.check_new_profile_name()?;
+        let (current_key, current_address) = self.current_key()?;
+        let new_key = self.new_key()?;
+        if new_key.public_key == current_key.public_key {
+            return Err(CliError::CommandArgumentError(
+                "New public key cannot be the same as the current public key".to_string(),
+            ));
+        }
+        self.check_new_key_is_enabled(&new_key.public_key).await?;
+
+        let proven = can_prove_rotation(&current_key.public_key, &new_key.public_key);
+        let payload = if proven {
+            self.rotation_with_proof(&current_key, &new_key, current_address)
+                .await?
+        } else {
+            rotation_from_public_key(&new_key.public_key)?
+        };
+        let txn_summary = self.submit(&current_key, payload).await?;
+
+        let saved_profile = if self.new_profile_options.skip_saving_profile {
+            None
+        } else {
+            Some(self.save_new_profile(new_key, current_address)?)
+        };
+        Ok(RotateSummary {
+            transaction: txn_summary,
+            message: summary_message(saved_profile, proven, current_address),
+        })
+    }
+}
+
+/// Says which profile was saved, if any, and that `aptos account lookup-address` cannot find
+/// the account by a new key that came without a rotation proof.
+fn summary_message(
+    saved_profile: Option<String>,
+    proven: bool,
+    address: AccountAddress,
+) -> Option<String> {
+    let lookup_note = (!proven).then(|| {
+        format!(
+            "This rotation does not add the new key to the on-chain address lookup table, so \
+             `aptos account lookup-address` cannot find account {} by the new key",
+            address
+        )
+    });
+    let message: Vec<_> = saved_profile.into_iter().chain(lookup_note).collect();
+    (!message.is_empty()).then(|| message.join(". "))
+}
+
+impl RotateKey {
+    fn check_new_profile_name(&self) -> CliTypedResult<()> {
         if let Some(ref new_profile_name) = self.new_profile_options.save_to_profile {
             if new_profile_name.is_empty() {
                 return Err(CliError::CommandArgumentError(
@@ -137,56 +211,99 @@ impl CliCommand<RotateSummary> for RotateKey {
                 };
             }
         };
+        Ok(())
+    }
 
-        // Get current signer options.
-        let current_derivation_path = if self.txn_options.profile_options.profile.is_some() {
-            self.txn_options.profile_options.derivation_path()?
+    /// The current key and address of the account.
+    fn current_key(&self) -> CliTypedResult<(RotationKey, AccountAddress)> {
+        let profile_options = &self.txn_options.profile_options;
+        let derivation_path = if profile_options.profile.is_some() {
+            profile_options.derivation_path()?
         } else {
             None
         };
-        let (current_private_key, current_address, current_public_key) = if current_derivation_path
-            .is_some()
-        {
-            (
-                None,
-                self.txn_options.profile_options.account_address()?,
-                self.txn_options.profile_options.public_key()?,
-            )
-        } else {
-            let (current_private_key, current_address) = self.txn_options.get_key_and_address()?;
-            (
-                Some(current_private_key.try_into_ed25519("Key rotation")?),
-                current_address,
-                self.txn_options.get_public_key()?,
-            )
+        if derivation_path.is_some() {
+            let key = RotationKey {
+                public_key: profile_options.public_key()?.into(),
+                private_key: None,
+                derivation_path,
+            };
+            return Ok((key, profile_options.account_address()?));
+        }
+        let (private_key, address) = self.txn_options.get_key_and_address()?;
+        let key = RotationKey {
+            public_key: private_key.public_key(),
+            private_key: Some(private_key),
+            derivation_path: None,
         };
+        Ok((key, address))
+    }
 
-        // Get new signer options.
+    /// The key to rotate to.
+    fn new_key(&self) -> CliTypedResult<RotationKey> {
         let new_hardware_wallet_options = HardwareWalletOptions {
             derivation_path: self.new_auth_key_options.new_derivation_path.clone(),
             derivation_index: self.new_auth_key_options.new_derivation_index.clone(),
         };
-        let new_derivation_path = new_hardware_wallet_options.extract_derivation_path()?;
-        let (new_private_key, new_public_key) = if new_derivation_path.is_some() {
-            (
-                None,
-                aptos_ledger::get_public_key(new_derivation_path.clone().unwrap().as_str(), false)?,
-            )
-        } else {
-            let new_private_key = self
-                .extract_private_key(self.txn_options.encoding_options.encoding)?
-                .ok_or_else(|| {
-                    CliError::CommandArgumentError("Unable to parse new private key".to_string())
-                })?;
-            (Some(new_private_key.clone()), new_private_key.public_key())
-        };
-
-        // Check that public key is actually changing.
-        if new_public_key == current_public_key {
-            return Err(CliError::CommandArgumentError(
-                "New public key cannot be the same as the current public key".to_string(),
-            ));
+        if let Some(path) = new_hardware_wallet_options.extract_derivation_path()? {
+            return Ok(RotationKey {
+                public_key: aptos_ledger::get_public_key(&path, false)?.into(),
+                private_key: None,
+                derivation_path: Some(path),
+            });
         }
+        let new_private_key = self
+            .extract_private_key(self.txn_options.encoding_options.encoding)?
+            .ok_or_else(|| {
+                CliError::CommandArgumentError("Unable to parse new private key".to_string())
+            })?;
+        Ok(RotationKey {
+            public_key: new_private_key.public_key(),
+            private_key: Some(new_private_key),
+            derivation_path: None,
+        })
+    }
+
+    /// Refuses a new key whose signatures the network does not accept yet: after rotating to
+    /// it, the account could not send any transaction until the network accepts them.
+    async fn check_new_key_is_enabled(
+        &self,
+        new_public_key: &AccountPublicKey,
+    ) -> CliTypedResult<()> {
+        let flag = match new_public_key {
+            AccountPublicKey::Ed25519(_) => return Ok(()),
+            AccountPublicKey::SlhDsaSha2_128s(_) => FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE,
+            AccountPublicKey::MlDsa44(_) => FeatureFlag::ML_DSA_44_SIGNATURE,
+        };
+        if get_feature_flag(&self.txn_options.rest_client()?, flag).await? {
+            return Ok(());
+        }
+        Err(CliError::CommandArgumentError(format!(
+            "The network does not accept {} signatures yet: feature {:?} ({}) is disabled. \
+             Rotating to this key would leave the account unable to send transactions until \
+             the feature is enabled",
+            new_public_key.key_type(),
+            flag,
+            flag as u64
+        )))
+    }
+
+    /// The `account::rotate_authentication_key` payload, with the rotation proof challenge
+    /// signed by both Ed25519 keys.
+    async fn rotation_with_proof(
+        &self,
+        current_key: &RotationKey,
+        new_key: &RotationKey,
+        current_address: AccountAddress,
+    ) -> CliTypedResult<TransactionPayload> {
+        let current_public_key = current_key
+            .public_key
+            .clone()
+            .try_into_ed25519("Key rotation")?;
+        let new_public_key = new_key
+            .public_key
+            .clone()
+            .try_into_ed25519("Key rotation")?;
 
         // Construct rotation proof challenge.
         let sequence_number = self.txn_options.sequence_number(current_address).await?;
@@ -204,63 +321,35 @@ impl CliCommand<RotateSummary> for RotateKey {
         let rotation_msg =
             bcs::to_bytes(&rotation_proof).map_err(|err| CliError::BCS("rotation_proof", err))?;
 
-        // Determine if current and new keys are hardware wallets, for better user feedback.
-        let current_is_hardware_wallet = current_derivation_path.is_some();
-        let new_is_hardware_wallet = new_derivation_path.is_some();
-
         // Sign the struct using both the current private key and the new private key.
-        let rotation_proof_signed_by_current_private_key =
-            if let Some(current_derivation_path) = current_derivation_path.clone() {
-                eprintln!("Sign rotation proof challenge on your Ledger device (current key)");
-                let challenge_signature = aptos_ledger::sign_message(
-                    current_derivation_path.as_str(),
-                    &rotation_msg.clone(),
-                )?;
-                eprintln!("Rotation proof challenge successfully signed (current key)");
-                if !new_is_hardware_wallet {
-                    eprintln!("You will still need to sign the transaction on your Ledger device");
-                }
-                challenge_signature
-            } else {
-                current_private_key
-                    .unwrap()
-                    .sign_arbitrary_message(&rotation_msg.clone())
-            };
-        let rotation_proof_signed_by_new_private_key =
-            if let Some(new_derivation_path) = new_derivation_path.clone() {
-                eprintln!("Sign rotation proof challenge on your Ledger device (new key)");
-                let challenge_signature = aptos_ledger::sign_message(
-                    new_derivation_path.clone().as_str(),
-                    &rotation_msg.clone(),
-                )?;
-                eprintln!("Rotation proof challenge successfully signed (new key)");
-                if current_is_hardware_wallet {
-                    eprintln!("You will still need to sign the transaction on your Ledger device");
-                }
-                challenge_signature
-            } else {
-                new_private_key
-                    .clone()
-                    .unwrap()
-                    .sign_arbitrary_message(&rotation_msg.clone())
-            };
+        let current_is_hardware_wallet = current_key.derivation_path.is_some();
+        let new_is_hardware_wallet = new_key.derivation_path.is_some();
+        let current_signature =
+            current_key.sign_rotation_proof(&rotation_msg, "current", !new_is_hardware_wallet)?;
+        let new_signature =
+            new_key.sign_rotation_proof(&rotation_msg, "new", current_is_hardware_wallet)?;
+        Ok(aptos_stdlib::account_rotate_authentication_key(
+            0,
+            current_public_key.to_bytes().to_vec(),
+            0,
+            new_public_key.to_bytes().to_vec(),
+            current_signature.to_bytes().to_vec(),
+            new_signature.to_bytes().to_vec(),
+        ))
+    }
 
-        // Submit transaction.
-        if current_derivation_path.is_some() {
+    /// Submits the rotation transaction and checks that it succeeded.
+    async fn submit(
+        &self,
+        current_key: &RotationKey,
+        payload: TransactionPayload,
+    ) -> CliTypedResult<TransactionSummary> {
+        if current_key.derivation_path.is_some() {
             eprintln!("Approve transaction on your Ledger device");
         };
         let txn_summary = self
             .txn_options
-            .submit_transaction(aptos_stdlib::account_rotate_authentication_key(
-                0,
-                current_public_key.to_bytes().to_vec(),
-                0,
-                new_public_key.to_bytes().to_vec(),
-                rotation_proof_signed_by_current_private_key
-                    .to_bytes()
-                    .to_vec(),
-                rotation_proof_signed_by_new_private_key.to_bytes().to_vec(),
-            ))
+            .submit_transaction(payload)
             .await
             .map(TransactionSummary::from)?;
 
@@ -268,29 +357,27 @@ impl CliCommand<RotateSummary> for RotateKey {
             .map_err(|err| CliError::UnableToParse("transaction summary", err.to_string()))?;
         eprintln!("{}", txn_string);
 
-        if let Some(txn_success) = txn_summary.success {
-            if !txn_success {
-                return Err(CliError::ApiError(
-                    "Transaction was not executed successfully".to_string(),
-                ));
-            }
-        } else {
-            return Err(CliError::UnexpectedError(
+        match txn_summary.success {
+            Some(true) => Ok(txn_summary),
+            Some(false) => Err(CliError::ApiError(
+                "Transaction was not executed successfully".to_string(),
+            )),
+            None => Err(CliError::UnexpectedError(
                 "Malformed transaction response".to_string(),
-            ));
+            )),
         }
+    }
 
-        if self.new_profile_options.skip_saving_profile {
-            return Ok(RotateSummary {
-                transaction: txn_summary,
-                message: None,
-            });
-        }
-
+    /// Saves the new key as the profile named by `--save-to-profile`, and says so.
+    fn save_new_profile(
+        &self,
+        new_key: RotationKey,
+        current_address: AccountAddress,
+    ) -> CliTypedResult<String> {
         // Can safe unwrap here since NewProfileOptions arg group requires either that
         // skip_saving_profile is set, or that a new profile name is specified. If a new profile is
         // specified, then it will have already been error checked above.
-        let new_profile_name = self.new_profile_options.save_to_profile.unwrap();
+        let new_profile_name = self.new_profile_options.save_to_profile.clone().unwrap();
 
         // If no config exists, then the error should've been caught earlier during the profile
         // name verification step.
@@ -301,14 +388,14 @@ impl CliCommand<RotateSummary> for RotateKey {
 
         // Create new config.
         let mut new_profile_config = ProfileConfig {
-            public_key: Some(new_public_key.into()),
+            public_key: Some(new_key.public_key),
             account: Some(current_address),
-            private_key: new_private_key.map(Into::into),
-            derivation_path: new_derivation_path,
+            private_key: new_key.private_key,
+            derivation_path: new_key.derivation_path,
             ..self.txn_options.profile_options.profile()?
         };
 
-        if let Some(url) = self.txn_options.rest_options.url {
+        if let Some(url) = self.txn_options.rest_options.url.clone() {
             new_profile_config.rest_url = Some(url.into());
         }
 
@@ -318,12 +405,74 @@ impl CliCommand<RotateSummary> for RotateKey {
             .unwrap()
             .insert(new_profile_name.clone(), new_profile_config);
         config.save()?;
-
-        Ok(RotateSummary {
-            transaction: txn_summary,
-            message: Some(format!("Saved new profile {}", new_profile_name)),
-        })
+        Ok(format!("Saved new profile {}", new_profile_name))
     }
+}
+
+impl RotationKey {
+    /// Signs the rotation proof challenge `msg`, on the Ledger device if the key is on one.
+    fn sign_rotation_proof(
+        &self,
+        msg: &[u8],
+        which: &str,
+        remind_to_sign_transaction: bool,
+    ) -> CliTypedResult<Ed25519Signature> {
+        if let Some(path) = &self.derivation_path {
+            eprintln!("Sign rotation proof challenge on your Ledger device ({which} key)");
+            let challenge_signature = aptos_ledger::sign_message(path, msg)?;
+            eprintln!("Rotation proof challenge successfully signed ({which} key)");
+            if remind_to_sign_transaction {
+                eprintln!("You will still need to sign the transaction on your Ledger device");
+            }
+            return Ok(challenge_signature);
+        }
+        match &self.private_key {
+            Some(AccountPrivateKey::Ed25519(private_key)) => {
+                Ok(private_key.sign_arbitrary_message(msg))
+            },
+            Some(AccountPrivateKey::SlhDsaSha2_128s(_) | AccountPrivateKey::MlDsa44(_)) | None => {
+                Err(CliError::UnexpectedError(format!(
+                    "The {which} key cannot sign a rotation proof"
+                )))
+            },
+        }
+    }
+}
+
+/// Whether both keys can sign the rotation proof challenge that
+/// `account::rotate_authentication_key` checks, which only Ed25519 keys can.
+fn can_prove_rotation(current: &AccountPublicKey, new: &AccountPublicKey) -> bool {
+    let can_prove = |key: &AccountPublicKey| match key {
+        AccountPublicKey::Ed25519(_) => true,
+        AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => false,
+    };
+    can_prove(current) && can_prove(new)
+}
+
+/// The `account::rotate_authentication_key_from_public_key` payload. It needs no proof that the
+/// new key's owner agrees, and so it does not add the new key to the address lookup table.
+fn rotation_from_public_key(
+    new_public_key: &AccountPublicKey,
+) -> CliTypedResult<TransactionPayload> {
+    let (scheme, new_public_key_bytes) = match new_public_key {
+        AccountPublicKey::Ed25519(key) => (Scheme::Ed25519, key.to_bytes().to_vec()),
+        AccountPublicKey::SlhDsaSha2_128s(key) => {
+            let key = AnyPublicKey::slh_dsa_sha2_128s(key.clone());
+            let bytes = bcs::to_bytes(&key).map_err(|err| CliError::BCS("new_public_key", err))?;
+            (Scheme::SingleKey, bytes)
+        },
+        AccountPublicKey::MlDsa44(key) => {
+            let key = AnyPublicKey::ml_dsa_44(key.clone());
+            let bytes = bcs::to_bytes(&key).map_err(|err| CliError::BCS("new_public_key", err))?;
+            (Scheme::SingleKey, bytes)
+        },
+    };
+    Ok(
+        aptos_stdlib::account_rotate_authentication_key_from_public_key(
+            scheme as u8,
+            new_public_key_bytes,
+        ),
+    )
 }
 
 /// Lookup the account address through the on-chain lookup table
