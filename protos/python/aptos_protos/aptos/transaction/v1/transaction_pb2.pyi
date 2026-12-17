@@ -1284,6 +1284,7 @@ class AnyPublicKey(_message.Message):
         TYPE_KEYLESS: _ClassVar[AnyPublicKey.Type]
         TYPE_FEDERATED_KEYLESS: _ClassVar[AnyPublicKey.Type]
         TYPE_SLH_DSA_SHA2_128S: _ClassVar[AnyPublicKey.Type]
+        TYPE_ML_DSA_44: _ClassVar[AnyPublicKey.Type]
     TYPE_UNSPECIFIED: AnyPublicKey.Type
     TYPE_ED25519: AnyPublicKey.Type
     TYPE_SECP256K1_ECDSA: AnyPublicKey.Type
@@ -1291,6 +1292,7 @@ class AnyPublicKey(_message.Message):
     TYPE_KEYLESS: AnyPublicKey.Type
     TYPE_FEDERATED_KEYLESS: AnyPublicKey.Type
     TYPE_SLH_DSA_SHA2_128S: AnyPublicKey.Type
+    TYPE_ML_DSA_44: AnyPublicKey.Type
     TYPE_FIELD_NUMBER: _ClassVar[int]
     PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
     type: AnyPublicKey.Type
@@ -1310,6 +1312,7 @@ class AnySignature(_message.Message):
         "webauthn",
         "keyless",
         "slh_dsa_sha2_128s",
+        "ml_dsa_44",
     ]
 
     class Type(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
@@ -1320,12 +1323,14 @@ class AnySignature(_message.Message):
         TYPE_WEBAUTHN: _ClassVar[AnySignature.Type]
         TYPE_KEYLESS: _ClassVar[AnySignature.Type]
         TYPE_SLH_DSA_SHA2_128S: _ClassVar[AnySignature.Type]
+        TYPE_ML_DSA_44: _ClassVar[AnySignature.Type]
     TYPE_UNSPECIFIED: AnySignature.Type
     TYPE_ED25519: AnySignature.Type
     TYPE_SECP256K1_ECDSA: AnySignature.Type
     TYPE_WEBAUTHN: AnySignature.Type
     TYPE_KEYLESS: AnySignature.Type
     TYPE_SLH_DSA_SHA2_128S: AnySignature.Type
+    TYPE_ML_DSA_44: AnySignature.Type
     TYPE_FIELD_NUMBER: _ClassVar[int]
     SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     ED25519_FIELD_NUMBER: _ClassVar[int]
@@ -1333,6 +1338,7 @@ class AnySignature(_message.Message):
     WEBAUTHN_FIELD_NUMBER: _ClassVar[int]
     KEYLESS_FIELD_NUMBER: _ClassVar[int]
     SLH_DSA_SHA2_128S_FIELD_NUMBER: _ClassVar[int]
+    ML_DSA_44_FIELD_NUMBER: _ClassVar[int]
     type: AnySignature.Type
     signature: bytes
     ed25519: Ed25519
@@ -1340,6 +1346,7 @@ class AnySignature(_message.Message):
     webauthn: WebAuthn
     keyless: Keyless
     slh_dsa_sha2_128s: SlhDsa_Sha2_128s
+    ml_dsa_44: MlDsa44
     def __init__(
         self,
         type: _Optional[_Union[AnySignature.Type, str]] = ...,
@@ -1349,6 +1356,7 @@ class AnySignature(_message.Message):
         webauthn: _Optional[_Union[WebAuthn, _Mapping]] = ...,
         keyless: _Optional[_Union[Keyless, _Mapping]] = ...,
         slh_dsa_sha2_128s: _Optional[_Union[SlhDsa_Sha2_128s, _Mapping]] = ...,
+        ml_dsa_44: _Optional[_Union[MlDsa44, _Mapping]] = ...,
     ) -> None: ...
 
 class Ed25519(_message.Message):
@@ -1376,6 +1384,12 @@ class Keyless(_message.Message):
     def __init__(self, signature: _Optional[bytes] = ...) -> None: ...
 
 class SlhDsa_Sha2_128s(_message.Message):
+    __slots__ = ["signature"]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    signature: bytes
+    def __init__(self, signature: _Optional[bytes] = ...) -> None: ...
+
+class MlDsa44(_message.Message):
     __slots__ = ["signature"]
     SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     signature: bytes
