@@ -396,15 +396,13 @@ impl HardwareWalletOptions {
 pub struct PrivateKeyInputOptions {
     /// Signing private key file path
     ///
-    /// Encoded with type from `--encoding`, after an optional AIP-80 prefix
-    /// such as `ml-dsa-44-priv-`. Without a prefix, the key is Ed25519.
+    /// Encoded with type from `--encoding`
     /// Mutually exclusive with `--private-key`
     #[clap(long, group = "private_key_input", value_parser)]
     pub private_key_file: Option<PathBuf>,
     /// Signing private key
     ///
-    /// Encoded with type from `--encoding`, after an optional AIP-80 prefix
-    /// such as `ml-dsa-44-priv-`. Without a prefix, the key is Ed25519.
+    /// Encoded with type from `--encoding`
     /// Mutually exclusive with `--private-key-file`
     #[clap(long, group = "private_key_input")]
     pub private_key: Option<String>,
