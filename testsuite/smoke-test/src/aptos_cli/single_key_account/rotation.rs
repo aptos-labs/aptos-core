@@ -38,27 +38,82 @@ async fn test_rotate_to_pq_key_refused_while_disabled() {
     }
 }
 
-/// Rotates a new Ed25519 account to a `key_type` key and back to the Ed25519 key, and
-/// has the CLI sign a transfer with each new key.
+/// A private key file, and the authentication key that the key gives an account.
+struct AccountKey {
+    file: String,
+    auth_key: AuthenticationKey,
+}
+
+/// Rotates a new Ed25519 account with a proof to a second Ed25519 key, which adds that key to
+/// the address lookup table. Then rotates it to a `key_type` key and back to the first Ed25519
+/// key, and has the CLI sign a transfer with each of those two keys. Once the account leaves
+/// the second key, the CLI must refuse to find the account by it.
 async fn rotate_to_and_back(info: &mut AptosPublicInfo, key_type: &PqKeyType) {
     let to = format!("rotation to {}", key_type.name);
     let back = format!("rotation back from {}", key_type.name);
     let key_dir = TempDir::new().unwrap();
-    let (ed25519_key, address) = create_ed25519_account(info, &key_dir).await;
-    let new_key = key_file(&key_dir, key_type.name);
-    let new_public_key = (key_type.parse_public_key)(&generate_key(key_type.name, &new_key).await);
+    let (file, address) = create_ed25519_account(info, &key_dir).await;
+    let auth_key = AuthenticationKey::new(address.into_bytes());
+    let ed25519_key = AccountKey { file, auth_key };
+    let mapped_key = generate_ed25519_key(&key_dir, "mapped-ed25519").await;
+    rotate(info, address, &ed25519_key, &mapped_key, "proven rotation").await;
 
-    let summary = run(&rotate_args(info, &ed25519_key, address, &new_key)).await;
-    assert_eq!(summary["transaction"]["success"], true, "{to}: {summary}");
-    let new_auth_key = AuthenticationKey::any_key(new_public_key);
-    assert_eq!(account(info, address).await.0, new_auth_key, "{to}");
-    transfer(info, &new_key, address, &to).await;
+    let new_key = generate_pq_key(&key_dir, key_type).await;
+    rotate(info, address, &mapped_key, &new_key, &to).await;
+    transfer(info, &new_key.file, address, &to).await;
+    assert_key_lost_account(info, &mapped_key.file, address).await;
 
-    let summary = run(&rotate_args(info, &new_key, address, &ed25519_key)).await;
-    assert_eq!(summary["transaction"]["success"], true, "{back}: {summary}");
-    let ed25519_auth_key = AuthenticationKey::new(address.into_bytes());
-    assert_eq!(account(info, address).await.0, ed25519_auth_key, "{back}");
-    transfer(info, &ed25519_key, address, &back).await;
+    rotate(info, address, &new_key, &ed25519_key, &back).await;
+    transfer(info, &ed25519_key.file, address, &back).await;
+}
+
+/// Generates an Ed25519 key pair named `name` in `key_dir` with the CLI.
+async fn generate_ed25519_key(key_dir: &TempDir, name: &str) -> AccountKey {
+    let file = key_file(key_dir, name);
+    let public_key = generate_key("ed25519", &file).await;
+    let public_key = Ed25519PublicKey::from_encoded_string(&public_key).unwrap();
+    let auth_key = AuthenticationKey::ed25519(&public_key);
+    AccountKey { file, auth_key }
+}
+
+/// Generates a `key_type` key pair in `key_dir` with the CLI.
+async fn generate_pq_key(key_dir: &TempDir, key_type: &PqKeyType) -> AccountKey {
+    let file = key_file(key_dir, key_type.name);
+    let public_key = (key_type.parse_public_key)(&generate_key(key_type.name, &file).await);
+    let auth_key = AuthenticationKey::any_key(public_key);
+    AccountKey { file, auth_key }
+}
+
+/// Rotates the account at `address` from key `from` to key `to`, and checks its new
+/// authentication key. `rotation` names the rotation, for failure messages.
+async fn rotate(
+    info: &AptosPublicInfo,
+    address: AccountAddress,
+    from: &AccountKey,
+    to: &AccountKey,
+    rotation: &str,
+) {
+    let summary = run(&rotate_args(info, &from.file, address, &to.file)).await;
+    let success = &summary["transaction"]["success"];
+    assert_eq!(success, true, "{rotation}: {summary}");
+    assert_eq!(account(info, address).await.0, to.auth_key, "{rotation}");
+}
+
+/// Asserts that `aptos account lookup-address` and `aptos init` refuse the Ed25519 key in
+/// `key_file`, which the address lookup table still maps to the account at `address` after
+/// the account rotated away from it.
+async fn assert_key_lost_account(info: &AptosPublicInfo, key_file: &str, address: AccountAddress) {
+    let url = info.url();
+    let lookup = format!("account lookup-address --public-key-file {key_file}.pub --url {url}");
+    let init = format!(
+        "init --network custom --rest-url {url} --skip-faucet --private-key-file {key_file} \
+         --profile lost-key --assume-yes"
+    );
+    let expected = format!("no longer controls account {address}");
+    for args in [lookup, init] {
+        let error = try_run(&args).await.expect_err(&args);
+        assert!(error.contains(&expected), "`aptos {args}`: {error}");
+    }
 }
 
 /// Has the CLI refuse to rotate a new Ed25519 account to a `key_type` key while its
