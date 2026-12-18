@@ -14,10 +14,54 @@ use aptos_types::{
 };
 use claims::{assert_le, assert_none};
 use once_cell::sync::Lazy;
-use std::{collections::BTreeSet, env, fmt::Debug, hash::Hash, time::Instant};
+use parking_lot::RwLock;
+use std::{
+    any::Any,
+    collections::BTreeSet,
+    env,
+    fmt::Debug,
+    hash::Hash,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 pub static PRINT_CONFLICTS_INFO: Lazy<bool> =
     Lazy::new(|| env::var("PRINT_CONFLICTS_INFO").is_ok());
+
+/// Callback that receives per-transaction read/write summaries, see
+/// [set_read_write_summary_sink].
+pub type ReadWriteSummarySink = Arc<dyn Fn(&FeeStatement, &dyn Any) + Send + Sync>;
+
+static READ_WRITE_SUMMARY_SINK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static READ_WRITE_SUMMARY_SINK: Lazy<RwLock<Option<ReadWriteSummarySink>>> =
+    Lazy::new(|| RwLock::new(None));
+
+/// Installs (or, with [None], removes) a process-wide sink for offline analysis tools, such as
+/// aptos-replay-benchmark. When installed, the sink is called for every committed transaction,
+/// in commit order, with its fee statement and its read/write summary (the same summary used by
+/// the conflict-aware block gas limit, i.e., with Block-STM conflict semantics: aggregator deltas
+/// and in-place delayed field changes are not conflicting writes). The summary is passed as
+/// [Any] to keep the sink non-generic: for AptosVM it is a `ReadWriteSummary<StateKey, StructTag>`.
+/// The summary is reported before resource group conflicts are collapsed.
+///
+/// Summaries are only computed when the block gas limit type has a conflict penalty window.
+/// Not meant to be used by nodes: there is a single sink for all concurrently executing blocks.
+pub fn set_read_write_summary_sink(sink: Option<ReadWriteSummarySink>) {
+    let mut guard = READ_WRITE_SUMMARY_SINK.write();
+    READ_WRITE_SUMMARY_SINK_INSTALLED.store(sink.is_some(), Ordering::Release);
+    *guard = sink;
+}
+
+fn report_to_read_write_summary_sink(fee_statement: &FeeStatement, summary: &dyn Any) {
+    if READ_WRITE_SUMMARY_SINK_INSTALLED.load(Ordering::Acquire) {
+        if let Some(sink) = READ_WRITE_SUMMARY_SINK.read().as_ref() {
+            sink(fee_statement, summary);
+        }
+    }
+}
 
 pub struct BlockGasLimitProcessor<K, T> {
     block_gas_limit_type: BlockGasLimitType,
@@ -86,6 +130,7 @@ where
             if self.print_conflicts_info {
                 println!("{:?}", txn_read_write_summary);
             }
+            report_to_read_write_summary_sink(&fee_statement, &txn_read_write_summary);
             let rw_summary = if self
                 .block_gas_limit_type
                 .use_granular_resource_group_conflicts()

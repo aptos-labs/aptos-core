@@ -29,9 +29,11 @@ bcs = { workspace = true }
 claims = { workspace = true }
 clap = { workspace = true }
 colored = { workspace = true }
+hex = { workspace = true }
 move-core-types = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 

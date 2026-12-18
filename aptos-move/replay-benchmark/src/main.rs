@@ -2,7 +2,7 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use aptos_replay_benchmark::commands::{
-    BenchmarkCommand, DiffCommand, DownloadCommand, InitializeCommand,
+    AnalyzeCommand, BenchmarkCommand, DiffCommand, DownloadCommand, InitializeCommand,
 };
 use clap::Parser;
 
@@ -13,6 +13,7 @@ pub enum Command {
     Initialize(InitializeCommand),
     Diff(DiffCommand),
     Benchmark(BenchmarkCommand),
+    Analyze(AnalyzeCommand),
 }
 
 #[tokio::main]
@@ -23,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Initialize(command) => command.initialize_inputs().await,
         Command::Diff(command) => command.diff_outputs().await,
         Command::Benchmark(command) => command.benchmark().await,
+        Command::Analyze(command) => command.analyze().await,
     }
 }
 

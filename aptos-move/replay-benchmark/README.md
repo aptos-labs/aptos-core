@@ -1,6 +1,6 @@
 ## A tool to replay, benchmark and analyze past Aptos transactions
 
-This tool allows to benchmark an ordered sequence of past transactions. The tool supports four
+This tool allows to benchmark an ordered sequence of past transactions. The tool supports five
 commands:
 
   1. `download`: Downloads transactions from the REST client and saves them locally into a single 
@@ -9,6 +9,8 @@ commands:
      single file.
   3. `diff`: Compares execution outputs on two different input states.
   4. `benchmark`: Executes saved transactions on top of the saved state, measuring the time taken.
+  5. `analyze`: Captures per-transaction read/write sets, and compares Block-STM against oracle
+     schedules computed from the true dependency DAG.
 
 
 ### Downloading past transactions
@@ -266,4 +268,45 @@ concurrency level, block, median (us), mean (us), min (us), max (us)
 4, 9, 127551, 124062.03, 71639, 229356
 4, 10, 6468, 6828.61, 5964, 11862
 4, 11, 42064, 43327.74, 41656, 68311
+```
+
+
+### Analyzing read/write sets and scheduling headroom
+
+The `analyze` command takes the same transactions and inputs files as `benchmark`, and for every
+block:
+
+  1. Executes the block sequentially, capturing per-transaction read/write summaries computed by
+     the block executor (the same summaries the conflict-aware block gas limit uses). These have
+     Block-STM conflict semantics: aggregator deltas and in-place delayed field changes are not
+     conflicting writes, resource group members are tracked by tag, and only reads of delayed
+     field values count as delayed field reads.
+  2. Measures the median execution time sequentially and with Block-STM at every concurrency level
+     in `--concurrency-levels` (skip with `--skip-timing`).
+  3. Builds the read-after-write dependency DAG (transaction `j` depends on the latest earlier
+     writer of every key it reads; module publishing is a barrier for all later transactions), with
+     transaction weights proportional to execution + IO gas, normalized to the measured sequential
+     time.
+  4. Computes, for every concurrency level, the lower bound `max(critical path, sequential time /
+     threads)` and the makespans of two oracle schedulers that know the DAG and never abort:
+     list scheduling in preset order, and list scheduling with critical-path-first priority.
+
+Outputs in `--output-dir`:
+  - `blocks.csv`: per-block statistics, Block-STM times and oracle bounds.
+  - `txns.jsonl`: one record per transaction with its sender, entry function, type arguments and
+    BCS arguments (hex), gas, read and write keys, the keys in its output write set, and its
+    dependencies. Module reads are only counted (`num_module_reads`). Delayed field identifiers
+    are only meaningful within a block. This file can be used as training data for read/write set
+    prediction.
+  - `hot_keys.csv`: keys ranked by the number of dependencies they cause.
+
+#### Example
+
+```shell
+aptos-replay-benchmark analyze \
+  --transactions-file transactions.file \
+  --inputs-file baseline-state.file \
+  --concurrency-levels 4 8 \
+  --num-repeats 5 \
+  --output-dir analysis
 ```
