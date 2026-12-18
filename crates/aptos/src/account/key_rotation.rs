@@ -3,11 +3,10 @@
 
 use crate::common::{
     types::{
-        account_address_from_auth_key, account_address_from_public_key,
-        AuthenticationKeyInputOptions, CliCommand, CliConfig, CliError, CliTypedResult,
-        ConfigSearchMode, EncodingOptions, ExtractEd25519PublicKey, HardwareWalletOptions,
-        ProfileConfig, ProfileOptions, PublicKeyInputOptions, RestOptions, TransactionOptions,
-        TransactionOptionsExt, TransactionSummary,
+        account_address_from_auth_key, AuthenticationKeyInputOptions, CliCommand, CliConfig,
+        CliError, CliTypedResult, ConfigSearchMode, EncodingOptions, ExtractEd25519PublicKey,
+        HardwareWalletOptions, ProfileConfig, ProfileOptions, PublicKeyInputOptions, RestOptions,
+        TransactionOptions, TransactionOptionsExt, TransactionSummary,
     },
     utils::get_feature_flag,
 };
@@ -19,7 +18,7 @@ use aptos_crypto::{
     SigningKey,
 };
 use aptos_ledger;
-use aptos_rest_client::{error::RestError, Client};
+use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, Client};
 use aptos_types::{
     account_address::AccountAddress,
     account_config::{RotationProofChallenge, CORE_CODE_ADDRESS},
@@ -171,8 +170,9 @@ impl CliCommand<RotateSummary> for RotateKey {
     }
 }
 
-/// Says which profile was saved, if any, and that `aptos account lookup-address` cannot find
-/// the account by a new key that came without a rotation proof.
+/// Says which profile was saved, if any. For a rotation without a proof, also says that the
+/// address lookup table is not updated: the new key cannot find the account, and the old key
+/// may still find it.
 fn summary_message(
     saved_profile: Option<String>,
     proven: bool,
@@ -180,8 +180,11 @@ fn summary_message(
 ) -> Option<String> {
     let lookup_note = (!proven).then(|| {
         format!(
-            "This rotation does not add the new key to the on-chain address lookup table, so \
-             `aptos account lookup-address` cannot find account {} by the new key",
+            "This rotation does not update the on-chain address lookup table. \
+             `aptos account lookup-address` cannot find account {} by the new key, and the old \
+             key may still resolve to the account through `aptos init` and \
+             `aptos account lookup-address`, which then report that the old key no longer \
+             controls it",
             address
         )
     });
@@ -524,11 +527,14 @@ impl CliCommand<AccountAddress> for LookupAddress {
         let rest_client = self.rest_client()?;
 
         // TODO: Support arbitrary auth key to support other types like multie25519
-        let address = match self.auth_key()? {
-            Some(key) => account_address_from_auth_key(&key),
-            None => account_address_from_public_key(&self.public_key()?),
+        let auth_key = match self.auth_key()? {
+            Some(key) => key,
+            None => AccountPublicKey::from(self.public_key()?).authentication_key(),
         };
-        Ok(lookup_address(&rest_client, address, true).await?)
+        let address_key = account_address_from_auth_key(&auth_key);
+        let address = lookup_address(&rest_client, address_key, true).await?;
+        check_key_controls_account(&rest_client, address, &auth_key).await?;
+        Ok(address)
     }
 }
 
@@ -541,4 +547,32 @@ pub async fn lookup_address(
         .lookup_address(address_key, must_exist)
         .await?
         .into_inner())
+}
+
+/// Checks that the key with authentication key `auth_key` controls the account at `address`,
+/// which a lookup by the key found. The lookup can find an account that was rotated away from
+/// the key: the account keeps the address derived from its first key, and a rotation without a
+/// proof leaves the old key in the address lookup table. An account not on chain passes.
+pub async fn check_key_controls_account(
+    rest_client: &Client,
+    address: AccountAddress,
+    auth_key: &AuthenticationKey,
+) -> CliTypedResult<()> {
+    let account = match rest_client.get_account(address).await {
+        Ok(account) => account.into_inner(),
+        Err(RestError::Api(err))
+            if matches!(err.error.error_code, AptosErrorCode::AccountNotFound) =>
+        {
+            return Ok(());
+        },
+        Err(err) => return Err(err.into()),
+    };
+    if account.authentication_key == *auth_key {
+        return Ok(());
+    }
+    Err(CliError::CommandArgumentError(format!(
+        "The key with authentication key {} no longer controls account {}: the account's \
+         authentication key was rotated away from it and is now {}",
+        auth_key, address, account.authentication_key
+    )))
 }

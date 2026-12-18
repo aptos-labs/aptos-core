@@ -3,7 +3,7 @@
 
 use super::types::FaucetOptions;
 use crate::{
-    account::key_rotation::lookup_address,
+    account::key_rotation::{check_key_controls_account, lookup_address},
     common::{
         types::{
             get_mint_site_url, CliCommand, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
@@ -279,6 +279,7 @@ impl CliCommand<()> for InitTool {
         // if this is the rotated key, deriving it will outputs an incorrect address
         let derived_address = public_key.account_address();
         let address = lookup_address(&client, derived_address, false).await?;
+        check_key_controls_account(&client, address, &public_key.authentication_key()).await?;
 
         profile_config.private_key = private_key;
         profile_config.public_key = Some(public_key);
