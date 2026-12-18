@@ -150,7 +150,7 @@ impl CliCommand<RotateSummary> for RotateKey {
         }
         self.check_new_key_is_enabled(&new_key.public_key).await?;
 
-        let proven = can_prove_rotation(&current_key.public_key, &new_key.public_key);
+        let proven = chain_checks_rotation_proof(&current_key.public_key, &new_key.public_key);
         let payload = if proven {
             self.rotation_with_proof(&current_key, &new_key, current_address)
                 .await?
@@ -439,14 +439,14 @@ impl RotationKey {
     }
 }
 
-/// Whether both keys can sign the rotation proof challenge that
-/// `account::rotate_authentication_key` checks, which only Ed25519 keys can.
-fn can_prove_rotation(current: &AccountPublicKey, new: &AccountPublicKey) -> bool {
-    let can_prove = |key: &AccountPublicKey| match key {
+/// Whether `account::rotate_authentication_key` can check a rotation proof from both keys.
+/// It checks only Ed25519 and MultiEd25519 proofs, and the CLI has no MultiEd25519 keys.
+fn chain_checks_rotation_proof(current: &AccountPublicKey, new: &AccountPublicKey) -> bool {
+    let checked = |key: &AccountPublicKey| match key {
         AccountPublicKey::Ed25519(_) => true,
         AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => false,
     };
-    can_prove(current) && can_prove(new)
+    checked(current) && checked(new)
 }
 
 /// The `account::rotate_authentication_key_from_public_key` payload. It needs no proof that the
