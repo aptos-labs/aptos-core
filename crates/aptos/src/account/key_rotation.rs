@@ -182,9 +182,9 @@ fn summary_message(
         format!(
             "This rotation does not update the on-chain address lookup table. \
              `aptos account lookup-address` cannot find account {} by the new key, and the old \
-             key may still resolve to the account through `aptos init` and \
-             `aptos account lookup-address`, which then report that the old key no longer \
-             controls it",
+             key may still resolve to the account. `aptos init` refuses the old key for the \
+             account, and so does `aptos account lookup-address` unless the old key is the one \
+             the account's address was derived from",
             address
         )
     });
@@ -533,7 +533,12 @@ impl CliCommand<AccountAddress> for LookupAddress {
         };
         let address_key = account_address_from_auth_key(&auth_key);
         let address = lookup_address(&rest_client, address_key, true).await?;
-        check_key_controls_account(&rest_client, address, &auth_key).await?;
+        // An address other than the derived one comes from the lookup table, whose entry for
+        // the key may be stale. The derived address of an account's original key is returned
+        // even after the account rotated away from that key.
+        if address != address_key {
+            check_key_controls_account(&rest_client, address, &auth_key).await?;
+        }
         Ok(address)
     }
 }
@@ -552,7 +557,9 @@ pub async fn lookup_address(
 /// Checks that the key with authentication key `auth_key` controls the account at `address`,
 /// which a lookup by the key found. The lookup can find an account that was rotated away from
 /// the key: the account keeps the address derived from its first key, and a rotation without a
-/// proof leaves the old key in the address lookup table. An account not on chain passes.
+/// proof leaves the old key in the address lookup table. `aptos init` checks every account it
+/// finds; `aptos account lookup-address` checks only an account found in the lookup table. An
+/// account not on chain passes.
 pub async fn check_key_controls_account(
     rest_client: &Client,
     address: AccountAddress,
