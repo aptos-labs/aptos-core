@@ -848,6 +848,19 @@ module std::features {
         is_enabled(ML_DSA_44_SIGNATURE)
     }
 
+    /// Whether `aptos_std::ml_dsa_44::signature_verify` is available. This is needed because it is backed by a new
+    /// native function.
+    /// Lifetime: transient
+    const ML_DSA_44_NATIVES: u64 = 134;
+
+    public fun get_ml_dsa_44_natives_feature(): u64 {
+        ML_DSA_44_NATIVES
+    }
+
+    public fun ml_dsa_44_natives_enabled(): bool {
+        is_enabled(ML_DSA_44_NATIVES)
+    }
+
     /// Whether the encrypted mempool feature is enabled.
     const ENCRYPTED_TRANSACTIONS: u64 = 108;
 
