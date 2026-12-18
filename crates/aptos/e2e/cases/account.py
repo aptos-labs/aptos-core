@@ -3,10 +3,8 @@
 
 import json
 import secrets
-import subprocess
 import time
 
-from aptos_sdk import ed25519
 from common import OTHER_ACCOUNT_ONE, TestError
 from test_helpers import RunHelper
 from test_results import test_case
@@ -179,35 +177,30 @@ def test_account_rotate_key(run_helper: RunHelper, test_name=None):
             f"Error: Account address changed after rotate-key: {old_profile.account_address} -> {new_profile.account_address}"
         )
 
-    # lookup-address from old public key, which no longer controls the account
-    try:
-        run_helper.run_command(
-            test_name,
-            [
-                "aptos",
-                "account",
-                "lookup-address",
-                f"--public-key={old_profile.public_key}",
-            ],
-        )
-        raise TestError(
-            "lookup-address of old public key succeeded, but the old key no longer controls the account"
-        )
-    except subprocess.CalledProcessError as e:
-        if "no longer controls account" not in e.stdout + e.stderr:
-            raise TestError(
-                f"lookup-address of old public key failed with an unexpected error: {e.stdout}{e.stderr}"
-            )
-
-    # lookup-address with new public key
-    new_public_key = ed25519.PrivateKey.from_str(new_private_key, strict=False).public_key()
+    # lookup-address from old public key
     result = run_helper.run_command(
         test_name,
         [
             "aptos",
             "account",
             "lookup-address",
-            f"--public-key={new_public_key}",
+            f"--public-key={old_profile.public_key}",
+        ],
+    )
+    response = json.loads(result.stdout)
+    if f"0x{response['Result']}" != str(old_profile.account_address):
+        raise TestError(
+            f"lookup-address of old public key does not match original address: {old_profile.account_address}"
+        )
+
+    # lookup-address with new public key
+    result = run_helper.run_command(
+        test_name,
+        [
+            "aptos",
+            "account",
+            "lookup-address",
+            f"--public-key={new_profile.public_key}",
         ],
     )
     response = json.loads(result.stdout)

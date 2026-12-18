@@ -116,10 +116,11 @@ async fn test_account_key_rotation() {
     // Ensure account id in framework is still the same
     assert_eq!(account_id, cli.account_id(0));
 
-    // Original no longer controls the account
-    cli.lookup_address(&original_public_key)
-        .await
-        .expect_err("Old key should not find the account");
+    // Original should still work
+    assert_eq!(
+        cli.lookup_address(&original_public_key).await.unwrap(),
+        account_id
+    );
     // And new one should work
     assert_eq!(
         cli.lookup_address(&new_private_key.public_key())
