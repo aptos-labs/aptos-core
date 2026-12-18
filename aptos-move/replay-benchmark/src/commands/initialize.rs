@@ -61,6 +61,14 @@ pub struct InitializeCommand {
         help = "List of space-separated paths to compiled / built packages with Move code"
     )]
     override_packages: Vec<String>,
+
+    #[clap(
+        long,
+        default_value_t = 8,
+        help = "Maximum number of blocks for which inputs are generated in parallel. Lower it if \
+                REST API requests get rate-limited"
+    )]
+    max_parallel_blocks: usize,
 }
 
 impl InitializeCommand {
@@ -89,7 +97,13 @@ impl InitializeCommand {
 
         let debugger = build_debugger(self.rest_api.rest_endpoint, self.rest_api.api_key)?;
         let inputs =
-            InputOutputDiffGenerator::generate(debugger, override_config, txn_blocks).await?;
+            InputOutputDiffGenerator::generate(
+            debugger,
+            override_config,
+            txn_blocks,
+            self.max_parallel_blocks,
+        )
+        .await?;
 
         let bytes = bcs::to_bytes(&inputs).map_err(|err| {
             anyhow!(

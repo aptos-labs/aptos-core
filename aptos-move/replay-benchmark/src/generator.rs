@@ -30,6 +30,7 @@ impl InputOutputDiffGenerator {
         debugger: AptosDebugger,
         override_config: OverrideConfig,
         txn_blocks: Vec<TransactionBlock>,
+        max_parallel_blocks: usize,
     ) -> anyhow::Result<Vec<ReadSet>> {
         let generator = Arc::new(Self {
             debugger,
@@ -38,13 +39,18 @@ impl InputOutputDiffGenerator {
 
         let num_generated = Arc::new(AtomicU64::new(0));
         let num_blocks = txn_blocks.len();
+        // Limits the number of blocks processed at the same time, since every block issues its
+        // own REST API requests, and too many concurrent requests get rate-limited.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallel_blocks.max(1)));
 
         let mut tasks = Vec::with_capacity(num_blocks);
         for txn_block in txn_blocks {
+            let permit = semaphore.clone().acquire_owned().await?;
             let task = tokio::task::spawn_blocking({
                 let generator = generator.clone();
                 let num_generated = num_generated.clone();
                 move || {
+                    let _permit = permit;
                     let start_time = Instant::now();
                     let inputs = generator.generate_inputs(txn_block);
                     let time = start_time.elapsed().as_secs();
