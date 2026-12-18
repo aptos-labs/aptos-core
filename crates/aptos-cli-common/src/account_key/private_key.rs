@@ -2,10 +2,11 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 use super::{ed25519_only_error, strip_aip_80_prefix, AccountPublicKey};
-use crate::{CliTypedResult, KeyType};
+use crate::{CliError, CliTypedResult, KeyType};
 use aptos_crypto::{
-    ed25519::Ed25519PrivateKey, encoding_type::EncodingType, ml_dsa_44, slh_dsa_sha2_128s,
-    PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
+    ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
+    encoding_type::EncodingType,
+    ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
 };
 use serde::{de::Error as _, ser::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -36,6 +37,7 @@ impl AccountPrivateKey {
         if let Some(key) = strip_aip_80_prefix(&data, ml_dsa_44::PrivateKey::AIP_80_PREFIX) {
             return Ok(Self::MlDsa44(encoding.decode_key(name, key.to_vec())?));
         }
+        refuse_public_key(name, &data)?;
         Ok(Self::Ed25519(encoding.decode_key(name, data)?))
     }
 
@@ -76,6 +78,26 @@ impl AccountPrivateKey {
                 Err(ed25519_only_error(purpose, self.key_type()))
             },
         }
+    }
+}
+
+/// The AIP-80 prefixes of the public keys of the key types in [`AccountPrivateKey`].
+const PUBLIC_KEY_PREFIXES: [&str; 3] = [
+    Ed25519PublicKey::AIP_80_PREFIX,
+    slh_dsa_sha2_128s::PublicKey::AIP_80_PREFIX,
+    ml_dsa_44::PublicKey::AIP_80_PREFIX,
+];
+
+/// Returns an error if `data`, given as private key `name`, starts with the AIP-80 prefix of
+/// a public key.
+fn refuse_public_key(name: &str, data: &[u8]) -> CliTypedResult<()> {
+    let is_prefix_of_data = |prefix: &&str| strip_aip_80_prefix(data, prefix).is_some();
+    match PUBLIC_KEY_PREFIXES.into_iter().find(is_prefix_of_data) {
+        Some(prefix) => Err(CliError::CommandArgumentError(format!(
+            "{}: expected a private key, but got a public key (it starts with `{}`)",
+            name, prefix
+        ))),
+        None => Ok(()),
     }
 }
 
