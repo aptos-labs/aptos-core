@@ -6,6 +6,9 @@
 //! The API's JSON for a `single_sender` signature does not decode in the Rust
 //! client, so for a `SingleKey` sender the CLI drops the `signature` field
 //! before decoding. Everything else in the JSON is read as for other senders.
+//!
+//! This module works around that API JSON decoding bug, and can go once
+//! aptos-labs/aptos-core#21285 is fixed.
 
 use crate::{AccountPublicKey, CliError, CliTypedResult};
 use aptos_rest_client::{aptos_api_types::UserTransaction, Client, Transaction};
