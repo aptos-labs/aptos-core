@@ -4208,10 +4208,12 @@ dependencies = [
  "claims",
  "clap 4.6.7",
  "colored",
+ "hex",
  "move-core-types",
  "parking_lot 0.12.5",
  "rand 0.7.3",
  "serde",
+ "serde_json",
  "tokio",
  "url",
 ]
