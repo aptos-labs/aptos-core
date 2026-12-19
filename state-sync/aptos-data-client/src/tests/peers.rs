@@ -679,6 +679,88 @@ async fn single_good_peer_across_priorities() {
     }
 }
 
+#[tokio::test]
+async fn reject_zero_chunk_size_storage_summary() {
+    // Each protocol metadata chunk size field must be rejected independently
+    let zero_chunk_setters: Vec<(&str, fn(&mut StorageServerSummary))> = vec![
+        ("max_epoch_chunk_size", |summary| {
+            summary.protocol_metadata.max_epoch_chunk_size = 0
+        }),
+        ("max_state_chunk_size", |summary| {
+            summary.protocol_metadata.max_state_chunk_size = 0
+        }),
+        ("max_transaction_chunk_size", |summary| {
+            summary.protocol_metadata.max_transaction_chunk_size = 0
+        }),
+        ("max_transaction_output_chunk_size", |summary| {
+            summary.protocol_metadata.max_transaction_output_chunk_size = 0
+        }),
+    ];
+
+    for (field_name, setter) in zero_chunk_setters {
+        // Create a validator data client and poller
+        let base_config = utils::create_validator_base_config();
+        let data_client_config = AptosDataClientConfig::default();
+        let (mut mock_network, _, client, poller) =
+            MockNetwork::new(Some(base_config), Some(data_client_config), None);
+
+        // Add a peer and poll it with a storage summary containing a zero chunk size
+        let (peer, network_id) =
+            utils::add_peer_to_network(PeerPriority::HighPriority, &mut mock_network);
+        let handle = poll_peer(poller.clone(), true, peer);
+
+        let mut storage_summary = utils::create_storage_summary(200);
+        setter(&mut storage_summary);
+        let network_request = mock_network.next_request(network_id).await.unwrap();
+        utils::handle_storage_summary_request(network_request, storage_summary.clone());
+        handle.await.unwrap();
+
+        // The zero-chunk summary must not be stored as a successful advertisement.
+        // Drop the DashMap guard before updating the global cache.
+        let (summary_missing, score) = {
+            let peer_to_states = client.get_peer_states().get_peer_to_states();
+            let peer_state = peer_to_states
+                .get(&peer)
+                .unwrap_or_else(|| panic!("peer state missing after zero {}", field_name));
+            (
+                peer_state.get_storage_summary_if_not_ignored().is_none(),
+                peer_state.get_score(),
+            )
+        };
+        assert!(
+            summary_missing,
+            "zero {} summary should not be stored as a successful advertisement",
+            field_name
+        );
+        assert!(
+            score < 50.0,
+            "peer advertising zero {} should be scored as an error, found score {}",
+            field_name,
+            score
+        );
+
+        // Zero chunk sizes must not enter the global optimal chunk sizes
+        client.update_global_summary_cache().unwrap();
+        let global_data_summary = client.get_global_data_summary();
+        if !global_data_summary.is_empty() {
+            assert!(global_data_summary.optimal_chunk_sizes.epoch_chunk_size > 0);
+            assert!(global_data_summary.optimal_chunk_sizes.state_chunk_size > 0);
+            assert!(
+                global_data_summary
+                    .optimal_chunk_sizes
+                    .transaction_chunk_size
+                    > 0
+            );
+            assert!(
+                global_data_summary
+                    .optimal_chunk_sizes
+                    .transaction_output_chunk_size
+                    > 0
+            );
+        }
+    }
+}
+
 /// Emulates network latencies by sleeping for some amount of time.
 /// If no duration is specified, the sleep duration is randomly chosen.
 async fn emulate_network_latencies(sleep_duration_ms: Option<u64>) {
