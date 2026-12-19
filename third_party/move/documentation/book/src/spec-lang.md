@@ -798,16 +798,115 @@ module 0x42::m {
 ```
 
 A struct invariant is checked by the Move Prover whenever the struct value is constructed (packed). While
-the struct is mutated (e.g., via a `&mut Counter`) the invariant does _not_ hold (but see exception
-below). In general, we consider mutation as an implicit unpack, and end of mutation as a pack.
+the struct is mutated (e.g., via a `&mut Counter`) the invariant may be violated. In general, we
+consider mutation as an implicit unpack, and end of mutation as a pack.
 
 The Move language semantics unambiguously identifies the point when mutation ends and starts. This
 follows from the borrow semantics of Move and includes mutation via an enclosing struct.
 (The mutation of an inner struct ends when the mutation of the root struct where mutation started
 ends).
 
-There is one exception to this rule. When a mutable reference to a struct declared in module M is
-passed into a _public_ function of M which does by itself _not_ return any other mutable reference (which could be borrowed from the input parameter), we treat this parameter as "packed". That means, on function entry, we will unpack it and on function exit we will pack again, enforcing the invariant. This reflects that in Move, struct data can be mutated only within the module that declares the struct; so for an outside caller of the public function, the mutable reference can actually not be mutated unless by calling public functions of module M again. It is a significant simplification of the verification problem to exploit this in the semantics.
+Every function assumes the invariant for the values it receives. This includes a struct passed
+via a `&mut` parameter, and it holds for every function, public or not. A struct under mutation must
+therefore satisfy its invariant again at each point where code outside the current function body can
+observe it. The Move Prover checks the invariant at these points:
+
+- when the mutation ends;
+- when the reference, or a reference to a part of the struct, is passed to a function which
+  relies on the invariant;
+- when a copy of the struct, or of a part of it, is passed to such a function, stored, or returned;
+- when the function returns, for a `&mut` parameter and for a returned reference.
+
+Reading a field of the struct or of a copy, taking a copy apart, and calling one of the built-in
+operations on vectors and tables, is not such a point.
+
+In general, every function relies on the invariant of its arguments. The exception is a
+*plain* function: its callers depend on nothing but its code, which is verified again wherever
+it is called. A function is plain if all of the following hold:
+
+- It is not native, and it writes no global memory, updates no specification variable or ghost
+  field, calls no function value, and contains no loop.
+- Its specification has only `requires`, `aborts_if`, `aborts_with` and `ensures` conditions (in
+  particular no `modifies` clause), and no pragmas other than `opaque`, `verify`, `aborts_if_is_partial`, `aborts_if_is_strict` and the
+  pragmas which only configure the solver.
+- Every function it calls is plain, or is a native function with a specification as in the
+  previous point.
+
+For anything else, there is a check which is only made where the function is verified on its
+own, with the invariants of its parameters assumed.
+
+A plain function relies on the invariant of an argument only in these cases:
+
+- The function is `opaque`, so its callers depend on its specification, which has been verified
+  under the invariant. This does not apply to an invariant which only comes with a type argument:
+  a function declared for `Option<T>` cannot have used the invariant of the type `T` stands for.
+  It does apply if a result or a `&mut` parameter of the opaque function could give the value back,
+  since the invariant is assumed for them after the call.
+- The function passes the value on to a function which relies on the invariant. The same holds
+  for a struct with an invariant which the function builds or modifies itself and then passes on.
+
+In all other cases a struct can be passed to a plain function while its invariant is violated.
+
+Loops are not covered by these checks yet: at the head of a loop, the invariant is assumed for
+the values the loop modifies without being checked there.
+
+Between these points the invariant can be violated freely:
+
+```move
+module 0x42::m {
+  fun reset(c: &mut Counter) {
+    c.value = 1000;          // invariant violated
+    c.value = c.value - 990; // and restored
+  }                          // checked here
+
+  fun leak(c: &mut Counter): Counter {
+    c.value = 1000;
+    let copy = *c;
+    c.value = 0;
+    copy                     // error: the copy violates the invariant
+  }
+
+  fun is_small(c: &Counter): bool { c.value < 128 }
+  spec is_small {
+    pragma opaque;
+    ensures result;          // holds because of the invariant
+  }
+
+  fun hand_on(c: &mut Counter): bool {
+    c.value = 1000;
+    let small = is_small(c); // error: the specification of `is_small` relies on the invariant
+    reset(c);                // accepted: `reset` is plain, callers depend on its code only
+    small
+  }
+}
+```
+
+A helper function which is `opaque` or not plain, and which is meant to be called while the
+struct is under mutation, for example to restore the invariant, can declare this with the pragma
+`unpacked_mut_params`. For such a function the invariant of its `&mut` parameters is neither
+assumed on entry nor checked where the function is called. It is still checked when the function
+returns, and all other arguments have to satisfy their invariant where it is called. The pragma
+cannot be used on a native function, on a function with a loop (a loop head assumes the
+invariant of what the loop writes, so the check on return would not cover it), or if the type
+of a `&mut` parameter contains a type parameter:
+
+```move
+module 0x42::m {
+  fun clamp(c: &mut Counter) {
+    if (c.value >= 128) { c.value = 127 }
+  }
+  spec clamp {
+    pragma opaque;
+    pragma unpacked_mut_params;
+    ensures c.value < 128;
+  }
+
+  fun add(c: &mut Counter, n: u64) {
+    c.value = c.value + n;   // invariant may be violated
+    clamp(c);                // accepted
+  }
+}
+```
 
 ### Global invariants
 
