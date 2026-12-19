@@ -66,6 +66,7 @@ aptos-secure-storage = { workspace = true }
 aptos-time-service = { workspace = true }
 aptos-vault-client = { workspace = true }
 base64 = { workspace = true }
+clap = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 num_cpus = { workspace = true }

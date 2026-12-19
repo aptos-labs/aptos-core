@@ -3,13 +3,12 @@
 
 use super::types::FaucetOptions;
 use crate::{
-    account::key_rotation::lookup_address,
+    account::key_rotation::{check_key_controls_account, lookup_address},
     common::{
         types::{
-            account_address_from_public_key, get_mint_site_url, CliCommand, CliConfig, CliError,
-            CliTypedResult, ConfigSearchMode, EncodingOptions, HardwareWalletOptions,
-            PrivateKeyInputOptions, ProfileConfig, ProfileOptions, PromptOptions, RngArgs,
-            DEFAULT_PROFILE,
+            get_mint_site_url, CliCommand, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
+            EncodingOptions, HardwareWalletOptions, PrivateKeyInputOptions, ProfileConfig,
+            ProfileOptions, PromptOptions, RngArgs, DEFAULT_PROFILE,
         },
         utils::{
             explorer_account_link, fund_account, prompt_yes_with_override, read_line,
@@ -17,9 +16,11 @@ use crate::{
         },
     },
 };
-use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey, ValidCryptoMaterialStringExt};
+use aptos_cli_common::{AccountPrivateKey, AccountPublicKey};
+use aptos_crypto::encoding_type::EncodingType;
 use aptos_ledger;
 use aptos_rest_client::AptosBaseUrl;
+use aptos_types::account_address::AccountAddress;
 use async_trait::async_trait;
 use clap::Parser;
 use reqwest::Url;
@@ -32,6 +33,24 @@ fn public_rest_url(base: AptosBaseUrl) -> String {
 
 /// 1 APT (might not actually get that much, depending on the faucet)
 const NUM_DEFAULT_OCTAS: u64 = 100000000;
+
+/// The gas, in APT, that an SLH-DSA-SHA2-128s signature adds to a transaction at the minimum
+/// gas unit price: the `txn.slh_dsa_sha2_128s.surcharge` gas parameter is 1,000,000 gas units,
+/// and `txn.min_price_per_gas_unit` is 100 octas.
+const SLH_DSA_GAS_APT: u64 = 1;
+
+/// Warns if transactions signed by `public_key` cost about as much gas as `init` funds.
+fn warn_about_gas(public_key: &AccountPublicKey, address: AccountAddress) {
+    match public_key {
+        AccountPublicKey::SlhDsaSha2_128s(_) => eprintln!(
+            "Warning: SLH-DSA-SHA2-128s transactions cost about {} APT of gas each at the \
+             minimum gas unit price, so fund account {} with more APT before sending \
+             transactions\n",
+            SLH_DSA_GAS_APT, address
+        ),
+        AccountPublicKey::Ed25519(_) | AccountPublicKey::MlDsa44(_) => {},
+    }
+}
 
 /// Tool to initialize current directory for the aptos tool
 ///
@@ -209,7 +228,7 @@ impl CliCommand<()> for InitTool {
             // Private key stays in ledger
             None
         } else {
-            let ed25519_private_key = if let Some(key) = self
+            let private_key = if let Some(key) = self
                 .private_key_options
                 .extract_private_key_cli(self.encoding_options.encoding)?
             {
@@ -225,20 +244,23 @@ impl CliCommand<()> for InitTool {
                         key
                     } else {
                         eprintln!("No key given, generating key...");
-                        self.rng_args
-                            .key_generator()?
-                            .generate_ed25519_private_key()
+                        AccountPrivateKey::Ed25519(
+                            self.rng_args
+                                .key_generator()?
+                                .generate_ed25519_private_key(),
+                        )
                     }
                 } else {
-                    let input_string = input.to_string();
-                    let stripped = strip_private_key_prefix(&input_string)?;
-                    Ed25519PrivateKey::from_encoded_string(stripped).map_err(|err| {
-                        CliError::UnableToParse("Ed25519PrivateKey", err.to_string())
-                    })?
+                    let stripped = strip_private_key_prefix(input)?;
+                    AccountPrivateKey::decode(
+                        EncodingType::Hex,
+                        "Private key",
+                        stripped.as_bytes().to_vec(),
+                    )?
                 }
             };
 
-            Some(ed25519_private_key)
+            Some(private_key)
         };
 
         // Public key
@@ -251,7 +273,7 @@ impl CliCommand<()> for InitTool {
                     .as_str(),
                 false,
             ) {
-                Ok(pub_key_str) => pub_key_str,
+                Ok(pub_key_str) => AccountPublicKey::Ed25519(pub_key_str),
                 Err(err) => {
                     return Err(CliError::UnexpectedError(format!(
                         "Unexpected Ledger Error: {:?}",
@@ -260,7 +282,7 @@ impl CliCommand<()> for InitTool {
                 },
             }
         } else {
-            private_key.clone().unwrap().public_key()
+            private_key.as_ref().unwrap().public_key()
         };
 
         let rest_url = Url::parse(
@@ -274,11 +296,12 @@ impl CliCommand<()> for InitTool {
 
         // lookup the address from onchain instead of deriving it
         // if this is the rotated key, deriving it will outputs an incorrect address
-        let derived_address = account_address_from_public_key(&public_key);
+        let derived_address = public_key.account_address();
         let address = lookup_address(&client, derived_address, false).await?;
+        check_key_controls_account(&client, address, &public_key.authentication_key()).await?;
 
         profile_config.private_key = private_key;
-        profile_config.public_key = Some(public_key);
+        profile_config.public_key = Some(public_key.clone());
         profile_config.account = Some(address);
 
         // Create account if it doesn't exist (and there's a faucet)
@@ -341,6 +364,7 @@ impl CliCommand<()> for InitTool {
             "\n---\nAptos CLI is now set up for account {} as profile {}!\n---\n",
             address, profile_name,
         );
+        warn_about_gas(&public_key, address);
 
         if !funded {
             match network {

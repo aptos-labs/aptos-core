@@ -66,27 +66,26 @@ pub use aptos_cli_common::{
 };
 use aptos_cli_common::{
     explorer_transaction_link, get_account_with_state, get_auth_key, get_sequence_number,
-    prompt_yes_with_override, Network,
+    prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction, Network,
 };
-use aptos_crypto::ed25519::Ed25519Signature;
 use aptos_global_constants::adjust_gas_headroom;
+use aptos_move_cli::local_account;
 use aptos_rest_client::{aptos_api_types::ViewFunction, Transaction};
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
-    types::{HardwareWalletAccount, HardwareWalletType, LocalAccount, TransactionSigner},
+    types::{HardwareWalletAccount, HardwareWalletType, TransactionSigner},
 };
 use aptos_transaction_simulation::SimulationStateStore;
 use aptos_transaction_simulation_session::Session;
 use aptos_types::{
     account_config::AccountResource,
     chain_id::ChainId,
-    transaction::{authenticator::AuthenticationKey, SignedTransaction, TransactionPayload},
+    transaction::{authenticator::AuthenticationKey, TransactionPayload},
 };
 use async_trait::async_trait;
 use move_core_types::account_address::AccountAddress;
 use std::{
     cmp::max,
-    convert::TryFrom,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -182,16 +181,12 @@ impl TransactionOptionsExt for TransactionOptions {
                 txn_builder.build()
             };
 
-            let signed_transaction = SignedTransaction::new(
-                unsigned_transaction,
-                sender_public_key.clone(),
-                Ed25519Signature::try_from([0u8; 64].as_ref()).unwrap(),
-            );
+            let signed_transaction =
+                sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-            let txns = client
-                .simulate_with_gas_estimation(&signed_transaction, true, false)
-                .await?
-                .into_inner();
+            let txns =
+                simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
+                    .await?;
             let simulated_txn = txns.first().unwrap();
 
             // Check if the transaction will pass, if it doesn't then fail
@@ -231,7 +226,7 @@ impl TransactionOptionsExt for TransactionOptions {
             Ok(AccountType::Local) => {
                 let (private_key, _) = self.get_key_and_address()?;
                 let sender_account =
-                    &mut LocalAccount::new(sender_address, private_key, sequence_number);
+                    &mut local_account(sender_address, private_key, sequence_number);
                 let mut txn_builder = transaction_factory.payload(payload);
                 if self.replay_protection_type == ReplayProtectionType::Nonce {
                     let mut rng = rand::thread_rng();
@@ -242,7 +237,9 @@ impl TransactionOptionsExt for TransactionOptions {
             Ok(AccountType::HardwareWallet) => {
                 let sender_account = &mut HardwareWalletAccount::new(
                     sender_address,
-                    sender_public_key,
+                    sender_public_key
+                        .clone()
+                        .try_into_ed25519("Hardware wallet signing")?,
                     self.profile_options
                         .derivation_path()
                         .expect("derivative path is missing from profile")
@@ -293,12 +290,7 @@ impl TransactionOptionsExt for TransactionOptions {
             "Transaction submitted: {}",
             explorer_transaction_link(transaction_hash, network)
         );
-        let response = client
-            .wait_for_signed_transaction(&transaction)
-            .await
-            .map_err(|err| CliError::ApiError(err.to_string()))?;
-
-        Ok(response.into_inner())
+        wait_for_signed_transaction(&client, &sender_public_key, &transaction).await
     }
 
     /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an
