@@ -5,3 +5,4 @@ version = "0.0.0"
 [dependencies]
 AptosFramework = { local = "../../../../aptos-move/framework/aptos-framework" }
 AptosExperimental = { local = "../../../../aptos-move/framework/aptos-experimental" }
+AptosTrading = { local = "../../../../aptos-move/framework/aptos-trading" }

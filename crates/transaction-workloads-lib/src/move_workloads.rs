@@ -315,6 +315,30 @@ pub enum EntryPoints {
     NativePositionDelete {
         num_markets: u64,
     },
+    /// Native order, publisher-signed setup: mint and store the capability.
+    NativeOrderInitCap,
+    /// Native order: each user places, or replaces, a single order in one of
+    /// its `num_slots` slots on a random market, at a random price.
+    NativeOrderPlace {
+        num_markets: u64,
+        num_slots: u64,
+    },
+    /// Native order: each user cancels the single order in one of its slots
+    /// on a random market.
+    NativeOrderCancel {
+        num_markets: u64,
+        num_slots: u64,
+    },
+    /// Native order: each user places, or replaces, its bulk order of
+    /// `levels` levels a side on a random market.
+    NativeBulkOrderPlace {
+        num_markets: u64,
+        levels: u64,
+    },
+    /// Native order: each user cancels its bulk order on a random market.
+    NativeBulkOrderCancel {
+        num_markets: u64,
+    },
 }
 
 impl EntryPointTrait for EntryPoints {
@@ -327,7 +351,12 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::NativePositionRegisterExchange
             | EntryPoints::NativePositionInitCap
             | EntryPoints::NativePositionSet { .. }
-            | EntryPoints::NativePositionDelete { .. } => "trading_native",
+            | EntryPoints::NativePositionDelete { .. }
+            | EntryPoints::NativeOrderInitCap
+            | EntryPoints::NativeOrderPlace { .. }
+            | EntryPoints::NativeOrderCancel { .. }
+            | EntryPoints::NativeBulkOrderPlace { .. }
+            | EntryPoints::NativeBulkOrderCancel { .. } => "trading_native",
             EntryPoints::Republish
             | EntryPoints::Nop
             | EntryPoints::NopOrderless
@@ -402,6 +431,11 @@ impl EntryPointTrait for EntryPoints {
             | EntryPoints::NativePositionInitCap
             | EntryPoints::NativePositionSet { .. }
             | EntryPoints::NativePositionDelete { .. } => "native_position_bench",
+            EntryPoints::NativeOrderInitCap
+            | EntryPoints::NativeOrderPlace { .. }
+            | EntryPoints::NativeOrderCancel { .. }
+            | EntryPoints::NativeBulkOrderPlace { .. }
+            | EntryPoints::NativeBulkOrderCancel { .. } => "native_order_bench",
             EntryPoints::Republish
             | EntryPoints::Nop
             | EntryPoints::NopOrderless
@@ -494,7 +528,7 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::NativePositionSet { num_markets } => {
                 let rng = rng.expect("Must provide RNG");
                 let exchange = *module_id.address();
-                let market = native_position_market(rng.gen_range(0u64, *num_markets));
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
                 let size: u64 = rng.gen_range(1u64, 1_000_000u64);
                 get_payload(module_id, ident_str!("set_position").to_owned(), vec![
                     bcs::to_bytes(&exchange).unwrap(),
@@ -505,8 +539,77 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::NativePositionDelete { num_markets } => {
                 let rng = rng.expect("Must provide RNG");
                 let exchange = *module_id.address();
-                let market = native_position_market(rng.gen_range(0u64, *num_markets));
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
                 get_payload(module_id, ident_str!("delete_position").to_owned(), vec![
+                    bcs::to_bytes(&exchange).unwrap(),
+                    bcs::to_bytes(&market).unwrap(),
+                ])
+            },
+            EntryPoints::NativeOrderInitCap => {
+                get_payload_void(module_id, ident_str!("init_cap").to_owned())
+            },
+            EntryPoints::NativeOrderPlace {
+                num_markets,
+                num_slots,
+            } => {
+                let rng = rng.expect("Must provide RNG");
+                let exchange = *module_id.address();
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
+                let slot: u64 = rng.gen_range(0u64, *num_slots);
+                let is_bid = rng.gen_range(0u8, 2u8) == 0;
+                // Bids below the mid, asks above, so the book doesn't cross.
+                let offset: u64 = rng.gen_range(1u64, 100u64);
+                let price = if is_bid {
+                    NATIVE_ORDER_MID_PRICE - offset
+                } else {
+                    NATIVE_ORDER_MID_PRICE + offset
+                };
+                let size: u64 = rng.gen_range(1u64, 1_000u64);
+                get_payload(module_id, ident_str!("place_order").to_owned(), vec![
+                    bcs::to_bytes(&exchange).unwrap(),
+                    bcs::to_bytes(&market).unwrap(),
+                    bcs::to_bytes(&slot).unwrap(),
+                    bcs::to_bytes(&price).unwrap(),
+                    bcs::to_bytes(&size).unwrap(),
+                    bcs::to_bytes(&is_bid).unwrap(),
+                ])
+            },
+            EntryPoints::NativeOrderCancel {
+                num_markets,
+                num_slots,
+            } => {
+                let rng = rng.expect("Must provide RNG");
+                let exchange = *module_id.address();
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
+                let slot: u64 = rng.gen_range(0u64, *num_slots);
+                get_payload(module_id, ident_str!("cancel_order").to_owned(), vec![
+                    bcs::to_bytes(&exchange).unwrap(),
+                    bcs::to_bytes(&market).unwrap(),
+                    bcs::to_bytes(&slot).unwrap(),
+                ])
+            },
+            EntryPoints::NativeBulkOrderPlace {
+                num_markets,
+                levels,
+            } => {
+                let rng = rng.expect("Must provide RNG");
+                let exchange = *module_id.address();
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
+                let mid_price = NATIVE_ORDER_MID_PRICE + rng.gen_range(0u64, 10u64);
+                let size: u64 = rng.gen_range(1u64, 1_000u64);
+                get_payload(module_id, ident_str!("place_bulk_order").to_owned(), vec![
+                    bcs::to_bytes(&exchange).unwrap(),
+                    bcs::to_bytes(&market).unwrap(),
+                    bcs::to_bytes(&mid_price).unwrap(),
+                    bcs::to_bytes(levels).unwrap(),
+                    bcs::to_bytes(&size).unwrap(),
+                ])
+            },
+            EntryPoints::NativeBulkOrderCancel { num_markets } => {
+                let rng = rng.expect("Must provide RNG");
+                let exchange = *module_id.address();
+                let market = trading_native_market(rng.gen_range(0u64, *num_markets));
+                get_payload(module_id, ident_str!("cancel_bulk_order").to_owned(), vec![
                     bcs::to_bytes(&exchange).unwrap(),
                     bcs::to_bytes(&market).unwrap(),
                 ])
@@ -992,6 +1095,12 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::NativePositionSet { .. } | EntryPoints::NativePositionDelete { .. } => {
                 Some(Box::new(EntryPoints::NativePositionInitCap))
             },
+            EntryPoints::NativeOrderPlace { .. }
+            | EntryPoints::NativeOrderCancel { .. }
+            | EntryPoints::NativeBulkOrderPlace { .. }
+            | EntryPoints::NativeBulkOrderCancel { .. } => {
+                Some(Box::new(EntryPoints::NativeOrderInitCap))
+            },
             EntryPoints::TokenV1MintAndStoreNFTParallel
             | EntryPoints::TokenV1MintAndStoreNFTSequential
             | EntryPoints::TokenV1MintAndTransferNFTParallel
@@ -1024,7 +1133,12 @@ impl EntryPointTrait for EntryPoints {
 
     fn root_initialize_entry_point(&self) -> Option<Box<dyn EntryPointTrait>> {
         match self {
-            EntryPoints::NativePositionSet { .. } | EntryPoints::NativePositionDelete { .. } => {
+            EntryPoints::NativePositionSet { .. }
+            | EntryPoints::NativePositionDelete { .. }
+            | EntryPoints::NativeOrderPlace { .. }
+            | EntryPoints::NativeOrderCancel { .. }
+            | EntryPoints::NativeBulkOrderPlace { .. }
+            | EntryPoints::NativeBulkOrderCancel { .. } => {
                 Some(Box::new(EntryPoints::NativePositionRegisterExchange))
             },
             _ => None,
@@ -1056,7 +1170,12 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::NativePositionRegisterExchange
             | EntryPoints::NativePositionInitCap
             | EntryPoints::NativePositionSet { .. }
-            | EntryPoints::NativePositionDelete { .. } => AutomaticArgs::Signer,
+            | EntryPoints::NativePositionDelete { .. }
+            | EntryPoints::NativeOrderInitCap
+            | EntryPoints::NativeOrderPlace { .. }
+            | EntryPoints::NativeOrderCancel { .. }
+            | EntryPoints::NativeBulkOrderPlace { .. }
+            | EntryPoints::NativeBulkOrderCancel { .. } => AutomaticArgs::Signer,
             EntryPoints::Republish => AutomaticArgs::Signer,
             EntryPoints::Nop
             | EntryPoints::NopOrderless
@@ -1212,7 +1331,10 @@ fn get_payload_void(module_id: ModuleId, func: Identifier) -> TransactionPayload
 }
 
 /// Deterministic market address for index `idx`, disjoint from account space.
-fn native_position_market(idx: u64) -> AccountAddress {
+/// Price the order workloads quote around.
+const NATIVE_ORDER_MID_PRICE: u64 = 1_000_000;
+
+fn trading_native_market(idx: u64) -> AccountAddress {
     let mut bytes = [0u8; AccountAddress::LENGTH];
     bytes[0] = 0xAB;
     bytes[AccountAddress::LENGTH - 8..].copy_from_slice(&idx.to_be_bytes());
