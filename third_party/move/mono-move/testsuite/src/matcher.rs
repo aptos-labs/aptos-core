@@ -9,23 +9,29 @@ use crate::{
 };
 use anyhow::bail;
 
-/// Verify that the outputs from both VMs match the expected checks.
-/// `v2_gc_count` is the number of garbage collections the MonoMove VM ran for
-/// this step, checked by `CHECK-GC-COUNT`.
+/// Matches each directive against the output it selects. `CHECK-GC-COUNT` requires a
+/// count from MonoMove, even when the expected count is zero.
 pub(crate) fn check_output(
     checks: &[Check],
     v1: &Output,
     v2: &Output,
-    v2_gc_count: usize,
+    v2_gc_count: Option<usize>,
 ) -> anyhow::Result<()> {
     for check in checks {
         let (label, expected, kind, actual) = match check {
             Check::GcCount(expected) => {
-                if v2_gc_count != *expected {
+                let Some(actual) = v2_gc_count else {
+                    bail!(
+                        "CHECK-GC-COUNT: V2 did not start executing the function, so it has no \
+                         GC count:\n  V2: {}",
+                        v2.display,
+                    );
+                };
+                if actual != *expected {
                     bail!(
                         "CHECK-GC-COUNT mismatch (V2):\n  expected: {}\n  actual:   {}",
                         expected,
-                        v2_gc_count,
+                        actual,
                     );
                 }
                 continue;
@@ -75,7 +81,7 @@ fn check_error_parity(v1: &Output, v2: &Output) -> anyhow::Result<()> {
         // V1 is the reference: it defines the expected value, so it has to fail
         // for there to be one.
         ParityOutcome::NoFailure => bail!(
-            "CHECK-ERROR-PARITY: V1 did not fail, so there is no error to match:\n  V1: {}",
+            "CHECK-ERROR-PARITY: V1 raised no VM error, so there is none to match:\n  V1: {}",
             v1.display,
         ),
         ParityOutcome::Unmappable => unreachable!("V1 states its own errors"),
@@ -93,7 +99,7 @@ fn check_error_parity(v1: &Output, v2: &Output) -> anyhow::Result<()> {
             v2.display,
         ),
         ParityOutcome::NoFailure => bail!(
-            "CHECK-ERROR-PARITY: V2 did not fail, but V1 did:\n  V1: {}\n  V2: {}",
+            "CHECK-ERROR-PARITY: V2 raised no VM error, but V1 did:\n  V1: {}\n  V2: {}",
             expected,
             v2.display,
         ),

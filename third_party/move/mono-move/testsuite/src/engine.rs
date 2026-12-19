@@ -8,12 +8,14 @@ use crate::{
     resource_provider::{storage_resource_provider, storage_with_default_features_for_test},
     InMemoryModuleProvider,
 };
-use anyhow::{anyhow, bail, Error, Result};
+use anyhow::{anyhow, bail, Context, Error, Result};
 use mono_move_core::{
+    intern_type_tag,
     native::{NativeExtensions, NoNatives},
     storage::resource_provider::ResourceProvider,
-    types::{is_signer_or_signer_immut_ref, EMPTY_TYPE_LIST},
-    Function, GasMeter, VMInternalError, VMResult,
+    types::is_signer_or_signer_immut_ref,
+    ExecutionErrorKind, Function, GasMeter, Interner, IntoExecutionError, VMInternalError,
+    VMResult,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
@@ -23,10 +25,12 @@ use mono_move_runtime::{
     ProductionNativeRegistry, RuntimeStatus, SessionEffects,
 };
 use move_core_types::{
-    account_address::AccountAddress, identifier::IdentStr, vm_status::AbortLocation,
+    account_address::AccountAddress, identifier::IdentStr, language_storage::TypeTag,
+    vm_status::AbortLocation,
 };
 use specializer::ModuleIR;
 use std::sync::LazyLock;
+use thiserror::Error;
 
 /// Gas budget for engine runs. Effectively unbounded.
 const GAS_BUDGET: u64 = u64::MAX;
@@ -45,20 +49,38 @@ pub enum RunResult<R> {
     Error(VMInternalError),
 }
 
+/// The call supplies the wrong number of signers or non-signer arguments.
+#[derive(Debug, Error)]
+pub enum PlacementError {
+    #[error("the function has more signer parameters than the call has signers")]
+    MissingSigner,
+    #[error("the call has more signers than the function has signer parameters")]
+    ExtraSigners,
+    #[error("the function has more value parameters than the call has arguments")]
+    MissingArgument,
+    #[error("the call has more arguments than the function has value parameters")]
+    ExtraArguments,
+}
+
+impl IntoExecutionError for PlacementError {
+    fn kind(&self) -> ExecutionErrorKind {
+        ExecutionErrorKind::InvariantViolation
+    }
+}
+
 /// A loaded entry function bound to a live [`InterpreterContext`], ready to be
 /// run one or more times. Each [`run`](Self::run) resets the context to a
 /// clean state, reusing its stack and heap buffers.
 pub struct MonoRunner<'guard> {
     interp: InterpreterContext<'guard>,
     function: &'guard Function,
-    /// Number of garbage collections the most recent [`run`](Self::run)
-    /// performed.
-    gc_count: usize,
+    gc_count: Option<usize>,
 }
 
 impl<'guard> MonoRunner<'guard> {
-    /// Number of garbage collections the most recent [`run`](Self::run) ran.
-    pub fn gc_count(&self) -> usize {
+    /// Number of collections in the latest run. Returns [`None`] before the first
+    /// run or if the latest call failed before reaching [`CallBuilder::run`].
+    pub fn gc_count(&self) -> Option<usize> {
         self.gc_count
     }
 
@@ -67,20 +89,33 @@ impl<'guard> MonoRunner<'guard> {
         self.interp.finish()
     }
 
-    /// Run the entry function once, filling its parameters in order: signer
-    /// parameters from `signers`, every other from `place_arg` called with
-    /// the argument's index. On success `extract_returns` reads the results.
+    /// Runs the function once and calls `extract_returns` on success.
+    /// `signer` and `&signer` parameters consume `signers` in order. For each
+    /// remaining parameter, `place_arg` receives the next index in `0..num_args`
+    /// and must fill one slot.
     pub fn run<R>(
         &mut self,
         signers: &[AccountAddress],
+        num_args: usize,
         place_arg: impl FnMut(&mut CallBuilder<'_, '_>, usize) -> VMResult<()>,
         extract_returns: impl FnOnce(&CompletedCall<'_, 'guard>) -> VMResult<R>,
     ) -> RunResult<R> {
         // Each run is its own transaction: a clean state with a full budget,
         // reusing the already-allocated stack and heap buffers.
         self.interp.reset_for_test(GAS_BUDGET);
-        let result = match place_and_run(&mut self.interp, self.function, signers, place_arg) {
-            Err(err) => RunResult::Error(err),
+        self.gc_count = None;
+        let call = match build_call(
+            &mut self.interp,
+            self.function,
+            signers,
+            num_args,
+            place_arg,
+        ) {
+            Ok(call) => call,
+            Err(err) => return RunResult::Error(err),
+        };
+        let result = match call.run() {
+            Err(err) => RunResult::Error(err.into()),
             Ok(call) => match call.status().clone() {
                 RuntimeStatus::Success => match extract_returns(&call) {
                     Ok(value) => RunResult::Success(value),
@@ -98,7 +133,7 @@ impl<'guard> MonoRunner<'guard> {
                 },
             },
         };
-        self.gc_count = self.interp.gc_count();
+        self.gc_count = Some(self.interp.gc_count());
         result
     }
 
@@ -108,6 +143,7 @@ impl<'guard> MonoRunner<'guard> {
     pub fn call_words(&mut self, args: &[u64]) -> Result<u64> {
         match self.run(
             &[],
+            args.len(),
             |call, index| call.arg(&args[index]),
             |call| Ok(call.interpreter().root_result_u64_for_test()),
         ) {
@@ -121,33 +157,39 @@ impl<'guard> MonoRunner<'guard> {
     }
 }
 
-/// Builds and runs a call to `function`, filling signer parameters from
-/// `signers` and passing each remaining argument index to `place_arg`.
-fn place_and_run<'a, 'guard>(
+/// Fills parameters in declaration order. Only non-signer parameters count
+/// toward the index passed to `place_arg`.
+fn build_call<'a, 'guard>(
     interp: &'a mut InterpreterContext<'guard>,
     function: &'guard Function,
     signers: &'a [AccountAddress],
+    num_args: usize,
     mut place_arg: impl FnMut(&mut CallBuilder<'_, '_>, usize) -> VMResult<()>,
-) -> VMResult<CompletedCall<'a, 'guard>> {
+) -> VMResult<CallBuilder<'a, 'guard>> {
     let mut call = interp.build_call(function)?;
-    let mut placed_signers = 0;
-    for (index, &ty) in function.param_tys.iter().enumerate() {
+    let mut signers = signers.iter();
+    let mut value_index: usize = 0;
+    for &ty in &function.param_tys {
         if is_signer_or_signer_immut_ref(ty) {
-            let buf = signers
-                .get(placed_signers)
-                .expect("a signer per signer parameter");
-            call.signer(buf)?;
-            placed_signers += 1;
+            let signer = signers
+                .next()
+                .ok_or_else(|| VMInternalError::new(PlacementError::MissingSigner))?;
+            call.signer(signer)?;
         } else {
-            place_arg(&mut call, index - placed_signers)?;
+            if value_index >= num_args {
+                return Err(VMInternalError::new(PlacementError::MissingArgument));
+            }
+            place_arg(&mut call, value_index)?;
+            value_index = value_index.saturating_add(1);
         }
     }
-    assert_eq!(
-        placed_signers,
-        signers.len(),
-        "more signers than signer parameters"
-    );
-    Ok(call.run()?)
+    if signers.next().is_some() {
+        return Err(VMInternalError::new(PlacementError::ExtraSigners));
+    }
+    if value_index != num_args {
+        return Err(VMInternalError::new(PlacementError::ExtraArguments));
+    }
+    Ok(call)
 }
 
 /// Build the native registry mono-move executes against: the synthetic test
@@ -190,15 +232,16 @@ pub fn with_mono_function<'guard, 'ctx, R>(
         address,
         module_name,
         function_name,
+        &[],
         extensions,
         heap_size,
     )?;
     Ok(body(&mut runner))
 }
 
-/// Like [`with_mono_function`], but reads global storage from
-/// `resource_provider` and returns the runner, so the caller can
-/// [`finish`](MonoRunner::finish) it and inspect the session's effects.
+/// Loads the function with `ty_args` and uses `resource_provider` for global
+/// storage. The caller can [`finish`](MonoRunner::finish) the runner to
+/// inspect the session's effects.
 pub fn mono_runner<'a>(
     guard: &'a ExecutionGuard<'_>,
     module_provider: &'a InMemoryModuleProvider,
@@ -206,6 +249,7 @@ pub fn mono_runner<'a>(
     address: AccountAddress,
     module_name: &IdentStr,
     function_name: &IdentStr,
+    ty_args: &[TypeTag],
     extensions: NativeExtensions,
     heap_size: Option<usize>,
 ) -> Result<MonoRunner<'a>> {
@@ -224,6 +268,12 @@ pub fn mono_runner<'a>(
     let func = guard
         .intern_identifier(function_name)
         .into_global_arena_ptr();
+    let ty_args = ty_args
+        .iter()
+        .map(|tag| intern_type_tag(tag, guard))
+        .collect::<Result<Vec<_>>>()
+        .context("failed to intern the type arguments")?;
+    let ty_args = guard.type_list_of(&ty_args);
 
     // Debug mode matches V1, whose debug natives the `testing` feature enables.
     let mut options = InterpreterOptions {
@@ -241,7 +291,7 @@ pub fn mono_runner<'a>(
         options,
     )
     .with_extensions(extensions);
-    let function = match interp.load_function(id, func, EMPTY_TYPE_LIST) {
+    let function = match interp.load_function(id, func, ty_args) {
         Ok(function) => function,
         // Attached as the source rather than formatted in, so callers can
         // recover the typed error.
@@ -251,7 +301,7 @@ pub fn mono_runner<'a>(
     Ok(MonoRunner {
         interp,
         function,
-        gc_count: 0,
+        gc_count: None,
     })
 }
 
