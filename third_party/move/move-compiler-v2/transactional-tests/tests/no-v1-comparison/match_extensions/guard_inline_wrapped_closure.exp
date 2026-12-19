@@ -1,0 +1,53 @@
+processed 6 tasks
+task 0 lines 5-31:  publish [module 0xc0ffee::non_copyable {]
+Error: compilation errors:
+ error: local `coin` of type `Coin` does not have the `copy` ability
+   ┌─ TEMPFILE:11:56
+   │
+11 │     inline fun run_later(pred: || bool): bool { run_fv(|| pred()) }
+   │                                                        ^^^^^^^^^ copy needed here because value is still in use
+   ·
+27 │             Coin { v: 5 } if (run_later(|| peek_coin(&coin))) => 1,
+   │                              -------------------------------- from a call inlined at this callsite
+
+error: local `coin` of type `Coin` does not have the `copy` ability
+   ┌─ TEMPFILE:15:52
+   │
+15 │             E::V(coin) if (run_later(|| peek_coin(&coin))) => coin.v,
+   │                                                    ^^^^ reference content copied here
+
+error: local `coin` of type `Coin` does not have the `copy` ability
+   ┌─ TEMPFILE:21:62
+   │
+21 │             E::V(coin) if ({ let check = defer(|| peek_coin(&coin)); check() }) => coin.v,
+   │                                                              ^^^^ reference content copied here
+
+
+task 1 lines 33-45:  publish [module 0xc0ffee::wrapped_mut_binding {]
+Error: compilation errors:
+ error: captured value cannot be a reference, but has type `&mut u64`
+   ┌─ TEMPFILE1:40:42
+   │
+40 │             W::W1(ptr) if (run_later(|| *ptr > 10)) => 0,
+   │                                          ^^^
+
+
+task 2 lines 47-65:  publish [module 0xc0ffee::moved_matched {]
+task 3 lines 67-67:  run 0xc0ffee::moved_matched::wrapped_matched_unused --args 5u64
+return values: 1
+task 4 lines 69-69:  run 0xc0ffee::moved_matched::wrapped_matched_unused --args 1u64
+return values: 0
+task 5 lines 71-86:  publish [module 0xc0ffee::moved_matched_read {]
+Error: compilation errors:
+ error: local `coin` of type `Coin` does not have the `copy` ability
+   ┌─ TEMPFILE3:78:56
+   │
+78 │     inline fun run_later(pred: || bool): bool { run_fv(|| pred()) }
+   │                                                        ^^^^^^^^^ copy needed here because value is still in use
+   ·
+82 │             Coin { v: _ } if (run_later(|| peek_coin(&coin))) => 1,
+   │                              -------------------------------- from a call inlined at this callsite
+83 │             Coin { v: _ } => coin.v,
+   │                              ---- used here
+
+

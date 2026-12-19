@@ -329,3 +329,239 @@ module 0xc0ffee::m {
 //# run 0xc0ffee::m::unrelated_effects
 
 //# run 0xc0ffee::m::disjoint_field
+
+//# publish
+module 0xc0ffee::lib2 {
+    struct Token has copy, drop {
+    }
+    public fun token(): Token {
+        Token{}
+    }
+}
+
+
+//# publish
+module 0xc0ffee::lambdas {
+    use 0xc0ffee::lib2;
+    struct Coin has drop {
+        v: u64,
+    }
+    enum E has drop {
+        V {
+            _0: Coin,
+        }
+        N,
+    }
+    struct Pred has copy, drop {
+        _0: ||bool has copy + drop,
+    }
+    enum W has copy, drop {
+        W1 {
+            _0: u64,
+        }
+        W2 {
+            _0: u64,
+        }
+    }
+    public fun borrow_payload(p0: u64): u64 {
+        let _v0 = E::V{_0: Coin{v: p0}};
+        let _v1 = &_v0;
+        if (!((_v1 is V) && peek_coin(&_v1._0))) return 0;
+        let E::V{_0: _v2} = _v0;
+        let _v3 = _v2;
+        *&(&_v3).v
+    }
+    fun peek_coin(p0: &Coin): bool {
+        *&p0.v > 3
+    }
+    public fun caller_name_clash(p0: u64): u64 {
+        let _v0 = p0;
+        let _v1 = 1 + 500;
+        if (_v0 > 3) _v0 = p0 else _v0 = 0;
+        _v0 * 1000 + _v1
+    }
+    fun is_big(p0: &W): bool {
+        loop {
+            if (!(p0 is W1)) {
+                if (p0 is W2) break;
+                abort 14566554180833181697
+            };
+            return *&p0._0 > 10
+        };
+        *&p0._0 > 100
+    }
+    public fun lambda_param_shadows(p0: u64, p1: u64): u64 {
+        let _v0 = p1 + 1;
+        let _v1 = 0 + _v0;
+        if (p0 <= p1) p1 = p0 else p1 = 0;
+        p1 * 1000 + _v1
+    }
+    public fun matched_mut_ref(p0: u64): u64 {
+        let _v0 = W::W1{_0: p0};
+        matched_mut_ref_impl(&mut _v0)
+    }
+    fun matched_mut_ref_impl(p0: &mut W): u64 {
+        if (!((p0 is W1) && is_big(freeze(p0)))) {
+            loop {
+                if (!(p0 is W1)) {
+                    if (p0 is W2) break;
+                    abort 14566554180833181697
+                };
+                return 2
+            };
+            return 3
+        };
+        1
+    }
+    public fun mut_binding(p0: u64): u64 {
+        let _v0;
+        let _v1 = W::W1{_0: p0};
+        p0 = mut_binding_impl(&mut _v1) * 100;
+        let _v2 = &_v1;
+        if (_v2 is W1) {
+            let W::W1{_0: _v3} = _v1;
+            _v0 = _v3
+        } else if (_v2 is W2) {
+            let W::W2{_0: _v4} = _v1;
+            _v0 = _v4
+        } else abort 14566554180833181697;
+        p0 + _v0
+    }
+    fun mut_binding_impl(p0: &mut W): u64 {
+        let _v0;
+        loop {
+            if (p0 is W1) {
+                _v0 = &mut p0._0;
+                if (*_v0 > 10) break
+            };
+            loop {
+                if (!(p0 is W1)) {
+                    if (p0 is W2) break;
+                    abort 14566554180833181697
+                };
+                return *&mut p0._0
+            };
+            return 2
+        };
+        *_v0 = 0;
+        1
+    }
+    public fun mut_binding_cross_module(p0: u64): u64 {
+        let _v0 = W::W1{_0: p0};
+        mut_binding_cross_module_impl(&mut _v0)
+    }
+    fun mut_binding_cross_module_impl(p0: &mut W): u64 {
+        loop {
+            if (p0 is W1) {
+                if (*&mut p0._0 > 10) break};
+            return 0
+        };
+        1
+    }
+    public fun payload_cross_module(p0: u64): u64 {
+        let _v0 = E::V{_0: Coin{v: p0}};
+        let _v1 = &_v0;
+        if (!((_v1 is V) && peek_coin(&_v1._0))) return 0;
+        let E::V{_0: _v2} = _v0;
+        let _v3 = _v2;
+        *&(&_v3).v
+    }
+    public fun payload_generic(p0: u64): u64 {
+        let _v0 = E::V{_0: Coin{v: p0}};
+        let _v1 = &_v0;
+        loop {
+            if (_v1 is V) {
+                let _v2;
+                let _v3 = &_v1._0;
+                if (peek_coin(_v3)) _v2 = peek_coin(_v3) else _v2 = false;
+                if (_v2) break
+            };
+            return 0
+        };
+        let E::V{_0: _v4} = _v0;
+        let _v5 = _v4;
+        *&(&_v5).v
+    }
+    public fun payload_receiver(p0: u64): u64 {
+        let _v0 = lib2::token();
+        let _v1 = E::V{_0: Coin{v: p0}};
+        let _v2 = &_v1;
+        loop {
+            if (_v2 is V) {
+                let _v3 = &_v2._0;
+                let _v4 = &_v0;
+                if (peek_coin(_v3)) break
+            };
+            return 0
+        };
+        let E::V{_0: _v5} = _v1;
+        let _v6 = _v5;
+        *&(&_v6).v
+    }
+    public fun payload_wrapped(p0: u64): u64 {
+        let _v0 = E::V{_0: Coin{v: p0}};
+        let _v1 = &_v0;
+        if (!((_v1 is V) && peek_coin(&_v1._0))) return 0;
+        let E::V{_0: _v2} = _v0;
+        let _v3 = _v2;
+        *&(&_v3).v
+    }
+    public fun reads_copyable(p0: u64): u64 {
+        let _v0 = false;
+        let _v1 = vector[1, 2, 3];
+        let _v2 = &_v1;
+        let _v3 = 0;
+        loop {
+            let _v4 = 0x1::vector::length<u64>(_v2);
+            if (!(_v3 < _v4)) break;
+            if (*0x1::vector::borrow<u64>(_v2, _v3) == p0) _v0 = true;
+            _v3 = _v3 + 1;
+            continue
+        };
+        if (_v0) return p0;
+        0
+    }
+}
+
+
+//# run 0xc0ffee::lambdas::reads_copyable --args 2u64
+
+//# run 0xc0ffee::lambdas::reads_copyable --args 7u64
+
+//# run 0xc0ffee::lambdas::borrow_payload --args 5u64
+
+//# run 0xc0ffee::lambdas::borrow_payload --args 1u64
+
+//# run 0xc0ffee::lambdas::mut_binding --args 11u64
+
+//# run 0xc0ffee::lambdas::mut_binding --args 3u64
+
+//# run 0xc0ffee::lambdas::matched_mut_ref --args 11u64
+
+//# run 0xc0ffee::lambdas::matched_mut_ref --args 3u64
+
+//# run 0xc0ffee::lambdas::lambda_param_shadows --args 50u64 100u64
+
+//# run 0xc0ffee::lambdas::lambda_param_shadows --args 900u64 100u64
+
+//# run 0xc0ffee::lambdas::caller_name_clash --args 7u64
+
+//# run 0xc0ffee::lambdas::payload_cross_module --args 5u64
+
+//# run 0xc0ffee::lambdas::payload_cross_module --args 1u64
+
+//# run 0xc0ffee::lambdas::payload_receiver --args 5u64
+
+//# run 0xc0ffee::lambdas::payload_receiver --args 1u64
+
+//# run 0xc0ffee::lambdas::payload_wrapped --args 5u64
+
+//# run 0xc0ffee::lambdas::payload_wrapped --args 1u64
+
+//# run 0xc0ffee::lambdas::payload_generic --args 5u64
+
+//# run 0xc0ffee::lambdas::payload_generic --args 1u64
+
+//# run 0xc0ffee::lambdas::mut_binding_cross_module --args 11u64
+
+//# run 0xc0ffee::lambdas::mut_binding_cross_module --args 3u64

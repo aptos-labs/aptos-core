@@ -60,6 +60,7 @@ use move_ir_types::{
 };
 use num::{BigInt, FromPrimitive, Zero};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, LinkedList},
     mem,
@@ -3020,7 +3021,16 @@ impl ExpTranslator<'_, '_, '_> {
                     ArgAccess::Tuple | ArgAccess::ByValue => GuardUse::Consume,
                 };
                 for arg in args {
-                    self.check_guard(params, arg, vars, shadowed, arg_usage);
+                    // A lambda passed directly to an inline function expands in place.
+                    // Check its body as guard code. There is no closure here to check for captures.
+                    if let Lambda(_, pat, body, _, _) = arg.as_ref()
+                        && let Operation::MoveFunction(module_id, fun_id) = oper
+                        && self.is_inline_fun(*module_id, *fun_id)
+                    {
+                        self.check_guard_lambda_body(params, pat, body, vars, shadowed);
+                    } else {
+                        self.check_guard(params, arg, vars, shadowed, arg_usage);
+                    }
                 }
             },
             Invoke(_, target, args) => {
@@ -3044,8 +3054,8 @@ impl ExpTranslator<'_, '_, '_> {
                 }
             },
             Lambda(_, pat, body, _, _) => {
-                // Protected variables can only be captured by copy: mutable references
-                // and non-copyable values are rejected. The body uses the closure's copies.
+                // Checking captures as by-value uses prevents a closure from moving a protected
+                // value or gaining mutable access through a protected reference.
                 let bound: Vec<Symbol> = pat.vars().into_iter().map(|(_, sym)| sym).collect();
                 let mut captured: BTreeMap<Symbol, NodeId> = BTreeMap::new();
                 body.visit_free_local_vars(|var_id, sym| {
@@ -3060,11 +3070,17 @@ impl ExpTranslator<'_, '_, '_> {
                     }
                     true
                 });
+                let mut body_vars = Cow::Borrowed(vars);
                 for (sym, var_id) in captured {
-                    if let Some(kind) = vars.get(&sym) {
-                        self.check_guard_var_use(var_id, sym, GuardUse::Consume, *kind);
+                    if let Some(kind) = vars.get(&sym)
+                        && self.check_guard_var_use(var_id, sym, GuardUse::Consume, *kind)
+                    {
+                        // The capture error also covers uses of this variable in the body.
+                        body_vars.to_mut().remove(&sym);
                     }
                 }
+                // A captured pattern binding remains read-only, including its fields.
+                self.check_guard_lambda_body(params, pat, body, &body_vars, shadowed);
             },
             Quant(_, _, ranges, _, cond, body) => {
                 let saved = shadowed.len();
@@ -3119,21 +3135,55 @@ impl ExpTranslator<'_, '_, '_> {
         }
     }
 
+    /// Checks a guard lambda's body with its parameters shadowing outer bindings.
+    fn check_guard_lambda_body(
+        &mut self,
+        params: &[Parameter],
+        pat: &Pattern,
+        body: &Exp,
+        vars: &GuardVars,
+        shadowed: &mut Vec<Symbol>,
+    ) {
+        let saved = shadowed.len();
+        shadowed.extend(pat.vars().into_iter().map(|(_, sym)| sym));
+        self.check_guard(params, body, vars, shadowed, GuardUse::Consume);
+        shadowed.truncate(saved);
+    }
+
+    fn is_inline_fun(&self, module_id: ModuleId, fun_id: FunId) -> bool {
+        // The function table already contains the current module's declarations,
+        // but the global environment does not yet contain the module.
+        let qsym = if module_id == self.parent.module_id {
+            self.parent.qualified_by_module(fun_id.symbol())
+        } else {
+            QualifiedSymbol {
+                module_name: self.env().get_module(module_id).get_name().clone(),
+                symbol: fun_id.symbol(),
+            }
+        };
+        self.parent
+            .parent
+            .fun_table
+            .get(&qsym)
+            .is_some_and(|entry| entry.kind == FunctionKind::Inline)
+    }
+
     /// Rejects guard uses that can modify or move a protected variable or expose mutable access.
+    /// Returns `true` when it reports an error.
     fn check_guard_var_use(
         &mut self,
         id: NodeId,
         name: Symbol,
         usage: GuardUse,
         kind: GuardVarKind,
-    ) {
+    ) -> bool {
         let ty = self.get_node_type(id);
         let action = match usage {
-            GuardUse::Read => return,
+            GuardUse::Read => return false,
             GuardUse::MutBorrow => "mutably borrow",
             GuardUse::Write if ty.is_mutable_reference() => "write through mutable reference",
             // `&mut *r` with `r: &T` mutably borrows a copy of the referenced value.
-            GuardUse::Write if ty.is_immutable_reference() => return,
+            GuardUse::Write if ty.is_immutable_reference() => return false,
             GuardUse::Write => "modify",
             GuardUse::Consume if ty.is_mutable_reference() => "pass or copy mutable reference",
             GuardUse::Consume
@@ -3142,9 +3192,10 @@ impl ExpTranslator<'_, '_, '_> {
             {
                 "move"
             },
-            GuardUse::Consume => return,
+            GuardUse::Consume => return false,
         };
         self.guard_error(id, action, name, kind);
+        true
     }
 
     fn guard_error(&mut self, id: NodeId, action: &str, name: Symbol, kind: GuardVarKind) {
