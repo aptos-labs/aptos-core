@@ -21,8 +21,8 @@ use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleReadSet};
 use mono_move_output::{gap::gap, v1_return_bcs};
 use mono_move_runtime::{
-    serialize, CompletedCall, InterpreterContext, InterpreterOptions, RuntimeError, RuntimeStatus,
-    SessionEffects, WriteClass,
+    serialize, CompletedCall, FinishMode, InterpreterContext, InterpreterOptions, RuntimeError,
+    RuntimeStatus, SessionEffects, WriteClass,
 };
 use move_binary_format::{compatibility::Compatibility, errors::VMError};
 use move_core_types::{
@@ -267,7 +267,14 @@ impl TransactionalSession {
                 let outcome = execute(guard, &mut interp, callee, ty_args, signers, args)?;
                 let gc_count = interp.gc_count();
                 let writes = match &outcome {
-                    RunOutcome::Success { .. } => resource_changes(guard, &interp.finish()?)?,
+                    // TODO(cleanup): tests have no `0x1::timestamp`, so the slots
+                    // they create are stamped with time 0.
+                    RunOutcome::Success { .. } => resource_changes(
+                        guard,
+                        &interp.finish(FinishMode::NoFeePass {
+                            creation_time_usecs: 0,
+                        })?,
+                    )?,
                     RunOutcome::Aborted { .. } => ChangeSet::new(),
                 };
                 Ok((outcome, writes, gc_count))
@@ -549,7 +556,7 @@ pub(crate) fn resource_changes(
         let op = match class {
             WriteClass::Creation { ptr, .. } => Op::New(written(ptr)?),
             WriteClass::Modification { ptr, .. } => Op::Modify(written(ptr)?),
-            WriteClass::Deletion => Op::Delete,
+            WriteClass::Deletion { .. } => Op::Delete,
         };
         Ok((*address, tag, op))
     };

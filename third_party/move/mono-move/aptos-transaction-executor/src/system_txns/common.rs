@@ -5,10 +5,11 @@
 
 use crate::{
     calls::call_system_function_unmetered,
-    errors::{call_result, ExecutionStatus, MoveExecutionFailure},
+    errors::{call_result, invariant_violation, ExecutionStatus, MoveExecutionFailure},
     executor::AptosTransactionExecutor,
     natives::extensions_with,
     outcome::TxnOutcome,
+    providers::read_creation_time_usecs,
 };
 use aptos_types::{
     block_metadata::BlockMetadata,
@@ -22,7 +23,7 @@ use mono_move_core::{
 };
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_natives::TransactionContextExtension;
-use mono_move_runtime::{CallBuilder, InterpreterContext};
+use mono_move_runtime::{CallBuilder, FinishMode, InterpreterContext};
 use move_core_types::account_address::AccountAddress;
 
 /// The VM's signer (`0x0`), which every `0x1::block` call runs as.
@@ -65,8 +66,12 @@ impl SystemTxnMetadata {
 }
 
 impl<'a> AptosTransactionExecutor<'a> {
-    /// A session for one system transaction, which runs everything unmetered.
-    pub(super) fn system_session(&self, txn_data: &SystemTxnMetadata) -> InterpreterContext<'a> {
+    /// A session for one system transaction, which runs everything unmetered,
+    /// and the chain's time before the transaction.
+    pub(super) fn system_session(
+        &self,
+        txn_data: &SystemTxnMetadata,
+    ) -> Result<(InterpreterContext<'a>, u64), VMInternalError> {
         // TODO(cleanup): make the loading policy configurable.
         let loader = Loader::new_with_policy(
             self.guard,
@@ -90,14 +95,29 @@ impl<'a> AptosTransactionExecutor<'a> {
         // is supposed to run through `call_system_function_unmetered`, which
         // grants free execution, and in case it is not and anything accidentally
         // gets metered, it fails on the first charge.
-        InterpreterContext::new(loader, GasMeter::new(0), self.data_provider, self.natives)
-            .with_extensions(extensions_with(txn_context, self.usage))
+        let mut interp =
+            InterpreterContext::new(loader, GasMeter::new(0), self.data_provider, self.natives)
+                .with_extensions(extensions_with(txn_context, self.usage));
+        match read_creation_time_usecs(&mut interp, self.guard, self.symbols) {
+            Ok(creation_time_usecs) => Ok((interp, creation_time_usecs)),
+            Err(e) => {
+                discard_system_session(interp);
+                Err(invariant_violation(format!(
+                    "the chain's time is unreadable: {e}"
+                )))
+            },
+        }
     }
 }
 
 /// The outcome of a completed system transaction: fee-free and successful.
-pub(super) fn system_txn_outcome(interp: InterpreterContext<'_>) -> TxnOutcome {
-    match interp.finish() {
+pub(super) fn system_txn_outcome(
+    interp: InterpreterContext<'_>,
+    creation_time_usecs: u64,
+) -> TxnOutcome {
+    match interp.finish(FinishMode::NoFeePass {
+        creation_time_usecs,
+    }) {
         Ok(effects) => TxnOutcome::Executed {
             status: ExecutionStatus::Success,
             fee_statement: FeeStatement::zero(),
@@ -107,16 +127,10 @@ pub(super) fn system_txn_outcome(interp: InterpreterContext<'_>) -> TxnOutcome {
     }
 }
 
-/// Closes a system session whose effects are not published. The block either
-/// aborts or absorbs the failure, so the effects are dropped; finishing is what
-/// returns the worker's stack and heap.
-///
-/// Closing can still fail on its own — evacuation runs here — so the caller
-/// decides what a second failure means.
-pub(super) fn discard_system_session(
-    interp: InterpreterContext<'_>,
-) -> Result<(), VMInternalError> {
-    interp.finish().map(drop)
+/// Closes a system session whose effects are not published: the block either
+/// aborts or absorbs the failure.
+pub(super) fn discard_system_session(interp: InterpreterContext<'_>) {
+    interp.discard();
 }
 
 /// Calls `0x1::block::<function>` as the VM, with `place` filling the call
