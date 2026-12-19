@@ -1,0 +1,7 @@
+
+Diagnostics:
+error: undeclared `y`
+  ┌─ tests/checking/specs/module_level_spec_multiple_err.move:7:19
+  │
+7 │         invariant y > 0;
+  │                   ^
