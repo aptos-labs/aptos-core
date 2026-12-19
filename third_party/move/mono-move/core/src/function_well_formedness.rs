@@ -207,7 +207,7 @@
 //! | `closure-desc-ptrs-in-values`         | if `desc(id)` is `CapturedData {{ pointer_offsets }}`, every `offset` in it has `offset + PTR.width <= values_size`                                      | these descriptors are shared across closures of different sizes                                 |
 //! | `closure-captured-slots-well-formed`  | every slot in `captured` is well-formed                                                                                                                  | its alignment drives `align_up`, undefined for 0 or non-powers of two                           |
 //! | `closure-captured-count-matches-mask` | `len(captured) = popcount(mask)`                                                                                                                         |                                                                                                 |
-//! | `closure-mask-fits-callee`            | if `func_ref = Resolved(callee)`: `len(callee.params) <= u64::BITS` and `mask >> len(callee.params) = 0`                                                 |                                                                                                 |
+//! | `closure-mask-fits-callee`            | if `func_ref = Resolved(callee)`: every set bit `i` of `mask` has `i < len(callee.params)`                                                               |                                                                                                 |
 //! | `closure-captured-match-params`       | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, `captured[k]` and `callee.params[i]` have the same `width` and `align`           | a captured value is written with its own width and alignment and read back with the parameter's |
 //! | `closure-values-size-packed`          | `values_size` equals the size of `pack` over the `(width, align)` of `captured`                                                                          | the frame offsets the captures are read from play no part                                       |
 //! | `closure-layout-iff-captures`         | `captured_layout` is `Some` iff `captured` is non-empty                                                                                                  | the captured-data object records the layout of its values                                       |
@@ -1015,7 +1015,7 @@ where
             self.check_sized_slot(Some(pc), format_args!("PackClosure: captured[{i}]"), slot);
             all_valid &= slot.size > 0 && is_valid_align(slot.align as usize);
         }
-        let captured_count = op.mask.count_ones() as usize;
+        let captured_count = usize::from(op.mask.captured_count());
         // [closure-captured-count-matches-mask]
         if op.captured.len() != captured_count {
             fail!(self, pc, "PackClosure: captured list length {} does not match mask captured count {captured_count}", op.captured.len());
@@ -1027,37 +1027,35 @@ where
                 let callee = unsafe { func_ptr.as_ref_unchecked() };
                 let param_count = callee.param_slots.len();
                 // [closure-mask-fits-callee]
-                if param_count > u64::BITS as usize {
-                    fail!(self, pc, "PackClosure: callee has {param_count} params, exceeds 64-bit mask capacity");
-                } else if op
+                if op
                     .mask
-                    .checked_shr(param_count as u32)
-                    .is_some_and(|m| m != 0)
+                    .max_captured()
+                    .is_some_and(|max_captured| max_captured >= param_count)
                 {
-                    fail!(self, pc, "PackClosure: mask 0x{:x} sets bits beyond callee param count {param_count}", op.mask);
+                    fail!(self, pc, "PackClosure: mask 0x{:x} sets bits beyond callee param count {param_count}", op.mask.bits());
                 }
                 // The captured list is in mask-bit-set order through the param
-                // list. Bounded to the 64 parameters a mask can address; more is
-                // already a `closure-mask-fits-callee` error.
+                // list.
                 let captured_params = callee
                     .param_slots
                     .iter()
-                    .take(u64::BITS as usize)
                     .enumerate()
-                    .filter(|(i, _)| (op.mask >> i) & 1 != 0);
+                    .filter(|&(param_idx, _)| op.mask.is_captured(param_idx));
                 // [closure-captured-match-params]
-                for (k, ((i, param_slot), slot)) in captured_params.zip(&op.captured).enumerate() {
+                for (capture_idx, ((param_idx, param_slot), slot)) in
+                    captured_params.zip(&op.captured).enumerate()
+                {
                     if slot.size != param_slot.size {
                         fail!(
                             self,
                             pc,
-                            "PackClosure: captured[{k}].size {} != callee param_slots[{i}].size {}",
+                            "PackClosure: captured[{capture_idx}].size {} != callee param_slots[{param_idx}].size {}",
                             slot.size,
                             param_slot.size
                         );
                     }
                     if slot.align != param_slot.align {
-                        fail!(self, pc, "PackClosure: captured[{k}].align {} != callee param_slots[{i}].align {}", slot.align, param_slot.align);
+                        fail!(self, pc, "PackClosure: captured[{capture_idx}].align {} != callee param_slots[{param_idx}].align {}", slot.align, param_slot.align);
                     }
                 }
             },
@@ -1184,17 +1182,16 @@ where
             let captured_params = callee
                 .param_tys
                 .iter()
-                .take(u64::BITS as usize)
                 .enumerate()
-                .filter(|&(i, _)| (op.mask >> i) & 1 != 0)
+                .filter(|&(param_idx, _)| op.mask.is_captured(param_idx))
                 .map(|(_, &ty)| ty);
-            for (k, (field, ty)) in fields.iter().zip(captured_params).enumerate() {
+            for (capture_idx, (field, ty)) in fields.iter().zip(captured_params).enumerate() {
                 let param_layout = self.provider.layout_id(ty);
                 if param_layout != Some(field.id) {
                     fail!(
                         self,
                         pc,
-                        "PackClosure: captured layout field {k} is layout {:?} but the callee's parameter has {param_layout:?}",
+                        "PackClosure: captured layout field {capture_idx} is layout {:?} but the callee's parameter has {param_layout:?}",
                         field.id
                     );
                 }
