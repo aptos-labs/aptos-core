@@ -302,6 +302,20 @@ impl Default for LinuxDiskMetricsCollector {
     }
 }
 
+/// Returns the stats of the devices that back the given mounts, in mount order, with each device
+/// listed once even when it is mounted at several paths.
+fn mounted_disk_stats<'a>(
+    disk_stats: &'a HashMap<String, DiskStat>,
+    mount_majmins: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a DiskStat> {
+    let mut seen_devices = HashSet::new();
+    mount_majmins
+        .into_iter()
+        .filter_map(|majmin| disk_stats.get(majmin))
+        .filter(|disk_stat| seen_devices.insert(disk_stat.name.as_str()))
+        .collect()
+}
+
 impl Collector for LinuxDiskMetricsCollector {
     fn desc(&self) -> Vec<&Desc> {
         vec![
@@ -371,33 +385,30 @@ impl Collector for LinuxDiskMetricsCollector {
                 },
             };
 
-        let mut seen_devices = HashSet::new();
-        for mount in mounts {
-            if let Some(disk_stat) = disk_stats.get(&mount.majmin) {
-                let labels = std::slice::from_ref(&disk_stat.name);
-                disk_stats_counter!(mfs, num_reads, disk_stat.reads, labels);
-                disk_stats_counter!(mfs, num_merged_reads, disk_stat.merged, labels);
-                disk_stats_counter!(mfs, num_sectors_read, disk_stat.sectors_read, labels);
-                disk_stats_counter!(mfs, time_reading_ms, disk_stat.time_reading, labels);
-                disk_stats_counter!(mfs, num_writes, disk_stat.writes, labels);
-                disk_stats_counter!(mfs, num_merged_writes, disk_stat.writes_merged, labels);
-                disk_stats_counter!(mfs, num_sectors_written, disk_stat.sectors_written, labels);
-                disk_stats_counter!(mfs, time_writing_ms, disk_stat.time_writing, labels);
-                disk_stats_guage!(mfs, io_in_progress, disk_stat.in_progress, labels);
-                disk_stats_counter!(mfs, total_io_time_ms, disk_stat.time_in_progress, labels);
+        // A device can be mounted at several paths (bind mounts in a container, for example), so
+        // the stats of each device are emitted once, however many mounts it has.
+        let mount_majmins = mounts.iter().map(|mount| mount.majmin.as_str());
+        for disk_stat in mounted_disk_stats(&disk_stats, mount_majmins) {
+            let labels = std::slice::from_ref(&disk_stat.name);
+            disk_stats_counter!(mfs, num_reads, disk_stat.reads, labels);
+            disk_stats_counter!(mfs, num_merged_reads, disk_stat.merged, labels);
+            disk_stats_counter!(mfs, num_sectors_read, disk_stat.sectors_read, labels);
+            disk_stats_counter!(mfs, time_reading_ms, disk_stat.time_reading, labels);
+            disk_stats_counter!(mfs, num_writes, disk_stat.writes, labels);
+            disk_stats_counter!(mfs, num_merged_writes, disk_stat.writes_merged, labels);
+            disk_stats_counter!(mfs, num_sectors_written, disk_stat.sectors_written, labels);
+            disk_stats_counter!(mfs, time_writing_ms, disk_stat.time_writing, labels);
+            disk_stats_guage!(mfs, io_in_progress, disk_stat.in_progress, labels);
+            disk_stats_counter!(mfs, total_io_time_ms, disk_stat.time_in_progress, labels);
 
-                // Emit disk_info only once per device to avoid duplicates from bind mounts
-                if seen_devices.insert(disk_stat.name.clone()) {
-                    if let Some((model, raid_level)) = self.disk_info_cache.get(&disk_stat.name) {
-                        let info_labels: Vec<String> =
-                            vec![disk_stat.name.clone(), model.clone(), raid_level.clone()];
-                        mfs.extend(
-                            ConstMetric::new_gauge(self.disk_info.clone(), 1.0, Some(&info_labels))
-                                .unwrap()
-                                .collect(),
-                        );
-                    }
-                }
+            if let Some((model, raid_level)) = self.disk_info_cache.get(&disk_stat.name) {
+                let info_labels: Vec<String> =
+                    vec![disk_stat.name.clone(), model.clone(), raid_level.clone()];
+                mfs.extend(
+                    ConstMetric::new_gauge(self.disk_info.clone(), 1.0, Some(&info_labels))
+                        .unwrap()
+                        .collect(),
+                );
             }
         }
 
@@ -407,8 +418,32 @@ impl Collector for LinuxDiskMetricsCollector {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinuxCpuMetricsCollector, LinuxDiskMetricsCollector};
+    use super::{mounted_disk_stats, LinuxCpuMetricsCollector, LinuxDiskMetricsCollector};
+    use procfs::DiskStat;
     use prometheus::Registry;
+    use std::collections::HashMap;
+
+    fn disk_stat(line: &str) -> (String, DiskStat) {
+        let stat = DiskStat::from_line(line).unwrap();
+        (format!("{}:{}", stat.major, stat.minor), stat)
+    }
+
+    #[test]
+    fn test_mounted_disk_stats_emits_each_device_once() {
+        let disk_stats = HashMap::from([
+            disk_stat("   9     127 md127 1909258 0 3000 400 500 0 6000 700 0 800 900"),
+            disk_stat(" 259       1 nvme0n1p1 10 0 20 30 40 0 50 60 0 70 80"),
+        ]);
+        // The same device is mounted at several paths, as with bind mounts in a container. The
+        // last mount has no matching device.
+        let mounts = ["9:127", "259:1", "9:127", "9:127", "0:42"];
+
+        let names: Vec<&str> = mounted_disk_stats(&disk_stats, mounts)
+            .into_iter()
+            .map(|stat| stat.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["md127", "nvme0n1p1"]);
+    }
 
     #[test]
     fn test_linux_cpu_collector_register() {
