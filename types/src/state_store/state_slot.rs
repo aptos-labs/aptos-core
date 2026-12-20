@@ -259,6 +259,11 @@ impl StateSlot {
         }
     }
 
+    /// The change in item count from overlaying this slot on its cold copy.
+    pub fn hot_state_item_delta(&self) -> isize {
+        self.is_occupied() as isize - self.cold_value_version_opt().is_some() as isize
+    }
+
     pub fn to_hot(self, hot_since_version: Version) -> Self {
         let kind = match self.kind {
             ColdOccupied {

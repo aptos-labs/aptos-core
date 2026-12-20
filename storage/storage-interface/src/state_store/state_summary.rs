@@ -20,7 +20,9 @@ use aptos_crypto::{
 use aptos_logger::warn;
 use aptos_metrics_core::TimerHelper;
 use aptos_scratchpad::{ProofRead, SparseMerkleTree};
-use aptos_types::{proof::SparseMerkleProofExt, transaction::Version};
+use aptos_types::{
+    proof::SparseMerkleProofExt, state_store::state_slot::ColdCopy, transaction::Version,
+};
 use derive_more::Deref;
 use itertools::Itertools;
 use rayon::prelude::*;
@@ -261,20 +263,16 @@ impl LedgerStateSummary {
     ) -> Result<Self> {
         let _timer = TIMER.timer_with(&["ledger_state_summary__update"]);
 
-        let last_checkpoint = if let Some(updates) = updates.for_last_checkpoint_batched() {
+        let last_checkpoint = if let Some(batched) = updates.for_last_checkpoint_batched() {
             debug_assert!(
-                hot_updates_cover_writes(hot_state_updates, updates),
-                "Hot state updates don't match the chunk.",
-            );
-            debug_assert!(
-                cold_updates_cover_writes(cold_state_updates, updates),
-                "Cold state updates don't match the chunk.",
+                updates_cover_writes(hot_state_updates, cold_state_updates, updates),
+                "State updates don't cover the block's writes.",
             );
             self.last_checkpoint.update(
                 persisted,
                 hot_state_updates,
                 cold_state_updates,
-                updates,
+                batched,
             )?
         } else {
             self.last_checkpoint.clone()
@@ -284,51 +282,40 @@ impl LedgerStateSummary {
     }
 }
 
-/// A key written in the chunk ends up either hot or evicted, so it must show up in the hot
-/// updates from the same chunk.
-fn hot_updates_cover_writes(
+/// Every written key ends the block hot or evicted. Only hot keys with a deferred value
+/// can lack a cold write in that block.
+fn updates_cover_writes(
     hot_updates: &HotStateUpdates,
-    updates: &BatchedStateUpdateRefs,
-) -> bool {
-    hot_updates
-        .shards
-        .iter()
-        .zip(updates.shards.iter())
-        .all(|(blocks, shard)| {
-            shard
-                .iter()
-                .filter(|(_k, u)| u.state_op.as_state_value_opt().is_some())
-                .all(|(k, _u)| {
-                    let key_hash = k.crypto_hash_ref();
-                    blocks.iter().any(|block| {
-                        block.insertions.contains_key(key_hash)
-                            || block.evictions.contains_key(key_hash)
-                    })
-                })
-        })
-}
-
-/// Every value write in the chunk is a cold write, so it must show up in the cold updates from
-/// the same chunk.
-fn cold_updates_cover_writes(
     cold_updates: &ColdStateUpdates,
-    updates: &BatchedStateUpdateRefs,
+    updates: &StateUpdateRefs,
 ) -> bool {
-    cold_updates
+    for (shard_id, (hot, cold)) in hot_updates
         .shards
         .iter()
-        .zip(updates.shards.iter())
-        .all(|(blocks, shard)| {
-            let written: HashSet<_> = blocks
-                .iter()
-                .flatten()
-                .map(|write| &write.key_hash)
-                .collect();
-            shard
-                .iter()
-                .filter(|(_k, u)| u.state_op.as_state_value_opt().is_some())
-                .all(|(k, _u)| written.contains(k.crypto_hash_ref()))
-        })
+        .zip(&cold_updates.shards)
+        .enumerate()
+    {
+        for ((_, block), (hot, cold)) in updates.blocks(shard_id).zip_eq(hot.iter().zip_eq(cold)) {
+            let written: HashSet<_> = cold.iter().map(|write| &write.key_hash).collect();
+            for (key, update) in block {
+                if !update.state_op.is_value_write_op() {
+                    continue;
+                }
+                let hash = key.crypto_hash_ref();
+                if let Some(op) = hot.insertions.get(hash) {
+                    if matches!(op.cold_copy, ColdCopy::Behind { .. }) {
+                        continue;
+                    }
+                } else if !hot.evictions.contains_key(hash) {
+                    return false;
+                }
+                if !written.contains(hash) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 struct HotProvableStateSummary<'a, 'db> {

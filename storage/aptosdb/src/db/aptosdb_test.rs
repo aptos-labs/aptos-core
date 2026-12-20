@@ -698,7 +698,7 @@ proptest! {
         // Rows and stale indices don't depend on how blocks are grouped into chunks.
         let [expected, actual] = [1, blocks_per_chunk].map(|blocks_per_chunk| {
             let tmp_dir = TempPath::new();
-            let db = open_hot_state_kv_test_db(&tmp_dir);
+            let db = open_hot_state_kv_test_db(&tmp_dir, false);
             commit_blocks(&db, &blocks, 0, blocks_per_chunk);
             kv_contents::<HotStateValueByKeyHashSchema>(&db.hot_state_kv_db)
         });
@@ -706,7 +706,7 @@ proptest! {
     }
 }
 
-fn open_hot_state_kv_test_db(db_dir: &TempPath) -> AptosDB {
+fn open_hot_state_kv_test_db(db_dir: &TempPath, defer_cold_writes_to_eviction: bool) -> AptosDB {
     AptosDB::open(
         StorageDirPaths::from_path(db_dir.path()),
         /*readonly=*/ false,
@@ -721,10 +721,74 @@ fn open_hot_state_kv_test_db(db_dir: &TempPath) -> AptosDB {
             // Short enough that promotions mix refreshes and no-ops.
             refresh_interval_versions: 2,
             delete_on_restart: false,
+            defer_cold_writes_to_eviction,
             ..HotStateConfig::default()
         },
     )
     .expect("Unable to open AptosDB")
+}
+
+#[test]
+fn test_deferred_cold_writes_across_restart() {
+    let tmp = TempPath::new();
+    // A, B and C share a shard with room for two keys.
+    let (keys, mut blocks) = state_kv_blocks(vec![
+        vec![vec![(0, Some(10))]],
+        vec![vec![(0, None)]],
+        vec![vec![(1, Some(20))], vec![(1, Some(21))]],
+        vec![vec![(2, Some(30))]],
+        vec![vec![(0, Some(40))]],
+        vec![vec![]],
+        vec![vec![]],
+        vec![vec![]],
+    ]);
+    // Promote B, C, A in turn. B's second eviction needs no cold write.
+    for (block, key) in blocks[5..].iter_mut().zip([1, 2, 0]) {
+        block[0]
+            .write_set
+            .add_hotness(BTreeSet::from([keys[key].clone()]));
+    }
+    let [a, b, c] = [0, 1, 2].map(|i| keys[i].hash());
+    let value = |v| Some(StateValue::from(vec![v]));
+    let no_prev = StaleStateValueByKeyHashIndex::NO_PREV_VERSION;
+    // Start from an ordinary DB, as the executor benchmark does.
+    commit_blocks(&open_hot_state_kv_test_db(&tmp, false), &blocks[..1], 0, 1);
+    {
+        let db = open_hot_state_kv_test_db(&tmp, true);
+        commit_blocks(&db, &blocks[1..3], 1, 1);
+        assert_eq!(
+            state_kv_contents(&db).0,
+            BTreeMap::from([((a, 0), value(10))])
+        );
+        assert_eq!(db.get_state_storage_usage(Some(1)).unwrap().items(), 0);
+        assert_eq!(db.get_state_storage_usage(Some(3)).unwrap().items(), 1);
+    }
+    // Evict the restored vacancy and the restored value in the same chunk.
+    let db = open_hot_state_kv_test_db(&tmp, true);
+    commit_blocks(&db, &blocks[3..], 4, 2);
+    let (rows, indices) = state_kv_contents(&db);
+    assert_eq!(
+        rows,
+        BTreeMap::from([
+            ((a, 0), value(10)),
+            ((a, 4), None),
+            ((b, 5), value(21)),
+            ((c, 6), value(30)),
+            ((a, 7), value(40)),
+        ])
+    );
+    assert_eq!(
+        indices,
+        BTreeSet::from([
+            (0, no_prev, a),
+            (4, 0, a),
+            (4, 4, a),
+            (5, no_prev, b),
+            (6, no_prev, c),
+            (7, no_prev, a),
+        ])
+    );
+    assert_eq!(db.get_state_storage_usage(Some(8)).unwrap().items(), 3);
 }
 
 pub fn test_state_merkle_pruning_impl(
