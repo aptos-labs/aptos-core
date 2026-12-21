@@ -663,6 +663,12 @@ impl ResourceReadWriteSet {
     /// the refund and take them from the gas budget, and pass both to the
     /// epilogue. When the budget does not cover the fee, the caller discards
     /// the transaction after the prologue and rolls back after the payload.
+    /// Two cases to handle then. First, if the epilogue fails and the payload
+    /// rolls back, the retry must not reuse the fee statement from before the
+    /// rollback, or a refund is paid for a deletion that was undone. Second,
+    /// the pass reads the slot of every written group, but Block-STM only
+    /// validates that read for groups still written at the end, so a read
+    /// that led to a rollback is never validated.
     ///
     /// TODO(security): the entries are walked in hash order, so which error
     /// is returned first differs between nodes when two writes fail. The

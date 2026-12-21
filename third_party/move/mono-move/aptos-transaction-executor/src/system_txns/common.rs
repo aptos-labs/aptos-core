@@ -18,8 +18,8 @@ use aptos_types::{
     transaction::{BlockEpiloguePayload, SessionId},
 };
 use mono_move_core::{
-    interner::InternedIdentifier, types::EMPTY_TYPE_LIST, FrameworkSymbols, GasMeter,
-    VMInternalError,
+    interner::InternedIdentifier, storage::resource_provider::ResourceProviderError,
+    types::EMPTY_TYPE_LIST, FrameworkSymbols, GasMeter, VMInternalError,
 };
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy};
 use mono_move_natives::TransactionContextExtension;
@@ -67,11 +67,12 @@ impl SystemTxnMetadata {
 
 impl<'a> AptosTransactionExecutor<'a> {
     /// A session for one system transaction, which runs everything unmetered,
-    /// and the chain's time before the transaction.
+    /// and the chain's time before the transaction. On failure, returns the
+    /// transaction's outcome.
     pub(super) fn system_session(
         &self,
         txn_data: &SystemTxnMetadata,
-    ) -> Result<(InterpreterContext<'a>, u64), VMInternalError> {
+    ) -> Result<(InterpreterContext<'a>, u64), TxnOutcome> {
         // TODO(cleanup): make the loading policy configurable.
         let loader = Loader::new_with_policy(
             self.guard,
@@ -102,9 +103,13 @@ impl<'a> AptosTransactionExecutor<'a> {
             Ok(creation_time_usecs) => Ok((interp, creation_time_usecs)),
             Err(e) => {
                 discard_system_session(interp);
-                Err(invariant_violation(format!(
-                    "the chain's time is unreadable: {e}"
-                )))
+                Err(match e {
+                    ResourceProviderError::Interrupted => TxnOutcome::Interrupted,
+                    ResourceProviderError::InvariantViolation(_)
+                    | ResourceProviderError::VMInternal(_) => TxnOutcome::Panic(
+                        invariant_violation(format!("the chain's time is unreadable: {e}")),
+                    ),
+                })
             },
         }
     }

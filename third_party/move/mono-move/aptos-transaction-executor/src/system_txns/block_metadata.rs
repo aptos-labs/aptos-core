@@ -29,7 +29,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         let txn_data = SystemTxnMetadata::for_block_metadata(block_metadata);
         let (mut interp, creation_time_usecs) = match self.system_session(&txn_data) {
             Ok(session) => session,
-            Err(e) => return TxnOutcome::Panic(e),
+            Err(outcome) => return outcome,
         };
         match run_block_prologue(&mut interp, self.symbols, block_metadata) {
             Ok(()) => system_txn_outcome(interp, creation_time_usecs),
@@ -59,7 +59,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         let txn_data = SystemTxnMetadata::for_block_metadata_ext(block_metadata_ext);
         let (mut interp, creation_time_usecs) = match self.system_session(&txn_data) {
             Ok(session) => session,
-            Err(e) => return TxnOutcome::Panic(e),
+            Err(outcome) => return outcome,
         };
         match run_block_prologue_ext(&mut interp, self.symbols, block_metadata_ext) {
             Ok(()) => system_txn_outcome(interp, creation_time_usecs),

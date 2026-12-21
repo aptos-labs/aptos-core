@@ -37,7 +37,7 @@ impl<'guard> AptosTransactionExecutor<'guard> {
         let txn_data = SystemTxnMetadata::for_block_epilogue(block_epilogue);
         let (mut interp, creation_time_usecs) = match self.system_session(&txn_data) {
             Ok(session) => session,
-            Err(e) => return TxnOutcome::Panic(e),
+            Err(outcome) => return outcome,
         };
         let result = call_block_function(
             &mut interp,
