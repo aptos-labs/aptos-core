@@ -47,9 +47,7 @@ pub async fn wait_for_signed_transaction(
     if !decodes_without_signature(sender_key) {
         return Ok(client.wait_for_signed_transaction(txn).await?.into_inner());
     }
-    // Waiting reads BCS, which decodes; the result is then read once as JSON.
-    let committed = client.wait_for_signed_transaction_bcs(txn).await?;
-    let response = client.get_transaction_by_version_json(committed.inner().version);
+    let response = client.wait_for_signed_transaction_json(txn);
     decode_without_signature(response.await?.into_inner())
 }
 
