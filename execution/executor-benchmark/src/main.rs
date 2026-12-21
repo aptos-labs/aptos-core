@@ -135,6 +135,7 @@ impl StorageOpt {
     fn storage_test_config(&self) -> StorageTestConfig {
         StorageTestConfig {
             pruner_config: self.pruner_opt.pruner_config(),
+            hot_state_config: Default::default(),
             enable_indexer_grpc: self.enable_indexer_grpc,
             enable_trading_native: self.enable_trading_native,
         }
@@ -423,6 +424,17 @@ enum Command {
         disable_feature: Vec<FeatureFlag>,
     },
     RunExecutor {
+        /// Write hot values to cold storage only on eviction. Each run clears hot state
+        /// on the checkpoint copy. Use a source DB created without deferral. Reopening
+        /// deferred output requires delete_on_restart = false.
+        #[clap(long, conflicts_with = "dump_blocks")]
+        defer_cold_writes_to_eviction: bool,
+
+        /// Set the hot item limit per shard.
+        /// Use the same limit for both runs when comparing deferred and regular writes.
+        #[clap(long)]
+        hot_state_max_items_per_shard: Option<usize>,
+
         /// number of transfer blocks to run
         #[clap(long, default_value_t = 1000)]
         blocks: usize,
@@ -562,6 +574,8 @@ where
             );
         },
         Command::RunExecutor {
+            defer_cold_writes_to_eviction,
+            hot_state_max_items_per_shard,
             blocks,
             main_signer_accounts,
             additional_dst_pool_accounts,
@@ -612,6 +626,11 @@ where
                 }
             }
 
+            let mut storage = opt.storage_opt.storage_test_config();
+            storage.hot_state_config.defer_cold_writes_to_eviction = defer_cold_writes_to_eviction;
+            if let Some(limit) = hot_state_max_items_per_shard {
+                storage.hot_state_config.max_items_per_shard = limit;
+            }
             aptos_executor_benchmark::run_benchmark::<E>(
                 opt.block_size,
                 blocks,
@@ -622,7 +641,7 @@ where
                 data_dir,
                 checkpoint_dir,
                 opt.verify_sequence_numbers,
-                opt.storage_opt.storage_test_config(),
+                storage,
                 opt.pipeline_opt
                     .pipeline_config(opt.storage_opt.enable_indexer_grpc),
                 get_init_features(enable_feature, disable_feature),

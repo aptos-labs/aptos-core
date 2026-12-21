@@ -47,7 +47,7 @@ use aptos_protos::internal::fullnode::v1::{
 };
 use aptos_sdk::types::LocalAccount;
 use aptos_storage_interface::{
-    state_store::state_view::db_state_view::LatestDbStateCheckpointView, DbReader, DbReaderWriter,
+    state_store::state_view::cached_state_view::CachedStateView, DbReader, DbReaderWriter,
 };
 use aptos_transaction_generator_lib::{
     create_txn_generator_creator, AlwaysApproveRootAccountHandle, TransactionFeedback,
@@ -56,6 +56,7 @@ use aptos_transaction_generator_lib::{
 };
 use aptos_types::{
     on_chain_config::{FeatureFlag, Features, OnChainConfig},
+    state_store::StateViewId,
     transaction::{Script, Transaction, TransactionArgument},
 };
 use aptos_vm::{aptos_vm::AptosVMBlockExecutor, AptosVM, VMBlockExecutor};
@@ -84,6 +85,7 @@ const TABLE_INFO_DB_NAME: &str = "index_async_v2_db";
 #[derive(Clone, Copy, Debug)]
 pub struct StorageTestConfig {
     pub pruner_config: PrunerConfig,
+    pub hot_state_config: HotStateConfig,
     pub enable_indexer_grpc: bool,
     pub enable_trading_native: bool,
 }
@@ -91,6 +93,7 @@ pub struct StorageTestConfig {
 impl StorageTestConfig {
     pub fn init_storage_config(&self, node_config: &mut NodeConfig) {
         node_config.storage.storage_pruner_config = self.pruner_config;
+        node_config.storage.hot_state_config = self.hot_state_config;
         node_config.storage.rocksdb_configs.enable_trading_native = self.enable_trading_native;
         if self.enable_indexer_grpc {
             node_config.indexer_grpc.enabled = true;
@@ -178,9 +181,24 @@ pub fn init_db_with_handle(config: &NodeConfig) -> (Arc<AptosDB>, DbReaderWriter
             config.storage.buffered_state_target_items,
             config.storage.max_num_nodes_per_lru_cache_shard,
             None,
-            HotStateConfig::default(),
+            config.storage.hot_state_config,
         )
         .expect("DB should open."),
+    )
+}
+
+/// Benchmark setup and verification need the same hot overlay that execution sees.
+fn latest_state_view(reader: &Arc<dyn DbReader>) -> CachedStateView {
+    // Pin the base before reading the tip so a concurrent snapshot can't overtake it.
+    let (hot, persisted) = reader.get_persisted_state().unwrap();
+    let tip = reader.get_pre_committed_ledger_summary().unwrap().state;
+    let reader = Arc::clone(reader);
+    CachedStateView::new_impl(
+        StateViewId::Miscellaneous,
+        reader,
+        hot,
+        persisted,
+        tip.last_checkpoint().clone(),
     )
 }
 
@@ -386,7 +404,7 @@ fn apply_features_after_init(
     // last reconfiguration time. Otherwise force_end_epoch's reconfiguration is
     // skipped (it no-ops while the time is unchanged), and the epoch would not
     // advance for the first block after genesis.
-    commit_single_block(db, vec![ts.next_block_metadata_txn(db), txn]);
+    commit_single_block(db, vec![ts.next_block_metadata_txn(), txn]);
 }
 
 /// Commits `txns` as one block under the V1 VM and waits for it to land.
@@ -433,6 +451,13 @@ pub fn run_benchmark<V>(
 where
     V: VMBlockExecutor + 'static,
 {
+    assert!(
+        !storage_test_config.enable_indexer_grpc
+            || !storage_test_config
+                .hot_state_config
+                .defer_cold_writes_to_eviction,
+        "The gRPC indexer reads cold KV directly and cannot be used with deferred cold writes."
+    );
     create_checkpoint(
         source_dir.as_ref(),
         checkpoint_dir.as_ref(),
@@ -460,10 +485,7 @@ where
             Some(Arc::new(order_verifier::OrderIndexVerifier::new(reader)));
     }
     if pipeline_config.onchain_config_from_features {
-        let state_view = db
-            .reader
-            .latest_state_checkpoint_view()
-            .expect("latest state checkpoint view");
+        let state_view = latest_state_view(&db.reader);
         let features = Features::fetch_config(&state_view)
             .expect("read Features")
             .expect("Features resource present on-chain");
@@ -831,7 +853,7 @@ where
 
     for block in recorded.blocks {
         let mut txns = Vec::with_capacity(block.len() + 1);
-        txns.push(ts.next_block_metadata_txn(db));
+        txns.push(ts.next_block_metadata_txn());
         txns.extend(block.into_iter().map(Transaction::UserTransaction));
         block_sender.send(txns).unwrap();
     }
@@ -1088,8 +1110,7 @@ fn add_accounts_impl<V>(
 }
 
 fn log_total_supply(db_reader: &Arc<dyn DbReader>) {
-    let total_supply =
-        DbAccessUtil::get_total_supply(&db_reader.latest_state_checkpoint_view().unwrap()).unwrap();
+    let total_supply = DbAccessUtil::get_total_supply(&latest_state_view(db_reader)).unwrap();
     info!("total supply is {:?} octas", total_supply)
 }
 
@@ -1340,6 +1361,7 @@ pub fn run_mix_with_default_params_and_features(
 
     let storage_test_config = StorageTestConfig {
         enable_trading_native: false,
+        hot_state_config: HotStateConfig::default(),
         pruner_config: NO_OP_STORAGE_PRUNER_CONFIG, /* prune_window */
         enable_indexer_grpc,
     };
@@ -1422,7 +1444,7 @@ mod tests {
         access_path::Path,
         account_address::AccountAddress,
         on_chain_config::{FeatureFlag, Features, OnChainConfig},
-        state_store::state_key::inner::StateKeyInner,
+        state_store::{state_key::inner::StateKeyInner, NUM_STATE_SHARDS},
         transaction::{
             signature_verified_transaction::into_signature_verified_block, Transaction,
             TransactionOutput, TransactionPayload,
@@ -1673,6 +1695,7 @@ mod tests {
 
         let storage_test_config = StorageTestConfig {
             pruner_config: NO_OP_STORAGE_PRUNER_CONFIG,
+            hot_state_config: Default::default(),
             enable_indexer_grpc: true,
             enable_trading_native,
         };
@@ -1883,13 +1906,22 @@ mod tests {
     }
 
     fn fetch_features(db: &crate::DbReaderWriter) -> Features {
-        Features::fetch_config(&db.reader.latest_state_checkpoint_view().unwrap())
+        Features::fetch_config(&super::latest_state_view(&db.reader))
             .unwrap()
             .unwrap()
     }
 
     #[test]
     fn test_apply_features_after_init() {
+        check_apply_features_after_init(false);
+    }
+
+    #[test]
+    fn test_apply_features_after_init_with_deferred_cold_writes() {
+        check_apply_features_after_init(true);
+    }
+
+    fn check_apply_features_after_init(defer_cold_writes_to_eviction: bool) {
         aptos_logger::Logger::new().init();
 
         // `enable` starts disabled in the benchmark genesis, `disable` starts
@@ -1908,8 +1940,16 @@ mod tests {
         config.storage.dir = db_dir.as_ref().to_path_buf();
         config.storage.storage_pruner_config = NO_OP_STORAGE_PRUNER_CONFIG;
         config.indexer_grpc.enabled = false;
+        config
+            .storage
+            .hot_state_config
+            .defer_cold_writes_to_eviction = defer_cold_writes_to_eviction;
 
         let db = init_db(&config);
+        let state = db.reader.get_pre_committed_ledger_summary().unwrap().state;
+        for shard in 0..NUM_STATE_SHARDS {
+            assert_eq!(state.last_checkpoint().num_hot_items(shard), 0);
+        }
 
         let before = fetch_features(&db);
         assert!(!before.is_enabled(enable));
@@ -1935,5 +1975,14 @@ mod tests {
             epoch_before + 1,
             "feature flag override did not advance the epoch"
         );
+        if defer_cold_writes_to_eviction {
+            // The override only reached hot state. Check the benchmark view after a restart too.
+            let cold = db.reader.latest_state_checkpoint_view().unwrap();
+            assert_eq!(Features::fetch_config(&cold).unwrap().unwrap(), before);
+            drop(cold);
+            drop(db);
+            config.storage.hot_state_config.delete_on_restart = false;
+            assert_eq!(fetch_features(&init_db(&config)), after);
+        }
     }
 }
