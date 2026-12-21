@@ -37,6 +37,7 @@ use aptos_types::{
     aggregate_signature::AggregateSignature,
     block_info::BlockInfo,
     ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
+    on_chain_config::{HotStateConfigV1, OnChainHotStateConfig},
     state_store::{
         hot_state::{HotStateValue, HotStateValueChunkWithProof},
         state_key::StateKey,
@@ -311,6 +312,40 @@ fn test_hot_state_empty() {
     assert_eq!(db.get_hot_state_item_count(version).unwrap(), 0);
     assert_eq!(collect_chunk(&db, version, 0, usize::MAX), vec![]);
     assert_eq!(collect_chunk(&db, version, 5, usize::MAX), vec![]);
+}
+
+#[test]
+fn test_hot_state_drain_across_restart() {
+    let tmp = TempPath::new();
+    {
+        let db = open_persistent_hot_state_db(&tmp);
+        let config_key = StateKey::on_chain_config::<OnChainHotStateConfig>().unwrap();
+        let writes = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == config_key.get_shard_id())
+            .take(300)
+            .map(|k| (k, Some(val(b"v"))))
+            .collect();
+        let config = OnChainHotStateConfig::V1(HotStateConfigV1 {
+            max_items_per_shard: vec![0; NUM_STATE_SHARDS],
+            max_bytes_per_shard: vec![u64::MAX; NUM_STATE_SHARDS],
+            refresh_interval_versions: 100,
+            max_promotion_bytes_per_block: 0,
+            defer_cold_writes_to_eviction: false,
+        });
+        let bytes = bcs::to_bytes(&bcs::to_bytes(&config).unwrap()).unwrap();
+        commit_blocks(&db, vec![writes, vec![(config_key, Some(val(&bytes)))]]);
+        assert_eq!(db.get_hot_state_item_count(1).unwrap(), 172);
+    }
+
+    let db = open_persistent_hot_state_db(&tmp);
+    // Evictions alone should trigger a snapshot at v2. Sync at v3 to wait for it.
+    db.save_transactions_for_test(&[block_epilogue_txn(vec![])], 2, None, false)
+        .unwrap();
+    db.save_transactions_for_test(&[block_epilogue_txn(vec![])], 3, None, true)
+        .unwrap();
+    assert_eq!(db.get_hot_state_item_count(2).unwrap(), 44);
+    assert_eq!(db.get_hot_state_item_count(3).unwrap(), 0);
 }
 
 #[test]

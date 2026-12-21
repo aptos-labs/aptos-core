@@ -83,8 +83,19 @@ impl ChunkToCommit<'_> {
     }
 
     pub fn estimated_total_state_updates(&self) -> usize {
-        self.state_update_refs
+        let updates = self
+            .state_update_refs
             .for_last_checkpoint_batched()
-            .map_or(0, |x| x.len())
+            .map_or(0, |x| x.len());
+        // A shrinking hot state can fill the snapshot buffer even in otherwise idle blocks.
+        // Keep the usual estimate when evictions just keep pace with incoming updates.
+        let evictions = self
+            .hot_state_updates
+            .shards
+            .iter()
+            .flatten()
+            .map(|block| block.evictions.len())
+            .sum();
+        updates.max(evictions)
     }
 }
