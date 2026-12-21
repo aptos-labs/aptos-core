@@ -41,6 +41,12 @@ module aptos_std::ml_dsa_44 {
         bytes: vector<u8>
     }
 
+    #[test_only]
+    /// An ML-DSA-44 private key for signing in tests: its 32-byte FIPS 204 key-generation seed.
+    struct SecretKey has drop {
+        bytes: vector<u8>
+    }
+
     /// Parses the input 1312 bytes as an ML-DSA-44 public key.
     public fun new_public_key_from_bytes(bytes: vector<u8>): PublicKey {
         assert!(bytes.length() == PUBLIC_KEY_NUM_BYTES, std::error::invalid_argument(E_WRONG_PUBKEY_SIZE));
@@ -75,4 +81,26 @@ module aptos_std::ml_dsa_44 {
     /// Costs a fixed amount of gas plus an amount per byte of `message`. Aborts with `E_NATIVE_FUN_NOT_AVAILABLE` below gas
     /// feature version 57, whose gas schedule has no price for it.
     native fun signature_verify_internal(signature: vector<u8>, public_key: vector<u8>, message: vector<u8>): bool;
+
+    #[test_only]
+    /// Generates an ML-DSA-44 key pair from fresh randomness.
+    public fun generate_keys(): (SecretKey, PublicKey) {
+        let (sk_bytes, pk_bytes) = generate_keys_internal();
+        (SecretKey { bytes: sk_bytes }, PublicKey { bytes: pk_bytes })
+    }
+
+    #[test_only]
+    /// Signs `message` under `sk` the way `signature_verify` verifies: pure ML-DSA-44 with an empty context string.
+    /// Signing is randomized, so signing the same message twice gives different signatures.
+    public fun sign_arbitrary_bytes(sk: &SecretKey, message: vector<u8>): Signature {
+        Signature { bytes: sign_internal(sk.bytes, message) }
+    }
+
+    #[test_only]
+    /// Generates an ML-DSA-44 key pair: the 32-byte seed and the 1312-byte public key.
+    native fun generate_keys_internal(): (vector<u8>, vector<u8>);
+
+    #[test_only]
+    /// Signs `message` under the key with the 32-byte seed `sk`, returning a 2420-byte signature.
+    native fun sign_internal(sk: vector<u8>, message: vector<u8>): vector<u8>;
 }
