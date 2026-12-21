@@ -60,6 +60,7 @@ mod metadata;
 mod mint_nft;
 mod missing_gas_parameter;
 mod ml_dsa_44_feature_gate;
+mod ml_dsa_44_signature_verify;
 mod module_event;
 mod mono_move;
 mod move_executor_coverage;

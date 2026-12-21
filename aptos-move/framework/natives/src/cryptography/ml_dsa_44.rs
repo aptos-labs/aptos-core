@@ -4,22 +4,33 @@
 //! Natives for `aptos_std::ml_dsa_44`: ML-DSA-44 (FIPS 204) signature verification.
 
 use aptos_crypto::{ml_dsa_44, traits::Signature as _};
-use aptos_gas_schedule::gas_params::natives::aptos_framework::{
-    ML_DSA_44_BASE, ML_DSA_44_PER_MSG_BYTE_HASHING,
+use aptos_gas_schedule::{
+    gas_feature_versions::RELEASE_V1_51,
+    gas_params::natives::aptos_framework::{ML_DSA_44_BASE, ML_DSA_44_PER_MSG_BYTE_HASHING},
 };
 use aptos_native_interface::{
-    safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeResult,
+    safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
+    SafeNativeResult,
 };
+use aptos_types::error;
 use move_core_types::gas_algebra::NumBytes;
 use move_vm_runtime::native_functions::NativeFunction;
 use move_vm_types::{loaded_data::runtime_types::Type, values::Value};
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
+/// `error::invalid_state(E_NATIVE_FUN_NOT_AVAILABLE)` of `aptos_std::ml_dsa_44`, the code
+/// `signature_verify` also aborts with while `ML_DSA_44_NATIVES` is off.
+const E_NATIVE_FUN_NOT_AVAILABLE: u64 = error::invalid_state(3);
+
 /// `native fun signature_verify_internal(signature, public_key, message): bool`
 ///
 /// Gas: `base + per_msg_byte_hashing * |message|`, charged in full before any input is parsed,
 /// so malformed inputs cost as much as well-formed ones.
+///
+/// Aborts with `E_NATIVE_FUN_NOT_AVAILABLE` below gas feature version `RELEASE_V1_51`, where
+/// both gas parameters are zero: governance can turn on `ML_DSA_44_NATIVES` before it upgrades
+/// the gas schedule, and verification must not run for free in between.
 fn native_signature_verify(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -27,6 +38,10 @@ fn native_signature_verify(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     debug_assert!(ty_args.is_empty());
     debug_assert!(arguments.len() == 3);
+
+    if context.gas_feature_version() < RELEASE_V1_51 {
+        return Err(SafeNativeError::abort(E_NATIVE_FUN_NOT_AVAILABLE));
+    }
 
     let message = safely_pop_arg!(arguments, Vec<u8>);
     let public_key = safely_pop_arg!(arguments, Vec<u8>);
