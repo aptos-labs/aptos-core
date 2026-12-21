@@ -3,7 +3,8 @@
 /// `single_key::AnyPublicKey` and `multi_key::MultiKey`.
 ///
 /// Verification is pure ML-DSA (not HashML-DSA) with an empty context string, the same as for ML-DSA-44 transaction
-/// signatures. It is available once the `ML_DSA_44_NATIVES` feature flag is on.
+/// signatures. It is available once the `ML_DSA_44_NATIVES` feature flag is on and the gas schedule is at gas feature
+/// version 57 or later, which prices the native.
 ///
 /// The message is verified exactly as given, with no domain separation. Applications must make sure that what they
 /// ask users to sign cannot be mistaken for another application's messages, or for an Aptos transaction's signing
@@ -18,7 +19,8 @@ module aptos_std::ml_dsa_44 {
     /// Wrong number of bytes were given as input when deserializing an ML-DSA-44 signature.
     const E_WRONG_SIGNATURE_SIZE: u64 = 2;
 
-    /// The native function for signature verification is not enabled yet.
+    /// The native function for signature verification is not enabled yet: the `ML_DSA_44_NATIVES` feature flag is off,
+    /// or the gas schedule is below gas feature version 57.
     const E_NATIVE_FUN_NOT_AVAILABLE: u64 = 3;
 
     /// The size of a serialized ML-DSA-44 public key, in bytes: rho (32 bytes) followed by the packed t1 (1280 bytes).
@@ -62,13 +64,15 @@ module aptos_std::ml_dsa_44 {
     }
 
     /// Returns true if `signature` is a valid ML-DSA-44 signature on `message` under `public_key` (pure ML-DSA, empty
-    /// context string), and false otherwise. Aborts if the `ML_DSA_44_NATIVES` feature flag is off.
+    /// context string), and false otherwise. Aborts with `E_NATIVE_FUN_NOT_AVAILABLE` if the `ML_DSA_44_NATIVES` feature
+    /// flag is off or the gas schedule is below gas feature version 57.
     public fun signature_verify(signature: &Signature, public_key: &PublicKey, message: vector<u8>): bool {
         assert!(features::ml_dsa_44_natives_enabled(), std::error::invalid_state(E_NATIVE_FUN_NOT_AVAILABLE));
         signature_verify_internal(signature.bytes, public_key.bytes, message)
     }
 
     /// Returns whether `signature` verifies on `message` under `public_key`; false if either has the wrong length.
-    /// Costs a fixed amount of gas plus an amount per byte of `message`.
+    /// Costs a fixed amount of gas plus an amount per byte of `message`. Aborts with `E_NATIVE_FUN_NOT_AVAILABLE` below gas
+    /// feature version 57, whose gas schedule has no price for it.
     native fun signature_verify_internal(signature: vector<u8>, public_key: vector<u8>, message: vector<u8>): bool;
 }
