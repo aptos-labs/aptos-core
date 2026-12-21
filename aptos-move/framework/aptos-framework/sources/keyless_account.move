@@ -195,6 +195,9 @@ module aptos_framework::keyless_account {
         }
     }
 
+    // The keyless ZK relation is a Groth16 proof over BN254, which is deprecated (see `std::bn254_algebra`).
+    // Migrating keyless off BN254 requires a new proof system/VK, so the known usage is acknowledged here.
+    #[lint::skip(deprecated_usage)]
     /// Pre-validate the VK to actively-prevent incorrect VKs from being set on-chain.
     fun validate_groth16_vk(vk: &Groth16VerificationKey) {
         // Could be leveraged to speed up the VM deserialization of the VK by 2x, since it can assume the points are valid.
