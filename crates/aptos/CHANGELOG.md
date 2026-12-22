@@ -8,6 +8,11 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 - Add `ml-dsa-44` accounts, which work like `slh-dsa-sha2-128s` accounts: `aptos key generate --key-type ml-dsa-44` writes an AIP-80 key pair, and a `ml-dsa-44-priv-` key signs transactions with a SingleKey authenticator.
 - `aptos account rotate-key` rotates an account to and from `slh-dsa-sha2-128s` and `ml-dsa-44` keys. It refuses a key whose signatures the network does not accept yet, which would leave the account unable to send transactions. Such a rotation does not add the new key to the on-chain address lookup table, so `aptos account lookup-address` cannot find the account by it.
 - `aptos init` returns an error when the account it finds is no longer controlled by the given key, because the account's authentication key was rotated away from it. `aptos account lookup-address` returns an error when the on-chain address lookup table maps the key to an account that has since rotated away from it.
+- Add `aptos init --account <ADDRESS>`, which sets up the profile for that account after checking that the key controls it. Use it for an account that rotated to the key without a rotation proof, which `init` cannot find by the key.
+- `aptos init` refuses a `slh-dsa-sha2-128s` or `ml-dsa-44` key whose signatures the network does not accept yet, before funding an account or saving a profile.
+- `aptos account rotate-key --replay-protection-type nonce` refuses a rotation to or from a `slh-dsa-sha2-128s` or `ml-dsa-44` key for an account that has no `0x1::account::Account` resource yet. Rotate with `--replay-protection-type seqnum` instead.
+- `aptos init` no longer has the faucet fund an account that already holds APT.
+- Writing a private key or a config over an existing file now sets the file's mode to 0600 on Unix. Before, the file kept its old mode, such as 0644.
 
 ## [9.7.0]
 - Deprecate macOS x86_64 (Intel) CLI builds. This release still publishes an Intel binary and prints a deprecation warning on startup. The next macOS CLI release will be Apple Silicon (arm64) only.
