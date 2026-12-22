@@ -18,17 +18,20 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+pub(crate) type Inbox = mpsc::Sender<(PeerId, Message)>;
 type Id = [u8; 32];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Message {
     Publish(Box<Manifest>),
     Ack(Id),
+    Probe(Id),
     Fetch(Id),
 }
 impl Message {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Publish(_) => "WotsManifest",
+            Self::Probe(_) => "WotsProbe",
             Self::Ack(_) => "WotsAck",
             Self::Fetch(_) => "WotsFetch",
         }
@@ -45,7 +48,8 @@ pub fn start(
     key: &bls12381::PrivateKey,
 ) -> mpsc::Sender<(PeerId, Message)> {
     let signer = WotsSigningKey::from_private(key);
-    signer.start_epoch(epoch.epoch);
+    let current_epoch = epoch.epoch;
+    signer.start_epoch(current_epoch);
     let validators = epoch.verifier.clone();
     let peers: Vec<_> = validators
         .get_ordered_account_addresses_iter()
@@ -71,6 +75,14 @@ pub fn start(
                     continue;
                 }
                 match msg {
+                    Message::Probe(id) => {
+                        let reply = if lookup(&id).is_some() {
+                            Message::Ack(id)
+                        } else {
+                            Message::Fetch(id)
+                        };
+                        network.send(reply.wire(), vec![peer]).await;
+                    },
                     Message::Ack(id) => {
                         if let Some((_, waiting)) = pending.get_mut(&id) {
                             waiting.remove(&peer);
@@ -111,20 +123,35 @@ pub fn start(
             }
             let now = Instant::now();
             for id in signer.published() {
-                if announced.insert(id) {
-                    pending.insert(id, (now, peers.iter().copied().collect()));
+                if !announced.insert(id) {
+                    continue;
+                }
+                if let Some(batch) = lookup(&id) {
+                    // Old batches may still be needed by state sync across an epoch change.
+                    // Start with a probe for those, never a full rebroadcast.
+                    let message = if batch.epoch() == current_epoch {
+                        Message::Publish(Box::new((*batch).clone()))
+                    } else {
+                        Message::Probe(id)
+                    };
+                    network.broadcast_without_self(message.wire());
+                    pending.insert(
+                        id,
+                        (
+                            now + Duration::from_secs(2),
+                            peers.iter().copied().collect(),
+                        ),
+                    );
                 }
             }
             for (id, (due, waiting)) in &mut pending {
                 if now >= *due {
-                    if let Some(batch) = lookup(id) {
-                        network
-                            .send(
-                                Message::Publish(Box::new((*batch).clone())).wire(),
-                                waiting.iter().copied().collect(),
-                            )
-                            .await;
-                    }
+                    network
+                        .send(
+                            Message::Probe(*id).wire(),
+                            waiting.iter().copied().collect(),
+                        )
+                        .await;
                     *due = now + Duration::from_secs(2);
                 }
             }

@@ -189,6 +189,8 @@ impl IncomingRpcRequest {
 /// Just a convenience struct to keep all the network proxy receiving queues in one place.
 /// Will be returned by the NetworkTask upon startup.
 pub struct NetworkReceivers {
+    #[cfg(feature = "wots")]
+    pub(crate) key_route: tokio::sync::watch::Sender<Option<crate::wots::Inbox>>,
     /// Provide a LIFO buffer for each (Author, MessageType) key
     pub consensus_messages: aptos_channel::Receiver<
         (AccountAddress, Discriminant<ConsensusMsg>),
@@ -773,6 +775,8 @@ impl ProofNotifier for NetworkSender {
 }
 
 pub struct NetworkTask {
+    #[cfg(feature = "wots")]
+    key_route: tokio::sync::watch::Receiver<Option<crate::wots::Inbox>>,
     consensus_messages_tx: aptos_channel::Sender<
         (AccountAddress, Discriminant<ConsensusMsg>),
         (AccountAddress, ConsensusMsg),
@@ -794,6 +798,8 @@ impl NetworkTask {
         network_service_events: NetworkServiceEvents<ConsensusMsg>,
         self_receiver: aptos_channels::UnboundedReceiver<Event<ConsensusMsg>>,
     ) -> (NetworkTask, NetworkReceivers) {
+        #[cfg(feature = "wots")]
+        let (key_route, key_inbox) = tokio::sync::watch::channel(None);
         let (consensus_messages_tx, consensus_messages) = aptos_channel::new(
             QueueStyle::FIFO,
             10,
@@ -823,12 +829,16 @@ impl NetworkTask {
 
         (
             NetworkTask {
+                #[cfg(feature = "wots")]
+                key_route: key_inbox,
                 consensus_messages_tx,
                 quorum_store_messages_tx,
                 rpc_tx,
                 all_events,
             },
             NetworkReceivers {
+                #[cfg(feature = "wots")]
+                key_route,
                 consensus_messages,
                 quorum_store_messages,
                 rpc_rx,
@@ -861,8 +871,12 @@ impl NetworkTask {
                         .inc();
                     match msg {
                         #[cfg(feature = "wots")]
-                        key_msg @ ConsensusMsg::WotsKeys(_) => {
-                            Self::push_msg(peer_id, key_msg, &self.consensus_messages_tx);
+                        ConsensusMsg::WotsKeys(msg) => {
+                            // Certificate verification may need keys while EpochManager
+                            // waits for state sync. Keep this route live during that wait.
+                            if let Some(tx) = self.key_route.borrow().as_ref() {
+                                let _ = tx.try_send((peer_id, *msg));
+                            }
                         },
                         quorum_store_msg @ (ConsensusMsg::SignedBatchInfo(_)
                         | ConsensusMsg::SignedBatchInfoMsgV2(_)

@@ -183,9 +183,9 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     // channels to secret share manager
     secret_share_manager_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingSecretShareRequest>>,
-    /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
     #[cfg(feature = "wots")]
-    key_tx: Option<tokio::sync::mpsc::Sender<(AccountAddress, crate::wots::Message)>>,
+    key_route: Option<tokio::sync::watch::Sender<Option<crate::wots::Inbox>>>,
+    /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
     pq_checkpoint_vote_tx: Option<tokio::sync::mpsc::UnboundedSender<PqCheckpointVote>>,
     // channels to round manager
     round_manager_tx: Option<
@@ -271,7 +271,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             rand_manager_msg_tx: None,
             secret_share_manager_tx: None,
             #[cfg(feature = "wots")]
-            key_tx: None,
+            key_route: None,
             pq_checkpoint_vote_tx: None,
             round_manager_tx: None,
             round_manager_close_tx: None,
@@ -1626,12 +1626,12 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         self.quorum_store_enabled = self.enable_quorum_store(consensus_config);
         let network_sender = self.create_network_sender(epoch_state);
         #[cfg(feature = "wots")]
-        {
-            self.key_tx = Some(crate::wots::start(
+        if let Some(route) = &self.key_route {
+            route.send_replace(Some(crate::wots::start(
                 network_sender.clone(),
                 epoch_state,
                 &consensus_key,
-            ));
+            )));
         }
         let (payload_manager, quorum_store_client, quorum_store_builder) = self
             .init_payload_provider(
@@ -1987,12 +1987,6 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                         .inc();
                 }
             },
-            #[cfg(feature = "wots")]
-            ConsensusMsg::WotsKeys(msg) => {
-                if let Some(tx) = &self.key_tx {
-                    let _ = tx.try_send((peer_id, *msg));
-                }
-            },
             ConsensusMsg::PqCheckpointVoteMsg(vote) => {
                 if vote.epoch() == self.epoch() {
                     if let Some(vote_tx) = &self.pq_checkpoint_vote_tx {
@@ -2268,6 +2262,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         mut round_timeout_sender_rx: aptos_channels::Receiver<Round>,
         mut network_receivers: NetworkReceivers,
     ) {
+        #[cfg(feature = "wots")]
+        {
+            self.key_route = Some(network_receivers.key_route.clone());
+        }
         // initial start of the processor
         self.await_reconfig_notification().await;
         loop {
