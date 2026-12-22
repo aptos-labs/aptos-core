@@ -557,9 +557,34 @@ mod tests {
     }
 
     #[test]
+    fn slh_dsa_surcharge_is_zero_by_default() {
+        let params = VMGasParameters::initial();
+        let version = gas_feature_versions::RELEASE_V1_50_2_SLH_DSA;
+        assert!(params.txn.slh_dsa_verification_surcharge(version).is_zero());
+
+        let mut meter = StandardGasMeter::new(StandardGasAlgebra::new(
+            version,
+            params,
+            StorageGasParameters::latest(),
+            None,
+            Gas::new(200),
+            &KILL_SWITCH,
+        ));
+        meter.charge_slh_dsa_sha2_128s().unwrap();
+
+        assert_eq!(meter.execution_gas_used(), Gas::new(138));
+        assert_eq!(meter.balance(), Gas::new(62));
+        assert!(meter.algebra().authentication_surcharge_used().is_zero());
+        assert!(meter.algebra().check_consistency().is_ok());
+    }
+
+    #[test]
     fn slh_dsa_surcharge_costs_one_apt_at_100_octas_per_gas() {
         let gas_budget = Gas::new(1_001_000);
-        let params = VMGasParameters::initial();
+        let mut params = VMGasParameters::initial();
+        // Governance sets the surcharge on chain. Use 1,000,000 gas units here.
+        params.txn.slh_dsa_sha2_128s_surcharge =
+            (1_000_000 * u64::from(params.txn.scaling_factor())).into();
         let version = gas_feature_versions::RELEASE_V1_50_2_SLH_DSA;
         let surcharge = params.txn.slh_dsa_verification_surcharge(version);
         assert!(surcharge > params.txn.max_execution_gas);
