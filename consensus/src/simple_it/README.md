@@ -130,3 +130,43 @@ Report compressed consensus bytes separately from serialized per-message
 counts. The latter include Simple-IT repairs and checkpoint signatures.
 Compare throughput, committed cadence, longest stall and catch-up alongside
 egress. A low byte count during a stalled chain is not a performance win.
+
+## Rotating omission results on December 22, 2026
+
+Both repeat runs used the validator and runner images built from
+`df75fdda72f6f97e2bdc4650c33246181d3759a5` with `failpoints,simple-it`.
+The suite was `simple_it_40` on `aptos-forge-3`, with 40 validators,
+zero full nodes, maximum offered load, 390 seconds and a checkpoint every
+eight blocks. The test rotates the 13 validators dropping inbound consensus
+messages every 53 seconds. All 27 reachable validators are needed for a quorum.
+The earlier [replay run](https://github.com/aptos-labs/aptos-core/actions/runs/51005187664)
+used `b6e44f6898` and the same suite.
+
+| Measurement | Replay | [State sync A](https://github.com/aptos-labs/aptos-core/actions/runs/51109073115) | [State sync B](https://github.com/aptos-labs/aptos-core/actions/runs/51113787076) |
+| --- | ---: | ---: | ---: |
+| Checks passed | 4/5 | 5/5 | 5/5 |
+| Rounds in six successive windows | 193, 103, 102, 67, 14, 94 | 165, 124, 99, 103, 73, 78 | 185, 118, 104, 88, 66, 61 |
+| Largest observed gap at a window boundary, ledger versions | 550,413 | 743,337 | 745,464 |
+| Ledger TPS during rotation | 2,062 | 3,101 | 3,004 |
+| Final catch-up, seconds | 25 | 26 | 21 |
+| Committed blocks per second over sampled chain | 5.209 | 5.853 | 5.682 |
+| Encoded consensus outbound GB | 16.21 | 17.60 | 17.30 |
+| Encoded storage RPC outbound GB | Unmeasured | 20.58 | 19.62 |
+| State sync operations across validators | 0 | 35 | 39 |
+| Block imports via state sync across validators | 0 | 4,964 | 5,117 |
+| Checkpoint heights skipped by those imports, summed across validators | 0 | 620 | 639 |
+| Maximum pending signatures on one pod at final sample | 2 | 5 | 3 |
+
+Ledger TPS divides the sum of cycle transaction counts by the sum of measured
+cycle durations. Cadence and outbound bytes include bootstrap. Storage RPC
+bytes include normal polling and requests and responses across all validators.
+The replay run did not record this metric, so total egress savings cannot be
+inferred. Block imports and skipped heights can include the same block on
+different validators. No signing queue drops were reported in either repeat.
+
+The slowest windows beat the minimum of 26 rounds, and final catch-up
+finished inside the 30-second limit. The longest stalls were still 29.56
+and 33.13 seconds. Emitter p99 latency reached 39.3 and 47.1 seconds.
+These runs provide evidence for this omission schedule only. They do not
+establish checkpoint completeness, arbitrary Byzantine liveness or safe
+crash recovery. See the [assumptions and proofs](formal/README.md).

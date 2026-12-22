@@ -241,14 +241,18 @@ def repair():
         bounds,
         z.And(next_ordered >= ordered, peer > executed, peer <= next_ordered),
     )
+    # Retention counts ordered blocks, including ancestors but excluding
+    # disabled rounds. These are heights, independent of the round counters.
+    local_height, source_height = z.Ints("local_height source_height")
     parent, first, length = z.Ints("retained_parent first_missing length")
     prove(
         "retention alone cannot guarantee repair beyond the window",
         z.And(
-            first == ordered + 1,
+            local_height >= 0,
+            first == local_height + 1,
             length == 1536,
-            peer - ordered > length,
-            parent == peer - length,
+            source_height - local_height > length,
+            parent == source_height - length,
         ),
         parent >= first,
     )
