@@ -20,7 +20,8 @@ fn test() {
 
 fn safety_rules() -> suite::Callback {
     Box::new(move || {
-        let signer = ValidatorSigner::from_int(0);
+        // Each independent chain needs its own one-time signing state.
+        let signer = ValidatorSigner::random(rand::random::<[u8; 32]>());
         let mut storage = Storage::from(VaultStorage::new(
             dev::test_host(),
             ROOT_TOKEN.to_string(),

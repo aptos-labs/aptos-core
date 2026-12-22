@@ -57,17 +57,20 @@ pub fn make_proposal_with_qc_and_proof(
     qc: QuorumCert,
     validator_signer: &ValidatorSigner,
 ) -> VoteProposal {
+    // Fixtures intentionally construct competing proposals in one round.
+    // Sign them with distinct auxiliary slots, outside the local proposer's state.
+    let data = aptos_consensus_types::block_data::BlockData::new_proposal(
+        payload,
+        validator_signer.author(),
+        Vec::new(),
+        round,
+        qc.certified_block().timestamp_usecs() + 1,
+        qc,
+    );
+    let signature = validator_signer.sign(&data).unwrap();
     VoteProposal::new(
         proof,
-        Block::new_proposal(
-            payload,
-            round,
-            qc.certified_block().timestamp_usecs() + 1,
-            qc,
-            validator_signer,
-            Vec::new(),
-        )
-        .unwrap(),
+        Block::new_proposal_from_block_data_and_signature(data, signature),
         None,
         false,
     )

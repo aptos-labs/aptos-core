@@ -19,7 +19,7 @@ use aptos_crypto::{
     bls12381,
     hash::{HashValue, TransactionAccumulatorHasher},
     test_utils::TEST_SEED,
-    traits::{SigningKey, Uniform},
+    traits::Uniform,
 };
 use aptos_types::{
     account_address::AccountAddress,
@@ -70,7 +70,7 @@ prop_compose! {
         let signature = if include_signature {
             let mut rng = StdRng::from_seed(TEST_SEED);
             let private_key = bls12381::PrivateKey::generate(&mut rng);
-            let signature = private_key.sign(&block_data).unwrap();
+            let signature = aptos_types::consensus_signature::sign(&private_key, &block_data).unwrap();
             Some(signature)
         } else {
             None

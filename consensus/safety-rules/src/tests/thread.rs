@@ -11,7 +11,8 @@ fn test() {
 
 fn safety_rules() -> suite::Callback {
     Box::new(move || {
-        let signer = ValidatorSigner::from_int(0);
+        // Each independent chain needs its own one-time signing state.
+        let signer = ValidatorSigner::random(rand::random::<[u8; 32]>());
         let storage = test_utils::test_storage(&signer);
         // Test value for network_timeout, in milliseconds.
         let network_timeout = 5_000;
