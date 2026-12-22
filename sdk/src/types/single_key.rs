@@ -149,4 +149,33 @@ mod tests {
             Some(fee_payer.authentication_key()),
         ]);
     }
+
+    #[test]
+    fn single_key_accounts_sign_account_abstraction_transactions() {
+        let sender = slh_dsa_account();
+        let secondary = ml_dsa_account();
+        let fee_payer = slh_dsa_account();
+        let factory = TransactionFactory::new(ChainId::test());
+        let builder = || factory.transfer(sender.address(), 1);
+
+        let txn =
+            sender.sign_aa_transaction_with_transaction_builder(vec![&secondary], None, builder());
+        txn.verify_signature().unwrap();
+        assert_eq!(signer_auth_keys(&txn), vec![
+            Some(sender.authentication_key()),
+            Some(secondary.authentication_key()),
+        ]);
+
+        let txn = sender.sign_aa_transaction_with_transaction_builder(
+            vec![&secondary],
+            Some(&fee_payer),
+            builder(),
+        );
+        txn.verify_signature().unwrap();
+        assert_eq!(signer_auth_keys(&txn), vec![
+            Some(sender.authentication_key()),
+            Some(secondary.authentication_key()),
+            Some(fee_payer.authentication_key()),
+        ]);
+    }
 }

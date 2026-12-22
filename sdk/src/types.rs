@@ -584,7 +584,9 @@ impl LocalAccount {
     pub fn auth(&self) -> Auth<'_> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Auth::Ed25519(key.private_key()),
-            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
+            LocalAccountAuthenticator::SingleKey(key) => {
+                Auth::SingleKey(Arc::new(move |message| key.sign(message)))
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
