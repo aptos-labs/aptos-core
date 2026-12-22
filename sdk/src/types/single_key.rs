@@ -4,7 +4,7 @@
 //! Keys of accounts that sign with a `SingleKey` authenticator.
 
 use crate::{
-    crypto::{hash::CryptoHash, ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, SigningKey},
+    crypto::{ed25519, hash::CryptoHash, ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, SigningKey},
     types::transaction::authenticator::{
         AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, SingleKeyAuthenticator,
     },
@@ -15,6 +15,7 @@ use serde::Serialize;
 /// A private key that signs with a `SingleKey` authenticator.
 #[derive(Debug)]
 pub enum SingleKeyPrivateKey {
+    Ed25519(ed25519::Ed25519PrivateKey),
     SlhDsaSha2_128s(slh_dsa_sha2_128s::PrivateKey),
     MlDsa44(ml_dsa_44::PrivateKey),
 }
@@ -22,6 +23,7 @@ pub enum SingleKeyPrivateKey {
 impl SingleKeyPrivateKey {
     pub fn public_key(&self) -> AnyPublicKey {
         match self {
+            Self::Ed25519(key) => AnyPublicKey::ed25519(key.public_key()),
             Self::SlhDsaSha2_128s(key) => AnyPublicKey::slh_dsa_sha2_128s(key.public_key()),
             Self::MlDsa44(key) => AnyPublicKey::ml_dsa_44(key.public_key()),
         }
@@ -29,9 +31,16 @@ impl SingleKeyPrivateKey {
 
     pub fn sign<T: CryptoHash + Serialize>(&self, message: &T) -> Result<AnySignature> {
         Ok(match self {
+            Self::Ed25519(key) => AnySignature::ed25519(key.sign(message)?),
             Self::SlhDsaSha2_128s(key) => AnySignature::slh_dsa_sha2_128s(key.sign(message)?),
             Self::MlDsa44(key) => AnySignature::ml_dsa_44(key.sign(message)?),
         })
+    }
+}
+
+impl From<ed25519::Ed25519PrivateKey> for SingleKeyPrivateKey {
+    fn from(key: ed25519::Ed25519PrivateKey) -> Self {
+        Self::Ed25519(key)
     }
 }
 

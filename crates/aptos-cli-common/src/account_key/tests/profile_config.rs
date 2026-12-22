@@ -1,7 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::{AccountPrivateKey, AccountPublicKey, ProfileConfig};
+use crate::{
+    AccountPrivateKey, AccountPublicKey, ProfileAuthentication, ProfileConfig, ProfileMultiKeyEntry,
+};
 use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey, ValidCryptoMaterialStringExt};
 use indoc::{formatdoc, indoc};
 use move_core_types::account_address::AccountAddress;
@@ -88,4 +90,73 @@ fn legacy_bare_hex_ed25519_profile_parses() {
         Some(AccountPublicKey::Ed25519(public_key))
     );
     assert_eq!(parsed.account, Some(account));
+}
+
+#[test]
+fn multikey_profile_round_trips_and_checks_key_pairs() {
+    let mut generator = aptos_keygen::KeyGen::from_seed([9; 32]);
+    let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let pq = AccountPrivateKey::SlhDsaSha2_128s(generator.generate_slh_dsa_sha2_128s_private_key());
+    let mut profile = ProfileConfig {
+        account: Some(AccountAddress::ONE),
+        authentication: Some(ProfileAuthentication::MultiKey {
+            threshold: 2,
+            keys: vec![
+                ProfileMultiKeyEntry {
+                    public_key: ed.public_key(),
+                    private_key: ed,
+                },
+                ProfileMultiKeyEntry {
+                    public_key: pq.public_key(),
+                    private_key: pq,
+                },
+            ],
+        }),
+        ..ProfileConfig::default()
+    };
+    profile.validate().unwrap();
+    let yaml = serde_yaml::to_string(&profile).unwrap();
+    let parsed: ProfileConfig = serde_yaml::from_str(&yaml).unwrap();
+    parsed.validate().unwrap();
+    assert_eq!(
+        serde_yaml::to_value(&parsed).unwrap(),
+        serde_yaml::to_value(&profile).unwrap()
+    );
+    assert!(!format!("{parsed:?}").contains("slh-dsa-sha2-128s-priv-"));
+
+    let Some(ProfileAuthentication::MultiKey { keys, .. }) = &mut profile.authentication else {
+        panic!("expected MultiKey authentication");
+    };
+    keys[0].public_key = keys[1].public_key.clone();
+    assert!(profile.validate().is_err());
+}
+
+#[test]
+fn multikey_profile_rejects_conflicting_legacy_fields_and_missing_address() {
+    let mut generator = aptos_keygen::KeyGen::from_seed([10; 32]);
+    let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let pq = AccountPrivateKey::MlDsa44(generator.generate_ml_dsa_44_private_key());
+    let mut profile = ProfileConfig {
+        authentication: Some(ProfileAuthentication::MultiKey {
+            threshold: 2,
+            keys: vec![
+                ProfileMultiKeyEntry {
+                    public_key: ed.public_key(),
+                    private_key: ed,
+                },
+                ProfileMultiKeyEntry {
+                    public_key: pq.public_key(),
+                    private_key: pq,
+                },
+            ],
+        }),
+        ..ProfileConfig::default()
+    };
+    assert!(profile.validate().is_err());
+    profile.account = Some(AccountAddress::ONE);
+    profile.validate().unwrap();
+    profile.private_key = Some(AccountPrivateKey::Ed25519(
+        generator.generate_ed25519_private_key(),
+    ));
+    assert!(profile.validate().is_err());
 }
