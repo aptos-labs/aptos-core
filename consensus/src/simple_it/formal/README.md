@@ -107,7 +107,10 @@ on the authenticated chain, correct state sync and no rollback. They do
 not prove that network calls return, that storage always makes progress,
 or that the async implementation maintains those assumptions. The long
 swarm test injects a failure before the first transfer and checks the
-accumulator after catch-up. It does not model a mid-write crash.
+accumulator after catch-up. It then rotates the omission and requires the
+returning voter to make progress and sign again. A separate execution proxy
+test injects notification and reset errors for the same target. Neither test
+models a mid-write crash.
 
 ## Progress argument and limits
 
@@ -141,6 +144,26 @@ timely rotations imply infinitely many ordered blocks. The solver checks
 the conditional implications. It does not derive timing bounds from Tokio,
 queue capacity, system clocks, backpressure or the network. The timeout
 uses saturating arithmetic and cannot exceed the machine limit.
+
+## Rotating omissions and retention
+
+For omission faults let D validators be down, L be reachable but initially
+unable to vote on the live tip, and R of these L become ready. A quorum is
+available exactly when L − R ≤ f − D. With 13 down out of 40, even one
+unready returnee can stop progress. This assumes the other reachable
+validators are ready and cooperating. Rotating omissions do not model
+rotating compromises of signing keys.
+
+For a lag of G ordered blocks, importing I of them while the source orders
+A more leaves G + A − I at the next probe. If I > A on every successful
+attempt and the current gap fits the retained window, this nonnegative
+integer strictly decreases and stays within the window. Matching the
+production rate can leave a positive gap forever. With a stationary source,
+each positive import decreases the sum of gaps across returning validators.
+These are conditional ranking arguments. They require a fixed live set during
+repair, a reachable source with a complete path and proof, fair retries and
+successful transfers. They give no 53-second deadline guarantee. Ledger
+versions, elapsed rounds and ordered blocks are different units.
 
 ## Checkpoint signing under overload
 

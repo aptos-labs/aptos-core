@@ -99,6 +99,26 @@ async fn simple_it_repairs_expired_batches() {
     simple_it_isolation(Duration::from_secs(135)).await;
 }
 
+async fn assert_matching_roots(
+    swarm: &aptos_forge::LocalSwarm,
+    peers: &[aptos_types::PeerId],
+    version: u64,
+) {
+    let mut expected = None;
+    for peer in peers {
+        let txn = swarm
+            .validator(*peer)
+            .unwrap()
+            .rest_client()
+            .get_transaction_by_version(version)
+            .await
+            .unwrap()
+            .into_inner();
+        let root = txn.transaction_info().unwrap().accumulator_root_hash;
+        assert_eq!(*expected.get_or_insert(root), root);
+    }
+}
+
 async fn simple_it_isolation(extra_delay: Duration) {
     let mut swarm = simple_it_swarm().await;
     let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
@@ -152,33 +172,52 @@ async fn simple_it_isolation(extra_delay: Duration) {
         .version;
     println!("SimpleIT fault recovery: before={before}, target={target}, after={after}");
     assert!(after >= target + 10);
-    let mut expected = None;
-    for peer in &peers {
-        let txn = swarm
-            .validator(*peer)
-            .unwrap()
-            .rest_client()
-            .get_transaction_by_version(target)
-            .await
-            .unwrap()
-            .into_inner();
-        let root = txn.transaction_info().unwrap().accumulator_root_hash;
-        assert_eq!(*expected.get_or_insert(root), root);
-    }
+    assert_matching_roots(&swarm, &peers, target).await;
     let synced = pq_checkpoint_events(&swarm, peers[3], "state_synced_blocks").await;
     let retries = pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await;
     println!("SimpleIT identical roots at {target}, synced={synced}, retries={retries}");
+    let scheduled = pq_checkpoint_events(&swarm, peers[3], "scheduled").await;
     if extra_delay.is_zero() {
         assert_eq!(synced, 0);
     } else {
         assert!(synced >= 128);
         assert!(retries >= 1);
         assert!(pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await > 0);
+        // Rotate the omission. With three reachable validators, every new
+        // quorum needs the peer whose execution tree was just rebuilt.
+        let other = swarm.validator(peers[2]).unwrap().rest_client();
+        let fault = "consensus::process::any".to_string();
+        other
+            .set_failpoint(fault.clone(), "return".into())
+            .await
+            .unwrap();
+        let live = [peers[0], peers[1], peers[3]];
+        generate_traffic_and_assert_committed(&mut swarm, &live, Duration::from_secs(12)).await;
+        let next = client
+            .get_ledger_information()
+            .await
+            .unwrap()
+            .into_inner()
+            .version;
+        assert!(next > after + 64);
+        other.set_failpoint(fault, "off".into()).await.unwrap();
+        swarm
+            .wait_for_all_nodes_to_catchup_to_version(next, Duration::from_secs(90))
+            .await
+            .unwrap();
+        assert_matching_roots(&swarm, &peers, next).await;
+        println!("SimpleIT post-sync rotation, identical roots at {next}");
     }
     // SLH signing runs outside consensus. In debug builds it can finish
     // after ledger catch-up, particularly while compiling other targets.
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
+            if !extra_delay.is_zero()
+                && pq_checkpoint_events(&swarm, peers[3], "signed").await <= scheduled
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             for &peer in &peers {
                 if pq_checkpoint_events(&swarm, peer, "certified").await > 0 {
                     return;
@@ -188,7 +227,7 @@ async fn simple_it_isolation(extra_delay: Duration) {
         }
     })
     .await
-    .expect("no checkpoint quorum after ledger catch-up");
+    .expect("no checkpoint quorum or returning signature after ledger catch-up");
     let mut certified = 0;
     for peer in peers {
         let ordered = pq_checkpoint_events(&swarm, peer, "ordered").await;
@@ -287,15 +326,6 @@ async fn simple_it_partition_then_rotate() {
         .wait_for_all_nodes_to_catchup_to_version(target + 1, Duration::from_secs(90))
         .await
         .unwrap();
-    let mut expected = None;
-    for client in &clients {
-        let txn = client
-            .get_transaction_by_version(target)
-            .await
-            .unwrap()
-            .into_inner();
-        let root = txn.transaction_info().unwrap().accumulator_root_hash;
-        assert_eq!(*expected.get_or_insert(root), root);
-    }
+    assert_matching_roots(&swarm, &peers, target).await;
     println!("SimpleIT identical accumulator roots at version {target}");
 }

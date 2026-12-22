@@ -311,6 +311,54 @@ def state_sync():
     )
 
 
+def rotating_quorum():
+    # Restrict these progress claims to omission faults. After a rotation
+    # the identities returning to service can be different in each period.
+    down, lag, repaired = z.Ints("down lag repaired")
+    bounds = z.And(
+        0 <= down, down <= f, 0 <= lag, lag <= n - down, 0 <= repaired, repaired <= lag
+    )
+    ready = n - down - lag + repaired
+    prove(
+        "exact repair requirement after a rotation of omissions",
+        bounds,
+        (ready >= q) == (lag - repaired <= f - down),
+    )
+    prove(
+        "at the fault limit the last returning voter is required",
+        z.And(bounds, down == f, lag > 0, repaired < lag),
+        ready < q,
+    )
+    # Model one complete probe, fetch, verification and import attempt.
+    # The source was gap blocks ahead at the probe and has advanced by
+    # arrivals more blocks by the next probe. A segmented repair cannot
+    # import beyond the certified prefix it actually fetched.
+    gap, arrivals, imported, capacity = z.Ints("gap arrivals imported capacity")
+    step = z.And(
+        0 < gap, gap <= capacity, 0 <= arrivals, 0 <= imported, imported <= gap
+    )
+    remaining = gap + arrivals - imported
+    prove(
+        "net positive repair shrinks lag and preserves retention",
+        z.And(step, imported > arrivals),
+        z.And(0 <= remaining, remaining < gap, remaining <= capacity),
+    )
+    prove(
+        "matching a moving chain's rate can leave a permanent gap",
+        z.And(step, imported == arrivals, arrivals > 0),
+        remaining == gap,
+    )
+    # In a rotation with exactly q reachable nodes and all earlier work
+    # drained, no new orders occur until the missing voters return.
+    # The sum of individual gaps then ranks successful repair steps.
+    other = z.Int("sum_other_gaps")
+    prove(
+        "a stalled frontier drains after finitely many successful repairs",
+        z.And(step, other >= 0, arrivals == 0, imported >= 1),
+        z.And(other + remaining >= 0, other + remaining < other + gap),
+    )
+
+
 def signing_pipeline():
     # Start with distinct scheduled digests while this epoch is running.
     # Count only local jobs in the mixed channel. Remote shares may block
@@ -492,6 +540,7 @@ if __name__ == "__main__":
     stake()
     repair()
     state_sync()
+    rotating_quorum()
     signing_pipeline()
     progress()
     print(f"{checked} non-vacuous obligations proved")

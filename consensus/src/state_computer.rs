@@ -286,3 +286,108 @@ impl StateComputer for ExecutionProxy {
         self.state.write().take();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::txn_notifier::MempoolNotifier;
+    use aptos_consensus_notifications::{
+        new_consensus_notifier_listener_pair, ConsensusNotification, Error,
+    };
+    use aptos_crypto::HashValue;
+    use aptos_executor_types::{state_compute_result::StateComputeResult, ExecutorResult};
+    use aptos_storage_interface::state_store::state_view::cached_state_view::CachedStateView;
+    use aptos_types::{
+        aggregate_signature::AggregateSignature, block_executor::partitioner::ExecutableBlock,
+        block_info::BlockInfo, ledger_info::LedgerInfo,
+    };
+    use futures::StreamExt;
+
+    mockall::mock! {
+        Executor {}
+        impl BlockExecutorTrait for Executor {
+            fn committed_block_id(&self) -> HashValue;
+            fn reset(&self) -> Result<()>;
+            fn finish(&self);
+            fn execute_and_update_state(&self, block: ExecutableBlock, parent: HashValue,
+                config: BlockExecutorConfigFromOnchain) -> ExecutorResult<()>;
+            fn ledger_update(&self, id: HashValue, parent: HashValue) -> ExecutorResult<StateComputeResult>;
+            fn pre_commit_block(&self, id: HashValue) -> ExecutorResult<()>;
+            fn commit_ledger(&self, proof: LedgerInfoWithSignatures) -> ExecutorResult<()>;
+            fn state_view(&self, id: HashValue) -> ExecutorResult<CachedStateView>;
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_same_target_after_notification_and_reset_errors() {
+        let mut executor = MockExecutor::new();
+        executor.expect_finish().times(3).return_const(());
+        executor.expect_reset().once().returning(|| Ok(()));
+        executor
+            .expect_reset()
+            .once()
+            .returning(|| anyhow::bail!("reset failed"));
+        executor.expect_reset().once().returning(|| Ok(()));
+
+        let (sender, mut listener) = new_consensus_notifier_listener_pair(1_000);
+        let proxy = ExecutionProxy::new(
+            Arc::new(executor),
+            Arc::new(MempoolNotifier::new(
+                futures::channel::mpsc::channel(1).0,
+                1_000,
+            )),
+            Arc::new(sender),
+            BlockTransactionFilterConfig::default(),
+            true,
+        );
+        let target = LedgerInfoWithSignatures::new(
+            LedgerInfo::new(
+                BlockInfo::new(
+                    1,
+                    42,
+                    HashValue::random(),
+                    HashValue::random(),
+                    100,
+                    1,
+                    None,
+                ),
+                HashValue::zero(),
+            ),
+            AggregateSignature::empty(),
+        );
+        for attempt in 0..3 {
+            let reply = async {
+                let Some(ConsensusNotification::SyncToTarget(request)) = listener.next().await
+                else {
+                    panic!("expected state sync request");
+                };
+                assert_eq!(request.get_target(), &target);
+                let result = if attempt == 0 {
+                    Err(Error::UnexpectedErrorEncountered("sync failed".into()))
+                } else {
+                    Ok(())
+                };
+                listener
+                    .respond_to_sync_target_notification(request, result)
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(proxy.sync_to_target(target.clone()), reply)
+            })
+            .await
+            .expect("same target must be sent again until sync and reset succeed");
+            assert_eq!(result.is_ok(), attempt == 2);
+            let expected = if attempt == 2 {
+                LogicalTime::new(1, 42)
+            } else {
+                LogicalTime::new(0, 0)
+            };
+            assert_eq!(*proxy.write_mutex.lock().await, expected);
+        }
+        // A completed target must leave the active executor untouched.
+        tokio::time::timeout(Duration::from_secs(5), proxy.sync_to_target(target))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
