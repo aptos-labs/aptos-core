@@ -12,7 +12,10 @@ use crate::{
     utils::deserialize_address_str,
     write_to_user_only_file, AccountPrivateKey, AccountPublicKey, CliError, CliTypedResult,
 };
-use aptos_types::account_address::AccountAddress;
+use aptos_types::{
+    account_address::AccountAddress,
+    transaction::authenticator::{AnyPublicKey, AuthenticationKey, MultiKey},
+};
 use clap::ValueEnum;
 use serde::{Deserialize as DeserializeTrait, Serialize};
 use std::{
@@ -71,29 +74,113 @@ impl FromStr for Network {
 
 // ── ProfileConfig ──
 
-/// Authentication information for accounts using more than one key.
-#[derive(Debug, Serialize, DeserializeTrait)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// On-chain authentication scheme. Key order is part of the account identity.
+#[derive(Clone, Debug, Serialize, DeserializeTrait)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProfileAuthentication {
-    MultiKey {
+    Ed25519 {
+        public_key: AccountPublicKey,
+    },
+    MultiEd25519 {
+        public_keys: Vec<AccountPublicKey>,
         threshold: u8,
-        keys: Vec<ProfileMultiKeyEntry>,
+    },
+    SingleKey {
+        public_key: AccountPublicKey,
+    },
+    MultiKey {
+        public_keys: Vec<AccountPublicKey>,
+        threshold: u8,
     },
 }
 
-/// A public key and its locally held signing key. The vector order is significant.
-#[derive(Serialize, DeserializeTrait)]
-pub struct ProfileMultiKeyEntry {
-    pub public_key: AccountPublicKey,
-    pub private_key: AccountPrivateKey,
+impl ProfileAuthentication {
+    pub fn public_keys(&self) -> &[AccountPublicKey] {
+        match self {
+            Self::Ed25519 { public_key } | Self::SingleKey { public_key } => {
+                std::slice::from_ref(public_key)
+            },
+            Self::MultiEd25519 { public_keys, .. } | Self::MultiKey { public_keys, .. } => {
+                public_keys
+            },
+        }
+    }
+
+    /// Compute the authentication key using the explicit scheme, including
+    /// SingleKey Ed25519, which differs from legacy Ed25519.
+    pub fn authentication_key(&self) -> CliTypedResult<AuthenticationKey> {
+        let as_any = |key: &AccountPublicKey| match key {
+            AccountPublicKey::Ed25519(key) => AnyPublicKey::ed25519(key.clone()),
+            AccountPublicKey::SlhDsaSha2_128s(key) => AnyPublicKey::slh_dsa_sha2_128s(key.clone()),
+            AccountPublicKey::MlDsa44(key) => AnyPublicKey::ml_dsa_44(key.clone()),
+        };
+        let error = |e: anyhow::Error| CliError::CommandArgumentError(e.to_string());
+        Ok(match self {
+            Self::Ed25519 {
+                public_key: AccountPublicKey::Ed25519(key),
+            } => AuthenticationKey::ed25519(key),
+            Self::Ed25519 { .. } => {
+                return Err(CliError::CommandArgumentError(
+                    "Ed25519 authentication requires an Ed25519 public key".to_string(),
+                ))
+            },
+            Self::SingleKey { public_key } => AuthenticationKey::any_key(as_any(public_key)),
+            Self::MultiEd25519 {
+                public_keys,
+                threshold,
+            } => {
+                let keys = public_keys
+                    .iter()
+                    .map(|key| match key {
+                        AccountPublicKey::Ed25519(key) => Ok(key.clone()),
+                        _ => Err(CliError::CommandArgumentError(
+                            "MultiEd25519 requires Ed25519 public keys".to_string(),
+                        )),
+                    })
+                    .collect::<CliTypedResult<Vec<_>>>()?;
+                let keys =
+                    aptos_crypto::multi_ed25519::MultiEd25519PublicKey::new(keys, *threshold)
+                        .map_err(|err| CliError::CommandArgumentError(err.to_string()))?;
+                AuthenticationKey::multi_ed25519(&keys)
+            },
+            Self::MultiKey {
+                public_keys,
+                threshold,
+            } => {
+                let keys = MultiKey::new(public_keys.iter().map(as_any).collect(), *threshold)
+                    .map_err(error)?;
+                AuthenticationKey::multi_key(keys)
+            },
+        })
+    }
 }
 
-impl Debug for ProfileMultiKeyEntry {
+/// A signer is bound to an index in the ordered public-key list.
+#[derive(Debug, Serialize, DeserializeTrait)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSigner {
+    pub public_key_index: u8,
+    pub source: ProfileSignerSource,
+}
+
+/// Supported storage descriptions. A source being representable does not imply
+/// that every command can sign with it.
+#[derive(Serialize, DeserializeTrait)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileSignerSource {
+    LocalKey { private_key: AccountPrivateKey },
+    Ledger { derivation_path: String },
+}
+
+impl Debug for ProfileSignerSource {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProfileMultiKeyEntry")
-            .field("public_key", &self.public_key)
-            .field("private_key", &"[REDACTED]")
-            .finish()
+        match self {
+            Self::LocalKey { .. } => f.write_str("LocalKey([REDACTED])"),
+            Self::Ledger { derivation_path } => f
+                .debug_struct("Ledger")
+                .field("derivation_path", derivation_path)
+                .finish(),
+        }
     }
 }
 
@@ -106,9 +193,11 @@ pub struct ProfileConfig {
     /// Private key for commands.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private_key: Option<AccountPrivateKey>,
-    /// Explicit authentication configuration for a MultiKey account.
+    /// Explicit account authentication, separate from locally available signers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authentication: Option<ProfileAuthentication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<ProfileSigner>,
     /// Public key for commands
     // `Option::deserialize` keeps this field required, as it was before.
     #[serde(
@@ -135,36 +224,92 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
-    /// Validate the account configuration before it is used or written.
+    /// Return the scheme represented by a legacy profile without changing its YAML.
+    pub fn resolved_authentication(&self) -> CliTypedResult<Option<ProfileAuthentication>> {
+        if let Some(auth) = &self.authentication {
+            return Ok(Some(auth.clone()));
+        }
+        let key = self
+            .public_key
+            .clone()
+            .or_else(|| self.private_key.as_ref().map(AccountPrivateKey::public_key));
+        Ok(key.map(|public_key| match public_key {
+            AccountPublicKey::Ed25519(_) => ProfileAuthentication::Ed25519 { public_key },
+            AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => {
+                ProfileAuthentication::SingleKey { public_key }
+            },
+        }))
+    }
+
+    /// Check the scheme and signer bindings, even for partial or watch-only profiles.
     pub fn validate(&self) -> CliTypedResult<()> {
-        if let Some(ProfileAuthentication::MultiKey { threshold, keys }) = &self.authentication {
-            let fail = |message: &str| CliError::CommandArgumentError(message.to_owned());
-            if self.private_key.is_some()
-                || self.public_key.is_some()
-                || self.derivation_path.is_some()
-            {
-                return Err(fail(
-                    "MultiKey authentication conflicts with legacy key fields",
-                ));
+        let fail = |message: &str| CliError::CommandArgumentError(message.to_owned());
+        let Some(auth) = &self.authentication else {
+            if !self.signers.is_empty() {
+                return Err(fail("signers require explicit authentication"));
             }
-            if self.account.is_none() {
-                return Err(fail(
-                    "MultiKey profiles require an explicit account address",
-                ));
+            return Ok(());
+        };
+        if self.private_key.is_some() || self.public_key.is_some() || self.derivation_path.is_some()
+        {
+            return Err(fail(
+                "explicit authentication conflicts with legacy key fields",
+            ));
+        }
+        if self.account.is_none() {
+            return Err(fail("explicit authentication requires an account address"));
+        }
+        let keys = auth.public_keys();
+        let threshold = match auth {
+            ProfileAuthentication::Ed25519 { public_key } => {
+                if !matches!(public_key, AccountPublicKey::Ed25519(_)) {
+                    return Err(fail(
+                        "Ed25519 authentication requires an Ed25519 public key",
+                    ));
+                }
+                1
+            },
+            ProfileAuthentication::SingleKey { .. } => 1,
+            ProfileAuthentication::MultiEd25519 { threshold, .. } => {
+                if keys
+                    .iter()
+                    .any(|k| !matches!(k, AccountPublicKey::Ed25519(_)))
+                {
+                    return Err(fail("MultiEd25519 requires Ed25519 public keys"));
+                }
+                *threshold
+            },
+            ProfileAuthentication::MultiKey { threshold, .. } => *threshold,
+        };
+        if keys.is_empty()
+            || keys.len() > 32
+            || threshold == 0
+            || usize::from(threshold) > keys.len()
+        {
+            return Err(fail("invalid public key count or threshold"));
+        }
+        let mut used = [false; 32];
+        for signer in &self.signers {
+            let index = usize::from(signer.public_key_index);
+            if index >= keys.len() || used[index] {
+                return Err(fail("invalid or duplicate signer index"));
             }
-            if *threshold != 2 || keys.len() != 2 {
-                return Err(fail(
-                    "only locally held 2-of-2 MultiKey profiles are supported",
-                ));
-            }
-            if keys[0].public_key == keys[1].public_key {
-                return Err(fail("MultiKey public keys must be distinct"));
-            }
-            if keys
-                .iter()
-                .any(|key| key.private_key.public_key() != key.public_key)
-            {
-                return Err(fail("MultiKey public and private keys do not match"));
+            used[index] = true;
+            match &signer.source {
+                ProfileSignerSource::LocalKey { private_key }
+                    if private_key.public_key() != keys[index] =>
+                {
+                    return Err(fail("signer private key does not match public key"))
+                },
+                ProfileSignerSource::Ledger { derivation_path }
+                    if derivation_path.is_empty()
+                        || !matches!(keys[index], AccountPublicKey::Ed25519(_)) =>
+                {
+                    return Err(fail(
+                        "Ledger signer requires an Ed25519 public key and derivation path",
+                    ))
+                },
+                _ => {},
             }
         }
         Ok(())
@@ -196,7 +341,11 @@ impl From<&ProfileConfig> for ProfileSummary {
     fn from(config: &ProfileConfig) -> Self {
         ProfileSummary {
             network: config.network,
-            has_private_key: config.private_key.is_some() || config.authentication.is_some(),
+            has_private_key: config.private_key.is_some()
+                || config
+                    .signers
+                    .iter()
+                    .any(|signer| matches!(signer.source, ProfileSignerSource::LocalKey { .. })),
             public_key: config.public_key.clone(),
             account: config.account,
             rest_url: config.rest_url.clone(),
