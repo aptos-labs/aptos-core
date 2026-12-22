@@ -175,7 +175,7 @@ async fn has_account_resource(info: &AptosPublicInfo, address: AccountAddress) -
 }
 
 /// Has the CLI refuse to rotate a new Ed25519 account to a `key_type` key while its
-/// flag is off, without submitting a transaction.
+/// flag is off, without submitting a transaction, and refuse `aptos init` with that key.
 async fn refused_while_disabled(info: &mut AptosPublicInfo, key_type: &PqKeyType) {
     let (name, flag) = (key_type.name, key_type.flag);
     let key_dir = TempDir::new().unwrap();
@@ -189,6 +189,17 @@ async fn refused_while_disabled(info: &mut AptosPublicInfo, key_type: &PqKeyType
         .expect_err(name);
     assert!(error.contains(&format!("{flag:?}")), "{name}: {error}");
     assert_eq!(account(info, address).await, before, "{name}");
+
+    let init = format!(
+        "init --network custom --rest-url {} --skip-faucet --private-key-file {new_key} \
+         --profile disabled --assume-yes",
+        info.url()
+    );
+    let error = try_run(&init).await.expect_err(&init);
+    assert!(
+        error.contains(&format!("{flag:?}")),
+        "`aptos {init}`: {error}"
+    );
 }
 
 /// Generates an Ed25519 key pair with the CLI, then creates and funds its account.

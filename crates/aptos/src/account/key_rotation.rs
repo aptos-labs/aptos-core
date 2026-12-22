@@ -8,7 +8,7 @@ use crate::common::{
         HardwareWalletOptions, ProfileConfig, ProfileOptions, PublicKeyInputOptions, RestOptions,
         TransactionOptions, TransactionOptionsExt, TransactionSummary,
     },
-    utils::get_feature_flag,
+    utils::check_key_type_enabled,
 };
 use aptos_cached_packages::aptos_stdlib;
 use aptos_cli_common::{
@@ -24,7 +24,6 @@ use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, Clien
 use aptos_types::{
     account_address::AccountAddress,
     account_config::{RotationProofChallenge, CORE_CODE_ADDRESS},
-    on_chain_config::FeatureFlag,
     transaction::{
         authenticator::{AnyPublicKey, AuthenticationKey, Scheme},
         TransactionPayload,
@@ -149,7 +148,15 @@ impl CliCommand<RotateSummary> for RotateKey {
                 "New public key cannot be the same as the current public key".to_string(),
             ));
         }
-        self.check_new_key_is_enabled(&new_key.public_key).await?;
+        // After rotating to a key whose signatures the network does not accept yet, the
+        // account could not send any transaction until the network accepts them.
+        check_key_type_enabled(
+            &self.txn_options.rest_client()?,
+            &new_key.public_key,
+            "Rotating to this key would leave the account unable to send transactions until the \
+             feature is enabled",
+        )
+        .await?;
 
         let proven = chain_checks_rotation_proof(&current_key.public_key, &new_key.public_key);
         let payload = if proven {
@@ -269,30 +276,6 @@ impl RotateKey {
             private_key: Some(new_private_key),
             derivation_path: None,
         })
-    }
-
-    /// Refuses a new key whose signatures the network does not accept yet: after rotating to
-    /// it, the account could not send any transaction until the network accepts them.
-    async fn check_new_key_is_enabled(
-        &self,
-        new_public_key: &AccountPublicKey,
-    ) -> CliTypedResult<()> {
-        let flag = match new_public_key {
-            AccountPublicKey::Ed25519(_) => return Ok(()),
-            AccountPublicKey::SlhDsaSha2_128s(_) => FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE,
-            AccountPublicKey::MlDsa44(_) => FeatureFlag::ML_DSA_44_SIGNATURE,
-        };
-        if get_feature_flag(&self.txn_options.rest_client()?, flag).await? {
-            return Ok(());
-        }
-        Err(CliError::CommandArgumentError(format!(
-            "The network does not accept {} signatures yet: feature {:?} ({}) is disabled. \
-             Rotating to this key would leave the account unable to send transactions until \
-             the feature is enabled",
-            new_public_key.key_type(),
-            flag,
-            flag as u64
-        )))
     }
 
     /// Refuses a rotation without a proof in an orderless transaction from an account that has

@@ -11,8 +11,8 @@ use crate::{
             ProfileOptions, PromptOptions, RngArgs, DEFAULT_PROFILE,
         },
         utils::{
-            explorer_account_link, fund_account, prompt_yes_with_override, read_line,
-            strip_private_key_prefix,
+            check_key_type_enabled, explorer_account_link, fund_account, prompt_yes_with_override,
+            read_line, strip_private_key_prefix,
         },
     },
 };
@@ -353,6 +353,13 @@ impl CliCommand<()> for InitTool {
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
 
+        check_key_type_enabled(
+            &client,
+            &public_key,
+            "An account with this key cannot send transactions until the feature is enabled, \
+             so `init` does not fund it or save a profile for it",
+        )
+        .await?;
         let auth_key = public_key.authentication_key();
         let address = if let Some(address) = self.account {
             check_key_controls_given_account(&client, address, &auth_key).await?;
