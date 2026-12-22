@@ -33,7 +33,10 @@ impl MultiKeyAccountKey {
             .map(SingleKeyPrivateKey::public_key)
             .collect();
         for (index, key) in keys.iter().enumerate() {
-            ensure!(!keys[..index].contains(key), "duplicate MultiKey public key");
+            ensure!(
+                !keys[..index].contains(key),
+                "duplicate MultiKey public key"
+            );
         }
         let public_keys = MultiKey::new(keys, threshold)?;
         Ok(Self {
@@ -76,11 +79,14 @@ mod tests {
         let pq = slh_dsa_sha2_128s::PrivateKey::generate(&mut OsRng);
         let key = MultiKeyAccountKey::new(vec![ed.into(), pq.into()], 2).unwrap();
         let auth_key = key.authentication_key();
-        let account = LocalAccount::new_multi_key(auth_key.account_address(), key, 0);
+        // A rotated account keeps its original address, which differs from the new auth key.
+        let address = crate::types::account_address::AccountAddress::ONE;
+        let account = LocalAccount::new_multi_key(address, key, 0);
         let factory = TransactionFactory::new(ChainId::test());
 
         let txn = account.sign_with_transaction_builder(factory.transfer(account.address(), 1));
         txn.verify_signature().unwrap();
+        assert_eq!(txn.sender(), address);
         assert_eq!(
             txn.authenticator_ref().sender().authentication_key(),
             Some(auth_key)
@@ -94,6 +100,17 @@ mod tests {
         txn.verify_signature().unwrap();
         assert_eq!(
             txn.authenticator_ref().sender().authentication_key(),
+            Some(auth_key)
+        );
+
+        let txn = secondary.sign_fee_payer_with_transaction_builder(
+            vec![],
+            &account,
+            factory.transfer(secondary.address(), 1),
+        );
+        txn.verify_signature().unwrap();
+        assert_eq!(
+            txn.authenticator_ref().all_signers()[1].authentication_key(),
             Some(auth_key)
         );
     }
