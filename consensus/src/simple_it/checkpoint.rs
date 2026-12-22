@@ -94,9 +94,10 @@ pub(super) enum Event {
 }
 
 fn collectors(peers: &[Author], round: u64) -> Vec<Author> {
-    // Spread collectors across the set even when the failed nodes are adjacent.
-    (0..3)
-        .map(|i| peers[(round as usize % peers.len() + i * peers.len() / 3) % peers.len()])
+    let n = peers.len();
+    let start = round as usize % n;
+    (0..=n / 3)
+        .map(|i| peers[super::rules::collector(start, i, n)])
         .collect()
 }
 

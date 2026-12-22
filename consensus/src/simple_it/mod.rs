@@ -6,6 +6,7 @@
 //! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
 mod checkpoint;
 mod round;
+mod rules;
 use self::{
     checkpoint::count,
     round::{Round, Signal},
@@ -89,6 +90,7 @@ enum Body {
     Probe(u64),
     Ahead(u64),
     Sync(u64),
+    Decision(Box<LedgerInfoWithSignatures>),
     History(Vec<BlockData>, Box<LedgerInfoWithSignatures>),
     Checkpoint(Box<checkpoint::Share>),
 }
@@ -109,7 +111,7 @@ impl Message {
             Body::Probe(_) | Body::Ahead(_) | Body::Replay | Body::Fetch(_) | Body::Sync(_) => {
                 "SimpleITRequest"
             },
-            Body::Data(_) | Body::History(..) => "SimpleITRepair",
+            Body::Data(_) | Body::Decision(_) | Body::History(..) => "SimpleITRepair",
         }
     }
 }
@@ -139,6 +141,7 @@ pub(crate) struct Engine {
     history: BTreeMap<u64, (u64, Block)>,
     proofs: BTreeMap<u64, LedgerInfoWithSignatures>,
     retry: usize,
+    execution_progress: (u64, Instant),
     last_reply: HashMap<Author, Instant>,
 }
 
@@ -154,7 +157,10 @@ impl Engine {
     ) -> Result<Self> {
         let peers = epoch.verifier.get_ordered_account_addresses();
         ensure!(
-            peers.len() >= 4 && peers.len() % 3 == 1 && peers.contains(&net.author()),
+            peers.len() >= 4
+                && peers.len() <= u16::MAX as usize
+                && peers.len() % 3 == 1
+                && peers.contains(&net.author()),
             "requires n=3f+1"
         );
         let power = epoch.verifier.get_voting_power(&peers[0]);
@@ -199,6 +205,7 @@ impl Engine {
             history: BTreeMap::new(),
             proofs: BTreeMap::new(),
             retry: 0,
+            execution_progress: (0, Instant::now()),
             last_reply: HashMap::new(),
         })
     }
@@ -239,10 +246,16 @@ impl Engine {
 
     fn safe_parent(&self, r: u64, p: u64) -> bool {
         let root = self.store.ordered_root().round();
-        p >= root
-            && p < r
-            && self.parent(p).is_some()
-            && (p + 1..r).all(|i| self.slots.get(&i).is_some_and(|s| s.state.disabled))
+        if p < root || p >= r {
+            return false;
+        }
+        rules::can_extend(
+            root,
+            p,
+            r,
+            self.parent(p).is_some(),
+            (p + 1..r).all(|i| self.slots.get(&i).is_some_and(|s| s.state.disabled)),
+        )
     }
 
     fn validate(&self, r: u64, data: BlockData) -> Result<Block> {
@@ -300,7 +313,9 @@ impl Engine {
         let mut next = Some(signal);
         while let Some(s) = next {
             let slot = self.slots.entry(r).or_default();
-            slot.state.sent.push(s);
+            if !slot.state.record(s) {
+                return;
+            }
             next = slot
                 .state
                 .receive(self.net.author(), s, self.peers.len() / 3);
@@ -321,6 +336,12 @@ impl Engine {
         self.slots.entry(r).or_default().data.insert(id, b);
         self.cast(r, Signal::Echo(id));
         Ok(())
+    }
+
+    // BlockStore waits for a proposal timestamp. Never put the sole actor
+    // to sleep on a leader's future timestamp. Reconsider it on each tick.
+    fn due(block: &Block) -> bool {
+        u128::from(block.timestamp_usecs()) <= aptos_infallible::duration_since_epoch().as_micros()
     }
 
     async fn insert(&self, block: &Block) -> Result<()> {
@@ -385,7 +406,8 @@ impl Engine {
                 };
                 if !slot.state.safe {
                     let p = block.quorum_cert().certified_block().round();
-                    if !self.safe_parent(k, p)
+                    if !Self::due(block)
+                        || !self.safe_parent(k, p)
                         || self.parent(p).as_deref() != Some(block.quorum_cert())
                     {
                         continue;
@@ -394,7 +416,11 @@ impl Engine {
                     self.slots.entry(k).or_default().state.safe = true;
                 }
                 let slot = &self.slots[&k];
-                if slot.state.committed {
+                if rules::should_vote(k, r, slot.state.safe, slot.state.undecided()) {
+                    self.cast(k, Signal::Commit);
+                }
+                let slot = &self.slots[&k];
+                if rules::can_order(slot.state.safe, slot.state.committed) {
                     let tip = slot.data[&slot.state.delivered.expect("delivered")].clone();
                     self.order(&tip).await?;
                 }
@@ -404,14 +430,7 @@ impl Engine {
                 continue;
             }
             let slot = self.slots.entry(r).or_default();
-            if slot.state.safe {
-                if slot.state.undecided() {
-                    self.cast(r, Signal::Commit);
-                }
-                self.advance(r + 1);
-                continue;
-            }
-            if slot.state.disabled {
+            if (slot.state.safe && !slot.state.undecided()) || slot.state.disabled {
                 self.advance(r + 1);
                 continue;
             }
@@ -465,6 +484,20 @@ impl Engine {
             return;
         }
         self.remember_proof();
+        // The requester may already have ordered this prefix and only
+        // need the execution proof. Do not replay ordering in that case.
+        let cert = self.store.highest_commit_cert();
+        let round = cert.commit_info().round();
+        if round > 0 && round <= after {
+            self.last_reply.insert(peer, Instant::now());
+            self.net
+                .send(
+                    self.wire(round, Body::Decision(Box::new(cert.ledger_info().clone()))),
+                    vec![peer],
+                )
+                .await;
+            return;
+        }
         let mut bytes = 0usize;
         let mut chain = vec![];
         let mut end = None;
@@ -524,6 +557,7 @@ impl Engine {
                 "history link mismatch"
             );
             let block = self.validate(data.round(), data)?;
+            ensure!(Self::due(&block), "history timestamp ahead of local clock");
             expected = Arc::new(self.descriptor(&block));
             blocks.push(block);
         }
@@ -561,7 +595,7 @@ impl Engine {
         match msg.body {
             Body::Probe(after) => {
                 let tip = self.store.commit_root().round();
-                if tip > after {
+                if rules::needs_sync(after, tip) {
                     self.net
                         .send(self.wire(r, Body::Ahead(tip)), vec![peer])
                         .await;
@@ -569,13 +603,34 @@ impl Engine {
             },
             Body::Ahead(tip) => {
                 // Do not stream history to a node while its inbound link is down.
-                if tip > root && r == self.current {
+                if rules::needs_sync(self.store.commit_root().round(), tip) && r <= self.current {
                     self.net
                         .send(self.wire(r, Body::Sync(root)), vec![peer])
                         .await;
                 }
             },
             Body::Sync(after) => self.serve(peer, after).await,
+            Body::Decision(proof) => {
+                let tip = proof.commit_info();
+                if tip.round() == r
+                    && rules::decision_matches(
+                        self.store.commit_root().round(),
+                        root,
+                        r,
+                        tip.epoch() == self.epoch.epoch,
+                        self.history
+                            .get(&r)
+                            .is_some_and(|(_, b)| b.id() == tip.id()),
+                    )
+                {
+                    proof.verify_signatures(&self.epoch.verifier)?;
+                    let net = self.net.clone();
+                    tokio::spawn(async move {
+                        net.send_commit_proof(*proof).await;
+                    });
+                    count("execution_repaired");
+                }
+            },
             Body::History(chain, proof) => {
                 if r > root {
                     self.recover(chain, *proof).await?;
@@ -658,20 +713,39 @@ impl Engine {
     async fn tick(&mut self) {
         self.remember_proof();
         let r = self.current;
-        if self.timer.elapsed() < Duration::from_millis(self.config.round_initial_timeout_ms) {
+        let root = self.store.ordered_root().round();
+        let timeout = rules::deadline_ms(
+            self.config.round_initial_timeout_ms,
+            r.saturating_sub(root),
+            self.peers.len() as u64,
+        );
+        let executed = self.store.commit_root().round();
+        if executed > self.execution_progress.0 {
+            self.execution_progress = (executed, Instant::now());
+        }
+        let base = Duration::from_millis(self.config.round_initial_timeout_ms);
+        let round_stalled = self.timer.elapsed() >= base;
+        // A busy ordering pipeline can keep resetting the round timer even
+        // though execution is stuck. Probe on either independent deadline.
+        if !round_stalled && (executed >= root || self.execution_progress.1.elapsed() < base) {
             return;
         }
-        if self.slots.entry(r).or_default().state.undecided() {
+        // Repair remains on the base timer even during timeout backoff.
+        if self.timer.elapsed() >= Duration::from_millis(timeout)
+            && self.slots.entry(r).or_default().state.undecided()
+        {
             self.cast(r, Signal::Timeout);
             count("timeout");
         }
-        self.retry += 1;
-        let root = self.store.ordered_root().round();
+        self.retry = self.retry.wrapping_add(1);
         let peer = self.peers[self.retry % self.peers.len()];
         if peer != self.net.author() {
             self.net
-                .send(self.wire(r, Body::Probe(root)), vec![peer])
+                .send(self.wire(r, Body::Probe(executed)), vec![peer])
                 .await;
+        }
+        if !round_stalled {
+            return;
         }
         for (&k, slot) in self.slots.range(root + 1..=r) {
             if let Some(id) = slot.state.delivered {
@@ -682,8 +756,15 @@ impl Engine {
                 }
             }
         }
-        if self.retry % 4 == 0 {
+        if self.retry.is_multiple_of(4) {
             self.net.broadcast_without_self(self.wire(r, Body::Replay));
+            // A leader may extend a late safe parent that we skipped. A
+            // current-round replay alone cannot restore that parent's READYs.
+            if r > root + 1 {
+                let missing = root + 1 + ((self.retry / 4) as u64 % (r - root - 1));
+                self.net
+                    .broadcast_without_self(self.wire(missing, Body::Replay));
+            }
         }
     }
 

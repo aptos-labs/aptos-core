@@ -555,6 +555,58 @@ fn merge_yaml(a: &mut serde_yaml::Value, b: serde_yaml::Value) {
     }
 }
 
+// Observe the first validator restarts before the deployer replaces the pods.
+// Log only the exit code and Rust source location, never the raw panic payload.
+async fn simple_it_startup_diagnostics(client: K8sClient, namespace: &str) {
+    let pods: Api<Pod> = Api::namespaced(client, namespace);
+    let filter = ListParams::default().labels("app.kubernetes.io/name=validator");
+    let mut reported = std::collections::HashSet::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let Ok(list) = pods.list(&filter).await else {
+            continue;
+        };
+        for pod in list {
+            let name = pod.name();
+            let Some(status) = pod
+                .status
+                .and_then(|s| s.container_statuses)
+                .and_then(|v| v.into_iter().find(|s| s.name == "validator"))
+            else {
+                continue;
+            };
+            let Some(exit) = status.last_state.and_then(|s| s.terminated) else {
+                continue;
+            };
+            if !reported.insert(name.clone()) {
+                continue;
+            }
+            let params = kube::api::LogParams {
+                container: Some("validator".into()),
+                previous: true,
+                tail_lines: Some(250),
+                limit_bytes: Some(65536),
+                ..Default::default()
+            };
+            let log = pods.logs(&name, &params).await.unwrap_or_default();
+            let source = log
+                .split_once("panicked at ")
+                .and_then(|(_, tail)| tail.split(['\\', ' ', '\n', '"']).next())
+                .filter(|s| {
+                    s.contains(".rs:")
+                        && s.len() <= 180
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-./:".contains(&c))
+                });
+            info!("Simple-IT startup {name} exit={} reason={:?} panic={:?} marker_exists={} failed_genesis_check={}",
+                exit.exit_code, exit.reason, source, log.contains("File exists"), log.contains("fresh epoch only"));
+            if reported.len() == 4 {
+                return;
+            }
+        }
+    }
+}
+
 /// Installs a testnet in a k8s namespace by first running genesis, and the installing the aptos-nodes via helm
 /// Returns all validators and fullnodes by collecting the running nodes
 pub async fn install_testnet_resources(
@@ -653,7 +705,19 @@ pub async fn install_testnet_resources(
     );
 
     testnet_deployer.start(config).await?;
-    testnet_deployer.wait_completed().await?;
+    if aptos_node_helm_values["imageTag"]
+        .as_str()
+        .is_some_and(|tag| tag.starts_with("failpoints_simple_it_"))
+    {
+        let deployment = testnet_deployer.wait_completed();
+        tokio::pin!(deployment);
+        tokio::select! {
+            result = &mut deployment => result?,
+            _ = simple_it_startup_diagnostics(kube_client.clone(), &kube_namespace) => deployment.await?,
+        }
+    } else {
+        testnet_deployer.wait_completed().await?;
+    }
 
     if skip_collecting_running_nodes {
         Ok((HashMap::new(), HashMap::new()))

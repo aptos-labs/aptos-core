@@ -3,7 +3,10 @@
 
 //! Simple-IT, non-speculative protocol (arXiv:2606.14404, figures 2 and 4).
 //! A sender is always the authenticated network peer, never a field in a vote.
-use super::{Author, HashValue};
+use super::{
+    rules::{self, Action, Sent},
+    Author, HashValue,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +27,7 @@ pub(super) struct Round {
     timeouts: HashSet<Author>,
     accepts: HashSet<Author>,
     pub sent: Vec<Signal>,
+    lock: Sent,
     pub delivered: Option<HashValue>,
     pub disabled: bool,
     pub committed: bool,
@@ -32,19 +36,30 @@ pub(super) struct Round {
 
 impl Round {
     pub fn can_echo(&self) -> bool {
-        !self.sent.iter().any(|s| matches!(s, Signal::Echo(_)))
+        !self.lock.contains(Action::Echo)
     }
 
     pub fn undecided(&self) -> bool {
-        !self
-            .sent
-            .iter()
-            .any(|s| matches!(s, Signal::Timeout | Signal::Commit))
+        self.lock.undecided()
+    }
+
+    pub fn record(&mut self, s: Signal) -> bool {
+        let a = match s {
+            Signal::Echo(_) => Action::Echo,
+            Signal::Ready(_) => Action::Ready,
+            Signal::Commit => Action::Commit,
+            Signal::Timeout => Action::Timeout,
+            Signal::Accept => Action::Accept,
+        };
+        if !self.lock.record(a, self.safe) {
+            return false;
+        }
+        self.sent.push(s);
+        true
     }
 
     pub fn receive(&mut self, sender: Author, signal: Signal, f: usize) -> Option<Signal> {
         use Signal::*;
-        let quorum = 2 * f + 1;
         match signal {
             Echo(id) | Ready(id) => {
                 let votes = if matches!(signal, Echo(_)) {
@@ -57,32 +72,29 @@ impl Round {
                 }
                 votes.insert(sender, id);
                 let count = votes.values().filter(|&&v| v == id).count();
-                if matches!(signal, Ready(_)) && count >= quorum {
+                if matches!(signal, Ready(_)) && rules::quorum(count, f) {
                     self.delivered = Some(id);
                 }
-                let threshold = if matches!(signal, Echo(_)) {
-                    quorum
-                } else {
-                    f + 1
-                };
-                if count >= threshold && !self.sent.iter().any(|s| matches!(s, Ready(_))) {
+                if rules::relay(count, f, matches!(signal, Ready(_)))
+                    && !self.lock.contains(Action::Ready)
+                {
                     return Some(Ready(id));
                 }
             },
             Commit => {
                 self.commits.insert(sender);
-                self.committed = self.commits.len() >= quorum;
+                self.committed = rules::quorum(self.commits.len(), f);
             },
             Timeout | Accept => {
                 let threshold_met = if signal == Timeout {
                     self.timeouts.insert(sender);
-                    self.timeouts.len() >= quorum
+                    rules::relay(self.timeouts.len(), f, false)
                 } else {
                     self.accepts.insert(sender);
-                    self.disabled = self.accepts.len() >= quorum;
-                    self.accepts.len() > f
+                    self.disabled = rules::quorum(self.accepts.len(), f);
+                    rules::relay(self.accepts.len(), f, true)
                 };
-                if threshold_met && !self.sent.contains(&Accept) {
+                if threshold_met && !self.lock.contains(Action::Accept) {
                     return Some(Accept);
                 }
             },
@@ -109,7 +121,7 @@ mod tests {
             assert_eq!(state.receive(peer(i), Echo(a), 13), None);
         }
         assert_eq!(state.receive(peer(26), Echo(a), 13), Some(Ready(a)));
-        state.sent.push(Ready(a));
+        assert!(state.record(Ready(a)));
         for i in 0..13 {
             assert_eq!(state.receive(peer(i), Ready(b), 13), None);
         }
@@ -130,7 +142,8 @@ mod tests {
         }
         assert_eq!(r.receive(peer(13), Ready(id), 13), Some(Ready(id)));
         assert_eq!(r.receive(peer(13), Accept, 13), Some(Accept));
-        r.sent.extend([Timeout, Accept]);
+        assert!(r.record(Timeout));
+        assert!(r.record(Accept));
         assert!(!r.undecided());
         for i in 14..26 {
             r.receive(peer(i), Accept, 13);
