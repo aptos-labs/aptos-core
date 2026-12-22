@@ -17,9 +17,11 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 aptos-move-stdlib = { workspace = true }
+aptos-types = { workspace = true }
 bytes = { workspace = true }
 codespan-reporting = { workspace = true }
 legacy-move-compiler = { workspace = true }
+mono-move-aptos-state-view-providers = { workspace = true }
 mono-move-aptos-transaction-executor = { workspace = true }
 mono-move-core = { workspace = true }
 mono-move-global-context = { workspace = true }
