@@ -20,6 +20,7 @@ use aptos_cli_common::{AccountPrivateKey, AccountPublicKey};
 use aptos_crypto::encoding_type::EncodingType;
 use aptos_ledger;
 use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, AptosBaseUrl, Client};
+use aptos_sdk::types::APTOS_COIN_TYPE_STR;
 use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
 use async_trait::async_trait;
 use clap::Parser;
@@ -69,7 +70,7 @@ async fn account_is_on_chain(client: &Client, address: AccountAddress) -> CliTyp
         Err(err) => return Err(err.into()),
     }
     let balance = client
-        .get_account_balance(address, "0x1::aptos_coin::AptosCoin")
+        .get_account_balance(address, APTOS_COIN_TYPE_STR)
         .await;
     Ok(matches!(balance, Ok(res) if *res.inner() > 0))
 }
@@ -352,7 +353,6 @@ impl CliCommand<()> for InitTool {
         )
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
-
         check_key_type_enabled(
             &client,
             &public_key,
@@ -360,6 +360,7 @@ impl CliCommand<()> for InitTool {
              so `init` does not fund it or save a profile for it",
         )
         .await?;
+
         let auth_key = public_key.authentication_key();
         let address = if let Some(address) = self.account {
             check_key_controls_given_account(&client, address, &auth_key).await?;
@@ -396,7 +397,7 @@ impl CliCommand<()> for InitTool {
         // Create account if it doesn't exist (and there's a faucet)
         // Check if account exists
         let funded = matches!(client
-            .get_account_balance(address, "0x1::AptosCoin::AptosCoin")
+            .get_account_balance(address, APTOS_COIN_TYPE_STR)
             .await, Ok(res) if *res.inner() > 0);
 
         // If you want to create a private key, but not fund the account, skipping the faucet is still possible
