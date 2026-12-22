@@ -16,6 +16,7 @@ rust-version = { workspace = true }
 ignored = ["serde_bytes", "ark-std"]
 
 [features]
+simple-it = ["aptos-consensus-types/simple-it", "dep:slh-dsa"]
 wots = ["aptos-types/wots"]
 default = []
 fuzzing = [
@@ -29,6 +30,7 @@ fuzzing = [
 failpoints = ["fail/failpoints"]
 
 [dependencies]
+slh-dsa = { workspace = true, optional = true }
 anyhow = { workspace = true }
 aptos-batch-encryption = { workspace = true }
 aptos-bitvec = { workspace = true }

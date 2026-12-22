@@ -116,6 +116,8 @@ pub enum ConsensusMsg {
     SlimRoundTimeoutMsg(Box<SlimRoundTimeoutMsg>),
     #[cfg(feature = "wots")]
     WotsKeys(Box<crate::wots::Message>),
+    #[cfg(feature = "simple-it")]
+    SimpleIt(Box<crate::simple_it::Message>),
 }
 
 /// Network type for consensus
@@ -157,6 +159,8 @@ impl ConsensusMsg {
             ConsensusMsg::SlimRoundTimeoutMsg(_) => "SlimRoundTimeoutMsg",
             #[cfg(feature = "wots")]
             ConsensusMsg::WotsKeys(msg) => msg.name(),
+            #[cfg(feature = "simple-it")]
+            ConsensusMsg::SimpleIt(msg) => msg.name(),
         }
     }
 }

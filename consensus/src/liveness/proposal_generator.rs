@@ -496,9 +496,17 @@ impl ProposalGenerator {
         round: Round,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
     ) -> anyhow::Result<BlockData> {
-        let maybe_optqs_payload_pull_params = self.opt_qs_payload_param_provider.get_params();
-
         let hqc = self.ensure_highest_quorum_cert(round)?;
+        self.generate_on_parent(round, proposer_election, hqc).await
+    }
+
+    pub(crate) async fn generate_on_parent(
+        &self,
+        round: Round,
+        proposer_election: Arc<dyn ProposerElection + Send + Sync>,
+        hqc: Arc<QuorumCert>,
+    ) -> anyhow::Result<BlockData> {
+        let maybe_optqs_payload_pull_params = self.opt_qs_payload_param_provider.get_params();
 
         let (validator_txns, payload, timestamp) = if hqc.certified_block().has_reconfiguration() {
             // Reconfiguration rule - we propose empty blocks with parents' timestamp

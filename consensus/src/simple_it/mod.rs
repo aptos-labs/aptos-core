@@ -1,0 +1,698 @@
+// Copyright (c) Aptos Foundation
+// Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+
+//! Forge-only, non-speculative Simple-IT. The validator transport authenticates
+//! each peer. Only direct messages contribute to Bracha RBC and notification.
+//! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
+mod checkpoint;
+mod round;
+use self::{
+    checkpoint::count,
+    round::{Round, Signal},
+};
+use crate::{
+    block_storage::{BlockReader, BlockStore},
+    liveness::{
+        proposal_generator::ProposalGenerator, proposer_election::ProposerElection,
+        rotating_proposer_election::RotatingProposer,
+    },
+    network::NetworkSender,
+    network_interface::ConsensusMsg,
+    pq_checkpoint::CommittedBlock,
+};
+use anyhow::{ensure, Result};
+use aptos_bitvec::BitVec;
+use aptos_config::config::ConsensusConfig;
+use aptos_consensus_types::{
+    block::Block,
+    block_data::{BlockData, BlockType},
+    common::Author,
+    proof_of_store::ProofCache,
+    quorum_cert::QuorumCert,
+    vote_data::VoteData,
+    wrapped_ledger_info::WrappedLedgerInfo,
+};
+use aptos_crypto::{bls12381, hash::ACCUMULATOR_PLACEHOLDER_HASH, HashValue};
+use aptos_logger::prelude::*;
+use aptos_types::{
+    aggregate_signature::AggregateSignature,
+    block_info::BlockInfo,
+    epoch_state::EpochState,
+    ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
+};
+use futures::channel::oneshot;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::Instant};
+
+pub(crate) type Inbox = mpsc::Sender<(Author, Message)>;
+const HISTORY: usize = 1536;
+const WINDOW: u64 = 32;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Message {
+    pub(crate) epoch: u64,
+    round: u64,
+    body: Body,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum Body {
+    Proposal(Box<BlockData>),
+    Vote(Signal),
+    Replay,
+    Fetch(HashValue),
+    Data(Box<BlockData>),
+    Sync(u64),
+    History(Vec<BlockData>, Box<LedgerInfoWithSignatures>),
+    Checkpoint(Box<checkpoint::Share>),
+}
+impl Message {
+    fn wire(epoch: u64, round: u64, body: Body) -> ConsensusMsg {
+        ConsensusMsg::SimpleIt(Box::new(Self { epoch, round, body }))
+    }
+
+    pub fn name(&self) -> &'static str {
+        match &self.body {
+            Body::Proposal(_) => "SimpleITProposal",
+            Body::Vote(Signal::Echo(_)) => "SimpleITEcho",
+            Body::Vote(Signal::Ready(_)) => "SimpleITReady",
+            Body::Vote(Signal::Commit) => "SimpleITCommit",
+            Body::Vote(Signal::Timeout) => "SimpleITTimeout",
+            Body::Vote(Signal::Accept) => "SimpleITAccept",
+            Body::Checkpoint(_) => "SimpleITCheckpoint",
+            Body::Replay | Body::Fetch(_) | Body::Sync(_) => "SimpleITRequest",
+            Body::Data(_) | Body::History(..) => "SimpleITRepair",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    state: Round,
+    // At most one ECHO candidate and the digest actually delivered by RBC.
+    data: HashMap<HashValue, Block>,
+    proposed: bool,
+}
+
+pub(crate) struct Engine {
+    epoch: Arc<EpochState>,
+    peers: Vec<Author>,
+    leader: Arc<RotatingProposer>,
+    store: Arc<BlockStore>,
+    generator: ProposalGenerator,
+    net: Arc<NetworkSender>,
+    cache: ProofCache,
+    config: ConsensusConfig,
+    genesis: Arc<QuorumCert>,
+    slots: BTreeMap<u64, Slot>,
+    current: u64,
+    timer: Instant,
+    height: u64,
+    history: BTreeMap<u64, (u64, Block)>,
+    proofs: BTreeMap<u64, LedgerInfoWithSignatures>,
+    retry: usize,
+    last_reply: HashMap<Author, Instant>,
+}
+
+impl Engine {
+    pub(crate) fn new(
+        epoch: Arc<EpochState>,
+        store: Arc<BlockStore>,
+        generator: ProposalGenerator,
+        net: Arc<NetworkSender>,
+        cache: ProofCache,
+        config: ConsensusConfig,
+        dir: &Path,
+    ) -> Result<Self> {
+        let peers = epoch.verifier.get_ordered_account_addresses();
+        ensure!(
+            peers.len() >= 4 && peers.len() % 3 == 1 && peers.contains(&net.author()),
+            "requires n=3f+1"
+        );
+        let power = epoch.verifier.get_voting_power(&peers[0]);
+        ensure!(
+            peers
+                .iter()
+                .all(|p| epoch.verifier.get_voting_power(p) == power),
+            "requires equal voting power"
+        );
+        let genesis = store.highest_quorum_cert();
+        ensure!(
+            genesis.certified_block().round() == 0 && store.ordered_root().round() == 0,
+            "fresh epoch only"
+        );
+        // No durable RBC journal yet. Never vote twice after a process restart.
+        let marker = dir.join(format!(
+            "simple-it-{}-{}.started",
+            epoch.epoch,
+            net.author()
+        ));
+        std::fs::File::create_new(marker)?.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()?;
+        info!(
+            epoch = epoch.epoch,
+            validators = peers.len(),
+            "[SimpleIT] starting Forge ordering"
+        );
+        Ok(Self {
+            epoch,
+            leader: Arc::new(RotatingProposer::new(peers.clone(), 1)),
+            peers,
+            store,
+            generator,
+            net,
+            cache,
+            config,
+            genesis,
+            slots: BTreeMap::new(),
+            current: 1,
+            timer: Instant::now(),
+            height: 0,
+            history: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            retry: 0,
+            last_reply: HashMap::new(),
+        })
+    }
+
+    fn wire(&self, r: u64, body: Body) -> ConsensusMsg {
+        Message::wire(self.epoch.epoch, r, body)
+    }
+
+    // A parent descriptor for the existing block format. No signer bits and
+    // no signature. Never accepted as evidence of agreement, or persisted as a QC.
+    fn descriptor(&self, b: &Block) -> QuorumCert {
+        let info = b.gen_block_info(*ACCUMULATOR_PLACEHOLDER_HASH, 0, None);
+        let vote = VoteData::new(info, b.quorum_cert().certified_block().clone());
+        QuorumCert::new(
+            vote,
+            LedgerInfoWithSignatures::new(
+                LedgerInfo::new(BlockInfo::empty(), HashValue::zero()),
+                AggregateSignature::new(BitVec::with_num_bits(self.peers.len() as u16), None),
+            ),
+        )
+    }
+
+    fn parent(&self, r: u64) -> Option<Arc<QuorumCert>> {
+        if r == 0 {
+            return Some(self.genesis.clone());
+        }
+        if let Some((_, b)) = self.history.get(&r) {
+            return Some(Arc::new(self.descriptor(b)));
+        }
+        let slot = self.slots.get(&r)?;
+        if !slot.state.safe {
+            return None;
+        }
+        Some(Arc::new(
+            self.descriptor(slot.data.get(&slot.state.delivered?)?),
+        ))
+    }
+
+    fn safe_parent(&self, r: u64, p: u64) -> bool {
+        let root = self.store.ordered_root().round();
+        p >= root
+            && p < r
+            && self.parent(p).is_some()
+            && (p + 1..r).all(|i| self.slots.get(&i).is_some_and(|s| s.state.disabled))
+    }
+
+    fn validate(&self, r: u64, data: BlockData) -> Result<Block> {
+        ensure!(
+            matches!(
+                data.block_type(),
+                BlockType::Proposal { .. } | BlockType::ProposalExt(_)
+            ) && data.round() == r
+                && data.epoch() == self.epoch.epoch
+                && data.author() == Some(self.leader.get_valid_proposer(r)),
+            "invalid leader or proposal"
+        );
+        let block = Block::for_reliable_broadcast(data);
+        block.verify_well_formed()?;
+        let payload = block
+            .payload()
+            .ok_or_else(|| anyhow::anyhow!("missing payload"))?;
+        ensure!(
+            block.opt_batch_stats().0 == 0,
+            "requires inline data or a proof of store"
+        );
+        let qs = &self.config.quorum_store;
+        ensure!(
+            payload.len() as u64 <= self.config.max_receiving_block_txns
+                && payload.size() as u64 <= self.config.max_receiving_block_bytes,
+            "oversize block"
+        );
+        payload.verify(
+            &self.epoch.verifier,
+            &self.cache,
+            true,
+            qs.enable_opt_qs_v2_payload_rx,
+            qs.receiver_max_batch_txns as u64,
+            qs.receiver_max_batch_bytes as u64,
+        )?;
+        if let Some(txns) = block.validator_txns() {
+            for txn in txns {
+                txn.verify(&self.epoch.verifier)?;
+            }
+        }
+        ensure!(
+            block.block_data().failed_authors()
+                == Some(&self.generator.compute_failed_authors(
+                    r,
+                    block.quorum_cert().certified_block().round(),
+                    false,
+                    self.leader.clone()
+                )),
+            "incorrect skipped leaders"
+        );
+        Ok(block)
+    }
+
+    fn cast(&mut self, r: u64, signal: Signal) {
+        let mut next = Some(signal);
+        while let Some(s) = next {
+            let slot = self.slots.entry(r).or_default();
+            slot.state.sent.push(s);
+            next = slot
+                .state
+                .receive(self.net.author(), s, self.peers.len() / 3);
+            self.net.broadcast_without_self(self.wire(r, Body::Vote(s)));
+        }
+    }
+
+    fn proposal(&mut self, peer: Author, r: u64, data: BlockData) -> Result<()> {
+        ensure!(
+            self.leader.is_valid_proposer(peer, r),
+            "unexpected proposer"
+        );
+        if !self.slots.entry(r).or_default().state.can_echo() {
+            return Ok(());
+        }
+        let b = self.validate(r, data)?;
+        let id = b.id();
+        self.slots.entry(r).or_default().data.insert(id, b);
+        self.cast(r, Signal::Echo(id));
+        Ok(())
+    }
+
+    async fn insert(&self, block: &Block) -> Result<()> {
+        let b = self.store.insert_block(block.clone()).await?;
+        b.set_qc(Arc::new(self.descriptor(block)));
+        Ok(())
+    }
+
+    async fn order(&mut self, tip: &Block) -> Result<()> {
+        let mut path = Vec::new();
+        let root = self.store.ordered_root();
+        let mut child = tip.clone();
+        while child.round() > root.round() {
+            let parent = child.parent_id();
+            path.push(child);
+            if parent == root.id() {
+                break;
+            }
+            let b = self
+                .store
+                .get_block(parent)
+                .ok_or_else(|| anyhow::anyhow!("missing ancestor"))?;
+            child = b.block().clone();
+        }
+        ensure!(
+            path.last().is_some_and(|b| b.parent_id() == root.id()),
+            "nonextending commit"
+        );
+        let info = tip.gen_block_info(*ACCUMULATOR_PLACEHOLDER_HASH, 0, None);
+        let proof = WrappedLedgerInfo::new(
+            VoteData::new(info.clone(), tip.quorum_cert().certified_block().clone()),
+            LedgerInfoWithSignatures::new(
+                LedgerInfo::new(info, HashValue::zero()),
+                AggregateSignature::empty(),
+            ),
+        );
+        self.store.send_for_execution(proof).await?;
+        for block in path.into_iter().rev() {
+            self.height += 1;
+            self.history.insert(block.round(), (self.height, block));
+            count("ordered");
+        }
+        while self.history.len() > HISTORY {
+            self.history.pop_first();
+        }
+        // Retain our own signals for recently disconnected peers.
+        self.slots = self.slots.split_off(&tip.round().saturating_sub(WINDOW));
+        Ok(())
+    }
+
+    async fn drive(&mut self) -> Result<()> {
+        loop {
+            let r = self.current;
+            // A late RBC delivery can make a previously skipped ancestor safe.
+            let lower = self.store.ordered_root().round() + 1;
+            for k in lower..=r {
+                let Some(slot) = self.slots.get(&k) else {
+                    continue;
+                };
+                let Some(block) = slot.state.delivered.and_then(|id| slot.data.get(&id)) else {
+                    continue;
+                };
+                if !slot.state.safe {
+                    let p = block.quorum_cert().certified_block().round();
+                    if !self.safe_parent(k, p)
+                        || self.parent(p).as_deref() != Some(block.quorum_cert())
+                    {
+                        continue;
+                    }
+                    self.insert(block).await?;
+                    self.slots.entry(k).or_default().state.safe = true;
+                }
+                let slot = &self.slots[&k];
+                if slot.state.committed {
+                    let tip = slot.data[&slot.state.delivered.expect("delivered")].clone();
+                    self.order(&tip).await?;
+                }
+            }
+            if self.store.ordered_root().round() >= r {
+                self.advance(r + 1);
+                continue;
+            }
+            let slot = self.slots.entry(r).or_default();
+            if slot.state.safe {
+                if slot.state.undecided() {
+                    self.cast(r, Signal::Commit);
+                }
+                self.advance(r + 1);
+                continue;
+            }
+            if slot.state.disabled {
+                self.advance(r + 1);
+                continue;
+            }
+            if !slot.proposed
+                && self.leader.is_valid_proposer(self.net.author(), r)
+                && !self.store.vote_back_pressure()
+            {
+                let root = self.store.ordered_root().round();
+                if let Some(p) = (root..r).rev().find(|&p| self.safe_parent(r, p)) {
+                    self.slots.entry(r).or_default().proposed = true;
+                    let parent = self.parent(p).expect("checked parent");
+                    let data = self
+                        .generator
+                        .generate_on_parent(r, self.leader.clone(), parent)
+                        .await?;
+                    self.net.broadcast_without_self(
+                        self.wire(r, Body::Proposal(Box::new(data.clone()))),
+                    );
+                    self.proposal(self.net.author(), r, data)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    fn advance(&mut self, r: u64) {
+        self.current = r;
+        self.timer = Instant::now();
+        count("entered");
+    }
+
+    // Keep a bounded window of real execution certificates, so a large
+    // catch-up can be split at independently authenticated boundaries.
+    fn remember_proof(&mut self) {
+        let cert = self.store.highest_commit_cert();
+        let round = cert.commit_info().round();
+        if round > 0 && !self.proofs.contains_key(&round) {
+            self.proofs.insert(round, cert.ledger_info().clone());
+            while self.proofs.len() > HISTORY {
+                self.proofs.pop_first();
+            }
+        }
+    }
+
+    async fn serve(&mut self, peer: Author, after: u64) {
+        if self
+            .last_reply
+            .get(&peer)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+        {
+            return;
+        }
+        self.remember_proof();
+        let mut bytes = 0usize;
+        let mut chain = vec![];
+        let mut end = None;
+        for (&r, (_, block)) in self
+            .history
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+        {
+            if chain.is_empty() && block.quorum_cert().certified_block().round() != after {
+                return;
+            }
+            bytes = bytes.saturating_add(bcs::serialized_size(block).unwrap_or(usize::MAX));
+            if bytes > 2_000_000 && end.is_some() {
+                break;
+            }
+            chain.push(block.block_data().clone());
+            if let Some(proof) = self.proofs.get(&r) {
+                end = Some((chain.len(), proof));
+            }
+            if bytes > 5_000_000 {
+                break;
+            }
+        }
+        if let Some((len, proof)) = end {
+            chain.truncate(len);
+            let msg = self.wire(
+                proof.commit_info().round(),
+                Body::History(chain, Box::new(proof.clone())),
+            );
+            self.last_reply.insert(peer, Instant::now());
+            self.net.send(msg, vec![peer]).await;
+        }
+    }
+
+    async fn recover(
+        &mut self,
+        chain: Vec<BlockData>,
+        proof: LedgerInfoWithSignatures,
+    ) -> Result<()> {
+        let root = self.store.ordered_root();
+        let tip = proof.commit_info();
+        ensure!(
+            tip.epoch() == self.epoch.epoch
+                && tip.round() > root.round()
+                && !chain.is_empty()
+                && chain.len() <= HISTORY
+                && chain[0].parent_id() == root.id(),
+            "stale history"
+        );
+        proof.verify_signatures(&self.epoch.verifier)?;
+        let mut expected = self
+            .parent(root.round())
+            .ok_or_else(|| anyhow::anyhow!("missing root"))?;
+        let mut blocks = Vec::with_capacity(chain.len());
+        for data in chain {
+            ensure!(
+                data.quorum_cert() == expected.as_ref(),
+                "history link mismatch"
+            );
+            let block = self.validate(data.round(), data)?;
+            expected = Arc::new(self.descriptor(&block));
+            blocks.push(block);
+        }
+        ensure!(
+            expected.certified_block().match_ordered_only(tip),
+            "history not covered by proof"
+        );
+        for block in &blocks {
+            self.insert(block).await?;
+        }
+        self.order(blocks.last().expect("nonempty")).await?;
+        if tip.round() >= self.current {
+            self.advance(tip.round() + 1);
+        }
+        self.proofs.insert(tip.round(), proof.clone());
+        let net = self.net.clone();
+        tokio::spawn(async move {
+            net.send_commit_proof(proof).await;
+        });
+        count("recovered");
+        Ok(())
+    }
+
+    async fn process(
+        &mut self,
+        peer: Author,
+        msg: Message,
+        checkpoints: &mpsc::Sender<checkpoint::Event>,
+    ) -> Result<()> {
+        let r = msg.round;
+        let root = self.store.ordered_root().round();
+        if msg.epoch != self.epoch.epoch || r == 0 || !self.peers.contains(&peer) {
+            return Ok(());
+        }
+        match msg.body {
+            Body::Sync(after) => self.serve(peer, after).await,
+            Body::History(chain, proof) => {
+                if r > root {
+                    self.recover(chain, *proof).await?;
+                }
+            },
+            Body::Checkpoint(s) => {
+                if r <= self.current + WINDOW && r.saturating_add(HISTORY as u64) >= root {
+                    let _ = checkpoints.try_send(checkpoint::Event::Receive(peer, r, *s));
+                }
+            },
+            Body::Replay => {
+                if let Some(slot) = self.slots.get(&r) {
+                    for &s in &slot.state.sent {
+                        self.net.send(self.wire(r, Body::Vote(s)), vec![peer]).await;
+                    }
+                    if slot.proposed {
+                        if let Some(b) = slot
+                            .data
+                            .values()
+                            .find(|b| slot.state.sent.contains(&Signal::Echo(b.id())))
+                        {
+                            self.net
+                                .send(
+                                    self.wire(r, Body::Proposal(Box::new(b.block_data().clone()))),
+                                    vec![peer],
+                                )
+                                .await;
+                        }
+                    }
+                }
+            },
+            Body::Fetch(id) => {
+                if let Some(block) =
+                    self.slots
+                        .get(&r)
+                        .and_then(|s| s.data.get(&id))
+                        .or_else(|| {
+                            self.history
+                                .get(&r)
+                                .map(|(_, b)| b)
+                                .filter(|b| b.id() == id)
+                        })
+                {
+                    self.net
+                        .send(
+                            self.wire(r, Body::Data(Box::new(block.block_data().clone()))),
+                            vec![peer],
+                        )
+                        .await;
+                }
+            },
+            _ if r <= root || r > self.current + WINDOW => {},
+            Body::Vote(s) => {
+                if let Some(reply) =
+                    self.slots
+                        .entry(r)
+                        .or_default()
+                        .state
+                        .receive(peer, s, self.peers.len() / 3)
+                {
+                    self.cast(r, reply);
+                }
+            },
+            Body::Proposal(data) => self.proposal(peer, r, *data)?,
+            Body::Data(data) => {
+                // A relayed payload can satisfy an already delivered digest.
+                // It can never authorize an ECHO or contribute another vote.
+                if let Some(id) = self.slots.get(&r).and_then(|s| s.state.delivered) {
+                    if !self.slots[&r].data.contains_key(&id) {
+                        let b = self.validate(r, *data)?;
+                        ensure!(b.id() == id, "wrong repair digest");
+                        self.slots.entry(r).or_default().data.insert(id, b);
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
+    async fn tick(&mut self) {
+        self.remember_proof();
+        let r = self.current;
+        if self.timer.elapsed() < Duration::from_millis(self.config.round_initial_timeout_ms) {
+            return;
+        }
+        if self.slots.entry(r).or_default().state.undecided() {
+            self.cast(r, Signal::Timeout);
+            count("timeout");
+        }
+        self.retry += 1;
+        let root = self.store.ordered_root().round();
+        let peer = self.peers[self.retry % self.peers.len()];
+        if peer != self.net.author() {
+            self.net
+                .send(self.wire(r, Body::Sync(root)), vec![peer])
+                .await;
+        }
+        for (&k, slot) in self.slots.range(root + 1..=r) {
+            if let Some(id) = slot.state.delivered {
+                if !slot.data.contains_key(&id) {
+                    self.net
+                        .send(self.wire(k, Body::Fetch(id)), vec![peer])
+                        .await;
+                }
+            }
+        }
+        if self.retry % 4 == 0 {
+            self.net.broadcast_without_self(self.wire(r, Body::Replay));
+        }
+    }
+
+    pub(crate) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<(Author, Message)>,
+        mut stop: oneshot::Receiver<oneshot::Sender<()>>,
+        mut commits: mpsc::UnboundedReceiver<CommittedBlock>,
+        key: Arc<bls12381::PrivateKey>,
+        interval: u64,
+    ) {
+        let (tx, events) = mpsc::channel(2048);
+        tokio::spawn(checkpoint::run(
+            self.epoch.clone(),
+            self.genesis.certified_block().id(),
+            key,
+            self.net.clone(),
+            events,
+        ));
+        let mut tick = tokio::time::interval(Duration::from_millis(150));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                close=&mut stop => {
+                    if let Ok(ack)=close {let _=ack.send(());}
+                    return;
+                },
+                _=tick.tick()=>self.tick().await,
+                Some(block)=commits.recv()=>{
+                    let li=block.ledger_info;
+                    if self.history.get(&li.round()).is_some_and(|(h,b)|b.id()==li.consensus_block_id() && (*h%interval==0 || li.ends_epoch())) {
+                        if tx.try_send(checkpoint::Event::Commit(li)).is_err(){ count("checkpoint_queue_full"); }
+                    }
+                    continue;
+                },
+                received=rx.recv()=>{
+                    let Some((peer,msg))=received else{return;};
+                    if let Err(e)=self.process(peer,msg,&tx).await {
+                        count("rejected");
+                        debug!(error=?e,"[SimpleIT] rejected message");
+                    }
+                }
+            }
+            if let Err(e) = self.drive().await {
+                count("drive_error");
+                warn!(error=?e,"[SimpleIT] failed to advance");
+            }
+        }
+    }
+}

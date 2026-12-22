@@ -185,6 +185,10 @@ pub struct EpochManager<P: OnChainConfigProvider> {
         Option<aptos_channel::Sender<AccountAddress, IncomingSecretShareRequest>>,
     #[cfg(feature = "wots")]
     key_route: Option<tokio::sync::watch::Sender<Option<crate::wots::Inbox>>>,
+    #[cfg(feature = "simple-it")]
+    simple_it_tx: Option<crate::simple_it::Inbox>,
+    #[cfg(feature = "simple-it")]
+    simple_it_dir: std::path::PathBuf,
     /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
     pq_checkpoint_vote_tx: Option<tokio::sync::mpsc::UnboundedSender<PqCheckpointVote>>,
     // channels to round manager
@@ -241,6 +245,14 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
     ) -> Self {
         let author = node_config.validator_network.as_ref().unwrap().peer_id();
         let config = node_config.consensus.clone();
+        if let Some(interval) = config.simple_it_checkpoint_blocks {
+            assert!(
+                cfg!(all(feature = "simple-it", feature = "failpoints"))
+                    && interval > 0
+                    && config.pq_checkpoint_interval_ms == 0,
+                "Simple-IT requires a dedicated Forge build"
+            );
+        }
         let dag_config = node_config.dag_consensus.clone();
         let sr_config = &node_config.consensus.safety_rules;
         let safety_rules_manager = SafetyRulesManager::new(sr_config);
@@ -272,6 +284,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             secret_share_manager_tx: None,
             #[cfg(feature = "wots")]
             key_route: None,
+            #[cfg(feature = "simple-it")]
+            simple_it_tx: None,
+            #[cfg(feature = "simple-it")]
+            simple_it_dir: node_config.get_data_dir().to_owned(),
             pq_checkpoint_vote_tx: None,
             round_manager_tx: None,
             round_manager_close_tx: None,
@@ -769,6 +785,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 .await
                 .expect("[EpochManager] Fail to drop round manager");
         }
+        #[cfg(feature = "simple-it")]
+        {
+            self.simple_it_tx = None;
+        }
         self.round_manager_tx = None;
 
         if let Some(close_tx) = self.dag_shutdown_tx.take() {
@@ -1008,11 +1028,17 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 recovery_data.commit_root_block().round(),
             )
             .await;
-        let consensus_sk = consensus_key;
+        let consensus_sk = consensus_key.clone();
 
         let signer = Arc::new(ValidatorSigner::new(self.author, consensus_sk));
         let public_key = signer.public_key();
         let mut pipeline_builder = self.execution_client.pipeline_builder(signer);
+        #[cfg(feature = "simple-it")]
+        let (simple_commit_tx, simple_commit_rx) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(feature = "simple-it")]
+        if self.config.simple_it_checkpoint_blocks.is_some() {
+            pipeline_builder = pipeline_builder.with_pq_checkpoint_sender(simple_commit_tx);
+        }
         if self.config.pq_checkpoint_interval_ms > 0 {
             let (committed_tx, committed_rx) = tokio::sync::mpsc::unbounded_channel();
             let (vote_tx, vote_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1096,6 +1122,25 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             onchain_consensus_config.effective_validator_txn_config(),
             opt_qs_payload_param_provider,
         );
+        #[cfg(feature = "simple-it")]
+        if let Some(interval) = self.config.simple_it_checkpoint_blocks {
+            let (close_tx, close_rx) = oneshot::channel();
+            let (tx, rx) = tokio::sync::mpsc::channel(8192);
+            let engine = crate::simple_it::Engine::new(
+                epoch_state,
+                block_store,
+                proposal_generator,
+                network_sender,
+                self.proof_cache.clone(),
+                self.config.clone(),
+                &self.simple_it_dir,
+            )
+            .expect("Simple-IT needs a fresh, equal-stake Forge epoch");
+            self.round_manager_close_tx = Some(close_tx);
+            self.simple_it_tx = Some(tx);
+            tokio::spawn(engine.run(rx, close_rx, simple_commit_rx, consensus_key, interval));
+            return;
+        }
         let (round_manager_tx, round_manager_rx) = aptos_channel::new(
             QueueStyle::KLAST,
             self.config.internal_per_key_channel_size,
@@ -1985,6 +2030,20 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     counters::EPOCH_MANAGER_ISSUES_DETAILS
                         .with_label_values(&["epoch_proof_wrong_epoch"])
                         .inc();
+                }
+            },
+            #[cfg(feature = "simple-it")]
+            ConsensusMsg::SimpleIt(message) => {
+                if message.epoch == self.epoch()
+                    && self
+                        .epoch_state()
+                        .verifier
+                        .get_voting_power(&peer_id)
+                        .is_some()
+                {
+                    if let Some(tx) = &self.simple_it_tx {
+                        let _ = tx.try_send((peer_id, *message));
+                    }
                 }
             },
             ConsensusMsg::PqCheckpointVoteMsg(vote) => {

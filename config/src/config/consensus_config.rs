@@ -121,6 +121,9 @@ pub struct ConsensusConfig {
     /// EXPERIMENT ONLY. Interval of post-quantum (SLH-DSA) checkpoints of committed
     /// blocks, in milliseconds. 0 turns checkpoints off.
     pub pq_checkpoint_interval_ms: u64,
+    /// Forge-only Simple-IT ordering. None runs the normal round manager.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simple_it_checkpoint_blocks: Option<u64>,
     pub proof_cache_capacity: u64,
     pub rand_rb_config: ReliableBroadcastConfig,
     pub secret_share_rb_config: ReliableBroadcastConfig,
@@ -421,6 +424,7 @@ impl Default for ConsensusConfig {
             slim_round_timeout_msgs: false,
             slim_future_vote_rounds: None,
             pq_checkpoint_interval_ms: 0,
+            simple_it_checkpoint_blocks: None,
             proof_cache_capacity: 10_000,
             rand_rb_config: ReliableBroadcastConfig {
                 backoff_policy_base_ms: 2,

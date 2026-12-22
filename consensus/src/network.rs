@@ -878,6 +878,10 @@ impl NetworkTask {
                                 let _ = tx.try_send((peer_id, *msg));
                             }
                         },
+                        #[cfg(feature = "simple-it")]
+                        message @ ConsensusMsg::SimpleIt(_) => {
+                            Self::push_msg(peer_id, message, &self.consensus_messages_tx);
+                        },
                         quorum_store_msg @ (ConsensusMsg::SignedBatchInfo(_)
                         | ConsensusMsg::SignedBatchInfoMsgV2(_)
                         | ConsensusMsg::BatchMsg(_)
@@ -1096,6 +1100,8 @@ impl NetworkTask {
                         },
                         #[cfg(feature = "wots")]
                         ConsensusMsg::WotsKeys(_) => continue,
+                        #[cfg(feature = "simple-it")]
+                        ConsensusMsg::SimpleIt(_) => continue,
                         // Direct-send-only and response variants — unexpected as RPCs.
                         ConsensusMsg::ProposalMsg(_)
                         | ConsensusMsg::OptProposalMsg(_)

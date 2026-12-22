@@ -359,6 +359,16 @@ impl Block {
         Self::new_proposal_from_block_data(block_data, validator_signer)
     }
 
+    /// Forge Simple-IT proposals are authenticated by reliable broadcast.
+    #[cfg(feature = "simple-it")]
+    pub fn for_reliable_broadcast(block_data: BlockData) -> Self {
+        Self {
+            id: block_data.hash(),
+            block_data,
+            signature: None,
+        }
+    }
+
     pub fn new_proposal_from_block_data(
         block_data: BlockData,
         validator_signer: &ValidatorSigner,

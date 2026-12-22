@@ -1051,6 +1051,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha3 0.9.1",
+ "slh-dsa",
  "strum 0.27.1",
  "strum_macros 0.27.1",
  "tempfile",

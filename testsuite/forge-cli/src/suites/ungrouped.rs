@@ -85,6 +85,9 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
+        "simple_it_40" => Some(simple_it_suite(8, 13)),
+        "simple_it_40_healthy" => Some(simple_it_suite(8, 0)),
+        "simple_it_40_16" => Some(simple_it_suite(16, 13)),
         "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2, false)),
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
@@ -539,6 +542,83 @@ fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
             config.consensus.quorum_store.batch_vote_delay_ms = batch_vote_delay_ms;
         }))
         .add_network_test(ReportConsensusTimeoutReasons)
+}
+
+fn simple_it_suite(interval: u64, down: usize) -> ForgeConfig {
+    let mut suite = pq_slim_qs_vote_test(false, 0);
+    let genesis = suite.genesis_helm_config_fn.take().unwrap();
+    let validator = suite.validator_override_node_config_fn.take().unwrap();
+    suite
+        .with_genesis_helm_config_fn(Arc::new(move |values| {
+            genesis(values);
+            // Isolate ordering and within-epoch recovery from validator set changes.
+            values["chain"]["epoch_duration_secs"] = 3600.into();
+        }))
+        .with_validator_override_node_config_fn(Arc::new(move |config, base| {
+            validator(config, base);
+            config.consensus.simple_it_checkpoint_blocks = Some(interval);
+            config.consensus.enable_optimistic_proposal_tx = false;
+            config.consensus.slim_vote_msgs = false;
+            config.consensus.slim_round_timeout_msgs = false;
+            config.consensus.quorum_store.enable_opt_quorum_store = false;
+        }))
+        .with_network_tests(vec![
+            Box::new(ChangingWorkingQuorumTest {
+                min_tps: 15,
+                always_healthy_nodes: 2,
+                max_down_nodes: down,
+                num_large_validators: 0,
+                add_execution_delay: false,
+                check_period_s: 53,
+            }),
+            Box::new(ReportConsensusEgressAndCadence { paced: false }),
+            Box::new(super::super::ReportConsensusMessageBytes { slim: false }),
+            Box::new(ReportBlockTransactions),
+            Box::new(ReportSimpleIt),
+        ])
+}
+
+struct ReportSimpleIt;
+impl Test for ReportSimpleIt {
+    fn name(&self) -> &'static str {
+        "network::simple-it-checkpoints"
+    }
+}
+#[async_trait]
+impl NetworkTest for ReportSimpleIt {
+    async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
+        let swarm = ctx.ctx.lock().await.swarm.clone();
+        let query = r#"sum by (event) (aptos_consensus_pq_checkpoint_events{role="validator"})"#;
+        let metrics = swarm.read().await.query_metrics(query, None, None).await?;
+        let events: std::collections::BTreeMap<_, _> = metrics
+            .as_instant()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| Some((s.metric().get("event")?.clone(), s.sample().value())))
+            .collect();
+        let report =
+            format!("Simple-IT ordering, repair and SLH-DSA checkpoint events: {events:?}");
+        println!("{report}");
+        ctx.report_text(report).await;
+        for name in ["ordered", "signed", "certified"] {
+            anyhow::ensure!(
+                events.get(name).is_some_and(|value| *value > 0.0),
+                "missing {name} events"
+            );
+        }
+        for name in [
+            "vote_invalid",
+            "binding_failed",
+            "checkpoint_queue_full",
+            "sign_queue_full",
+        ] {
+            anyhow::ensure!(
+                events.get(name).is_none_or(|value| *value == 0.0),
+                "checkpoint error {name}"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct ReportConsensusTimeoutReasons;
@@ -1750,6 +1830,32 @@ pub(crate) async fn gather_metrics_to_file(url: Url, outpath: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_it_isolated_helm_config() {
+        for (name, interval) in [
+            ("simple_it_40", 8),
+            ("simple_it_40_healthy", 8),
+            ("simple_it_40_16", 16),
+        ] {
+            let suite = get_ungrouped_test(name, Duration::from_secs(390)).unwrap();
+            let mut values = serde_yaml::Value::Mapping(Default::default());
+            suite.build_node_helm_config_fn(false).unwrap()(&mut values);
+            let config = &values["validator"]["config"]["consensus"];
+            assert_eq!(
+                config["simple_it_checkpoint_blocks"].as_u64(),
+                Some(interval)
+            );
+            assert_eq!(
+                config["max_sending_block_txns_after_filtering"].as_u64(),
+                Some(6000)
+            );
+            assert_eq!(
+                config["quorum_store"]["enable_opt_quorum_store"].as_bool(),
+                Some(false)
+            );
+        }
+    }
 
     #[test]
     fn falcon_execution_limits_are_disabled_only_for_treatment() {

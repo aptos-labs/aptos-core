@@ -1,0 +1,159 @@
+// Copyright (c) Aptos Foundation
+// Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+
+//! Simple-IT, non-speculative protocol (arXiv:2606.14404, figures 2 and 4).
+//! A sender is always the authenticated network peer, never a field in a vote.
+use super::{Author, HashValue};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Signal {
+    Echo(HashValue),
+    Ready(HashValue),
+    Commit,
+    Timeout,
+    Accept,
+}
+
+#[derive(Default)]
+pub(super) struct Round {
+    echoes: HashMap<Author, HashValue>,
+    ready: HashMap<Author, HashValue>,
+    commits: HashSet<Author>,
+    timeouts: HashSet<Author>,
+    accepts: HashSet<Author>,
+    pub sent: Vec<Signal>,
+    pub delivered: Option<HashValue>,
+    pub disabled: bool,
+    pub committed: bool,
+    pub safe: bool,
+}
+
+impl Round {
+    pub fn can_echo(&self) -> bool {
+        !self.sent.iter().any(|s| matches!(s, Signal::Echo(_)))
+    }
+
+    pub fn undecided(&self) -> bool {
+        !self
+            .sent
+            .iter()
+            .any(|s| matches!(s, Signal::Timeout | Signal::Commit))
+    }
+
+    pub fn receive(&mut self, sender: Author, signal: Signal, f: usize) -> Option<Signal> {
+        use Signal::*;
+        let quorum = 2 * f + 1;
+        match signal {
+            Echo(id) | Ready(id) => {
+                let votes = if matches!(signal, Echo(_)) {
+                    &mut self.echoes
+                } else {
+                    &mut self.ready
+                };
+                if votes.contains_key(&sender) {
+                    return None;
+                }
+                votes.insert(sender, id);
+                let count = votes.values().filter(|&&v| v == id).count();
+                if matches!(signal, Ready(_)) && count >= quorum {
+                    self.delivered = Some(id);
+                }
+                let threshold = if matches!(signal, Echo(_)) {
+                    quorum
+                } else {
+                    f + 1
+                };
+                if count >= threshold && !self.sent.iter().any(|s| matches!(s, Ready(_))) {
+                    return Some(Ready(id));
+                }
+            },
+            Commit => {
+                self.commits.insert(sender);
+                self.committed = self.commits.len() >= quorum;
+            },
+            Timeout | Accept => {
+                let threshold_met = if signal == Timeout {
+                    self.timeouts.insert(sender);
+                    self.timeouts.len() >= quorum
+                } else {
+                    self.accepts.insert(sender);
+                    self.disabled = self.accepts.len() >= quorum;
+                    self.accepts.len() > f
+                };
+                if threshold_met && !self.sent.contains(&Accept) {
+                    return Some(Accept);
+                }
+            },
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Signal::*, *};
+    fn peer(i: u8) -> Author {
+        Author::new([i; 32])
+    }
+
+    #[test]
+    fn equivocation_and_duplicate_senders() {
+        let mut state = Round::default();
+        let a = HashValue::zero();
+        let b = HashValue::sha3_256_of(b"b");
+        for i in 0..26 {
+            assert_eq!(state.receive(peer(i), Echo(a), 13), None);
+            assert_eq!(state.receive(peer(i), Echo(b), 13), None);
+            assert_eq!(state.receive(peer(i), Echo(a), 13), None);
+        }
+        assert_eq!(state.receive(peer(26), Echo(a), 13), Some(Ready(a)));
+        state.sent.push(Ready(a));
+        for i in 0..13 {
+            assert_eq!(state.receive(peer(i), Ready(b), 13), None);
+        }
+        assert_eq!(state.delivered, None);
+        for i in 13..40 {
+            assert_eq!(state.receive(peer(i), Ready(a), 13), None);
+        }
+        assert_eq!(state.delivered, Some(a));
+    }
+
+    #[test]
+    fn cascading_and_timeout_exclusion() {
+        let mut r = Round::default();
+        let id = HashValue::zero();
+        for i in 0..13 {
+            assert_eq!(r.receive(peer(i), Ready(id), 13), None);
+            assert_eq!(r.receive(peer(i), Accept, 13), None);
+        }
+        assert_eq!(r.receive(peer(13), Ready(id), 13), Some(Ready(id)));
+        assert_eq!(r.receive(peer(13), Accept, 13), Some(Accept));
+        r.sent.extend([Timeout, Accept]);
+        assert!(!r.undecided());
+        for i in 14..26 {
+            r.receive(peer(i), Accept, 13);
+        }
+        assert!(!r.disabled);
+        r.receive(peer(26), Accept, 13);
+        assert!(r.disabled);
+    }
+
+    #[test]
+    fn timeout_votes_do_not_disable_without_accepts() {
+        let mut r = Round::default();
+        for i in 0..26 {
+            assert_eq!(r.receive(peer(i), Timeout, 13), None);
+        }
+        assert_eq!(r.receive(peer(26), Timeout, 13), Some(Accept));
+        assert!(!r.disabled);
+        let mut r = Round::default();
+        for i in 0..26 {
+            r.receive(peer(i), Commit, 13);
+        }
+        assert!(!r.committed);
+        r.receive(peer(26), Commit, 13);
+        assert!(r.committed && !r.safe);
+    }
+}
