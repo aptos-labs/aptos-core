@@ -35,24 +35,6 @@ fn public_rest_url(base: AptosBaseUrl) -> String {
 /// 1 APT (might not actually get that much, depending on the faucet)
 const NUM_DEFAULT_OCTAS: u64 = 100000000;
 
-/// The gas, in APT, that an SLH-DSA-SHA2-128s signature adds to a transaction at the minimum
-/// gas unit price: the `txn.slh_dsa_sha2_128s.surcharge` gas parameter is 1,000,000 gas units,
-/// and `txn.min_price_per_gas_unit` is 100 octas.
-const SLH_DSA_GAS_APT: u64 = 1;
-
-/// Warns if transactions signed by `public_key` cost about as much gas as `init` funds.
-fn warn_about_gas(public_key: &AccountPublicKey, address: AccountAddress) {
-    match public_key {
-        AccountPublicKey::SlhDsaSha2_128s(_) => eprintln!(
-            "Warning: SLH-DSA-SHA2-128s transactions cost about {} APT of gas each at the \
-             minimum gas unit price, so fund account {} with more APT before sending \
-             transactions\n",
-            SLH_DSA_GAS_APT, address
-        ),
-        AccountPublicKey::Ed25519(_) | AccountPublicKey::MlDsa44(_) => {},
-    }
-}
-
 /// Whether the account at `address` exists on chain: it has an `Account` resource or holds APT.
 /// With stateless accounts (AIP-115), the REST API returns an account for every address, so
 /// `get_account` cannot tell.
@@ -454,7 +436,6 @@ impl CliCommand<()> for InitTool {
             "\n---\nAptos CLI is now set up for account {} as profile {}!\n---\n",
             address, profile_name,
         );
-        warn_about_gas(&public_key, address);
 
         if !funded {
             match network {
