@@ -101,7 +101,7 @@ async fn rotate(
 
 /// Asserts that `aptos account lookup-address` and `aptos init` refuse the Ed25519 key in
 /// `key_file`, which the address lookup table still maps to the account at `address` after
-/// the account rotated away from it.
+/// the account rotated away from it. `aptos init` also refuses it with `--account`.
 async fn assert_key_lost_account(info: &AptosPublicInfo, key_file: &str, address: AccountAddress) {
     let url = info.url();
     let lookup = format!("account lookup-address --public-key-file {key_file}.pub --url {url}");
@@ -110,10 +110,20 @@ async fn assert_key_lost_account(info: &AptosPublicInfo, key_file: &str, address
          --profile lost-key --assume-yes"
     );
     let expected = format!("no longer controls account {address}");
-    for args in [lookup, init] {
+    for args in [lookup, init.clone()] {
         let error = try_run(&args).await.expect_err(&args);
         assert!(error.contains(&expected), "`aptos {args}`: {error}");
     }
+
+    let init_with_account = format!("{init} --account {address}");
+    let error = try_run(&init_with_account)
+        .await
+        .expect_err(&init_with_account);
+    let expected = format!("does not control account {address}");
+    assert!(
+        error.contains(&expected),
+        "`aptos {init_with_account}`: {error}"
+    );
 }
 
 /// Has the CLI refuse to rotate a new Ed25519 account to a `key_type` key while its

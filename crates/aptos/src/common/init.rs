@@ -19,8 +19,8 @@ use crate::{
 use aptos_cli_common::{AccountPrivateKey, AccountPublicKey};
 use aptos_crypto::encoding_type::EncodingType;
 use aptos_ledger;
-use aptos_rest_client::AptosBaseUrl;
-use aptos_types::account_address::AccountAddress;
+use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, AptosBaseUrl, Client};
+use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
 use async_trait::async_trait;
 use clap::Parser;
 use reqwest::Url;
@@ -50,6 +50,55 @@ fn warn_about_gas(public_key: &AccountPublicKey, address: AccountAddress) {
         ),
         AccountPublicKey::Ed25519(_) | AccountPublicKey::MlDsa44(_) => {},
     }
+}
+
+/// Whether the account at `address` exists on chain: it has an `Account` resource or holds APT.
+/// With stateless accounts (AIP-115), the REST API returns an account for every address, so
+/// `get_account` cannot tell.
+async fn account_is_on_chain(client: &Client, address: AccountAddress) -> CliTypedResult<bool> {
+    match client
+        .get_account_resource(address, "0x1::account::Account")
+        .await
+    {
+        Ok(_) => return Ok(true),
+        Err(RestError::Api(err))
+            if matches!(
+                err.error.error_code,
+                AptosErrorCode::ResourceNotFound | AptosErrorCode::AccountNotFound
+            ) => {},
+        Err(err) => return Err(err.into()),
+    }
+    let balance = client
+        .get_account_balance(address, "0x1::AptosCoin::AptosCoin")
+        .await;
+    Ok(matches!(balance, Ok(res) if *res.inner() > 0))
+}
+
+/// Checks that the key with authentication key `auth_key` controls the account at `address`,
+/// given with `--account`. An account not on chain gets the authentication key of its address
+/// when it is created.
+async fn check_key_controls_given_account(
+    client: &Client,
+    address: AccountAddress,
+    auth_key: &AuthenticationKey,
+) -> CliTypedResult<()> {
+    let account_auth_key = match client.get_account(address).await {
+        Ok(account) => account.into_inner().authentication_key,
+        Err(RestError::Api(err))
+            if matches!(err.error.error_code, AptosErrorCode::AccountNotFound) =>
+        {
+            AuthenticationKey::new(address.into_bytes())
+        },
+        Err(err) => return Err(err.into()),
+    };
+    if account_auth_key == *auth_key {
+        return Ok(());
+    }
+    Err(CliError::CommandArgumentError(format!(
+        "The key with authentication key {} does not control account {}, whose authentication \
+         key is {}",
+        auth_key, address, account_auth_key
+    )))
 }
 
 /// Tool to initialize current directory for the aptos tool
@@ -83,6 +132,14 @@ pub struct InitTool {
 
     #[clap(flatten)]
     pub(crate) hardware_wallet_options: HardwareWalletOptions,
+
+    /// Address of the existing account that the key controls
+    ///
+    /// Without it, `init` looks the account up by the key. That does not find an account that
+    /// rotated to the key without a rotation proof, as every `aptos account rotate-key` to or
+    /// from an SLH-DSA-SHA2-128s or ML-DSA-44 key does.
+    #[clap(long, value_parser = crate::common::types::load_account_arg)]
+    pub account: Option<AccountAddress>,
 
     #[clap(flatten)]
     pub rng_args: RngArgs,
@@ -294,11 +351,29 @@ impl CliCommand<()> for InitTool {
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
 
-        // lookup the address from onchain instead of deriving it
-        // if this is the rotated key, deriving it will outputs an incorrect address
-        let derived_address = public_key.account_address();
-        let address = lookup_address(&client, derived_address, false).await?;
-        check_key_controls_account(&client, address, &public_key.authentication_key()).await?;
+        let auth_key = public_key.authentication_key();
+        let address = if let Some(address) = self.account {
+            check_key_controls_given_account(&client, address, &auth_key).await?;
+            address
+        } else {
+            // lookup the address from onchain instead of deriving it
+            // if this is the rotated key, deriving it will outputs an incorrect address
+            let derived_address = public_key.account_address();
+            let address = lookup_address(&client, derived_address, false).await?;
+            check_key_controls_account(&client, address, &auth_key).await?;
+            if address == derived_address && !account_is_on_chain(&client, address).await? {
+                eprintln!(
+                    "Warning: found no account for this key, so the profile uses a new account \
+                     at {}, the address derived from the key. `init` cannot find an account \
+                     that rotated to the key without a rotation proof, as every `aptos account \
+                     rotate-key` to or from an SLH-DSA-SHA2-128s or ML-DSA-44 key does: for \
+                     such an account, run `aptos init` again with `--account` set to its \
+                     address\n",
+                    address
+                );
+            }
+            address
+        };
 
         profile_config.private_key = private_key;
         profile_config.public_key = Some(public_key.clone());
