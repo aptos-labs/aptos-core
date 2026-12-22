@@ -11,13 +11,12 @@ use aptos_build_info::build_information;
 use aptos_cli_common::AccountPublicKey;
 pub use aptos_cli_common::{
     append_file_extension, check_if_file_exists, create_dir_if_not_exist, current_dir,
-    deserialize_address_str, deserialize_material_with_prefix, dir_default_to_current,
-    explorer_account_link, explorer_transaction_link, fund_account, get_account,
-    get_account_with_state, get_auth_key, get_sequence_number, parse_json_file, parse_map,
-    prompt_yes, prompt_yes_with_override, read_dir_files, read_from_file, read_line,
-    serialize_address_str, serialize_material_with_prefix, start_logger, strip_private_key_prefix,
-    to_common_result, to_common_success_result, view_json_option_str, wait_for_transactions,
-    write_to_file, write_to_file_with_opts, write_to_user_only_file,
+    deserialize_address_str, dir_default_to_current, explorer_account_link,
+    explorer_transaction_link, fund_account, get_account, get_account_with_state, get_auth_key,
+    get_sequence_number, parse_json_file, parse_map, prompt_yes, prompt_yes_with_override,
+    read_dir_files, read_from_file, read_line, serialize_address_str, start_logger,
+    strip_private_key_prefix, to_common_result, to_common_success_result, view_json_option_str,
+    wait_for_transactions, write_to_file, write_to_file_with_opts, write_to_user_only_file,
 };
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 use aptos_keygen::KeyGen;
