@@ -123,6 +123,24 @@ the conditional implications. It does not derive timing bounds from Tokio,
 queue capacity, system clocks, backpressure or the network. The timeout
 uses saturating arithmetic and cannot exceed the machine limit.
 
+## Checkpoint signing under overload
+
+The solver checks conservation of unique local jobs between scheduling and
+signature completion during an active epoch. Let P be the pending local
+event (0 or 1), C local events in the shared channel, J queued digests and
+B workers whose completions have yet to be consumed. The scheduled count
+equals P + C + J + B + completed. A full queue must wait for space.
+Discarding an event on a full queue violates this invariant.
+
+Once arrivals stop, every local transfer or completion decreases
+4P + 3C + 2J + B by one. If this quantity is positive, at least one
+transition can proceed assuming the channel drains fairly, signing tasks
+succeed and the worker remains alive. The proof covers the queue model.
+It excludes callbacks still upstream of scheduling, epoch teardown, failed
+workers, sustained overload and receipt of remote shares. Nothing here
+implies that each scheduled height gets a certificate. A working quorum
+can change before the last share arrives.
+
 ## Remaining obligations before production
 
 * Prove the actor, storage and execution pipeline refine these transitions.

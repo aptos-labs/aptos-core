@@ -254,6 +254,77 @@ def repair():
     )
 
 
+def signing_pipeline():
+    # Start with distinct scheduled digests while this epoch is running.
+    # Count only local jobs in the mixed channel. Remote shares may block
+    # transfers but cannot consume a local job. Lost/cancelled workers and
+    # teardown are explicitly outside this accounting model.
+    scheduled, pending, channel, queued, busy, signed, capacity = z.Ints(
+        "scheduled pending channel queued busy signed capacity"
+    )
+
+    def balance(total, held, inbox, jobs, running, done):
+        return z.And(
+            0 <= held,
+            held <= 1,
+            0 <= inbox,
+            inbox <= 2048,
+            0 <= jobs,
+            jobs <= capacity,
+            0 <= running,
+            running <= 3,
+            0 <= done,
+            total == held + inbox + jobs + running + done,
+        )
+
+    state = [scheduled, pending, channel, queued, busy, signed]
+    invariant = z.And(capacity >= 64, balance(*state))
+    prove("empty signing pipeline", capacity >= 64, balance(0, 0, 0, 0, 0, 0))
+    for name, guard, changes in [
+        ("schedule", pending == 0, [1, 1, 0, 0, 0, 0]),
+        (
+            "channel reservation",
+            z.And(pending == 1, channel < 2048),
+            [0, -1, 1, 0, 0, 0],
+        ),
+        ("accept digest", z.And(channel > 0, queued < capacity), [0, 0, -1, 1, 0, 0]),
+        ("launch worker", z.And(queued > 0, busy < 3), [0, 0, 0, -1, 1, 0]),
+        ("finish worker", busy > 0, [0, 0, 0, 0, -1, 1]),
+    ]:
+        after = [v + d for v, d in zip(state, changes, strict=True)]
+        post = balance(*after)
+        if name != "schedule":
+
+            def rank_of(values):
+                return 4 * values[1] + 3 * values[2] + 2 * values[3] + values[4]
+
+            post = z.And(post, rank_of(after) == rank_of(state) - 1)
+        prove("signer accounting " + name, z.And(invariant, guard), post)
+    # Drain after the last arrival. The rank decreases by exactly one on
+    # every internal local transition, even when completion is out of order.
+    # Assume fair channel access and that every launched worker terminates.
+    rank = 4 * pending + 3 * channel + 2 * queued + busy
+    prove(
+        "no full-queue deadlock under fair drainage",
+        z.And(invariant, scheduled > signed),
+        z.And(
+            rank > 0,
+            z.Or(
+                z.And(pending == 1, channel < 2048),
+                z.And(channel > 0, queued < capacity),
+                z.And(queued > 0, busy < 3),
+                busy > 0,
+            ),
+        ),
+    )
+    # The previous nonblocking enqueue could consume a callback on overflow.
+    prove(
+        "discard on full queue violates accounting",
+        z.And(invariant, queued == capacity, channel > 0),
+        z.Not(balance(scheduled, pending, channel - 1, queued, busy, signed)),
+    )
+
+
 def progress():
     # Finite monotone counters cannot change forever in one round. In a fair
     # terminal state all enabled correct sends and their deliveries happened.
@@ -363,5 +434,6 @@ if __name__ == "__main__":
     safety()
     stake()
     repair()
+    signing_pipeline()
     progress()
     print(f"{checked} non-vacuous obligations proved")
