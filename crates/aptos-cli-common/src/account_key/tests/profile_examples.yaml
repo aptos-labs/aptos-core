@@ -1,7 +1,7 @@
 # EXAMPLE KEYS ARE PUBLIC TEST VECTORS. NEVER FUND OR USE THESE ACCOUNTS.
 # The addresses are placeholders, not accounts verified on a network.
-# Explicit authentication profiles below are experimental and cannot yet be
-# used for CLI transaction submission, migration, or safe old-CLI write-back.
+# Explicit profiles can sign offline raw transactions with enough local keys.
+# Regular transaction submission, migration, and old-CLI write-back remain unsupported.
 profiles:
   # Existing format: continues to parse as legacy Ed25519.
   legacy_ed25519:
@@ -21,8 +21,28 @@ profiles:
           type: local_key
           private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
 
-  # Traditional MultiEd25519: 2-of-2 public keys, only the first key is local.
+  # Traditional MultiEd25519: 2-of-2 public keys and two local signers.
   multi_ed25519:
+    account: "0x3"
+    authentication:
+      type: multi_ed25519
+      threshold: 2
+      public_keys:
+        - "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        - "ed25519-pub-0x3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    signers:
+      - public_key_index: 0
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+      - public_key_index: 1
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+
+  # Same authentication with only one local signer; offline signing fails
+  # until another local key is supplied. Partial signature aggregation is not implemented.
+  multi_ed_partial:
     account: "0x3"
     authentication:
       type: multi_ed25519

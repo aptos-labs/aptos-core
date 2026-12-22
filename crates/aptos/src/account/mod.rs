@@ -12,6 +12,7 @@ pub mod fund;
 pub mod key_rotation;
 pub mod list;
 pub mod multisig_account;
+pub mod sign_transaction;
 pub mod transfer;
 
 /// Tool for interacting with accounts
@@ -28,6 +29,7 @@ pub enum AccountTool {
     List(list::ListAccount),
     LookupAddress(key_rotation::LookupAddress),
     RotateKey(key_rotation::RotateKey),
+    SignTransaction(sign_transaction::SignTransaction),
     Transfer(transfer::TransferCoins),
 }
 
@@ -42,6 +44,7 @@ impl AccountTool {
             AccountTool::List(tool) => tool.execute_serialized().await,
             AccountTool::LookupAddress(tool) => tool.execute_serialized().await,
             AccountTool::RotateKey(tool) => tool.execute_serialized().await,
+            AccountTool::SignTransaction(tool) => tool.execute_serialized().await,
             AccountTool::Transfer(tool) => tool.execute_serialized().await,
         }
     }

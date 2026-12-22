@@ -98,7 +98,7 @@ fn documented_profile_examples_parse_validate_and_round_trip() {
     let yaml = include_str!("profile_examples.yaml");
     let config: crate::CliConfig = serde_yaml::from_str(yaml).unwrap();
     let profiles = config.profiles.as_ref().unwrap();
-    assert_eq!(profiles.len(), 5);
+    assert_eq!(profiles.len(), 6);
     for profile in profiles.values() {
         profile.validate().unwrap();
     }
