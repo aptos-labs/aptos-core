@@ -20,7 +20,11 @@ use aptos_crypto::{
     SigningKey,
 };
 use aptos_ledger;
-use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, Client};
+use aptos_rest_client::{
+    aptos_api_types::{AptosErrorCode, MoveModule, MoveModuleBytecode},
+    error::RestError,
+    Client,
+};
 use aptos_types::{
     account_address::AccountAddress,
     account_config::{RotationProofChallenge, CORE_CODE_ADDRESS},
@@ -157,6 +161,8 @@ impl CliCommand<RotateSummary> for RotateKey {
              feature is enabled",
         )
         .await?;
+        self.check_framework_parses_new_key(&new_key.public_key)
+            .await?;
 
         let proven = chain_checks_rotation_proof(&current_key.public_key, &new_key.public_key);
         let payload = if proven {
@@ -276,6 +282,32 @@ impl RotateKey {
             private_key: Some(new_private_key),
             derivation_path: None,
         })
+    }
+
+    /// Returns an error if the network's framework cannot parse `new_key`, so that a rotation
+    /// to it would abort.
+    async fn check_framework_parses_new_key(
+        &self,
+        new_key: &AccountPublicKey,
+    ) -> CliTypedResult<()> {
+        if any_public_key_variant(new_key).is_none() {
+            return Ok(());
+        }
+        let module = self
+            .txn_options
+            .rest_client()?
+            .get_account_module(CORE_CODE_ADDRESS, "single_key")
+            .await
+            .map_err(|err| CliError::ApiError(err.to_string()))?
+            .into_inner();
+        // Without an ABI, the CLI could not deserialize the module, which is then newer than
+        // the CLI and parses every key type that the CLI knows.
+        match module.try_parse_abi() {
+            Ok(MoveModuleBytecode { abi: Some(abi), .. }) => {
+                check_framework_has_key_type(&abi, new_key)
+            },
+            Ok(MoveModuleBytecode { abi: None, .. }) | Err(_) => Ok(()),
+        }
     }
 
     /// Refuses a rotation without a proof in an orderless transaction from an account that has
@@ -466,6 +498,46 @@ impl RotationKey {
     }
 }
 
+/// The variant of `0x1::single_key::AnyPublicKey` that holds `public_key`, or `None` for an
+/// Ed25519 key, which `account::rotate_authentication_key_from_public_key` does not parse as an
+/// `AnyPublicKey`.
+fn any_public_key_variant(public_key: &AccountPublicKey) -> Option<&'static str> {
+    match public_key {
+        AccountPublicKey::Ed25519(_) => None,
+        AccountPublicKey::SlhDsaSha2_128s(_) => Some("SlhDsa_Sha2_128s"),
+        AccountPublicKey::MlDsa44(_) => Some("MlDsa44"),
+    }
+}
+
+/// Returns an error if `single_key`, the ABI of the network's `0x1::single_key` module, has no
+/// `AnyPublicKey` variant for `public_key`. `account::rotate_authentication_key_from_public_key`
+/// parses a `SingleKey` public key with `single_key::new_public_key_from_bytes`, which aborts
+/// with `E_INVALID_PUBLIC_KEY_TYPE` for a key type that the framework does not have yet, as on
+/// networks with a framework from before the release that adds post-quantum keys to it.
+fn check_framework_has_key_type(
+    single_key: &MoveModule,
+    public_key: &AccountPublicKey,
+) -> CliTypedResult<()> {
+    let Some(variant) = any_public_key_variant(public_key) else {
+        return Ok(());
+    };
+    let has_variant = single_key
+        .structs
+        .iter()
+        .filter(|s| s.name.0.as_str() == "AnyPublicKey")
+        .any(|s| s.variants.iter().any(|v| v.name.0.as_str() == variant));
+    if has_variant {
+        return Ok(());
+    }
+    Err(CliError::CommandArgumentError(format!(
+        "The network's framework cannot rotate to {} keys yet: `0x1::single_key::AnyPublicKey` \
+         has no `{}` variant, so `account::rotate_authentication_key_from_public_key` would \
+         abort with `E_INVALID_PUBLIC_KEY_TYPE`. Rotate after a framework upgrade adds it",
+        public_key.key_type(),
+        variant
+    )))
+}
+
 /// Whether `account::rotate_authentication_key` can check a rotation proof from both keys.
 /// It checks only Ed25519 and MultiEd25519 proofs, and the CLI has no MultiEd25519 keys.
 fn chain_checks_rotation_proof(current: &AccountPublicKey, new: &AccountPublicKey) -> bool {
@@ -606,4 +678,87 @@ pub async fn check_key_controls_account(
          authentication key was rotated away from it and is now {}",
         auth_key, address, account.authentication_key
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_crypto::{ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, Uniform};
+    use rand::rngs::OsRng;
+
+    /// The ABI of a `0x1::single_key` module whose `AnyPublicKey` has `variants`.
+    fn single_key_abi(variants: &[&str]) -> MoveModule {
+        let variants: Vec<_> = variants
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "fields": [] }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "address": "0x1",
+            "name": "single_key",
+            "friends": [],
+            "exposed_functions": [],
+            "structs": [{
+                "name": "AnyPublicKey",
+                "is_native": false,
+                "is_event": false,
+                "is_enum": true,
+                "abilities": ["copy", "drop", "store"],
+                "generic_type_params": [],
+                "fields": [],
+                "variants": variants,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// The `AnyPublicKey` variants of the v1.50 framework on mainnet and testnet.
+    const V1_50_VARIANTS: [&str; 5] = [
+        "Ed25519",
+        "Secp256k1Ecdsa",
+        "Secp256r1Ecdsa",
+        "Keyless",
+        "FederatedKeyless",
+    ];
+
+    fn slh_dsa_key() -> AccountPublicKey {
+        AccountPublicKey::SlhDsaSha2_128s(
+            slh_dsa_sha2_128s::PrivateKey::generate(&mut OsRng).public_key(),
+        )
+    }
+
+    fn ml_dsa_key() -> AccountPublicKey {
+        AccountPublicKey::MlDsa44(ml_dsa_44::PrivateKey::generate(&mut OsRng).public_key())
+    }
+
+    #[test]
+    fn framework_without_post_quantum_variants_refuses_post_quantum_keys() {
+        let abi = single_key_abi(&V1_50_VARIANTS);
+        for (key, variant) in [
+            (slh_dsa_key(), "SlhDsa_Sha2_128s"),
+            (ml_dsa_key(), "MlDsa44"),
+        ] {
+            let err = check_framework_has_key_type(&abi, &key)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(variant), "{}", err);
+            assert!(err.contains("E_INVALID_PUBLIC_KEY_TYPE"), "{}", err);
+        }
+        let ed25519_key = AccountPublicKey::Ed25519(
+            aptos_crypto::ed25519::Ed25519PrivateKey::generate(&mut OsRng).public_key(),
+        );
+        check_framework_has_key_type(&abi, &ed25519_key).unwrap();
+    }
+
+    #[test]
+    fn framework_with_a_variant_accepts_its_key_type() {
+        let mut variants = V1_50_VARIANTS.to_vec();
+        variants.push("SlhDsa_Sha2_128s");
+        let abi = single_key_abi(&variants);
+        check_framework_has_key_type(&abi, &slh_dsa_key()).unwrap();
+        assert!(check_framework_has_key_type(&abi, &ml_dsa_key()).is_err());
+
+        variants.push("MlDsa44");
+        let abi = single_key_abi(&variants);
+        check_framework_has_key_type(&abi, &ml_dsa_key()).unwrap();
+    }
 }
