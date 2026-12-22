@@ -29,9 +29,9 @@ pub enum TxnOutcome {
     /// A system transaction failed unexpectedly: there is no per-transaction
     /// output, and the whole block must be aborted.
     UnexpectedSystemTransactionFailure(SystemTxnFailure),
-    /// Closing the session failed, which happens only on a VM bug. Neither the
-    /// reads nor the writes survive it, so there is no per-transaction output
-    /// and the block must be aborted.
+    /// Closing a session that was about to commit failed. Neither the reads
+    /// nor the writes survive it, so there is no per-transaction output and
+    /// the block must be aborted.
     Panic(VMInternalError),
     /// Stopped on request of the block executor, e.g. because Block-STM
     /// aborted this incarnation. Nothing here may be published, and the

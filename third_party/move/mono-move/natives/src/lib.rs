@@ -34,6 +34,7 @@ pub mod hash;
 pub mod hot_state_config;
 pub mod init;
 pub mod mem;
+pub mod ml_dsa_44;
 pub mod multi_ed25519;
 pub mod object;
 pub mod randomness;
@@ -82,6 +83,7 @@ pub use hash::make_all_hash_natives;
 pub use hot_state_config::make_all_hot_state_config_natives;
 pub use init::make_all_init_natives;
 pub use mem::make_all_mem_natives;
+pub use ml_dsa_44::make_all_ml_dsa_44_natives;
 pub use multi_ed25519::make_all_multi_ed25519_natives;
 #[cfg(feature = "testing")]
 pub use multi_ed25519::make_all_multi_ed25519_test_natives;
@@ -140,6 +142,7 @@ pub fn make_all_production_natives<F: NativeContextFamily>() -> Vec<NativeEntry<
     natives.extend(make_all_secp256k1_natives::<F>());
     natives.extend(make_all_ed25519_natives::<F>());
     natives.extend(make_all_multi_ed25519_natives::<F>());
+    natives.extend(make_all_ml_dsa_44_natives::<F>());
     natives.extend(make_all_bls12381_natives::<F>());
     natives.extend(make_all_ristretto255_scalar_natives::<F>());
     natives.extend(make_all_ristretto255_point_natives::<F>());

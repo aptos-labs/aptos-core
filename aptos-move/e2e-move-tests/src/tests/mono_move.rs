@@ -137,6 +137,46 @@ fn dependent_transfers_block_matches_v1() {
     }
 }
 
+/// A block of one orderless transfer whose payload aborts: the nonce the
+/// prologue inserted survives the payload's rollback and commits.
+#[test]
+fn failed_orderless_transfer_block_matches_v1() {
+    use aptos_types::state_store::state_key::inner::StateKeyInner;
+
+    let (mut fx, alice, bob) = setup();
+    let payload =
+        aptos_cached_packages::aptos_stdlib::aptos_account_transfer(*bob.address(), u64::MAX)
+            .upgrade_payload_with_fn(true, Some(|| 42));
+    let txn = alice
+        .account()
+        .transaction()
+        .payload(payload)
+        .sequence_number(u64::MAX)
+        // An orderless transaction has to expire soon.
+        .ttl(30)
+        .gas_unit_price(100)
+        .max_gas_amount(1_000_000)
+        .sign();
+
+    let both = run_both(&mut fx, vec![txn]);
+    for (label, outputs) in [("legacy", &both.v1), ("mono", &both.v2)] {
+        assert!(
+            matches!(
+                outputs[0].status(),
+                TransactionStatus::Keep(ExecutionStatus::MoveAbort { .. })
+            ),
+            "{label} did not abort: {:?}",
+            outputs[0].status()
+        );
+    }
+    compare_outputs(&both.v1[0], &both.v2[0], *alice.address(), 0);
+    let wrote_nonce = both.v2[0]
+        .write_set()
+        .write_op_iter()
+        .any(|(key, _)| matches!(key.inner(), StateKeyInner::TableItem { .. }));
+    assert!(wrote_nonce, "mono did not commit the nonce");
+}
+
 /// A block whose transfer targets an account that does not yet exist: the mono
 /// path must create the recipient's primary-store object group for the first
 /// time. Exercises the block-STM group path where the group is *born* in the
@@ -292,6 +332,90 @@ fn group_member_added_then_sibling_modified_matches_v1() {
     );
 }
 
+/// A block that deletes the last member of a resource group, then adds a member
+/// again, then adds another. The group's slot is deleted, created and modified
+/// in turn, each transaction building on the slot the previous one left.
+#[test]
+fn group_deleted_then_recreated_matches_v1() {
+    use aptos_types::write_set::WriteOpKind;
+    use move_core_types::language_storage::StructTag;
+
+    let executor =
+        FakeExecutor::from_head_genesis().set_executor_mode(ExecutorMode::BothComparison);
+    let mut harness = MoveHarness::new_with_executor(executor);
+
+    // The group holds one member before the measured block.
+    let publisher = harness.new_account_at(AccountAddress::ONE);
+    let path = common::test_dir_path("resource_groups.data/pack");
+    assert_eq!(
+        harness.publish_package(&publisher, &path),
+        TransactionStatus::Keep(ExecutionStatus::Success),
+    );
+    let main_account = *publisher.address();
+    let init = harness.create_entry_function(
+        &publisher,
+        str::parse("0x1::resource_groups_test::init_signer").unwrap(),
+        vec![],
+        vec![bcs::to_bytes(&b"mono-group".to_vec()).unwrap()],
+    );
+    let seed_member = set_resource(&mut harness, &publisher, main_account, 1, "base", 1);
+    for status in harness.run_block(vec![init, seed_member]) {
+        assert_eq!(status, TransactionStatus::Keep(ExecutionStatus::Success));
+    }
+
+    // Same sender and consecutive sequence numbers, so the transactions commit
+    // in order.
+    let user = Account::new();
+    harness.store_and_fund_account(&user, 1_000_000_000_000, 0);
+    let delete_last_member = harness.create_entry_function(
+        &user,
+        str::parse("0x1::resource_groups_test::unset_resource").unwrap(),
+        vec![],
+        vec![
+            bcs::to_bytes(&main_account).unwrap(),
+            bcs::to_bytes(&1u32).unwrap(),
+        ],
+    );
+    let recreate = set_resource(&mut harness, &user, main_account, 2, "recreated", 2);
+    let grow = set_resource(&mut harness, &user, main_account, 3, "grown", 3);
+    let both = run_both(&mut harness.executor, vec![
+        delete_last_member,
+        recreate,
+        grow,
+    ]);
+    assert_kept_success(&both.v1, "legacy");
+    assert_kept_success(&both.v2, "mono");
+
+    let owner =
+        aptos_types::account_address::create_resource_address(AccountAddress::ONE, b"mono-group");
+    let my_group = StructTag::from_str("0x1::resource_groups_test::MyGroup").unwrap();
+    let group_key = StateKey::resource_group(&owner, &my_group);
+
+    let expected_kinds = [
+        WriteOpKind::Deletion,
+        WriteOpKind::Creation,
+        WriteOpKind::Modification,
+    ];
+    for (i, (o1, o2)) in both.v1.iter().zip(&both.v2).enumerate() {
+        compare_outputs(o1, o2, *user.address(), i);
+        let g1 = group_write(o1, &group_key);
+        let g2 = group_write(o2, &group_key);
+        assert_eq!(g2.write_op_kind(), expected_kinds[i], "transaction {i}");
+        assert_eq!(g1.write_op_kind(), g2.write_op_kind(), "transaction {i}");
+        assert_eq!(g1.bytes(), g2.bytes(), "transaction {i}");
+    }
+
+    // The deleted slot carries the deposits it held. MonoMove's deposit prices
+    // are zero, so the recreated slot takes none, also once it grows.
+    let deleted = group_write(&both.v2[0], &group_key).metadata();
+    let recreated = group_write(&both.v2[1], &group_key).metadata();
+    let grown = group_write(&both.v2[2], &group_key).metadata();
+    assert!(deleted.slot_deposit() > 0);
+    assert_eq!(recreated.total_deposit(), 0);
+    assert_eq!(grown.total_deposit(), 0);
+    assert_eq!(recreated.creation_time_usecs(), grown.creation_time_usecs());
+}
+
 /// The write op for the resource group at `key` in `output`, panicking if the
 /// transaction did not write it.
 fn group_write<'a>(
@@ -395,6 +519,19 @@ fn compare_outputs(
             v2_op.write_op_kind(),
             "transaction {idx}: write op kind differs at {key:?}"
         );
+        // MonoMove's deposit prices are zero until it charges storage fees: a
+        // slot it creates takes no deposit, and a slot it grows takes no more.
+        let (v1_metadata, v2_metadata) = (v1_op.metadata(), v2_op.metadata());
+        assert_eq!(
+            v1_metadata.creation_time_usecs(),
+            v2_metadata.creation_time_usecs(),
+            "transaction {idx}: slot creation time differs at {key:?}"
+        );
+        assert!(
+            v2_metadata.slot_deposit() <= v1_metadata.slot_deposit()
+                && v2_metadata.bytes_deposit() <= v1_metadata.bytes_deposit(),
+            "transaction {idx}: mono holds a larger deposit than legacy at {key:?}"
+        );
         if v1_op.bytes() == v2_op.bytes() || fee_related.contains(key) {
             continue;
         }
@@ -454,15 +591,18 @@ fn is_gas_event(event: &aptos_types::contract_event::ContractEvent) -> bool {
 }
 
 /// The state keys whose content embeds the transaction fee: the fee payer's
-/// primary fungible store group and the APT metadata object group (supply).
+/// primary fungible store group, the APT metadata object group (supply), and
+/// the APT coin info, which a storage refund goes through.
 fn fee_related_keys(fee_payer: AccountAddress) -> Vec<StateKey> {
     use move_core_types::language_storage::StructTag;
 
     let object_group = StructTag::from_str("0x1::object::ObjectGroup").unwrap();
     let store = aptos_types::account_config::fungible_store::primary_apt_store(fee_payer);
+    let coin_info = StructTag::from_str("0x1::coin::CoinInfo<0x1::aptos_coin::AptosCoin>").unwrap();
     vec![
         StateKey::resource_group(&store, &object_group),
         StateKey::resource_group(&AccountAddress::TEN, &object_group),
+        StateKey::resource(&AccountAddress::ONE, &coin_info).unwrap(),
     ]
 }
 

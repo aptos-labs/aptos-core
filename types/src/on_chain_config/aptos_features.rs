@@ -247,6 +247,9 @@ pub enum FeatureFlag {
     CHECK_BORROW_FIELD_HANDLE_SHAPE = 132,
     /// Whether ML-DSA-44 (FIPS 204) signature scheme is enabled for transaction authentication.
     ML_DSA_44_SIGNATURE = 133,
+    /// Whether `aptos_std::ml_dsa_44::signature_verify` is available. Needed because it is
+    /// backed by a new native function.
+    ML_DSA_44_NATIVES = 134,
 }
 
 /// Environment variable that adds [`FeatureFlag::ENABLE_MONO_MOVE`] to the default
@@ -371,6 +374,7 @@ impl FeatureFlag {
             Self::VM_BINARY_FORMAT_V10,
             Self::SLH_DSA_SHA2_128S_SIGNATURE,
             Self::ML_DSA_44_SIGNATURE,
+            Self::ML_DSA_44_NATIVES,
             Self::PUBLIC_STRUCT_ENUM_ARGS,
             Self::MULTISIG_SCRIPT,
             Self::TRANSACTION_LIMITS,
