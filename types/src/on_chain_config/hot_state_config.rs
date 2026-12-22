@@ -7,12 +7,11 @@ use serde::{Deserialize, Serialize};
 
 /// The on-chain hot state config, wrapped in an enum to allow adding fields later.
 ///
-/// A new config takes effect in the reconfig txn that applies it: the hot state is evicted down to
-/// the new `max_items_per_shard` and `max_bytes_per_shard` at that txn, while the other fields apply
-/// from the next epoch.
+/// The new item and byte limits apply starting at the reconfig checkpoint. The other fields
+/// apply from the next epoch.
 ///
-/// N.b. lowering either cap evicts all the excess items in the reconfig txn at once, which can make
-/// that block heavy. Consider lowering them in steps.
+/// Each shard above its item limit shrinks by up to 128 items per block until it reaches the
+/// limit. The byte limit is enforced immediately and can cause additional evictions.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum OnChainHotStateConfig {
     V1(HotStateConfigV1),
@@ -63,7 +62,7 @@ impl OnChainConfig for OnChainHotStateConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HotStateConfigV1 {
-    /// Max number of items in each shard, indexed by shard id. Zero keeps the shard empty.
+    /// Item limit by shard id. Zero drains the shard and keeps it empty.
     pub max_items_per_shard: Vec<u64>,
     /// Max sum of key and value sizes in each shard, indexed by shard id. Each key counts as its
     /// 32-byte hash, which is all the hot state keeps. Values vary a lot in size, so capping the

@@ -59,6 +59,10 @@ impl<'a> HotStateLRU<'a> {
         self.max_bytes = max_bytes;
     }
 
+    pub fn num_items(&self) -> usize {
+        self.num_items
+    }
+
     /// Same as `insert_with_old_slot`, looking up the old slot.
     #[cfg(test)]
     pub fn insert(&mut self, key: &StateKey, slot: StateSlot) -> Option<Version> {
