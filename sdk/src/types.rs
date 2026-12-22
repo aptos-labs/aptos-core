@@ -524,6 +524,10 @@ impl LocalAccount {
         self.address
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn private_key(&self) -> &Ed25519PrivateKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.private_key(),
@@ -535,6 +539,10 @@ impl LocalAccount {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn public_key(&self) -> &Ed25519PublicKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.public_key(),
@@ -628,6 +636,10 @@ impl LocalAccount {
             .store(sequence_number, Ordering::SeqCst);
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn rotate_key<T: Into<AccountKey>>(&mut self, new_key: T) -> AccountKey {
         match &mut self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => std::mem::replace(key, new_key.into()),
@@ -1323,6 +1335,67 @@ mod tests {
 
         // Return an error for empty mnemonic phrase.
         assert!(LocalAccount::from_derive_path(derive_path, "", 0).is_err());
+    }
+
+    /// Ed25519 accounts sign multi-agent and fee-payer transactions exactly as
+    /// `RawTransaction::sign_multi_agent` and `RawTransaction::sign_fee_payer` do, which
+    /// these methods called before they could sign with `SingleKey` accounts.
+    #[test]
+    fn ed25519_multi_agent_and_fee_payer_signing_matches_raw_transaction_signing() {
+        use crate::transaction_builder::TransactionFactory;
+        use aptos_types::chain_id::ChainId;
+        use rand::rngs::OsRng;
+
+        let sender = LocalAccount::generate(&mut OsRng);
+        let secondaries = [
+            LocalAccount::generate(&mut OsRng),
+            LocalAccount::generate(&mut OsRng),
+        ];
+        let fee_payer = LocalAccount::generate(&mut OsRng);
+        let factory = TransactionFactory::new(ChainId::test());
+        let secondary_addresses: Vec<_> = secondaries.iter().map(LocalAccount::address).collect();
+        let secondary_keys: Vec<_> = secondaries.iter().map(LocalAccount::private_key).collect();
+
+        let txn = sender.sign_multi_agent_with_transaction_builder(
+            secondaries.iter().collect(),
+            factory.transfer(sender.address(), 1),
+        );
+        let expected = txn
+            .clone()
+            .into_raw_transaction()
+            .sign_multi_agent(
+                sender.private_key(),
+                secondary_addresses.clone(),
+                secondary_keys.clone(),
+            )
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            bcs::to_bytes(&txn).unwrap(),
+            bcs::to_bytes(&expected).unwrap()
+        );
+
+        let txn = sender.sign_fee_payer_with_transaction_builder(
+            secondaries.iter().collect(),
+            &fee_payer,
+            factory.transfer(sender.address(), 1),
+        );
+        let expected = txn
+            .clone()
+            .into_raw_transaction()
+            .sign_fee_payer(
+                sender.private_key(),
+                secondary_addresses,
+                secondary_keys,
+                fee_payer.address(),
+                fee_payer.private_key(),
+            )
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            bcs::to_bytes(&txn).unwrap(),
+            bcs::to_bytes(&expected).unwrap()
+        );
     }
 
     #[test]
