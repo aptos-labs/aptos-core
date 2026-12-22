@@ -725,6 +725,230 @@ mod integration {
 }
 
 /// Checks a benchmark checkpoint against the ledger it committed: the
+/// orders implied by the committed write sets must match the JMT leaves and
+/// KV rows on disk and the resident index, and each market's book must
+/// equal one derived from scratch. Run with `ORDER_VERIFY_DB_DIR=<checkpoint
+/// dir>`.
+#[cfg(test)]
+mod verify_orders {
+    use crate::AptosDB;
+    use aptos_config::config::{
+        HotStateConfig, RocksdbConfigs, StorageDirPaths, BUFFERED_STATE_TARGET_ITEMS,
+        DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD, NO_OP_STORAGE_PRUNER_CONFIG,
+    };
+    use aptos_storage_interface::state_store::{
+        order_books::{BookDelta, BookEntry, BookView, MarketBook},
+        orders::{decode_order_writes, MarketKey, NativeOrder, OrderKey},
+    };
+    use aptos_types::transaction::Version;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+
+    type Readout = (
+        Vec<(u64, BookEntry)>,
+        Vec<(u64, BookEntry)>,
+        Vec<(u64, u128)>,
+        Vec<(u64, u128)>,
+    );
+
+    fn readout(book: &BookView<'_>) -> Readout {
+        (
+            book.bids().map(|(price, entry)| (price, *entry)).collect(),
+            book.asks().map(|(price, entry)| (price, *entry)).collect(),
+            book.depth_levels(true).collect(),
+            book.depth_levels(false).collect(),
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_order_store_against_ledger() {
+        let Ok(dir) = std::env::var("ORDER_VERIFY_DB_DIR") else {
+            eprintln!("set ORDER_VERIFY_DB_DIR to a benchmark checkpoint directory");
+            return;
+        };
+        let db = AptosDB::open(
+            StorageDirPaths::from_path(&dir),
+            false,
+            NO_OP_STORAGE_PRUNER_CONFIG,
+            RocksdbConfigs {
+                enable_trading_native: true,
+                ..Default::default()
+            },
+            BUFFERED_STATE_TARGET_ITEMS,
+            DEFAULT_MAX_NUM_NODES_PER_LRU_CACHE_SHARD,
+            None,
+            HotStateConfig::default(),
+        )
+        .expect("open");
+        let bundle = db.order().expect("native-order storage attached");
+        let tip = db
+            .ledger_db
+            .metadata_db()
+            .get_synced_version()
+            .unwrap()
+            .expect("synced version");
+        let snapshot = bundle
+            .store
+            .merkle_db
+            .latest_snapshot_version_at_or_before(tip)
+            .unwrap()
+            .expect("an order JMT snapshot");
+
+        let txn_info = db
+            .ledger_db
+            .transaction_info_db()
+            .get_transaction_info(snapshot)
+            .unwrap();
+        match txn_info.order_state_checkpoint_hash() {
+            Some(committed_root) => {
+                let jmt_root = bundle.store.merkle_db.get_root_hash(snapshot).unwrap();
+                assert_eq!(
+                    committed_root, jmt_root,
+                    "order root in TransactionInfo@{snapshot} disagrees with the JMT"
+                );
+                eprintln!("TransactionInfo@{snapshot} commits order root {committed_root:x}, equal to the JMT root");
+            },
+            None => {
+                eprintln!("TransactionInfo@{snapshot} carries no order root (root feature off)")
+            },
+        }
+
+        // Expected: replay every committed native-order write in order.
+        let mut expected: BTreeMap<OrderKey, NativeOrder> = BTreeMap::new();
+        let mut expected_at_snapshot = None;
+        let mut num_writes = 0usize;
+        let mut begin: Version = 0;
+        while begin <= tip {
+            let end = (begin + 10_000).min(tip + 1);
+            let write_sets = db
+                .ledger_db
+                .write_set_db()
+                .get_write_sets(begin, end)
+                .unwrap();
+            for (i, ws) in write_sets.iter().enumerate() {
+                let writes = decode_order_writes(
+                    ws.native_order_iter()
+                        .map(|(key, op)| (key, op.as_write_op().as_state_value_opt())),
+                )
+                .unwrap();
+                num_writes += writes.len();
+                for (key, order) in writes {
+                    match order {
+                        Some(order) => {
+                            expected.insert(key, order);
+                        },
+                        None => {
+                            expected.remove(&key);
+                        },
+                    }
+                }
+                if begin + i as Version == snapshot {
+                    expected_at_snapshot = Some(expected.clone());
+                }
+            }
+            begin = end;
+        }
+        assert!(
+            num_writes > 0,
+            "no native-order writes in the ledger: the write path is not wired"
+        );
+        let expected_at_snapshot = expected_at_snapshot.expect("snapshot within ledger");
+        eprintln!(
+            "ledger: {num_writes} order writes over {} versions; {} live at tip {tip}, {} at snapshot {snapshot}",
+            tip + 1,
+            expected.len(),
+            expected_at_snapshot.len()
+        );
+
+        // Durable: JMT leaves at the snapshot, each agreeing with its KV row.
+        let mut on_disk: BTreeMap<OrderKey, NativeOrder> = BTreeMap::new();
+        let leaves = bundle
+            .store
+            .merkle_db
+            .iter_active_leaves_with_values(Arc::clone(&bundle.store.kv_db), snapshot, 0)
+            .unwrap();
+        for row in leaves {
+            let (key, value) = row.unwrap();
+            let kv = bundle
+                .store
+                .kv_db
+                .expect_value_by_version(&key, snapshot)
+                .unwrap();
+            assert_eq!(
+                kv.bytes(),
+                value.bytes(),
+                "{key:?}: KV row disagrees with JMT leaf"
+            );
+            let decoded = decode_order_writes([(&key, Some(&value))]).unwrap();
+            for (order_key, order) in decoded {
+                let prior = on_disk.insert(order_key, order.expect("a leaf holds a value"));
+                assert!(prior.is_none(), "{order_key:?}: duplicate leaf");
+            }
+        }
+        assert_eq!(
+            on_disk, expected_at_snapshot,
+            "JMT+KV at snapshot {snapshot} disagree with the ledger"
+        );
+
+        // Resident: base + overlay through the view, enumeration, point
+        // reads and books.
+        let markets: BTreeSet<MarketKey> = expected.keys().map(OrderKey::market).collect();
+        let mut books: BTreeMap<MarketKey, MarketBook> = BTreeMap::new();
+        for (key, order) in &expected {
+            let book = books.entry(key.market()).or_default();
+            match order {
+                NativeOrder::Single(order) => book.insert_single(order),
+                NativeOrder::Bulk(order) => book.insert_bulk(order),
+            }
+        }
+        let overlay = bundle.orders.lock().clone();
+        let mut in_memory: BTreeMap<OrderKey, NativeOrder> = BTreeMap::new();
+        bundle.order_base.with_view(&overlay, |view| {
+            for market in &markets {
+                for (order_id, order) in view.singles(market) {
+                    let key = OrderKey::Single {
+                        exchange: market.exchange,
+                        market: market.market,
+                        order_id,
+                    };
+                    let prior = in_memory.insert(key, NativeOrder::Single(order.clone()));
+                    assert!(prior.is_none(), "{key:?}: duplicate");
+                }
+                for (account, order) in view.bulks(market) {
+                    let key = OrderKey::Bulk {
+                        exchange: market.exchange,
+                        market: market.market,
+                        account,
+                    };
+                    let prior = in_memory.insert(key, NativeOrder::Bulk(order.clone()));
+                    assert!(prior.is_none(), "{key:?}: duplicate");
+                }
+                assert_eq!(
+                    readout(&view.book(market)),
+                    readout(&BookView::new(books.get(market), BookDelta::empty())),
+                    "{market:?}: resident book disagrees with the book derived from the ledger"
+                );
+            }
+            for (key, order) in &expected {
+                assert_eq!(view.get(key).as_ref(), Some(order), "{key:?}: view.get");
+            }
+        });
+        assert_eq!(
+            in_memory, expected,
+            "resident index disagrees with the ledger at tip {tip}"
+        );
+        eprintln!(
+            "OK: ledger == JMT/KV@{snapshot} == resident index@{tip}, books == derived; {} orders in {} markets",
+            expected.len(),
+            markets.len()
+        );
+    }
+}
+
+/// Checks a benchmark checkpoint against the ledger it committed: the
 /// positions implied by the committed write sets must match the JMT
 /// leaves and KV rows on disk, the resident index, and the reader API.
 /// Run with `POSITION_VERIFY_DB_DIR=<checkpoint dir>`.

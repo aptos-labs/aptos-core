@@ -587,6 +587,9 @@ pub enum RuntimeInvariantViolation {
     #[error("a root pool handle was still outstanding when the session was closed")]
     LiveRootAtSessionEnd,
 
+    #[error("a storage slot was created after the storage fee pass")]
+    SlotCreatedAfterFeePass,
+
     #[error("reentrancy checker: return from a checked frame with no record to exit")]
     ReentrancyExitWithoutRecord,
 

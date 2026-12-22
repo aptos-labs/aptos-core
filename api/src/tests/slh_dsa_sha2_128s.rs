@@ -10,17 +10,14 @@ use aptos_sdk::types::{
             AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, MultiKey,
             MultiKeyAuthenticator,
         },
-        RawTransaction, SignedTransaction,
+        SignedTransaction,
     },
     LocalAccount,
 };
 use aptos_types::on_chain_config::FeatureFlag;
-use move_core_types::vm_status::StatusCode;
 use rand::{rngs::StdRng, SeedableRng};
 use rstest::rstest;
 use std::convert::TryInto;
-
-const SLH_DSA_SURCHARGE_GAS: u64 = 1_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[rstest(
@@ -105,10 +102,7 @@ async fn test_multi_slh_dsa_sha2_128s(
         ))
         .await;
     let gas_used: u64 = committed_txn["gas_used"].as_str().unwrap().parse().unwrap();
-    assert!(
-        gas_used > SLH_DSA_SURCHARGE_GAS,
-        "SLH-DSA transfer used {gas_used} gas"
-    );
+    assert!(gas_used > 0, "SLH-DSA transfer used {gas_used} gas");
     let fee_statement = &committed_txn["events"]
         .as_array()
         .unwrap()
@@ -126,7 +120,8 @@ async fn test_multi_slh_dsa_sha2_128s(
     assert_eq!(fee_field("storage_fee_octas"), 0);
     let execution_and_io = fee_field("execution_gas_units") + fee_field("io_gas_units");
     // Execution and IO round separately in the fee statement and together in the total.
-    assert!(gas_used.abs_diff(execution_and_io + SLH_DSA_SURCHARGE_GAS) <= 1);
+    // The default SLH-DSA surcharge is zero, so they account for the whole charge.
+    assert!(gas_used.abs_diff(execution_and_io) <= 1);
 
     let txns = context
         .get(&format!(
@@ -188,27 +183,6 @@ async fn test_slh_dsa_sha2_128s(
 
     let current_ledger_version = u64::from(context.get_latest_ledger_info().ledger_version);
     let ed25519_txn = context.account_transfer(&mut account, &other, 5);
-    let below_surcharge = RawTransaction::new(
-        ed25519_txn.sender(),
-        ed25519_txn.sequence_number(),
-        ed25519_txn.payload().clone(),
-        SLH_DSA_SURCHARGE_GAS - 1,
-        ed25519_txn.gas_unit_price(),
-        ed25519_txn.expiration_timestamp_secs(),
-        ed25519_txn.chain_id(),
-    )
-    .sign_slh_dsa_sha2_128s(&private_key, public_key.clone())
-    .unwrap()
-    .into_inner();
-    let rejection = context
-        .expect_status_code(400)
-        .post_bcs_txn("/transactions", bcs::to_bytes(&below_surcharge).unwrap())
-        .await;
-    assert_eq!(
-        rejection["vm_error_code"].as_u64(),
-        Some(StatusCode::MAX_GAS_UNITS_BELOW_MIN_TRANSACTION_GAS_UNITS as u64)
-    );
-
     let slh_dsa_txn = ed25519_txn
         .into_raw_transaction()
         .sign_slh_dsa_sha2_128s(&private_key, public_key)
