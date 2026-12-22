@@ -602,15 +602,42 @@ impl NetworkTest for ReportSimpleIt {
             format!("Simple-IT ordering, repair and SLH-DSA checkpoint events: {events:?}");
         println!("{report}");
         ctx.report_text(report).await;
-        for name in ["ordered", "signed", "certified"] {
+        for name in ["ordered", "scheduled", "signed", "certified"] {
             anyhow::ensure!(
                 events.get(name).is_some_and(|value| *value > 0.0),
                 "missing {name} events"
             );
         }
+        // A larger recovery buffer must not mask sustained signing lag.
+        // Check each validator against the previous queue capacity even
+        // when a validator has yet to finish its first signature.
+        let lag_query = r#"max(
+            (sum without (event) (aptos_consensus_pq_checkpoint_events{role="validator",event="scheduled"})
+            - sum without (event) (aptos_consensus_pq_checkpoint_events{role="validator",event="signed"}))
+            or sum without (event) (aptos_consensus_pq_checkpoint_events{role="validator",event="scheduled"})
+        )"#;
+        let lag = swarm
+            .read()
+            .await
+            .query_metrics(lag_query, None, None)
+            .await?;
+        let outstanding = lag
+            .as_instant()
+            .and_then(|v| v.first())
+            .map(|s| s.sample().value())
+            .ok_or_else(|| anyhow::anyhow!("missing checkpoint signing backlog"))?;
+        ctx.report_text(format!(
+            "Maximum pending Simple-IT signatures per pod: {outstanding}"
+        ))
+        .await;
+        anyhow::ensure!(
+            outstanding <= 32.0,
+            "checkpoint signer behind by {outstanding} jobs"
+        );
         for name in [
             "vote_invalid",
             "binding_failed",
+            "sign_failed",
             "checkpoint_queue_full",
             "sign_queue_full",
         ] {

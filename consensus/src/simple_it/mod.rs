@@ -642,7 +642,12 @@ impl Engine {
             },
             Body::Checkpoint(s) => {
                 if r <= self.current + WINDOW && r.saturating_add(HISTORY as u64) >= root {
-                    let _ = checkpoints.try_send(checkpoint::Event::Receive(peer, r, *s));
+                    if checkpoints
+                        .try_send(checkpoint::Event::Receive(peer, r, *s))
+                        .is_err()
+                    {
+                        count("checkpoint_queue_full");
+                    }
                 }
             },
             Body::Replay => {
@@ -787,7 +792,9 @@ impl Engine {
             key,
             self.net.clone(),
             events,
+            interval,
         ));
+        let mut pending = None;
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -797,10 +804,22 @@ impl Engine {
                     return;
                 },
                 _=tick.tick()=>self.tick().await,
-                Some(block)=commits.recv()=>{
+                // Keep one local checkpoint until the worker accepts it.
+                // Continue processing network events and timers meanwhile.
+                permit = tx.reserve(), if pending.is_some() => {
+                    let Ok(permit) = permit else {
+                        count("checkpoint_queue_full");
+                        pending = None;
+                        continue;
+                    };
+                    if let Some(event) = pending.take() { permit.send(event); }
+                    continue;
+                },
+                Some(block)=commits.recv(), if pending.is_none() =>{
                     let li=block.ledger_info;
                     if self.history.get(&li.round()).is_some_and(|(h,b)|b.id()==li.consensus_block_id() && (*h%interval==0 || li.ends_epoch())) {
-                        if tx.try_send(checkpoint::Event::Commit(li)).is_err(){ count("checkpoint_queue_full"); }
+                        count("scheduled");
+                        pending = Some(checkpoint::Event::Commit(li));
                     }
                     continue;
                 },

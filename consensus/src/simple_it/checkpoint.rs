@@ -16,7 +16,7 @@ use slh_dsa::{
     Sha2_192s, Signature, SigningKey, VerifyingKey,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -107,15 +107,16 @@ pub(super) async fn run(
     key: Arc<bls12381::PrivateKey>,
     net: Arc<NetworkSender>,
     mut rx: mpsc::Receiver<Event>,
+    interval: u64,
 ) {
     let author = net.author();
     let peers = epoch.verifier.get_ordered_account_addresses();
     let quorum = 2 * peers.len() / 3 + 1;
     let epoch_number = epoch.epoch;
-    let (work, mut jobs) = mpsc::channel::<(u64, HashValue)>(32);
-    let (done, mut signed) = mpsc::channel(16);
-    // One serial signing lane, never on a consensus worker.
-    tokio::task::spawn_blocking(move || {
+    // SLH-DSA is stateless. Share one immutable epoch key across three
+    // blocking jobs. Queue digests only and retain a whole catch-up window.
+    let retained = (super::HISTORY as u64).div_ceil(interval).max(64) as usize;
+    let Ok(Some((key, identity, binding))) = tokio::task::spawn_blocking(move || {
         let secret = SigningKey::<Sha2_192s>::new(&mut Entropy);
         let identity = SimpleItIdentity {
             author,
@@ -123,46 +124,58 @@ pub(super) async fn run(
             genesis,
             public: secret.verifying_key().to_bytes().to_vec(),
         };
-        let Ok(binding) = key.sign(&identity) else {
-            count("binding_failed");
-            return;
-        };
-        while let Some((round, digest)) = jobs.blocking_recv() {
-            let timer = PQ_CHECKPOINT_SIGN_SECONDS.start_timer();
-            let signature: Signature<Sha2_192s> = secret.sign(digest.as_ref());
-            timer.observe_duration();
-            count("signed");
-            let share = Share {
-                identity: identity.clone(),
-                binding: binding.clone(),
-                digest,
-                signature: signature.to_bytes().to_vec(),
-            };
-            if done.blocking_send((round, share)).is_err() {
-                break;
-            }
-        }
-    });
+        let binding = key.sign(&identity).ok()?;
+        Some((Arc::new(secret), identity, binding))
+    })
+    .await
+    else {
+        count("binding_failed");
+        return;
+    };
+    let mut jobs = VecDeque::<(u64, HashValue)>::new();
+    let mut signing = tokio::task::JoinSet::new();
     let mut local = BTreeMap::new();
     let mut votes: BTreeMap<u64, HashMap<Author, Share>> = BTreeMap::new();
     let mut certified = std::collections::BTreeSet::new();
     loop {
+        while signing.len() < 3 {
+            let Some((round, digest)) = jobs.pop_front() else {
+                break;
+            };
+            let secret = key.clone();
+            signing.spawn_blocking(move || {
+                let timer = PQ_CHECKPOINT_SIGN_SECONDS.start_timer();
+                let signature: Signature<Sha2_192s> = secret.sign(digest.as_ref());
+                timer.observe_duration();
+                (round, digest, signature.to_bytes().to_vec())
+            });
+        }
+        // When full, drain completions before accepting more work. Never
+        // discard a scheduled signature or wait on our own completion path.
         let r = tokio::select! {
-            Some((round,share)) = signed.recv() => {
+            result = signing.join_next(), if !signing.is_empty() => {
+                let Some(Ok((round,digest,signature))) = result else {
+                    count("sign_failed");
+                    return;
+                };
+                count("signed");
+                let share = Share { identity: identity.clone(), binding: binding.clone(), digest, signature };
                 let recipients = collectors(&peers,round);
                 net.send(Message::wire(epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
                          recipients.iter().copied().filter(|p| *p!=author).collect()).await;
-                votes.entry(round).or_default().insert(author,share);
+                if recipients.contains(&author) { votes.entry(round).or_default().insert(author,share); }
                 round
             },
-            event = rx.recv() => match event {
+            event = rx.recv(), if jobs.len() < retained => match event {
                 None => break,
                 Some(Event::Commit(ledger)) => {
                     let r = ledger.round();
                     let digest = SimpleItCheckpoint{genesis,ledger}.hash();
-                    if local.insert(r,digest).is_none(){
+                    if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(r) {
+                        entry.insert(digest);
                         count("committed");
-                        if work.try_send((r,digest)).is_err(){count("sign_queue_full");}
+                        jobs.push_back((r,digest));
+                        if jobs.len() == retained { count("sign_queue_full"); }
                     }
                     r
                 },
@@ -182,13 +195,13 @@ pub(super) async fn run(
                 count("certified");
             }
         }
-        while votes.len() > 64 {
+        while votes.len() > retained {
             votes.pop_first();
         }
-        while local.len() > 64 {
+        while local.len() > retained {
             local.pop_first();
         }
-        while certified.len() > 64 {
+        while certified.len() > retained {
             certified.pop_first();
         }
     }

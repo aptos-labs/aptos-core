@@ -42,7 +42,14 @@ Its BLS key binds the SLH verification key, validator address, epoch and epoch
 genesis ID. After execution commits, each validator signs a domain-separated
 digest of the epoch genesis ID and the LedgerInfo at the selected chain height.
 This schedule counts committed ancestors and excludes skipped rounds. Signing
-runs on a blocking worker with a bounded queue.
+runs on up to three blocking tasks sharing an immutable stateless signing
+key. The digest queue covers one retained history window, with a minimum
+of 64 entries. When the queue fills, the checkpointer drains a completion
+before reading more events. A local commit waits for channel capacity
+while the consensus actor continues processing timers and messages.
+The incoming execution callback stream remains unbounded. Sustained signer
+overload can cause lag or memory growth. Forge checks saturation and pending
+work separately. No certificate is required for the next proposal.
 
 Each signer sends to f+1 rotating collectors (14 of 40), so at least one
 collector is correct with at most f static faults. This costs additional
