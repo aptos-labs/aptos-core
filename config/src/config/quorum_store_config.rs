@@ -111,6 +111,9 @@ pub struct QuorumStoreConfig {
     pub batch_request_rpc_timeout_ms: usize,
     /// Duration for expiring locally created batches.
     pub batch_expiry_gap_when_init_usecs: u64,
+    /// Extra time to retain expired payloads for execution catch-up.
+    /// This does not extend a proof's validity or enable new proposals.
+    pub batch_expiration_buffer_secs: u64,
     /// Duration for expiring remotely created batches. The txns are filtered to prevent dupliation across validators.
     pub remote_batch_expiry_gap_when_init_usecs: u64,
     pub memory_quota: usize,
@@ -169,6 +172,7 @@ impl Default for QuorumStoreConfig {
             batch_request_retry_interval_ms: 500,
             batch_request_rpc_timeout_ms: 5000,
             batch_expiry_gap_when_init_usecs: Duration::from_secs(60).as_micros() as u64,
+            batch_expiration_buffer_secs: 60,
             remote_batch_expiry_gap_when_init_usecs: Duration::from_millis(500).as_micros() as u64,
             memory_quota: 120_000_000,
             db_quota: 300_000_000,

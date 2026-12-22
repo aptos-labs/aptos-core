@@ -385,7 +385,7 @@ impl BatchStore {
     // pub(crate) for testing
     #[allow(clippy::unwrap_used)]
     pub(crate) fn clear_expired_payload(&self, certified_time: u64) -> Vec<HashValue> {
-        // To help slow nodes catch up via execution without going to state sync we keep the blocks for 60 extra seconds
+        // To help slow nodes catch up via execution without going to state sync we retain payloads for a grace period
         // after the expiration time. This will help remote peers fetch batches that just expired but are within their
         // execution window.
         let expiration_time = certified_time.saturating_sub(self.expiration_buffer_usecs);

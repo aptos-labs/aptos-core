@@ -163,12 +163,16 @@ impl Engine {
                 && peers.contains(&net.author()),
             "requires n=3f+1"
         );
-        let power = epoch.verifier.get_voting_power(&peers[0]);
+        // The first reconfiguration distributes proposer rewards. Even
+        // tiny differences break strict equality. Require *all* quorums
+        // to coincide, including those with the smallest voting power.
+        let mut weights = peers
+            .iter()
+            .map(|peer| epoch.verifier.get_voting_power(peer).unwrap_or(0))
+            .collect::<Vec<_>>();
         ensure!(
-            peers
-                .iter()
-                .all(|p| epoch.verifier.get_voting_power(p) == power),
-            "requires equal voting power"
+            rules::equivalent_quorums(&mut weights, epoch.verifier.quorum_voting_power()),
+            "Simple-IT count and execution stake quorums must coincide"
         );
         let genesis = store.highest_quorum_cert();
         ensure!(

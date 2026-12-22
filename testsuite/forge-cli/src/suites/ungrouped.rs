@@ -557,6 +557,8 @@ fn simple_it_suite(interval: u64, down: usize) -> ForgeConfig {
         .with_validator_override_node_config_fn(Arc::new(move |config, base| {
             validator(config, base);
             config.consensus.simple_it_checkpoint_blocks = Some(interval);
+            // Repair needs the original bytes even after proofs expire.
+            config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
             config.consensus.enable_optimistic_proposal_tx = false;
             config.consensus.slim_vote_msgs = false;
             config.consensus.slim_round_timeout_msgs = false;
@@ -1842,6 +1844,10 @@ mod tests {
             let mut values = serde_yaml::Value::Mapping(Default::default());
             suite.build_node_helm_config_fn(false).unwrap()(&mut values);
             let config = &values["validator"]["config"]["consensus"];
+            assert_eq!(
+                config["quorum_store"]["batch_expiration_buffer_secs"].as_u64(),
+                Some(600)
+            );
             assert_eq!(
                 config["simple_it_checkpoint_blocks"].as_u64(),
                 Some(interval)

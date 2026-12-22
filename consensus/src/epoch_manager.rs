@@ -1146,7 +1146,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 self.config.clone(),
                 &self.simple_it_dir,
             )
-            .expect("Simple-IT needs a fresh, equal-stake Forge epoch");
+            .expect("Simple-IT needs a fresh Forge epoch with equivalent count and stake quorums");
             self.round_manager_close_tx = Some(close_tx);
             self.simple_it_tx = Some(tx);
             tokio::spawn(engine.run(rx, close_rx, simple_commit_rx, consensus_key, interval));
@@ -2045,15 +2045,22 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             },
             #[cfg(feature = "simple-it")]
             ConsensusMsg::SimpleIt(message) => {
-                if message.epoch == self.epoch()
+                if self.simple_it_tx.is_some()
                     && self
                         .epoch_state()
                         .verifier
                         .get_voting_power(&peer_id)
                         .is_some()
                 {
-                    if let Some(tx) = &self.simple_it_tx {
-                        let _ = tx.try_send((peer_id, *message));
+                    if message.epoch > self.epoch() {
+                        // A validator that missed the initial reconfiguration
+                        // needs the regular authenticated epoch proof. Never
+                        // enqueue a later epoch's signals on the old engine.
+                        self.process_different_epoch(message.epoch, peer_id)?;
+                    } else if message.epoch == self.epoch() {
+                        if let Some(tx) = &self.simple_it_tx {
+                            let _ = tx.try_send((peer_id, *message));
+                        }
                     }
                 }
             },

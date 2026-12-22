@@ -98,3 +98,19 @@ pub fn decision_matches(
 ) -> bool {
     same_epoch && same_block && executed < round && round <= ordered
 }
+
+/// The heaviest 2f must fall short, and the lightest 2f+1 must qualify.
+/// These two extremal sets suffice for every subset of nonnegative weights.
+/// Reject unsupported committee sizes and nonstandard quorum thresholds.
+pub fn equivalent_quorums(weights: &mut [u64], quorum_power: u128) -> bool {
+    let n = weights.len();
+    if !(4..=u16::MAX as usize).contains(&n) || n % 3 != 1 || weights.contains(&0) {
+        return false;
+    }
+    weights.sort_unstable();
+    let power = |w: &[u64]| w.iter().copied().map(u128::from).sum::<u128>();
+    let f = n / 3;
+    quorum_power == 2 * power(weights) / 3 + 1
+        && power(&weights[n - 2 * f..]) < quorum_power
+        && power(&weights[..2 * f + 1]) >= quorum_power
+}
