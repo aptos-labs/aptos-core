@@ -11,7 +11,9 @@ use crate::common::{
     utils::get_feature_flag,
 };
 use aptos_cached_packages::aptos_stdlib;
-use aptos_cli_common::{parse_account_private_key, AccountPrivateKey, AccountPublicKey};
+use aptos_cli_common::{
+    parse_account_private_key, AccountPrivateKey, AccountPublicKey, ReplayProtectionType,
+};
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature},
     encoding_type::EncodingType,
@@ -154,6 +156,8 @@ impl CliCommand<RotateSummary> for RotateKey {
             self.rotation_with_proof(&current_key, &new_key, current_address)
                 .await?
         } else {
+            self.check_orderless_rotation_finds_account(current_address)
+                .await?;
             rotation_from_public_key(&new_key.public_key)?
         };
         let txn_summary = self.submit(&current_key, payload).await?;
@@ -289,6 +293,43 @@ impl RotateKey {
             flag,
             flag as u64
         )))
+    }
+
+    /// Refuses a rotation without a proof in an orderless transaction from an account that has
+    /// no `Account` resource yet, which is a stateless account (AIP-115) that has sent no
+    /// transaction with a sequence number. `account::rotate_authentication_key_from_public_key`
+    /// reads that resource without creating it, and only a transaction with sequence number 0
+    /// creates it before its payload runs, so the rotation would abort.
+    async fn check_orderless_rotation_finds_account(
+        &self,
+        address: AccountAddress,
+    ) -> CliTypedResult<()> {
+        match self.txn_options.replay_protection_type {
+            ReplayProtectionType::Seqnum => return Ok(()),
+            ReplayProtectionType::Nonce => {},
+        }
+        let rest_client = self.txn_options.rest_client()?;
+        match rest_client
+            .get_account_resource(address, "0x1::account::Account")
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(RestError::Api(err))
+                if matches!(
+                    err.error.error_code,
+                    AptosErrorCode::ResourceNotFound | AptosErrorCode::AccountNotFound
+                ) =>
+            {
+                Err(CliError::CommandArgumentError(format!(
+                    "Account {} has no `0x1::account::Account` resource yet, which \
+                     `account::rotate_authentication_key_from_public_key` needs, and a \
+                     transaction with `--replay-protection-type nonce` does not create it. Rotate \
+                     with `--replay-protection-type seqnum`, which creates it",
+                    address
+                )))
+            },
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// The `account::rotate_authentication_key` payload, with the rotation proof challenge

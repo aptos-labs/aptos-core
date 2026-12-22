@@ -20,6 +20,15 @@ async fn test_rotate_ed25519_to_pq_key_and_back() {
 }
 
 #[tokio::test]
+async fn test_orderless_rotation_refused_without_account_resource() {
+    let swarm = SwarmBuilder::new_local(1).with_aptos().build().await;
+    let mut info = swarm.aptos_public_info();
+    for key_type in &PQ_KEY_TYPES {
+        orderless_rotation_needs_account_resource(&mut info, key_type).await;
+    }
+}
+
+#[tokio::test]
 async fn test_rotate_to_pq_key_refused_while_disabled() {
     let swarm = SwarmBuilder::new_local(1)
         .with_init_genesis_config(Arc::new(|conf| {
@@ -124,6 +133,45 @@ async fn assert_key_lost_account(info: &AptosPublicInfo, key_file: &str, address
         error.contains(&expected),
         "`aptos {init_with_account}`: {error}"
     );
+}
+
+/// Funds a new Ed25519 key's address without creating its `Account` resource, as for a
+/// stateless account (AIP-115). Has the CLI refuse to rotate it to a `key_type` key in an
+/// orderless transaction, which could not create the resource, without submitting it. Then
+/// rotates it with a sequence number, whose transaction creates the resource.
+async fn orderless_rotation_needs_account_resource(
+    info: &mut AptosPublicInfo,
+    key_type: &PqKeyType,
+) {
+    let name = key_type.name;
+    let key_dir = TempDir::new().unwrap();
+    let ed25519_key = generate_ed25519_key(&key_dir, "ed25519").await;
+    let address = ed25519_key.auth_key.account_address();
+    info.mint(address, 10_000_000_000).await.unwrap();
+    assert!(!has_account_resource(info, address).await, "{name}");
+
+    let new_key = generate_pq_key(&key_dir, key_type).await;
+    let args = format!(
+        "{} --replay-protection-type nonce",
+        rotate_args(info, &ed25519_key.file, address, &new_key.file)
+    );
+    let error = try_run(&args).await.expect_err(name);
+    assert!(
+        error.contains("--replay-protection-type seqnum"),
+        "{name}: {error}"
+    );
+    assert!(!has_account_resource(info, address).await, "{name}");
+
+    let rotation = format!("rotation to {name} with a sequence number");
+    rotate(info, address, &ed25519_key, &new_key, &rotation).await;
+}
+
+/// Whether the account at `address` has an `Account` resource.
+async fn has_account_resource(info: &AptosPublicInfo, address: AccountAddress) -> bool {
+    info.client()
+        .get_account_resource(address, "0x1::account::Account")
+        .await
+        .is_ok()
 }
 
 /// Has the CLI refuse to rotate a new Ed25519 account to a `key_type` key while its
