@@ -1,6 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+mod multi_key;
 mod single_key;
 
 use crate::{
@@ -46,6 +47,7 @@ use bip39::{Language, Mnemonic, Seed};
 use ed25519_dalek_bip32::{DerivationPath, ExtendedSecretKey};
 use keyless::FederatedKeylessPublicKey;
 use lazy_static::lazy_static;
+pub use multi_key::MultiKeyAccountKey;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 pub use single_key::{SingleKeyAccountKey, SingleKeyPrivateKey};
@@ -75,6 +77,7 @@ lazy_static! {
 enum LocalAccountAuthenticator {
     PrivateKey(AccountKey),
     SingleKey(SingleKeyAccountKey),
+    MultiKey(MultiKeyAccountKey),
     Keyless(KeylessAccount),
     FederatedKeyless(FederatedKeylessAccount),
     Abstraction(AbstractedAccount), // TODO: Add support for keyless authentication
@@ -89,6 +92,10 @@ impl LocalAccountAuthenticator {
                 .expect("Signing a txn can't fail")
                 .into_inner(),
             LocalAccountAuthenticator::SingleKey(key) => {
+                let authenticator = key.sign(&txn).expect("Signing a txn can't fail");
+                SignedTransaction::new_single_sender(txn, authenticator)
+            },
+            LocalAccountAuthenticator::MultiKey(key) => {
                 let authenticator = key.sign(&txn).expect("Signing a txn can't fail");
                 SignedTransaction::new_single_sender(txn, authenticator)
             },
@@ -119,6 +126,9 @@ impl LocalAccountAuthenticator {
                     .expect("Signing a txn can't fail"),
             ),
             LocalAccountAuthenticator::SingleKey(key) => {
+                key.sign(message).expect("Signing a txn can't fail")
+            },
+            LocalAccountAuthenticator::MultiKey(key) => {
                 key.sign(message).expect("Signing a txn can't fail")
             },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
@@ -198,6 +208,19 @@ pub fn get_paired_fa_metadata_address(coin_type_name: &MoveStructTag) -> Account
 }
 
 impl LocalAccount {
+    /// Create an account whose transactions are signed by locally held MultiKey keys.
+    pub fn new_multi_key(
+        address: AccountAddress,
+        key: MultiKeyAccountKey,
+        sequence_number: u64,
+    ) -> Self {
+        Self {
+            address,
+            auth: LocalAccountAuthenticator::MultiKey(key),
+            sequence_number: AtomicU64::new(sequence_number),
+        }
+    }
+
     /// Create a new representation of an account locally. Note: This function
     /// does not actually create an account on the Aptos blockchain, just a
     /// local representation.
@@ -527,7 +550,9 @@ impl LocalAccount {
     pub fn private_key(&self) -> &Ed25519PrivateKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.private_key(),
-            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
+            LocalAccountAuthenticator::SingleKey(_) | LocalAccountAuthenticator::MultiKey(_) => {
+                panic!("{}", NOT_ED25519)
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -538,7 +563,9 @@ impl LocalAccount {
     pub fn public_key(&self) -> &Ed25519PublicKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.public_key(),
-            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
+            LocalAccountAuthenticator::SingleKey(_) | LocalAccountAuthenticator::MultiKey(_) => {
+                panic!("{}", NOT_ED25519)
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -550,6 +577,7 @@ impl LocalAccount {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.authentication_key(),
             LocalAccountAuthenticator::SingleKey(key) => key.authentication_key(),
+            LocalAccountAuthenticator::MultiKey(key) => key.authentication_key(),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 keyless_account.authentication_key()
             },
@@ -565,6 +593,7 @@ impl LocalAccount {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::SingleKey(key) => Some(key.authentication_key()),
+            LocalAccountAuthenticator::MultiKey(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 Some(keyless_account.authentication_key())
             },
@@ -584,7 +613,9 @@ impl LocalAccount {
     pub fn auth(&self) -> Auth<'_> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Auth::Ed25519(key.private_key()),
-            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
+            LocalAccountAuthenticator::SingleKey(_) | LocalAccountAuthenticator::MultiKey(_) => {
+                panic!("{}", NOT_ED25519)
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
@@ -629,7 +660,9 @@ impl LocalAccount {
     pub fn rotate_key<T: Into<AccountKey>>(&mut self, new_key: T) -> AccountKey {
         match &mut self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => std::mem::replace(key, new_key.into()),
-            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
+            LocalAccountAuthenticator::SingleKey(_) | LocalAccountAuthenticator::MultiKey(_) => {
+                panic!("{}", NOT_ED25519)
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),

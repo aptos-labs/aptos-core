@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::{AccountPrivateKey, AccountPublicKey, ProfileConfig};
+use crate::{
+    AccountPrivateKey, AccountPublicKey, ProfileAuthentication, ProfileConfig, ProfileSigner,
+    ProfileSignerSource,
+};
 use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey, ValidCryptoMaterialStringExt};
 use indoc::{formatdoc, indoc};
 use move_core_types::account_address::AccountAddress;
@@ -88,4 +91,108 @@ fn legacy_bare_hex_ed25519_profile_parses() {
         Some(AccountPublicKey::Ed25519(public_key))
     );
     assert_eq!(parsed.account, Some(account));
+}
+
+#[test]
+fn documented_profile_examples_parse_validate_and_round_trip() {
+    let yaml = include_str!("profile_examples.yaml");
+    let config: crate::CliConfig = serde_yaml::from_str(yaml).unwrap();
+    let profiles = config.profiles.as_ref().unwrap();
+    assert_eq!(profiles.len(), 6);
+    for profile in profiles.values() {
+        profile.validate().unwrap();
+    }
+    let before = serde_yaml::to_value(&config).unwrap();
+    let round_trip: crate::CliConfig =
+        serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+    assert_eq!(before, serde_yaml::to_value(&round_trip).unwrap());
+}
+
+#[test]
+fn explicit_schemes_round_trip_with_partial_signers() {
+    let mut generator = aptos_keygen::KeyGen::from_seed([9; 32]);
+    let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let ed_public = ed.public_key();
+    let pq = AccountPrivateKey::SlhDsaSha2_128s(generator.generate_slh_dsa_sha2_128s_private_key());
+    let pq_public = pq.public_key();
+    let ed2 = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let legacy_auth = ProfileAuthentication::Ed25519 {
+        public_key: ed_public.clone(),
+    }
+    .authentication_key()
+    .unwrap();
+    let single_auth = ProfileAuthentication::SingleKey {
+        public_key: ed_public.clone(),
+    }
+    .authentication_key()
+    .unwrap();
+    assert_ne!(legacy_auth, single_auth);
+    let schemes = vec![
+        ProfileAuthentication::Ed25519 {
+            public_key: ed_public.clone(),
+        },
+        ProfileAuthentication::SingleKey {
+            public_key: ed_public.clone(),
+        },
+        ProfileAuthentication::MultiEd25519 {
+            public_keys: vec![ed_public.clone(), ed2.public_key()],
+            threshold: 2,
+        },
+        ProfileAuthentication::MultiKey {
+            public_keys: vec![ed_public, pq_public],
+            threshold: 2,
+        },
+    ];
+    for authentication in schemes {
+        let profile = ProfileConfig {
+            account: Some(AccountAddress::ONE),
+            authentication: Some(authentication),
+            ..ProfileConfig::default()
+        };
+        profile.validate().unwrap();
+        let yaml = serde_yaml::to_string(&profile).unwrap();
+        let parsed: ProfileConfig = serde_yaml::from_str(&yaml).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            serde_yaml::to_value(&parsed).unwrap(),
+            serde_yaml::to_value(&profile).unwrap()
+        );
+    }
+    let profile = ProfileConfig {
+        account: Some(AccountAddress::ONE),
+        authentication: Some(ProfileAuthentication::MultiKey {
+            public_keys: vec![ed.public_key(), pq.public_key()],
+            threshold: 2,
+        }),
+        signers: vec![ProfileSigner {
+            public_key_index: 0,
+            source: ProfileSignerSource::LocalKey { private_key: ed },
+        }],
+        ..ProfileConfig::default()
+    };
+    profile.validate().unwrap(); // One local signer of a 2-of-2 account.
+    assert!(!format!("{profile:?}").contains("ed25519-priv-"));
+}
+
+#[test]
+fn explicit_profile_rejects_invalid_bindings_and_legacy_conflicts() {
+    let mut generator = aptos_keygen::KeyGen::from_seed([10; 32]);
+    let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let other = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let mut profile = ProfileConfig {
+        account: Some(AccountAddress::ONE),
+        authentication: Some(ProfileAuthentication::Ed25519 {
+            public_key: ed.public_key(),
+        }),
+        signers: vec![ProfileSigner {
+            public_key_index: 0,
+            source: ProfileSignerSource::LocalKey { private_key: other },
+        }],
+        ..ProfileConfig::default()
+    };
+    assert!(profile.validate().is_err());
+    profile.signers.clear();
+    profile.validate().unwrap();
+    profile.private_key = Some(ed);
+    assert!(profile.validate().is_err());
 }
