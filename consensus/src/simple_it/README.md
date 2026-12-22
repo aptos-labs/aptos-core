@@ -1,0 +1,84 @@
+# Simple-IT in Forge
+
+This experiment replaces the round manager on a fresh, equal-stake validator swarm.
+Only a binary built with both `simple-it` and `failpoints` may enable
+`consensus.simple_it_checkpoint_blocks`. The default is off. The experiment is
+unsuitable for an existing chain.
+
+## What decides block order
+
+The implementation follows the non-speculative protocol in figures 2 and 4 of
+[Simple-IT](https://arxiv.org/abs/2606.14404). It uses Aptos validator network
+peer authentication. No forwarded message carries a transferable vote.
+
+* The proposer rotates once per round. The leader sends the proposal body once.
+  ECHO and READY carry its hash. A process sends READY on 27 matching ECHOs
+  or 14 matching READYs in the 40-validator suite. Delivery requires 27 READYs
+  and the matching proposal body. A relay may supply a missing body, never the
+  leader's authority to start an ECHO.
+* A safe proposal extends a safe parent and skips only disabled rounds. The
+  process votes COMMIT once or raises a timeout once. It advances on a safe
+  proposal or a disabled round. A later COMMIT quorum can order ancestors.
+* A process sends ACCEPT for a timeout after 27 timeout votes or 14 ACCEPTs.
+  It disables the round after 27 ACCEPTs. The timeout and COMMIT sender sets
+  count unique authenticated peers.
+* The execution pipeline uses unsigned parent and order descriptors locally.
+  These have no certificate authority. The node never relaxes QC signature
+  verification. The actual executed LedgerInfo still needs an ordinary BLS
+  quorum for storage and state sync.
+
+## Checkpoints
+
+Each validator generates a fresh private SLH-DSA-SHA2-192s key from OS entropy.
+Its BLS key binds the SLH verification key, validator address, epoch and epoch
+genesis ID. After execution commits, each validator signs a domain-separated
+digest of the epoch genesis ID and the LedgerInfo at the selected chain height.
+This schedule counts committed ancestors and excludes skipped rounds. Signing
+runs on a blocking worker with a bounded queue.
+
+Three rotating collectors receive shares. A certificate is counted once per
+collector after it has committed the matching ledger and obtained 27 distinct
+valid shares. Metrics sum collector observations, so they do not count unique
+checkpoint heights. Checkpoint traffic includes the key binding. Recent shares
+are in memory. The experiment does not serve archival proofs or rely on
+checkpoint delivery for ordering.
+
+## Recovery and limits
+
+The fault injection drops inbound consensus messages through the existing
+`consensus::process::any` failpoint. The lagging validator requests the original
+senders' signals and missing bodies. For longer gaps it can follow a contiguous
+chain from its ordered root to a verified executed LedgerInfo. It verifies the
+links, payloads and terminal proof before importing the chain. This path
+depends on BLS. History is bounded to 1,536 ordered blocks. There is no
+unbounded recovery guarantee.
+
+The suite uses proof-backed or inline Quorum Store batches, disables optimistic
+batch inclusion and spans one epoch. It does not test stake changes, arbitrary
+Byzantine payloads, individual slashing evidence, or persistent restart
+recovery. A local marker prevents restarting the experimental signer in the
+same epoch with lost vote history. A production design would need a durable
+protocol journal, independently registered post-quantum keys, post-quantum
+channel authentication and a verified checkpoint recovery protocol.
+
+## Reproduce
+
+```sh
+cargo test -p aptos-consensus --lib --features simple-it,failpoints simple_it
+cargo test -p aptos-forge-cli simple_it_isolated_helm_config
+LOCAL_SWARM_NODE_FEATURES=failpoints,simple-it,smoke-test cargo test -p smoke-test --lib simple_it_recovers_missing_validator -- --ignored --nocapture
+```
+
+Build the Forge validator with `failpoints,simple-it`. Use 40 validators, zero
+full nodes, a 390-second duration and the matching runner image.
+
+| Forge suite | Checkpoint interval in blocks | Inbound faults |
+| --- | ---: | --- |
+| `simple_it_40` | 8 | 13 rotating every 53 seconds |
+| `simple_it_40_16` | 16 | 13 rotating every 53 seconds |
+| `simple_it_40_healthy` | 8 | None |
+
+Report compressed consensus bytes separately from serialized per-message
+counts. The latter include Simple-IT repairs and checkpoint signatures.
+Compare throughput, committed cadence, longest stall and catch-up alongside
+egress. A low byte count during a stalled chain is not a performance win.

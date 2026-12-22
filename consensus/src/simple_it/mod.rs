@@ -27,7 +27,8 @@ use aptos_consensus_types::{
     block::Block,
     block_data::{BlockData, BlockType},
     common::Author,
-    proof_of_store::ProofCache,
+    payload_pull_params::{OptQSPayloadPullParams, PerBatchKindTxnLimits},
+    proof_of_store::{BatchKind, ProofCache},
     quorum_cert::QuorumCert,
     vote_data::VoteData,
     wrapped_ledger_info::WrappedLedgerInfo,
@@ -50,6 +51,23 @@ use std::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
+// ProofManager chooses the V2 wire format only when pull parameters
+// are supplied. Exclude all authors from the optimistic (unproven) pass
+// while allowing the ordinary proof and inline passes to keep V2 data.
+pub(crate) struct ProvenBatches(pub Vec<Author>);
+impl crate::liveness::proposal_status_tracker::TOptQSPullParamsProvider for ProvenBatches {
+    fn get_params(&self) -> Option<OptQSPayloadPullParams> {
+        Some(OptQSPayloadPullParams {
+            exclude_authors: self.0.iter().copied().collect(),
+            minimum_batch_age_usecs: 0,
+            enable_opt_qs_v2_payload: true,
+            per_kind_txn_limits: PerBatchKindTxnLimits::new(
+                [(BatchKind::Encrypted, 0)].into_iter().collect(),
+            ),
+        })
+    }
+}
+
 pub(crate) type Inbox = mpsc::Sender<(Author, Message)>;
 const HISTORY: usize = 1536;
 const WINDOW: u64 = 32;
@@ -68,6 +86,8 @@ enum Body {
     Replay,
     Fetch(HashValue),
     Data(Box<BlockData>),
+    Probe(u64),
+    Ahead(u64),
     Sync(u64),
     History(Vec<BlockData>, Box<LedgerInfoWithSignatures>),
     Checkpoint(Box<checkpoint::Share>),
@@ -86,7 +106,9 @@ impl Message {
             Body::Vote(Signal::Timeout) => "SimpleITTimeout",
             Body::Vote(Signal::Accept) => "SimpleITAccept",
             Body::Checkpoint(_) => "SimpleITCheckpoint",
-            Body::Replay | Body::Fetch(_) | Body::Sync(_) => "SimpleITRequest",
+            Body::Probe(_) | Body::Ahead(_) | Body::Replay | Body::Fetch(_) | Body::Sync(_) => {
+                "SimpleITRequest"
+            },
             Body::Data(_) | Body::History(..) => "SimpleITRepair",
         }
     }
@@ -537,6 +559,22 @@ impl Engine {
             return Ok(());
         }
         match msg.body {
+            Body::Probe(after) => {
+                let tip = self.store.commit_root().round();
+                if tip > after {
+                    self.net
+                        .send(self.wire(r, Body::Ahead(tip)), vec![peer])
+                        .await;
+                }
+            },
+            Body::Ahead(tip) => {
+                // Do not stream history to a node while its inbound link is down.
+                if tip > root && r == self.current {
+                    self.net
+                        .send(self.wire(r, Body::Sync(root)), vec![peer])
+                        .await;
+                }
+            },
             Body::Sync(after) => self.serve(peer, after).await,
             Body::History(chain, proof) => {
                 if r > root {
@@ -632,7 +670,7 @@ impl Engine {
         let peer = self.peers[self.retry % self.peers.len()];
         if peer != self.net.author() {
             self.net
-                .send(self.wire(r, Body::Sync(root)), vec![peer])
+                .send(self.wire(r, Body::Probe(root)), vec![peer])
                 .await;
         }
         for (&k, slot) in self.slots.range(root + 1..=r) {

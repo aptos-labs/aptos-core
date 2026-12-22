@@ -1087,6 +1087,17 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             encrypted_txn_limit,
         ));
 
+        #[cfg(feature = "simple-it")]
+        let opt_qs_payload_param_provider: Arc<
+            dyn crate::liveness::proposal_status_tracker::TOptQSPullParamsProvider,
+        > = if self.config.simple_it_checkpoint_blocks.is_some() {
+            Arc::new(crate::simple_it::ProvenBatches(
+                epoch_state.verifier.get_ordered_account_addresses(),
+            ))
+        } else {
+            opt_qs_payload_param_provider
+        };
+
         info!(epoch = epoch, "Create ProposalGenerator");
         let max_sending_block_txns_after_filtering = if self.config.enable_optimistic_proposal_tx {
             self.config.max_sending_opt_block_txns_after_filtering
