@@ -181,12 +181,7 @@ pub enum FeatureFlag {
     EnableMonoMove,
     CheckFunctionTypeAbilities,
     DisableEagerModuleInitialization,
-<<<<<<< HEAD
-=======
-    CheckPhantomParamsBehindReferences,
-    CheckBorrowFieldHandleShape,
     MlDsa44Signature,
->>>>>>> aab6ff7436 ([vm] Feature-gate ML-DSA-44 authenticators)
 }
 
 fn generate_features_blob(writer: &CodeWriter, data: &[u64]) {
@@ -479,16 +474,7 @@ impl From<FeatureFlag> for AptosFeatureFlag {
             FeatureFlag::DisableEagerModuleInitialization => {
                 AptosFeatureFlag::DISABLE_EAGER_MODULE_INITIALIZATION
             },
-<<<<<<< HEAD
-=======
-            FeatureFlag::CheckPhantomParamsBehindReferences => {
-                AptosFeatureFlag::CHECK_PHANTOM_PARAMS_BEHIND_REFERENCES
-            },
-            FeatureFlag::CheckBorrowFieldHandleShape => {
-                AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE
-            },
             FeatureFlag::MlDsa44Signature => AptosFeatureFlag::ML_DSA_44_SIGNATURE,
->>>>>>> aab6ff7436 ([vm] Feature-gate ML-DSA-44 authenticators)
         }
     }
 }
@@ -708,16 +694,7 @@ impl From<AptosFeatureFlag> for FeatureFlag {
             AptosFeatureFlag::DISABLE_EAGER_MODULE_INITIALIZATION => {
                 FeatureFlag::DisableEagerModuleInitialization
             },
-<<<<<<< HEAD
-=======
-            AptosFeatureFlag::CHECK_PHANTOM_PARAMS_BEHIND_REFERENCES => {
-                FeatureFlag::CheckPhantomParamsBehindReferences
-            },
-            AptosFeatureFlag::CHECK_BORROW_FIELD_HANDLE_SHAPE => {
-                FeatureFlag::CheckBorrowFieldHandleShape
-            },
             AptosFeatureFlag::ML_DSA_44_SIGNATURE => FeatureFlag::MlDsa44Signature,
->>>>>>> aab6ff7436 ([vm] Feature-gate ML-DSA-44 authenticators)
         }
     }
 }
