@@ -153,3 +153,15 @@ fn reward_skew_does_not_change_four_validator_quorums() {
         assert_eq!(count <= 1, power * 3 < total);
     }
 }
+
+#[kani::proof]
+fn sync_only_forward_within_one_epoch() {
+    let (local, target) = (kani::any::<u64>(), kani::any::<u64>());
+    let (count, ends) = (kani::any::<usize>(), kani::any::<bool>());
+    let sync = rules::use_state_sync(local, target, count, ends);
+    let gap = u128::from(target).saturating_sub(u128::from(local));
+    assert_eq!(
+        sync,
+        !ends && count > 0 && gap > 0 && (gap >= 50_000 || count >= 128)
+    );
+}

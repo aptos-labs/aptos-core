@@ -19,6 +19,7 @@ use crate::{
     },
     network::NetworkSender,
     network_interface::ConsensusMsg,
+    persistent_liveness_storage::RootInfo,
     pq_checkpoint::CommittedBlock,
 };
 use anyhow::{ensure, Result};
@@ -124,7 +125,14 @@ struct Slot {
     proposed: bool,
 }
 
+struct SyncPlan {
+    root: RootInfo,
+    window: Vec<Block>,
+    path: Vec<Block>,
+}
+
 pub(crate) struct Engine {
+    sync_plan: Option<SyncPlan>,
     epoch: Arc<EpochState>,
     peers: Vec<Author>,
     leader: Arc<RotatingProposer>,
@@ -193,6 +201,7 @@ impl Engine {
             "[SimpleIT] starting Forge ordering"
         );
         Ok(Self {
+            sync_plan: None,
             epoch,
             leader: Arc::new(RotatingProposer::new(peers.clone(), 1)),
             peers,
@@ -383,17 +392,21 @@ impl Engine {
             ),
         );
         self.store.send_for_execution(proof).await?;
-        for block in path.into_iter().rev() {
+        self.record_path(path.into_iter().rev(), tip.round(), "ordered");
+        Ok(())
+    }
+
+    fn record_path(&mut self, path: impl Iterator<Item = Block>, tip: u64, event: &str) {
+        for block in path {
             self.height += 1;
             self.history.insert(block.round(), (self.height, block));
-            count("ordered");
+            count(event);
         }
         while self.history.len() > HISTORY {
             self.history.pop_first();
         }
         // Retain our own signals for recently disconnected peers.
-        self.slots = self.slots.split_off(&tip.round().saturating_sub(WINDOW));
-        Ok(())
+        self.slots = self.slots.split_off(&tip.saturating_sub(WINDOW));
     }
 
     async fn drive(&mut self) -> Result<()> {
@@ -472,10 +485,14 @@ impl Engine {
         let cert = self.store.highest_commit_cert();
         let round = cert.commit_info().round();
         if round > 0 && !self.proofs.contains_key(&round) {
-            self.proofs.insert(round, cert.ledger_info().clone());
-            while self.proofs.len() > HISTORY {
-                self.proofs.pop_first();
-            }
+            self.retain_proof(cert.ledger_info().clone());
+        }
+    }
+
+    fn retain_proof(&mut self, proof: LedgerInfoWithSignatures) {
+        self.proofs.insert(proof.commit_info().round(), proof);
+        while self.proofs.len() > HISTORY {
+            self.proofs.pop_first();
         }
     }
 
@@ -502,6 +519,12 @@ impl Engine {
                 .await;
             return;
         }
+        // Keep long repairs in one authenticated segment when possible.
+        let budget = if round.saturating_sub(after) >= 64 {
+            16_000_000
+        } else {
+            2_000_000
+        };
         let mut bytes = 0usize;
         let mut chain = vec![];
         let mut end = None;
@@ -513,14 +536,14 @@ impl Engine {
                 return;
             }
             bytes = bytes.saturating_add(bcs::serialized_size(block).unwrap_or(usize::MAX));
-            if bytes > 2_000_000 && end.is_some() {
+            if bytes > budget && end.is_some() {
                 break;
             }
             chain.push(block.block_data().clone());
             if let Some(proof) = self.proofs.get(&r) {
                 end = Some((chain.len(), proof));
             }
-            if bytes > 5_000_000 {
+            if bytes > budget.max(5_000_000) {
                 break;
             }
         }
@@ -530,8 +553,10 @@ impl Engine {
                 proof.commit_info().round(),
                 Body::History(chain, Box::new(proof.clone())),
             );
-            self.last_reply.insert(peer, Instant::now());
-            self.net.send(msg, vec![peer]).await;
+            if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
+                self.last_reply.insert(peer, Instant::now());
+                self.net.send(msg, vec![peer]).await;
+            }
         }
     }
 
@@ -569,6 +594,26 @@ impl Engine {
             expected.certified_block().match_ordered_only(tip),
             "history not covered by proof"
         );
+        if rules::use_state_sync(
+            self.store.highest_commit_cert().commit_info().version(),
+            tip.version(),
+            blocks.len(),
+            proof.ledger_info().ends_epoch(),
+        ) {
+            // Missing window ancestry is still safe to replay before abort.
+            if let Ok((root, window)) =
+                self.store
+                    .simple_it_window(&proof, (*expected).clone(), &blocks)
+            {
+                self.sync_plan = Some(SyncPlan {
+                    root,
+                    window,
+                    path: blocks,
+                });
+                return Ok(());
+            }
+            count("sync_window_unavailable");
+        }
         for block in &blocks {
             self.insert(block).await?;
         }
@@ -576,13 +621,40 @@ impl Engine {
         if tip.round() >= self.current {
             self.advance(tip.round() + 1);
         }
-        self.proofs.insert(tip.round(), proof.clone());
+        self.retain_proof(proof.clone());
         let net = self.net.clone();
         tokio::spawn(async move {
             net.send_commit_proof(proof).await;
         });
         count("recovered");
         Ok(())
+    }
+
+    fn finish_sync(&mut self, plan: SyncPlan, interval: u64) {
+        let proof = plan.root.commit_cert.ledger_info();
+        let tip = proof.commit_info().round();
+        // No local execution callbacks for this prefix. Keep the height
+        // schedule aligned without signing skipped checkpoint statements.
+        let before = self.height / interval;
+        self.record_path(plan.path.into_iter(), tip, "state_synced_blocks");
+        for _ in before..self.height / interval {
+            count("state_sync_skipped_checkpoint");
+        }
+        // The rebuilt tree no longer contains speculative descendants.
+        // Revalidate and reinsert them in drive(). Keep all send locks.
+        for (_, slot) in self
+            .slots
+            .range_mut((std::ops::Bound::Excluded(tip), std::ops::Bound::Unbounded))
+        {
+            slot.state.safe = false;
+        }
+        self.retain_proof(proof.clone());
+        if tip >= self.current {
+            self.advance(tip + 1);
+        }
+        self.execution_progress = (tip, Instant::now());
+        count("state_synced");
+        count("recovered");
     }
 
     async fn process(
@@ -636,6 +708,7 @@ impl Engine {
                 }
             },
             Body::History(chain, proof) => {
+                ensure!(r == proof.commit_info().round(), "wrong history round");
                 if r > root {
                     self.recover(chain, *proof).await?;
                 }
@@ -798,6 +871,24 @@ impl Engine {
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            // Once aborted, the old tree can never be used for voting or
+            // execution. Retry only the pinned, independently verified target.
+            // Let an in-flight database operation finish before epoch shutdown.
+            if let Some(plan) = self.sync_plan.take() {
+                if let Err(e) = self.store.sync_simple_it(&plan.root, &plan.window).await {
+                    count("state_sync_retry");
+                    warn!(error=?e, "[SimpleIT] retrying certified state sync");
+                    self.sync_plan = Some(plan);
+                    tokio::select! {
+                        close = &mut stop => {
+                            if let Ok(ack) = close { let _ = ack.send(()); }
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+                self.finish_sync(plan, interval);
+            }
             tokio::select! {
                 close=&mut stop => {
                     if let Ok(ack)=close {let _=ack.send(());}
@@ -830,6 +921,9 @@ impl Engine {
                         debug!(error=?e,"[SimpleIT] rejected message");
                     }
                 }
+            }
+            if self.sync_plan.is_some() {
+                continue;
             }
             if let Err(e) = self.drive().await {
                 count("drive_error");

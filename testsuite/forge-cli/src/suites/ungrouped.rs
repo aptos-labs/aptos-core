@@ -608,6 +608,22 @@ impl NetworkTest for ReportSimpleIt {
                 "missing {name} events"
             );
         }
+        // State sync moves traffic out of the consensus protocols. Report
+        // all storage RPC requests and replies separately, including baseline
+        // polling that would occur even without a large repair.
+        let storage_query = r#"sum(aptos_network_app_outbound_traffic_sum{role="validator",metric="size",protocol_id="StorageServiceRpc"})"#;
+        let storage = swarm
+            .read()
+            .await
+            .query_metrics(storage_query, None, None)
+            .await?;
+        if let Some(sample) = storage.as_instant().and_then(|v| v.first()) {
+            ctx.report_text(format!(
+                "Encoded validator storage RPC outbound bytes total={:.0}",
+                sample.sample().value()
+            ))
+            .await;
+        }
         // A larger recovery buffer must not mask sustained signing lag.
         // Check each validator against the previous queue capacity even
         // when a validator has yet to finish its first signature.

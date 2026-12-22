@@ -73,6 +73,24 @@ execution proof. The receiver requires a local block ID match and verifies
 the signatures. History is bounded to 1,536 ordered blocks. There is no
 unbounded recovery guarantee.
 
+A same-epoch repair spanning at least 50,000 ledger versions or 128
+blocks can use Aptos state sync after the signed tip and the complete
+ancestry have passed validation. Small segments, epoch-ending targets
+and segments missing the execution window use ordinary replay. The
+sender aims for 2 MB per segment or 16 MB for a gap of 64 rounds or
+more, with a 32 MiB serialized ceiling. The window is reconstructed
+before aborting execution. After abort the actor retries only that
+target and suspends voting until the local LedgerInfo and accumulator
+match. An operation that never returns can stall epoch shutdown.
+
+State sync counts the imported blocks toward checkpoint height but does
+not produce local signatures for them. The metric
+`state_sync_skipped_checkpoint` counts those height boundaries per node.
+The signed-job backlog excludes them. Other local commits still depend on
+delivery of their execution callbacks. A gap can reduce checkpoint coverage.
+Report validator storage RPC traffic alongside consensus bytes, since
+state sync can shift traffic between the two protocols.
+
 The suite uses proof-backed or inline Quorum Store batches, disables optimistic
 batch inclusion and uses a one-hour epoch after initial reconfiguration.
 A lagging validator seeing a newer epoch requests an ordinary epoch proof.

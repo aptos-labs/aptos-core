@@ -47,7 +47,7 @@ can prevent progress indefinitely.
 
 | Check | Coverage | Boundary |
 | --- | --- | --- |
-| Kani in `kani.rs` | Eight harnesses import the runtime `rules.rs` by path. They check send locks, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards and voting-power admission. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The Rust stake check covers four validators with 0–255 units each. A separate full-width Kani run did not finish. Send, network and storage effects are outside Kani. |
+| Kani in `kani.rs` | Nine harnesses import the runtime `rules.rs` by path. They check send locks, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold and voting-power admission. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The Rust stake check covers four validators with 0–255 units each. A separate full-width Kani run did not finish. Send, network and storage effects are outside Kani. |
 | Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
 | Z3 in `check.py` | Inductive counter invariants for arbitrary f ≥ 1, pairwise disagreement, prefix and repair lemmas, conditional progress and counterexamples to stronger claims. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
 | State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
@@ -89,6 +89,25 @@ the epoch-change implementation or assume general weighted committees.
    an honest signer who had already ordered the bad prefix. This is impossible
    under the execution-signing assumption. A proof-only response must match
    an already ordered block. The Rust actor checks signatures separately.
+
+## State sync and retries
+
+The actor selects a single validated target beyond its ordered prefix.
+The execution proxy records a completed logical time only after sync and
+executor reset succeed. A storage read error can leave logical time at
+the target while the old tree remains unusable. The next attempt can
+skip the transfer but must still pass the ledger and accumulator checks.
+The Z3 model checks these transitions, monotonicity and conditional
+activation given eventual success. It also checks that splitting a
+verified path preserves the number of skipped checkpoint heights.
+The Rust threshold check in Kani covers full-width versions and block counts.
+
+These checks assume one pinned target, preserved voting locks, agreement
+on the authenticated chain, correct state sync and no rollback. They do
+not prove that network calls return, that storage always makes progress,
+or that the async implementation maintains those assumptions. The long
+swarm test injects a failure before the first transfer and checks the
+accumulator after catch-up. It does not model a mid-write crash.
 
 ## Progress argument and limits
 

@@ -190,10 +190,6 @@ impl StateComputer for ExecutionProxy {
         let target_logical_time =
             LogicalTime::new(target.ledger_info().epoch(), target.ledger_info().round());
 
-        // Before state synchronization, we have to call finish() to free the
-        // in-memory SMT held by BlockExecutor to prevent a memory leak.
-        self.executor.finish();
-
         // The pipeline phase already committed beyond the target block timestamp, just return.
         if *latest_logical_time >= target_logical_time {
             warn!(
@@ -202,6 +198,10 @@ impl StateComputer for ExecutionProxy {
             );
             return Ok(());
         }
+
+        // Before state synchronization, we have to call finish() to free the
+        // in-memory SMT held by BlockExecutor to prevent a memory leak.
+        self.executor.finish();
 
         // This is to update QuorumStore with the latest known commit in the system,
         // so it can set batches expiration accordingly.
@@ -228,14 +228,15 @@ impl StateComputer for ExecutionProxy {
             self.state_sync_notifier.sync_to_target(target).await
         );
 
-        // Update the latest logical time
-        *latest_logical_time = target_logical_time;
-
         // Similarly, after state synchronization, we have to reset the cache of
         // the BlockExecutor to guarantee the latest committed state is up to date.
         self.executor.reset()?;
 
-        // Return the result
+        // A failed attempt must not make the same target look committed
+        // on retry. Publish progress only after both sync and reset succeed.
+        if result.is_ok() {
+            *latest_logical_time = target_logical_time;
+        }
         result.map_err(|error| {
             let anyhow_error: anyhow::Error = error.into();
             anyhow_error.into()

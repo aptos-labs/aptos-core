@@ -91,7 +91,8 @@ async fn simple_it_recovers_missing_validator() {
 }
 
 /// Hold the peer offline beyond a 60s batch TTL plus the old 60s GC buffer.
-/// The missing transactions must remain fetchable through the proof signers.
+/// The first state sync attempt must fail. A retry must install the same
+/// certified prefix and allow the returning validator to continue execution.
 #[tokio::test]
 #[ignore = "requires a Simple-IT validator and over two minutes of isolation"]
 async fn simple_it_repairs_expired_batches() {
@@ -129,12 +130,18 @@ async fn simple_it_isolation(extra_delay: Duration) {
         .into_inner()
         .version;
     assert!(target > before);
+    if !extra_delay.is_zero() {
+        client
+            .set_failpoint("consensus::sync_to_target".into(), "1*return".into())
+            .await
+            .unwrap();
+    }
     client
         .set_failpoint(failure, "off".to_string())
         .await
         .unwrap();
     swarm
-        .wait_for_all_nodes_to_catchup(Duration::from_secs(90))
+        .wait_for_all_nodes_to_catchup_to_version(target + 10, Duration::from_secs(90))
         .await
         .unwrap();
     let after = client
@@ -144,9 +151,29 @@ async fn simple_it_isolation(extra_delay: Duration) {
         .into_inner()
         .version;
     println!("SimpleIT fault recovery: before={before}, target={target}, after={after}");
-    assert!(after >= target);
-    if !extra_delay.is_zero() {
-        assert!(pq_checkpoint_events(&swarm, peers[3], "recovered").await > 0);
+    assert!(after >= target + 10);
+    let mut expected = None;
+    for peer in &peers {
+        let txn = swarm
+            .validator(*peer)
+            .unwrap()
+            .rest_client()
+            .get_transaction_by_version(target)
+            .await
+            .unwrap()
+            .into_inner();
+        let root = txn.transaction_info().unwrap().accumulator_root_hash;
+        assert_eq!(*expected.get_or_insert(root), root);
+    }
+    let synced = pq_checkpoint_events(&swarm, peers[3], "state_synced_blocks").await;
+    let retries = pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await;
+    println!("SimpleIT identical roots at {target}, synced={synced}, retries={retries}");
+    if extra_delay.is_zero() {
+        assert_eq!(synced, 0);
+    } else {
+        assert!(synced >= 128);
+        assert!(retries >= 1);
+        assert!(pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await > 0);
     }
     // SLH signing runs outside consensus. In debug builds it can finish
     // after ledger catch-up, particularly while compiling other targets.

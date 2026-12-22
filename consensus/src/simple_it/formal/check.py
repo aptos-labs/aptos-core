@@ -254,6 +254,63 @@ def repair():
     )
 
 
+def state_sync():
+    # One certified non-ending target pinned for this attempt and all retries.
+    # Execution can already be at target on a retry after a DB read error.
+    executed, ordered, target, logical = z.Ints("executed ordered target logical")
+    sync_ok, reset_ok, db_ok, accu_ok = z.Bools("sync_ok reset_ok db_ok accu_ok")
+    valid = z.And(
+        0 <= executed,
+        executed <= ordered,
+        ordered < target,
+        0 <= logical,
+        logical <= target,
+    )
+    invoke = logical < target
+    completed = z.Or(z.Not(invoke), z.And(sync_ok, reset_ok))
+    new_logical = z.If(completed, target, logical)
+    resume = z.And(completed, db_ok, accu_ok)
+    new_root = z.If(resume, target, ordered)
+    prove(
+        "failed sync or reset permits retry at the same target",
+        z.And(valid, invoke, z.Or(z.Not(sync_ok), z.Not(reset_ok))),
+        z.And(new_logical < target, new_root == ordered, z.Not(resume)),
+    )
+    prove(
+        "failed storage validation keeps the actor in recovery",
+        z.And(valid, completed, z.Or(z.Not(db_ok), z.Not(accu_ok))),
+        z.And(new_logical == target, new_root == ordered, z.Not(resume)),
+    )
+    prove(
+        "recovery attempts preserve both frontiers",
+        valid,
+        z.And(
+            logical <= new_logical,
+            new_logical <= target,
+            ordered <= new_root,
+            new_root <= target,
+            z.Implies(resume, new_root == new_logical),
+        ),
+    )
+    prove(
+        "an eventually successful retry activates the certified boundary",
+        z.And(valid, sync_ok, reset_ok, db_ok, accu_ok),
+        z.And(resume, new_root == target, new_logical == target),
+    )
+    # Height counts blocks, not rounds. Repeated segments and a single
+    # segment must account for exactly the same missed checkpoints.
+    height, first, second, interval = z.Ints("height first second interval")
+    boundaries = z.And(height >= 0, first > 0, second > 0, interval > 0)
+    start = height / interval
+    mid = (height + first) / interval
+    end = (height + first + second) / interval
+    prove(
+        "splitting a path preserves skipped checkpoint counts",
+        boundaries,
+        z.And(mid >= start, end >= mid, (mid - start) + (end - mid) == end - start),
+    )
+
+
 def signing_pipeline():
     # Start with distinct scheduled digests while this epoch is running.
     # Count only local jobs in the mixed channel. Remote shares may block
@@ -434,6 +491,7 @@ if __name__ == "__main__":
     safety()
     stake()
     repair()
+    state_sync()
     signing_pipeline()
     progress()
     print(f"{checked} non-vacuous obligations proved")

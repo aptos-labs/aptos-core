@@ -114,3 +114,9 @@ pub fn equivalent_quorums(weights: &mut [u64], quorum_power: u128) -> bool {
         && power(&weights[n - 2 * f..]) < quorum_power
         && power(&weights[..2 * f + 1]) >= quorum_power
 }
+
+/// The caller first verifies the full path, terminal execution certificate
+/// and execution window. Small gaps are cheaper to re-execute.
+pub fn use_state_sync(local: u64, target: u64, blocks: usize, ends_epoch: bool) -> bool {
+    !ends_epoch && target > local && blocks > 0 && (target - local >= 50_000 || blocks >= 128)
+}

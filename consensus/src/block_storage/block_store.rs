@@ -635,6 +635,75 @@ impl BlockStore {
         self.pre_commit_status.clone()
     }
 
+    /// Build the execution window before interrupting the old pipeline.
+    /// Simple-IT supplies a verified contiguous path and executed LedgerInfo.
+    /// Its local descriptor only supplies BlockTree metadata. It is never
+    /// persisted as a QC or used to authorize state sync.
+    #[cfg(feature = "simple-it")]
+    pub(crate) fn simple_it_window(
+        &self,
+        proof: &LedgerInfoWithSignatures,
+        descriptor: QuorumCert,
+        path: &[Block],
+    ) -> anyhow::Result<(RootInfo, Vec<Block>)> {
+        let tip = proof.commit_info();
+        ensure!(
+            !proof.ledger_info().ends_epoch()
+                && tip.round() > self.ordered_root().round()
+                && tip.epoch() == self.ordered_root().epoch()
+                && descriptor.certified_block().match_ordered_only(tip)
+                && path.last().is_some_and(|block| block.id() == tip.id()),
+            "invalid Simple-IT state sync boundary"
+        );
+        let mut blocks = path.to_vec();
+        let root = crate::persistent_liveness_storage::LedgerRecoveryData::new(proof.clone())
+            .find_root(&mut blocks, &mut vec![descriptor], true, self.window_size)?;
+        let start = root
+            .window_root_block
+            .as_ref()
+            .map_or(tip.round(), |b| b.round());
+        blocks.retain(|b| b.round() > start);
+        Ok((root, blocks))
+    }
+
+    /// The caller must stay in recovery on error. Aborting a pipeline is
+    /// irreversible even when state sync returns a transient error.
+    #[cfg(feature = "simple-it")]
+    pub(crate) async fn sync_simple_it(
+        &self,
+        root: &RootInfo,
+        window: &[Block],
+    ) -> anyhow::Result<()> {
+        let proof = root.commit_cert.ledger_info();
+        let target = proof.ledger_info();
+        let status = self.pre_commit_status();
+        if let Some(s) = &status {
+            s.lock().pause();
+        }
+        scopeguard::defer! {
+            if let Some(s) = &status {
+                s.lock().resume();
+            }
+        }
+        self.abort_pipeline_for_state_sync().await;
+        self.execution_client.sync_to_target(proof.clone()).await?;
+        let db = self.storage.aptos_db();
+        // Different valid signer subsets may certify the same statement.
+        ensure!(
+            db.get_latest_ledger_info()?.ledger_info() == target,
+            "sync target mismatch"
+        );
+        let metadata: RootMetadata = db.get_accumulator_summary(target.version())?.into();
+        ensure!(
+            metadata.version() == target.version()
+                && metadata.accu_hash == target.commit_info().executed_state_id(),
+            "synced accumulator mismatch"
+        );
+        self.rebuild(root.clone(), metadata, window.to_vec(), vec![])
+            .await;
+        Ok(())
+    }
+
     pub async fn abort_pipeline_for_state_sync(&self) {
         let blocks = self.inner.read().get_all_blocks();
         // the blocks are not ordered by round here, so we need to abort all then wait
