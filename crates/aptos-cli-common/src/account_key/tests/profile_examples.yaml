@@ -1,0 +1,68 @@
+# EXAMPLE KEYS ARE PUBLIC TEST VECTORS. NEVER FUND OR USE THESE ACCOUNTS.
+# The addresses are placeholders, not accounts verified on a network.
+# Explicit authentication profiles below are experimental and cannot yet be
+# used for CLI transaction submission, migration, or safe old-CLI write-back.
+profiles:
+  # Existing format: continues to parse as legacy Ed25519.
+  legacy_ed25519:
+    account: "0x1"
+    private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    public_key: "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+  # Explicit legacy Ed25519: the signer is associated with public key index 0.
+  ed25519:
+    account: "0x2"
+    authentication:
+      type: ed25519
+      public_key: "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    signers:
+      - public_key_index: 0
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+  # Traditional MultiEd25519: 2-of-2 public keys, only the first key is local.
+  multi_ed25519:
+    account: "0x3"
+    authentication:
+      type: multi_ed25519
+      threshold: 2
+      public_keys:
+        - "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        - "ed25519-pub-0x3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    signers:
+      - public_key_index: 0
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+  # SingleKey<Ed25519>: this is a different scheme from legacy Ed25519.
+  single_key:
+    account: "0x4"
+    authentication:
+      type: single_key
+      public_key: "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    signers:
+      - public_key_index: 0
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+  # Hybrid MultiKey: 2-of-2 Ed25519 + SLH-DSA; both keys are local here.
+  multi_key:
+    account: "0x5"
+    authentication:
+      type: multi_key
+      threshold: 2
+      public_keys:
+        - "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        - "slh-dsa-sha2-128s-pub-0x202122232425262728292a2b2c2d2e2f990ce6298792b128846a8e4a3a68954c"
+    signers:
+      - public_key_index: 0
+        source:
+          type: local_key
+          private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+      - public_key_index: 1
+        source:
+          type: local_key
+          private_key: "slh-dsa-sha2-128s-priv-0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"

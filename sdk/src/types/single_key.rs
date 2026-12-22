@@ -4,10 +4,7 @@
 //! Keys of accounts that sign with a `SingleKey` authenticator.
 
 use crate::{
-    crypto::{
-        ed25519, hash::CryptoHash, ml_dsa_44, secp256k1_ecdsa, slh_dsa_sha2_128s, PrivateKey,
-        SigningKey,
-    },
+    crypto::{ed25519, hash::CryptoHash, ml_dsa_44, slh_dsa_sha2_128s, PrivateKey, SigningKey},
     types::transaction::authenticator::{
         AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, SingleKeyAuthenticator,
     },
@@ -19,7 +16,6 @@ use serde::Serialize;
 #[derive(Debug)]
 pub enum SingleKeyPrivateKey {
     Ed25519(ed25519::Ed25519PrivateKey),
-    Secp256k1(secp256k1_ecdsa::PrivateKey),
     SlhDsaSha2_128s(slh_dsa_sha2_128s::PrivateKey),
     MlDsa44(ml_dsa_44::PrivateKey),
 }
@@ -28,7 +24,6 @@ impl SingleKeyPrivateKey {
     pub fn public_key(&self) -> AnyPublicKey {
         match self {
             Self::Ed25519(key) => AnyPublicKey::ed25519(key.public_key()),
-            Self::Secp256k1(key) => AnyPublicKey::secp256k1_ecdsa(key.public_key()),
             Self::SlhDsaSha2_128s(key) => AnyPublicKey::slh_dsa_sha2_128s(key.public_key()),
             Self::MlDsa44(key) => AnyPublicKey::ml_dsa_44(key.public_key()),
         }
@@ -37,7 +32,6 @@ impl SingleKeyPrivateKey {
     pub fn sign<T: CryptoHash + Serialize>(&self, message: &T) -> Result<AnySignature> {
         Ok(match self {
             Self::Ed25519(key) => AnySignature::ed25519(key.sign(message)?),
-            Self::Secp256k1(key) => AnySignature::secp256k1_ecdsa(key.sign(message)?),
             Self::SlhDsaSha2_128s(key) => AnySignature::slh_dsa_sha2_128s(key.sign(message)?),
             Self::MlDsa44(key) => AnySignature::ml_dsa_44(key.sign(message)?),
         })
@@ -47,12 +41,6 @@ impl SingleKeyPrivateKey {
 impl From<ed25519::Ed25519PrivateKey> for SingleKeyPrivateKey {
     fn from(key: ed25519::Ed25519PrivateKey) -> Self {
         Self::Ed25519(key)
-    }
-}
-
-impl From<secp256k1_ecdsa::PrivateKey> for SingleKeyPrivateKey {
-    fn from(key: secp256k1_ecdsa::PrivateKey) -> Self {
-        Self::Secp256k1(key)
     }
 }
 
@@ -169,17 +157,5 @@ mod tests {
             Some(secondary.authentication_key()),
             Some(fee_payer.authentication_key()),
         ]);
-    }
-
-    #[test]
-    fn secp256k1_single_key_signs_transaction() {
-        let account = single_key_account(secp256k1_ecdsa::PrivateKey::generate(&mut OsRng));
-        let transaction = account.sign_with_transaction_builder(
-            TransactionFactory::new(ChainId::test()).transfer(account.address(), 1),
-        );
-        transaction.verify_signature().unwrap();
-        assert_eq!(signer_auth_keys(&transaction), vec![Some(
-            account.authentication_key()
-        )]);
     }
 }

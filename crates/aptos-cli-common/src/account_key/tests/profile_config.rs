@@ -94,6 +94,21 @@ fn legacy_bare_hex_ed25519_profile_parses() {
 }
 
 #[test]
+fn documented_profile_examples_parse_validate_and_round_trip() {
+    let yaml = include_str!("profile_examples.yaml");
+    let config: crate::CliConfig = serde_yaml::from_str(yaml).unwrap();
+    let profiles = config.profiles.as_ref().unwrap();
+    assert_eq!(profiles.len(), 5);
+    for profile in profiles.values() {
+        profile.validate().unwrap();
+    }
+    let before = serde_yaml::to_value(&config).unwrap();
+    let round_trip: crate::CliConfig =
+        serde_yaml::from_str(&serde_yaml::to_string(&config).unwrap()).unwrap();
+    assert_eq!(before, serde_yaml::to_value(&round_trip).unwrap());
+}
+
+#[test]
 fn explicit_schemes_round_trip_with_partial_signers() {
     let mut generator = aptos_keygen::KeyGen::from_seed([9; 32]);
     let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
