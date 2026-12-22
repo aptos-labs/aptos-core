@@ -69,7 +69,7 @@ async fn account_is_on_chain(client: &Client, address: AccountAddress) -> CliTyp
         Err(err) => return Err(err.into()),
     }
     let balance = client
-        .get_account_balance(address, "0x1::AptosCoin::AptosCoin")
+        .get_account_balance(address, "0x1::aptos_coin::AptosCoin")
         .await;
     Ok(matches!(balance, Ok(res) if *res.inner() > 0))
 }
@@ -281,6 +281,7 @@ impl CliCommand<()> for InitTool {
         profile_config.derivation_path.clone_from(&derivation_path);
 
         // Private key
+        let mut key_generated = false;
         let private_key = if self.is_hardware_wallet() {
             // Private key stays in ledger
             None
@@ -301,6 +302,7 @@ impl CliCommand<()> for InitTool {
                         key
                     } else {
                         eprintln!("No key given, generating key...");
+                        key_generated = true;
                         AccountPrivateKey::Ed25519(
                             self.rng_args
                                 .key_generator()?
@@ -361,12 +363,17 @@ impl CliCommand<()> for InitTool {
             let derived_address = public_key.account_address();
             let address = lookup_address(&client, derived_address, false).await?;
             check_key_controls_account(&client, address, &auth_key).await?;
-            if address == derived_address && !account_is_on_chain(&client, address).await? {
+            // A key generated just now controls no account yet, so only a given key may
+            // belong to an account that the lookup cannot find.
+            if !key_generated
+                && address == derived_address
+                && !account_is_on_chain(&client, address).await?
+            {
                 eprintln!(
-                    "Warning: found no account for this key, so the profile uses a new account \
-                     at {}, the address derived from the key. `init` cannot find an account \
-                     that rotated to the key without a rotation proof, as every `aptos account \
-                     rotate-key` to or from an SLH-DSA-SHA2-128s or ML-DSA-44 key does: for \
+                    "Note: found no account for this key, so the profile uses the address \
+                     derived from the key, {}. `init` cannot find an account that rotated to \
+                     the key without a rotation proof, as every `aptos account rotate-key` to \
+                     or from an SLH-DSA-SHA2-128s or ML-DSA-44 key does. If the key controls \
                      such an account, run `aptos init` again with `--account` set to its \
                      address\n",
                     address
