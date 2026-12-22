@@ -170,3 +170,7 @@ mod tests {
         assert!(r.committed && !r.safe);
     }
 }
+
+#[cfg(test)]
+#[path = "formal/round_tests.rs"]
+mod formal_round_tests;

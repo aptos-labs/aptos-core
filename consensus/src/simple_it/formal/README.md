@@ -1,0 +1,142 @@
+# What the Simple-IT checks establish
+
+This is a verification of decision rules and an abstract protocol with
+separate tests of the Rust receiver and live nodes. There is no mechanized
+refinement proof from the entire asynchronous validator to this model.
+
+## Reproduce
+
+Run these from the repository root. The two Python checks require Python 3.10+
+and the first uses z3-solver (tested with 4.14.0). The Kani harness uses
+standalone Kani 0.68.0. Run it outside the source tree to keep build output
+out of the repository.
+
+```sh
+d="$PWD/consensus/src/simple_it"
+python3 "$d/formal/check.py"
+python3 "$d/formal/explore.py"
+work="$(mktemp -d)"
+mkdir "$work/formal"
+cp "$d/rules.rs" "$work/"
+cp "$d/formal/kani.rs" "$work/formal/"
+(cd "$work" && kani formal/kani.rs --output-format terse)
+cargo test --locked -p aptos-consensus --lib --features simple-it,failpoints simple_it
+cargo build --locked -p aptos-node --features failpoints,simple-it,smoke-test
+SMOKE_TEST_BIN_DIR="$PWD/target/debug" cargo test --locked -p smoke-test --lib simple_it_ -- --ignored --nocapture --test-threads=1
+```
+
+## Trust and fault model
+
+A single fresh epoch starts from a common genesis. Membership is fixed with
+positive voting power, n = 3f + 1 and at most f distinct Byzantine
+identities across the epoch. Correct nodes have a single writer and retain
+their send locks. Crashes count as omissions. No rollback of storage or
+duplicated validator identity is allowed. Authenticated peer IDs, block
+hashes, canonical parent descriptors, BLS verification and SLH-DSA verification
+are trusted. Honest execution signers must only sign a chain after ordering it.
+
+For safety, packets can be dropped, duplicated, reordered or delayed forever.
+Byzantine validators can equivocate and help different quorums selectively.
+For progress, correct nodes must eventually process messages and timers,
+fetch missing bodies, obtain valid payloads, and retain or recover needed
+history. Executing a block and making required data available must eventually
+succeed. A permanent partition leaving fewer than 2f+1 responsive validators
+can prevent progress indefinitely.
+
+## Evidence
+
+| Check | Coverage | Boundary |
+| --- | --- | --- |
+| Kani in `kani.rs` | Eight harnesses import the runtime `rules.rs` by path. They check send locks, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards and voting-power admission. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The Rust stake check covers four validators with 0–255 units each. A separate full-width Kani run did not finish. Send, network and storage effects are outside Kani. |
+| Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
+| Z3 in `check.py` | Inductive counter invariants for arbitrary f ≥ 1, pairwise disagreement, prefix and repair lemmas, conditional progress and counterexamples to stronger claims. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
+| State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
+| Swarm tests | Real validator binaries, transactions, message drops and catch-up. The rotation test compares transaction accumulator roots at a common version. | Finite runs cover particular schedules. A loss failpoint is weaker than arbitrary Byzantine behavior. |
+
+## Stake admission
+
+The proof is per epoch. At its start, sort the positive voting powers and
+let W be their sum and Q = floor(2W/3) + 1. Reject the epoch unless the
+largest 2f sum to less than Q and the smallest 2f+1 sum to at least Q.
+Monotonicity under adding identities gives the equivalence for every subset.
+Taking complements shows that at most f identities is equivalent to strictly
+less than W/3 voting power. Z3 checks the exchange inequalities and both implications for arbitrary integer
+weights given the sorted boundary bounds. The extra test models one proposer earning up to 0.1% on a starting
+stake of 100 trillion units in a 40-node committee. The model does not verify
+the epoch-change implementation or assume general weighted committees.
+
+## Safety argument
+
+1. For any pair of competing values, an honest node sends at most one ECHO
+   and one READY for that round. The first honest READY for a value requires
+   2f+1 ECHOs since the f faulty parties cannot seed a cascade of f+1 READYs.
+   Two ECHO quorums intersect in an honest node. Only one digest can be delivered.
+   At least f+1 honest ECHO senders had the body. This last fact is useful
+   only while bodies remain retrievable.
+2. An honest node sends at most one of COMMIT and TIMEOUT. The first honest
+   ACCEPT needs a timeout quorum. Any disablement requires an honest ACCEPT.
+   A COMMIT quorum and a timeout quorum would intersect in an honest voter,
+   contradicting the lock. A block may become safe after a timeout. This
+   does not give the voter permission to change its vote.
+3. Fix a committed round c. A later safe edge from p to r with p < c < r
+   would require c to be disabled. If p = c, unique delivery fixes its
+   identity. If p > c, the induction hypothesis applies at p. Following
+   strictly decreasing parents proves the committed prefix is preserved.
+   This also explains why round-only COMMIT messages depend on unique RBC
+   delivery and why they cannot authorize ordering without the local safe chain.
+4. A repaired chain must start at the local ordered ID, have canonical parent
+   links and end at the signed execution tip. A first bad repair would need
+   an honest signer who had already ordered the bad prefix. This is impossible
+   under the execution-signing assumption. A proof-only response must match
+   an already ordered block. The Rust actor checks signatures separately.
+
+## Progress argument and limits
+
+The state search allows a faulty voter to help each threshold independently.
+Each action permanently adds a flag. A fair terminal state must have exhausted
+every action enabled by honest messages alone. In a valid round, delivery
+by one honest node implies at least f+1 honest READYs. With eventual delivery,
+all honest nodes relay, obtain the body, and can mark it safe once the parent
+and disabled-gap evidence arrive. ACCEPT propagates by the same threshold.
+If nobody can advance via safety or disablement, all correct timers eventually
+expire. There are at least 2f+1 honest timeouts, so all correct nodes disable
+and advance. This is round advancement, which by itself can continue without
+ordering any new block.
+
+| Scenario | Reachable states | Fair terminal states | Terminals with only some honest nodes ordering |
+| --- | ---: | ---: | ---: |
+| Timely correct leader | 211 | 1 | 0 |
+| Delayed correct leader | 5,436 | 13 | 4 |
+| No valid proposal | 3,387 | 68 | 0 |
+| Equivocating leader with available parents | 18,799 | 186 | 48 |
+
+Selective COMMIT delivery can leave only one honest node ordering. Others
+must be able to learn that prefix through a later commit or verified recovery.
+A sufficient successful-round condition starts with a correct leader and a
+usable parent chain. Assume entry skew at most 2Δ, proposal preparation at
+most Δ, and three authenticated delivery and processing phases each bounded
+by Δ, including clock waits. A deadline strictly above 6Δ suffices for all
+honest votes before timeout. Eventual delivery of those votes yields order.
+A full rotation has at least 2f+1 correct leaders. Infinitely many such
+timely rotations imply infinitely many ordered blocks. The solver checks
+the conditional implications. It does not derive timing bounds from Tokio,
+queue capacity, system clocks, backpressure or the network. The timeout
+uses saturating arithmetic and cannot exceed the machine limit.
+
+## Remaining obligations before production
+
+* Prove the actor, storage and execution pipeline refine these transitions.
+  The restart marker intentionally refuses same-epoch re-entry. A persistent
+  send journal, crash-consistent recovery and epoch transfer need a separate proof.
+* Establish eventual repair with pruning and bounded channels. Peers retain
+  1,536 ordered blocks and a limited replay window. Recovery can fail if
+  the first needed block was evicted or no verified boundary fits in a reply.
+  If Quorum Store deletes a payload earlier, a correct history proof alone
+  cannot recover the transaction bytes. The experimental 600-second buffer
+  extends this retrieval window, subject to storage quotas.
+* Establish liveness of checkpoint collection under dropped shares and queue
+  pressure. Sending to f+1 collectors guarantees at least one honest recipient
+  under static faults. It does not guarantee that recipient receives a quorum.
+* Specify durable checkpoint distribution, independently registered keys,
+  authenticated post-quantum channels, and a verified recovery trust root.
+  Current state sync and Quorum Store still depend on BLS.

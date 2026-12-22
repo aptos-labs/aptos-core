@@ -60,15 +60,15 @@ async fn test_pq_checkpoints_form_certificates() {
     }
 }
 
-/// Requires a local validator binary built with failpoints,simple-it,smoke-test.
-#[tokio::test]
-#[ignore = "requires the Forge Simple-IT validator image"]
-async fn simple_it_recovers_missing_validator() {
+async fn simple_it_swarm() -> aptos_forge::LocalSwarm {
     use aptos_types::on_chain_config::{OnChainChunkyDKGConfig, OnChainRandomnessConfig};
-    let mut swarm = SwarmBuilder::new_local(4)
+    SwarmBuilder::new_local(4)
+        .with_init_genesis_stake(Arc::new(|_, amount| *amount = 100_000_000_000_000))
         .with_init_config(Arc::new(|_, config, _| {
             config.api.failpoints_enabled = true;
             config.consensus.simple_it_checkpoint_blocks = Some(8);
+            // Repair needs the original bytes even after proofs expire.
+            config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
             config.consensus.enable_optimistic_proposal_tx = false;
             config.consensus.quorum_store.enable_opt_quorum_store = false;
             config.consensus.round_initial_timeout_ms = 500;
@@ -80,7 +80,26 @@ async fn simple_it_recovers_missing_validator() {
         }))
         .with_aptos()
         .build()
-        .await;
+        .await
+}
+
+/// Requires a local validator binary built with failpoints,simple-it,smoke-test.
+#[tokio::test]
+#[ignore = "requires the Forge Simple-IT validator image"]
+async fn simple_it_recovers_missing_validator() {
+    simple_it_isolation(Duration::ZERO).await;
+}
+
+/// Hold the peer offline beyond a 60s batch TTL plus the old 60s GC buffer.
+/// The missing transactions must remain fetchable through the proof signers.
+#[tokio::test]
+#[ignore = "requires a Simple-IT validator and over two minutes of isolation"]
+async fn simple_it_repairs_expired_batches() {
+    simple_it_isolation(Duration::from_secs(135)).await;
+}
+
+async fn simple_it_isolation(extra_delay: Duration) {
+    let mut swarm = simple_it_swarm().await;
     let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
     swarm
         .wait_for_all_nodes_to_catchup(Duration::from_secs(60))
@@ -99,6 +118,7 @@ async fn simple_it_recovers_missing_validator() {
         .await
         .unwrap();
     generate_traffic_and_assert_committed(&mut swarm, &peers[..3], Duration::from_secs(12)).await;
+    tokio::time::sleep(extra_delay).await;
     let target = swarm
         .validator(peers[0])
         .unwrap()
@@ -125,6 +145,23 @@ async fn simple_it_recovers_missing_validator() {
         .version;
     println!("SimpleIT fault recovery: before={before}, target={target}, after={after}");
     assert!(after >= target);
+    if !extra_delay.is_zero() {
+        assert!(pq_checkpoint_events(&swarm, peers[3], "recovered").await > 0);
+    }
+    // SLH signing runs outside consensus. In debug builds it can finish
+    // after ledger catch-up, particularly while compiling other targets.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            for &peer in &peers {
+                if pq_checkpoint_events(&swarm, peer, "certified").await > 0 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("no checkpoint quorum after ledger catch-up");
     let mut certified = 0;
     for peer in peers {
         let ordered = pq_checkpoint_events(&swarm, peer, "ordered").await;
@@ -137,4 +174,101 @@ async fn simple_it_recovers_missing_validator() {
         certified += count;
     }
     assert!(certified > 0);
+}
+
+/// Exercise quorum loss, then change the live quorum without allowing the
+/// returning peer to catch up first. Compare an identical ledger prefix.
+#[tokio::test]
+#[ignore = "requires a Simple-IT validator with failpoints"]
+async fn simple_it_partition_then_rotate() {
+    let mut swarm = simple_it_swarm().await;
+    let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    let clients = peers
+        .iter()
+        .map(|p| swarm.validator(*p).unwrap().rest_client())
+        .collect::<Vec<_>>();
+    let fault = |i: usize, on: bool| {
+        clients[i].set_failpoint(
+            "consensus::process::any".into(),
+            if on { "return" } else { "off" }.into(),
+        )
+    };
+    let version = || async {
+        clients[0]
+            .get_ledger_information()
+            .await
+            .unwrap()
+            .into_inner()
+            .version
+    };
+    swarm
+        .wait_for_all_nodes_to_catchup_to_future(Duration::from_secs(60), 10)
+        .await
+        .unwrap();
+    fault(2, true).await.unwrap();
+    fault(3, true).await.unwrap();
+    // Let already ordered work drain before measuring the loss of quorum.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let stopped = version().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(version().await, stopped);
+    println!("SimpleIT no quorum at version {stopped}");
+    fault(2, false).await.unwrap();
+    for (down, next) in [(3, 2), (2, 1), (1, 0)] {
+        let before = version().await;
+        let up = peers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (i != down).then_some(p))
+            .collect::<Vec<_>>();
+        // A returning endpoint may be behind the emitter account creation
+        // version. Require the new live quorum to make progress first.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for (i, client) in clients.iter().enumerate() {
+                if i != down {
+                    while client
+                        .get_ledger_information()
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .version
+                        <= before
+                    {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("new quorum failed to advance");
+        tokio::time::timeout(
+            Duration::from_secs(75),
+            generate_traffic_and_assert_committed(&mut swarm, &up, Duration::from_secs(12)),
+        )
+        .await
+        .expect("traffic did not finish");
+        let target = version().await;
+        assert!(target > before);
+        println!("SimpleIT rotating peer {down} offline, versions {before} to {target}");
+        if next != 0 {
+            fault(next, true).await.unwrap();
+        }
+        fault(down, false).await.unwrap();
+    }
+    let target = version().await;
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(target + 1, Duration::from_secs(90))
+        .await
+        .unwrap();
+    let mut expected = None;
+    for client in &clients {
+        let txn = client
+            .get_transaction_by_version(target)
+            .await
+            .unwrap()
+            .into_inner();
+        let root = txn.transaction_info().unwrap().accumulator_root_hash;
+        assert_eq!(*expected.get_or_insert(root), root);
+    }
+    println!("SimpleIT identical accumulator roots at version {target}");
 }
