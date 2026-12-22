@@ -17,7 +17,7 @@ use clap::ValueEnum;
 use serde::{Deserialize as DeserializeTrait, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt::{Display, Formatter},
+    fmt::{Debug, Display, Formatter},
     path::PathBuf,
     str::FromStr,
 };
@@ -71,6 +71,32 @@ impl FromStr for Network {
 
 // ── ProfileConfig ──
 
+/// Authentication information for accounts using more than one key.
+#[derive(Debug, Serialize, DeserializeTrait)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProfileAuthentication {
+    MultiKey {
+        threshold: u8,
+        keys: Vec<ProfileMultiKeyEntry>,
+    },
+}
+
+/// A public key and its locally held signing key. The vector order is significant.
+#[derive(Serialize, DeserializeTrait)]
+pub struct ProfileMultiKeyEntry {
+    pub public_key: AccountPublicKey,
+    pub private_key: AccountPrivateKey,
+}
+
+impl Debug for ProfileMultiKeyEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileMultiKeyEntry")
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// An individual profile
 #[derive(Debug, Default, Serialize, DeserializeTrait)]
 pub struct ProfileConfig {
@@ -80,10 +106,14 @@ pub struct ProfileConfig {
     /// Private key for commands.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private_key: Option<AccountPrivateKey>,
+    /// Explicit authentication configuration for a MultiKey account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProfileAuthentication>,
     /// Public key for commands
     // `Option::deserialize` keeps this field required, as it was before.
     #[serde(
         skip_serializing_if = "Option::is_none",
+        default,
         deserialize_with = "Option::deserialize"
     )]
     pub public_key: Option<AccountPublicKey>,
@@ -102,6 +132,43 @@ pub struct ProfileConfig {
     /// Derivation path index of the account on ledger
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
+}
+
+impl ProfileConfig {
+    /// Validate the account configuration before it is used or written.
+    pub fn validate(&self) -> CliTypedResult<()> {
+        if let Some(ProfileAuthentication::MultiKey { threshold, keys }) = &self.authentication {
+            let fail = |message: &str| CliError::CommandArgumentError(message.to_owned());
+            if self.private_key.is_some()
+                || self.public_key.is_some()
+                || self.derivation_path.is_some()
+            {
+                return Err(fail(
+                    "MultiKey authentication conflicts with legacy key fields",
+                ));
+            }
+            if self.account.is_none() {
+                return Err(fail(
+                    "MultiKey profiles require an explicit account address",
+                ));
+            }
+            if *threshold != 2 || keys.len() != 2 {
+                return Err(fail(
+                    "only locally held 2-of-2 MultiKey profiles are supported",
+                ));
+            }
+            if keys[0].public_key == keys[1].public_key {
+                return Err(fail("MultiKey public keys must be distinct"));
+            }
+            if keys
+                .iter()
+                .any(|key| key.private_key.public_key() != key.public_key)
+            {
+                return Err(fail("MultiKey public and private keys do not match"));
+            }
+        }
+        Ok(())
+    }
 }
 
 // ── ProfileSummary ──
@@ -129,7 +196,7 @@ impl From<&ProfileConfig> for ProfileSummary {
     fn from(config: &ProfileConfig) -> Self {
         ProfileSummary {
             network: config.network,
-            has_private_key: config.private_key.is_some(),
+            has_private_key: config.private_key.is_some() || config.authentication.is_some(),
             public_key: config.public_key.clone(),
             account: config.account,
             rest_url: config.rest_url.clone(),
@@ -185,7 +252,7 @@ impl CliConfig {
 
         let config_file = folder.join(CONFIG_FILE);
         let old_config_file = folder.join(LEGACY_CONFIG_FILE);
-        if config_file.exists() {
+        let config: Self = if config_file.exists() {
             serde_yaml::from_str(
                 &String::from_utf8(read_from_file(config_file.as_path())?)
                     .map_err(CliError::from)?,
@@ -202,7 +269,13 @@ impl CliConfig {
                 "{}",
                 config_file.display()
             )))
+        }?;
+        if let Some(profiles) = &config.profiles {
+            for profile in profiles.values() {
+                profile.validate()?;
+            }
         }
+        Ok(config)
     }
 
     pub fn load_profile(
@@ -236,6 +309,11 @@ impl CliConfig {
 
     /// Saves the config to ./.aptos/config.yaml
     pub fn save(&self) -> CliTypedResult<()> {
+        if let Some(profiles) = &self.profiles {
+            for profile in profiles.values() {
+                profile.validate()?;
+            }
+        }
         let aptos_folder = Self::aptos_folder(ConfigSearchMode::CurrentDir)?;
 
         // Create if it doesn't exist
