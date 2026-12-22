@@ -12,7 +12,7 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 - `aptos init` refuses a `slh-dsa-sha2-128s` or `ml-dsa-44` key whose signatures the network does not accept yet, before funding an account or saving a profile.
 - `aptos account rotate-key --replay-protection-type nonce` refuses a rotation to or from a `slh-dsa-sha2-128s` or `ml-dsa-44` key for an account that has no `0x1::account::Account` resource yet. Rotate with `--replay-protection-type seqnum` instead.
 - `aptos init` no longer has the faucet fund an account that already holds APT.
-- Writing a private key or a config over an existing file now sets the file's mode to 0600 on Unix. Before, the file kept its old mode, such as 0644.
+- `aptos key generate` now sets the private key file's mode to 0600 on Unix also when it overwrites an existing file. Before, the file kept its old mode, such as 0644.
 
 ## [9.7.0]
 - Deprecate macOS x86_64 (Intel) CLI builds. This release still publishes an Intel binary and prints a deprecation warning on startup. The next macOS CLI release will be Apple Silicon (arm64) only.

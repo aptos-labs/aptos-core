@@ -13,11 +13,11 @@ use move_core_types::account_address::AccountAddress;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeMap,
     env,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     str::FromStr,
@@ -184,33 +184,22 @@ pub fn write_to_file_with_opts(
     bytes: &[u8],
     opts: &mut OpenOptions,
 ) -> CliTypedResult<()> {
-    let mut file = open_to_overwrite(path, name, opts)?;
+    let mut file = opts
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| CliError::IO(name.to_string(), e))?;
     file.write_all(bytes)
         .map_err(|e| CliError::IO(name.to_string(), e))
 }
 
-/// Opens the file at `path` for writing with `opts`, creating it or emptying it.
-fn open_to_overwrite(path: &Path, name: &str, opts: &mut OpenOptions) -> CliTypedResult<File> {
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| CliError::IO(name.to_string(), e))
-}
-
-/// Write a User only read / write file. On Unix, the file has mode 0600 before `bytes` are
-/// written, also if it already existed: `OpenOptions::mode` only sets the mode of a file
-/// that it creates.
+/// Write a User only read / write file
 pub fn write_to_user_only_file(path: &Path, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut file = open_to_overwrite(path, name, &mut opts)?;
-    #[cfg(unix)]
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| CliError::IO(name.to_string(), e))?;
-    file.write_all(bytes)
-        .map_err(|e| CliError::IO(name.to_string(), e))
+    write_to_file_with_opts(path, name, bytes, &mut opts)
 }
 
 pub fn read_from_file(path: &Path) -> CliTypedResult<Vec<u8>> {
@@ -568,27 +557,4 @@ pub fn cli_build_information() -> BTreeMap<String, String> {
         env!("CARGO_PKG_VERSION").to_string(),
     );
     info
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[test]
-    fn user_only_file_has_mode_0600_when_created_or_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("key");
-
-        write_to_user_only_file(&path, "key", b"first").unwrap();
-        assert_eq!(mode(&path), 0o600);
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_to_user_only_file(&path, "key", b"second").unwrap();
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"second");
-    }
 }

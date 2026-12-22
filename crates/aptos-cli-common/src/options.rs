@@ -19,7 +19,7 @@ use aptos_types::transaction::authenticator::AuthenticationKey;
 use clap::Parser;
 use move_core_types::account_address::AccountAddress;
 use serde::Serialize;
-use std::{fmt::Display, path::PathBuf, str::FromStr, time::Duration};
+use std::{fmt::Display, fs::OpenOptions, path::PathBuf, str::FromStr, time::Duration};
 
 // Custom header value to identify the client
 const X_APTOS_CLIENT_VALUE: &str = concat!("aptos-cli/", env!("CARGO_PKG_VERSION"));
@@ -695,9 +695,23 @@ impl SaveFile {
         crate::write_to_file(self.output_file.as_path(), name, bytes)
     }
 
-    /// Save to the `output_file` with restricted permissions (mode 0600)
+    /// Save to the `output_file` with restricted permissions (mode 0600). On Unix, an existing
+    /// file is set to mode 0600 before it is overwritten, as `OpenOptions::mode` only sets the
+    /// mode of a file that it creates.
     pub fn save_to_file_confidential(&self, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
-        crate::write_to_user_only_file(self.output_file.as_path(), name, bytes)
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(0o600);
+            let user_only = std::fs::Permissions::from_mode(0o600);
+            if let Err(e) = std::fs::set_permissions(self.output_file.as_path(), user_only) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(CliError::IO(name.to_string(), e));
+                }
+            }
+        }
+        crate::write_to_file_with_opts(self.output_file.as_path(), name, bytes, &mut opts)
     }
 }
 
@@ -1163,4 +1177,36 @@ pub fn get_mint_site_url(address: Option<AccountAddress>) -> String {
         None => "".to_string(),
     };
     format!("https://aptos.dev/network/faucet{}", params)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn confidential_file_has_mode_0600_when_created_or_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_file = SaveFile {
+            output_file: dir.path().join("key"),
+            prompt_options: PromptOptions::yes(),
+        };
+        let path = save_file.output_file.as_path();
+
+        save_file
+            .save_to_file_confidential("key", b"first")
+            .unwrap();
+        assert_eq!(mode(path), 0o600);
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_file
+            .save_to_file_confidential("key", b"second")
+            .unwrap();
+        assert_eq!(mode(path), 0o600);
+        assert_eq!(std::fs::read(path).unwrap(), b"second");
+    }
 }
