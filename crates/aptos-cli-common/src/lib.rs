@@ -7,6 +7,7 @@
 mod account_key;
 mod config;
 mod options;
+mod profile_signing;
 mod transaction_json;
 mod types;
 mod utils;
