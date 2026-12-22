@@ -409,6 +409,7 @@ impl<'a> ShardUpdater<'a> {
         checkpoint_version: Version,
         updates: &[(&StateKey, StateUpdateRef)],
     ) -> (HotStateShardUpdates, Vec<ColdWrite>) {
+        let num_items_before_block = self.lru.num_items();
         let mut hot_state_updates = HotStateShardUpdates::default();
         let mut cold_writes = Vec::new();
         for (key, update) in updates {
@@ -420,8 +421,11 @@ impl<'a> ShardUpdater<'a> {
                 hot_state_updates.insert(*key.crypto_hash_ref(), op);
             }
         }
-        // Only evict at the checkpoints.
-        self.evict(checkpoint_version, &mut hot_state_updates);
+        self.evict(
+            checkpoint_version,
+            num_items_before_block,
+            &mut hot_state_updates,
+        );
         (hot_state_updates, cold_writes)
     }
 
@@ -522,11 +526,19 @@ impl<'a> ShardUpdater<'a> {
         }
     }
 
-    /// Evicts down to the limits in effect at the checkpoint.
-    fn evict(&mut self, checkpoint_version: Version, hot_state_updates: &mut HotStateShardUpdates) {
+    fn evict(
+        &mut self,
+        checkpoint_version: Version,
+        num_items_before_block: usize,
+        hot_state_updates: &mut HotStateShardUpdates,
+    ) {
+        const MAX_SHRINK_PER_SHARD_PER_BLOCK: usize = 128;
+
         let config = self.config.for_eviction(checkpoint_version);
+        // Limit net shrinkage so new promotions can't stall the drain. The byte cap stays hard.
+        let min_capacity = num_items_before_block.saturating_sub(MAX_SHRINK_PER_SHARD_PER_BLOCK);
         self.lru.set_limits(
-            config.max_items(self.shard_id),
+            config.max_items(self.shard_id).max(min_capacity),
             config.max_bytes(self.shard_id),
         );
         for (key_hash, slot) in self.lru.maybe_evict(checkpoint_version) {
@@ -1488,6 +1500,62 @@ mod tests {
             let config = state.hot_state_config;
             assert_eq!(config.max_items(0) as u64, max_items);
             assert_eq!(config.max_bytes(0) as u64, max_bytes);
+        }
+    }
+
+    #[test]
+    fn test_on_chain_item_limit_shrinks_per_block() {
+        let shard_id = (ON_CHAIN_CONFIG_KEY.get_shard_id() + 1) % NUM_STATE_SHARDS;
+        let keys = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == shard_id)
+            .take(600)
+            .collect_vec();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 300,
+            ..TEST_CONFIG
+        });
+        // The first block leaves the first 300 keys cold and the last 300 hot.
+        let (full, ..) = apply_write_sets(
+            &empty,
+            &empty,
+            &[creations(&keys[..300]), creations(&keys[300..])],
+            vec![1],
+        );
+        assert_eq!(full.num_hot_items(shard_id), 300);
+
+        // Promote 300 keys in the reconfig block, then leave the shard idle.
+        for (max_items, max_bytes, expected_evictions) in [
+            (0, u64::MAX, [300 + 128, 128, 44]),
+            (100, u64::MAX, [300 + 128, 72, 0]),
+            // At 33 bytes per entry, the byte cap immediately cuts the shard to 100 items.
+            (0, 33 * 100, [300 + 200, 100, 0]),
+        ] {
+            let write_sets = [
+                keys[..300]
+                    .iter()
+                    .map(|k| (k.clone(), BaseStateOp::MakeHot))
+                    .collect_vec(),
+                vec![(
+                    ON_CHAIN_CONFIG_KEY.clone(),
+                    on_chain_config_op(max_items, max_bytes, 100),
+                )],
+                vec![],
+                vec![],
+            ];
+            let (state, hot, _) = apply_write_sets(&empty, &full, &write_sets, vec![1, 2, 3]);
+            let evictions = hot.shards[shard_id]
+                .iter()
+                .map(|block| block.evictions.len())
+                .collect_vec();
+            assert_eq!(evictions, expected_evictions);
+            assert_eq!(state.num_hot_items(shard_id), max_items as usize);
+
+            // Split the batch just after the reconfig checkpoint.
+            let (first, ..) = apply_write_sets(&empty, &full, &write_sets[..2], vec![1]);
+            assert_eq!(first.num_hot_items(shard_id), 600 - expected_evictions[0]);
+            let (rest, ..) = apply_write_sets(&empty, &first, &write_sets[2..], vec![0, 1]);
+            assert_eq!(rest.num_hot_items(shard_id), state.num_hot_items(shard_id));
         }
     }
 
