@@ -5092,6 +5092,7 @@ dependencies = [
  "itertools 0.13.0",
  "jsonwebtoken 8.3.0",
  "libcrux-ml-dsa",
+ "ligerito-wots",
  "lru",
  "move-binary-format",
  "move-core-types",
@@ -12712,6 +12713,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "ligerito-wots"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d58e9509fdc16f321765b479f7fbc33e656c3aba9f2bcd50a99fd4deddccb07"
 
 [[package]]
 name = "linked-hash-map"

@@ -419,7 +419,7 @@ impl NetworkSender {
     }
 
     /// Tries to send msg to given recipients.
-    async fn send(&self, msg: ConsensusMsg, recipients: Vec<Author>) {
+    pub(crate) async fn send(&self, msg: ConsensusMsg, recipients: Vec<Author>) {
         fail_point!("consensus::send::any", |_| ());
         let network_sender = self.consensus_network_client.clone();
         let mut self_sender = self.self_sender.clone();
@@ -860,6 +860,10 @@ impl NetworkTask {
                         .with_label_values(&[msg.name()])
                         .inc();
                     match msg {
+                        #[cfg(feature = "wots")]
+                        key_msg @ ConsensusMsg::WotsKeys(_) => {
+                            Self::push_msg(peer_id, key_msg, &self.consensus_messages_tx);
+                        },
                         quorum_store_msg @ (ConsensusMsg::SignedBatchInfo(_)
                         | ConsensusMsg::SignedBatchInfoMsgV2(_)
                         | ConsensusMsg::BatchMsg(_)
@@ -1076,6 +1080,8 @@ impl NetworkTask {
                                 response_sender: callback,
                             })
                         },
+                        #[cfg(feature = "wots")]
+                        ConsensusMsg::WotsKeys(_) => continue,
                         // Direct-send-only and response variants — unexpected as RPCs.
                         ConsensusMsg::ProposalMsg(_)
                         | ConsensusMsg::OptProposalMsg(_)

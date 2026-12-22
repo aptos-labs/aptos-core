@@ -1,22 +1,22 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-#[cfg(not(feature = "pq-consensus-falcon-bls-quorum-store"))]
+#[cfg(not(feature = "bls-quorum-store"))]
 use crate::consensus_signature::LazyConsensusMultiSignature as LazyBatchMultiSignature;
-#[cfg(not(feature = "pq-consensus-falcon-bls-quorum-store"))]
+#[cfg(not(feature = "bls-quorum-store"))]
 pub use crate::consensus_signature::{
     ConsensusSignature as BatchSignature, LazyConsensusSignature as LazyBatchSignature,
 };
-#[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+#[cfg(feature = "bls-quorum-store")]
 use crate::lazy_bls::LazyBlsSignature as LazyBatchMultiSignature;
-#[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+#[cfg(feature = "bls-quorum-store")]
 pub use crate::lazy_bls::LazyBlsSignature as LazyBatchSignature;
 use crate::{
     aggregate_signature::AggregateSignature,
     ledger_info::{SignatureAggregator, SignatureWithStatus, VoteSignature},
     validator_signer::ValidatorSigner,
 };
-#[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+#[cfg(feature = "bls-quorum-store")]
 pub use aptos_crypto::bls12381::Signature as BatchSignature;
 use aptos_crypto::{hash::CryptoHash, CryptoMaterialError};
 use serde::Serialize;
@@ -29,11 +29,11 @@ pub fn sign_batch<T: Serialize + CryptoHash>(
     signer: &ValidatorSigner,
     message: &T,
 ) -> Result<BatchSignature, CryptoMaterialError> {
-    #[cfg(not(feature = "pq-consensus-falcon-bls-quorum-store"))]
+    #[cfg(not(feature = "bls-quorum-store"))]
     {
         signer.sign(message)
     }
-    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    #[cfg(feature = "bls-quorum-store")]
     {
         signer.sign_bls(message)
     }
@@ -52,7 +52,7 @@ pub fn verify_batch_certificate<T: Serialize + CryptoHash>(
     LazyBatchSignature::verify_certificate(verifier, message, certificate, check_super_majority)
 }
 
-#[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+#[cfg(feature = "bls-quorum-store")]
 mod bls {
     use super::*;
     use crate::{

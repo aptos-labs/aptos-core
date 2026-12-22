@@ -48,7 +48,12 @@ impl SafetyRules {
         self.update_highest_timeout_round(timeout, &mut safety_data);
         self.persistent_storage.set_safety_data(safety_data)?;
 
-        let signature = self.sign(&timeout.signing_format())?;
+        let signature = self.sign_round(
+            timeout.epoch(),
+            timeout.round(),
+            aptos_types::consensus_signature::RoundRole::Timeout,
+            &timeout.signing_format(),
+        )?;
         Ok(signature)
     }
 
@@ -87,7 +92,12 @@ impl SafetyRules {
         // Construct and sign vote
         let author = self.signer()?.author();
         let ledger_info = self.construct_ledger_info_2chain(proposed_block, vote_data.hash())?;
-        let signature = self.sign(&ledger_info)?;
+        let signature = self.sign_round(
+            proposed_block.epoch(),
+            proposed_block.round(),
+            aptos_types::consensus_signature::RoundRole::Vote,
+            &ledger_info,
+        )?;
         let vote = Vote::new_with_signature(vote_data, author, ledger_info, signature);
 
         safety_data.last_vote = Some(vote.clone());
@@ -114,7 +124,12 @@ impl SafetyRules {
         let author = self.signer()?.author();
         let ledger_info =
             LedgerInfo::new(order_vote_proposal.block_info().clone(), HashValue::zero());
-        let signature = self.sign(&ledger_info)?;
+        let signature = self.sign_round(
+            proposed_block.epoch(),
+            proposed_block.round(),
+            aptos_types::consensus_signature::RoundRole::Order,
+            &ledger_info,
+        )?;
         let order_vote = OrderVote::new_with_signature(author, ledger_info.clone(), signature);
         self.persistent_storage.set_safety_data(safety_data)?;
         Ok(order_vote)

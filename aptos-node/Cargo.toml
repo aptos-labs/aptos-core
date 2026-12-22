@@ -16,6 +16,7 @@ rust-version = { workspace = true }
 ignored = ["aptos-crypto", "move-vm-types"]
 
 [features]
+wots = ["aptos-consensus/wots", "aptos-types/wots"]
 assert-private-keys-not-cloneable = ["aptos-crypto/assert-private-keys-not-cloneable"]
 check-vm-features = []
 consensus-only-perf-test = [

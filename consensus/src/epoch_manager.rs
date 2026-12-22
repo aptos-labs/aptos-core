@@ -184,6 +184,8 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     secret_share_manager_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingSecretShareRequest>>,
     /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
+    #[cfg(feature = "wots")]
+    key_tx: Option<tokio::sync::mpsc::Sender<(AccountAddress, crate::wots::Message)>>,
     pq_checkpoint_vote_tx: Option<tokio::sync::mpsc::UnboundedSender<PqCheckpointVote>>,
     // channels to round manager
     round_manager_tx: Option<
@@ -268,6 +270,8 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             reconfig_events,
             rand_manager_msg_tx: None,
             secret_share_manager_tx: None,
+            #[cfg(feature = "wots")]
+            key_tx: None,
             pq_checkpoint_vote_tx: None,
             round_manager_tx: None,
             round_manager_close_tx: None,
@@ -1621,6 +1625,14 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         self.set_epoch_start_metrics(epoch_state);
         self.quorum_store_enabled = self.enable_quorum_store(consensus_config);
         let network_sender = self.create_network_sender(epoch_state);
+        #[cfg(feature = "wots")]
+        {
+            self.key_tx = Some(crate::wots::start(
+                network_sender.clone(),
+                epoch_state,
+                &consensus_key,
+            ));
+        }
         let (payload_manager, quorum_store_client, quorum_store_builder) = self
             .init_payload_provider(
                 epoch_state,
@@ -1973,6 +1985,12 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     counters::EPOCH_MANAGER_ISSUES_DETAILS
                         .with_label_values(&["epoch_proof_wrong_epoch"])
                         .inc();
+                }
+            },
+            #[cfg(feature = "wots")]
+            ConsensusMsg::WotsKeys(msg) => {
+                if let Some(tx) = &self.key_tx {
+                    let _ = tx.try_send((peer_id, *msg));
                 }
             },
             ConsensusMsg::PqCheckpointVoteMsg(vote) => {

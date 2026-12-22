@@ -1276,7 +1276,14 @@ impl PipelineBuilder {
         }
         let ledger_info = LedgerInfo::new(block_info, consensus_data_hash);
         info!("[Pipeline] Signed ledger info {ledger_info}");
-        let signature = signer.sign(&ledger_info).expect("Signing should succeed");
+        let signature = signer
+            .sign_round(
+                ledger_info.epoch(),
+                ledger_info.round(),
+                aptos_types::consensus_signature::RoundRole::Commit,
+                &ledger_info,
+            )
+            .map_err(|e| anyhow::anyhow!("commit signing failed: {e}"))?;
         let commit_vote = CommitVote::new_with_signature(signer.author(), ledger_info, signature);
         network_sender
             .broadcast_commit_vote(commit_vote.clone())

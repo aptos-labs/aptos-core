@@ -48,7 +48,7 @@ impl AggregateSignature {
 }
 
 impl<S> AggregateSignature<S> {
-    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    #[cfg(feature = "bls-quorum-store")]
     pub(crate) fn from_lazy(validator_bitmask: BitVec, sig: S) -> Self {
         Self {
             validator_bitmask,

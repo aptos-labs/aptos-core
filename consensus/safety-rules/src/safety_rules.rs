@@ -111,13 +111,16 @@ impl SafetyRules {
         Ok(())
     }
 
-    pub(crate) fn sign<T: Serialize + CryptoHash>(
+    pub(crate) fn sign_round<T: Serialize + CryptoHash>(
         &self,
+        epoch: u64,
+        round: u64,
+        role: aptos_types::consensus_signature::RoundRole,
         message: &T,
     ) -> Result<ConsensusSignature, Error> {
         let signer = self.signer()?;
         signer
-            .sign(message)
+            .sign_round(epoch, round, role, message)
             .map_err(|err| Error::SerializationError(err.to_string()))
     }
 
@@ -366,7 +369,12 @@ impl SafetyRules {
         self.verify_and_update_preferred_round(block_data.quorum_cert(), &mut safety_data)?;
         // we don't persist the updated preferred round to save latency (it'd be updated upon voting)
 
-        let signature = self.sign(block_data)?;
+        let signature = self.sign_round(
+            block_data.epoch(),
+            block_data.round(),
+            aptos_types::consensus_signature::RoundRole::Proposal,
+            block_data,
+        )?;
         Ok(signature)
     }
 
@@ -413,7 +421,12 @@ impl SafetyRules {
         // TODO: add guarding rules in unhappy path
         // TODO: add extension check
 
-        let signature = self.sign(&new_ledger_info)?;
+        let signature = self.sign_round(
+            new_ledger_info.epoch(),
+            new_ledger_info.round(),
+            aptos_types::consensus_signature::RoundRole::Commit,
+            &new_ledger_info,
+        )?;
 
         Ok(signature)
     }

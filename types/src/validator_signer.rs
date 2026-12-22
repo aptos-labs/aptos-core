@@ -7,7 +7,7 @@ use crate::{account_address::AccountAddress, consensus_signature::ConsensusSigna
 #[cfg(any(
     not(feature = "pq-consensus-any"),
     feature = "pq-consensus-hybrid",
-    feature = "pq-consensus-falcon-bls-quorum-store"
+    feature = "bls-quorum-store"
 ))]
 use aptos_crypto::SigningKey;
 use aptos_crypto::{
@@ -33,9 +33,29 @@ impl ValidatorSigner {
     pub fn new(author: AccountAddress, private_key: Arc<bls12381::PrivateKey>) -> Self {
         ValidatorSigner {
             author,
-            #[cfg(feature = "pq-consensus-any")]
+            #[cfg(feature = "wots")]
+            pq_signing_key: Arc::new(PqSigningKey::from_private(&private_key)),
+            #[cfg(all(feature = "pq-consensus-any", not(feature = "wots")))]
             pq_signing_key: Arc::new(PqSigningKey::derive(&private_key.public_key())),
             private_key,
+        }
+    }
+
+    pub fn sign_round<T: Serialize + CryptoHash>(
+        &self,
+        epoch: u64,
+        round: u64,
+        role: crate::consensus_signature::RoundRole,
+        message: &T,
+    ) -> Result<ConsensusSignature, CryptoMaterialError> {
+        #[cfg(feature = "wots")]
+        {
+            self.pq_signing_key.sign_round(epoch, round, role, message)
+        }
+        #[cfg(not(feature = "wots"))]
+        {
+            let _ = (epoch, round, role);
+            self.sign(message)
         }
     }
 
@@ -62,7 +82,7 @@ impl ValidatorSigner {
         }
     }
 
-    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    #[cfg(feature = "bls-quorum-store")]
     pub(crate) fn sign_bls<T: Serialize + CryptoHash>(
         &self,
         message: &T,

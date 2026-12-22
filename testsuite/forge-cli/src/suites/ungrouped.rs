@@ -101,6 +101,8 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
             Some(pq_slim_no_execution_limits_test(true))
         },
         "pq_slim_paced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(true, 0)),
+        "pq_slim_unpaced_wots" => Some(pq_slim_qs_vote_test(false, 0)),
+        "pq_slim_paced_wots" => Some(pq_slim_qs_vote_test(true, 0)),
         "pq_slim_unpaced_falcon_immediate_qs_vote" => Some(pq_slim_qs_vote_test(false, 0)),
         "pq_slim_paced_falcon_delayed_qs_vote_750ms" => Some(pq_slim_qs_vote_test(true, 750)),
         "pq_slim_paced_falcon_delayed_qs_vote" => Some(pq_slim_qs_vote_test(true, 1_500)),

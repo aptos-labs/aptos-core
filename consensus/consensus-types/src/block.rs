@@ -363,7 +363,12 @@ impl Block {
         block_data: BlockData,
         validator_signer: &ValidatorSigner,
     ) -> anyhow::Result<Self> {
-        let signature = validator_signer.sign(&block_data)?;
+        let signature = validator_signer.sign_round(
+            block_data.epoch(),
+            block_data.round(),
+            aptos_types::consensus_signature::RoundRole::Proposal,
+            &block_data,
+        )?;
         Ok(Self::new_proposal_from_block_data_and_signature(
             block_data, signature,
         ))

@@ -48,6 +48,8 @@ mod test_utils;
 mod twins;
 mod txn_notifier;
 pub mod util;
+#[cfg(feature = "wots")]
+mod wots;
 
 mod block_preparer;
 pub mod consensus_observer;

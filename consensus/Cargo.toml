@@ -16,6 +16,7 @@ rust-version = { workspace = true }
 ignored = ["serde_bytes", "ark-std"]
 
 [features]
+wots = ["aptos-types/wots"]
 default = []
 fuzzing = [
     "aptos-consensus-types/fuzzing",

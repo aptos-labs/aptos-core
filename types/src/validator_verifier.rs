@@ -733,7 +733,7 @@ impl ValidatorVerifier {
         self.validator_infos.iter().map(|info| info.address)
     }
 
-    #[cfg(feature = "pq-consensus-falcon-bls-quorum-store")]
+    #[cfg(feature = "bls-quorum-store")]
     pub(crate) fn validator_infos(&self) -> &[ValidatorConsensusInfo] {
         &self.validator_infos
     }

@@ -114,6 +114,8 @@ pub enum ConsensusMsg {
     PqCheckpointVoteMsg(Box<PqCheckpointVote>),
     /// EXPERIMENT ONLY. A round timeout without the highest QC and without the SyncInfo.
     SlimRoundTimeoutMsg(Box<SlimRoundTimeoutMsg>),
+    #[cfg(feature = "wots")]
+    WotsKeys(Box<crate::wots::Message>),
 }
 
 /// Network type for consensus
@@ -153,6 +155,8 @@ impl ConsensusMsg {
             ConsensusMsg::SyncInfoRequest(_) => "SyncInfoRequest",
             ConsensusMsg::PqCheckpointVoteMsg(_) => "PqCheckpointVoteMsg",
             ConsensusMsg::SlimRoundTimeoutMsg(_) => "SlimRoundTimeoutMsg",
+            #[cfg(feature = "wots")]
+            ConsensusMsg::WotsKeys(msg) => msg.name(),
         }
     }
 }

@@ -19,7 +19,7 @@
 //! The post-quantum schemes also provide [`PqSigningKey`], [`PqVerificationKey`], and
 //! [`PqSignature`], the post-quantum signature of one validator. The keys are derived from
 //! the BLS public key of a validator, which is public, so the post-quantum signatures give
-//! no security.
+//! no security. The Forge-only wots scheme instead certifies the SLH identity with BLS.
 
 #[cfg(any(
     all(feature = "pq-consensus", feature = "pq-consensus-falcon"),
@@ -42,6 +42,18 @@ pub mod hybrid;
 pub mod ml_dsa;
 // Always built: the post-quantum checkpoint experiment uses it with BLS consensus.
 pub mod slh_dsa;
+#[cfg(feature = "wots")]
+pub mod wots;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum RoundRole {
+    Proposal,
+    Vote,
+    Order,
+    Commit,
+    Timeout,
+}
 
 #[cfg(not(feature = "pq-consensus-any"))]
 mod scheme {
@@ -95,6 +107,13 @@ mod scheme {
         SlhDsaSignature as LazyConsensusSignature, SlhDsaSigningKey as PqSigningKey,
         SlhDsaVerificationKey as PqVerificationKey,
     };
+    #[cfg(feature = "wots")]
+    pub use super::wots::{
+        WotsMultiSignature as ConsensusMultiSignature,
+        WotsMultiSignature as LazyConsensusMultiSignature, WotsSignature as ConsensusSignature,
+        WotsSignature as LazyConsensusSignature, WotsSigningKey as PqSigningKey,
+        WotsVerificationKey as PqVerificationKey,
+    };
     #[cfg(feature = "pq-consensus-hybrid")]
     pub use super::{
         falcon::{
@@ -107,7 +126,9 @@ mod scheme {
             HybridSignature as ConsensusSignature, HybridSignature as LazyConsensusSignature,
         },
     };
-    use aptos_crypto::{bls12381, hash::CryptoHash, CryptoMaterialError, PrivateKey};
+    #[cfg(not(feature = "wots"))]
+    use aptos_crypto::PrivateKey;
+    use aptos_crypto::{bls12381, hash::CryptoHash, CryptoMaterialError};
     #[cfg(feature = "pq-consensus-hybrid")]
     use aptos_crypto::{Signature, SigningKey};
     use dashmap::DashMap;
@@ -142,6 +163,9 @@ mod scheme {
         private_key: &bls12381::PrivateKey,
         message: &T,
     ) -> Result<ConsensusSignature, CryptoMaterialError> {
+        #[cfg(feature = "wots")]
+        let pq_signature = PqSigningKey::from_private(private_key).sign(message)?;
+        #[cfg(not(feature = "wots"))]
         let pq_signature = PqSigningKey::derive(&private_key.public_key()).sign(message)?;
         #[cfg(not(feature = "pq-consensus-hybrid"))]
         {
