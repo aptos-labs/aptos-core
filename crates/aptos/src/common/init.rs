@@ -176,7 +176,8 @@ impl CliCommand<()> for InitTool {
         let mut profile_config = if let Some(profile_config) = config.remove_profile(profile_name) {
             if profile_config.authentication.is_some() {
                 return Err(CliError::CommandArgumentError(
-                    "aptos init cannot overwrite a MultiKey profile".to_string(),
+                    "aptos init cannot overwrite a profile with explicit authentication"
+                        .to_string(),
                 ));
             }
             prompt_yes_with_override(&format!("Aptos already initialized for profile {}, do you want to overwrite the existing config?", profile_name), self.prompt_options)?;
