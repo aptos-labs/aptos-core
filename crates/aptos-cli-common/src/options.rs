@@ -857,16 +857,27 @@ pub fn load_manifest_account_arg(str: &str) -> Result<Option<AccountAddress>, Cl
         Ok(None)
     } else if let Ok(account_address) = AccountAddress::from_str(str) {
         Ok(Some(account_address))
-    } else if let Some(Some(private_key)) =
+    } else if let Some(account_address) =
         CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
-            .map(|p| p.private_key)
+            .and_then(profile_account_address)
     {
-        Ok(Some(private_key.public_key().account_address()))
+        Ok(Some(account_address))
     } else {
         Err(CliError::CommandArgumentError(
             "Invalid Move manifest account address".to_string(),
         ))
     }
+}
+
+/// The address of a profile's account: its saved `account`, which stays the account's address
+/// after a key rotation, or else the address derived from its private key, as in
+/// [`load_account_arg`].
+fn profile_account_address(profile: ProfileConfig) -> Option<AccountAddress> {
+    profile.account.or_else(|| {
+        profile
+            .private_key
+            .map(|private_key| private_key.public_key().account_address())
+    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1179,15 +1190,49 @@ pub fn get_mint_site_url(address: Option<AccountAddress>) -> String {
     format!("https://aptos.dev/network/faucet{}", params)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use aptos_crypto::ed25519::Ed25519PrivateKey;
+    #[cfg(unix)]
     use std::{os::unix::fs::PermissionsExt, path::Path};
 
+    #[test]
+    fn profile_account_address_prefers_the_saved_account() {
+        let key_bytes = KeyGen::from_os_rng()
+            .generate_ed25519_private_key()
+            .to_bytes();
+        let private_key =
+            || AccountPrivateKey::from(Ed25519PrivateKey::try_from(&key_bytes[..]).unwrap());
+        let derived = private_key().public_key().account_address();
+        let rotated = AccountAddress::from_hex_literal("0xcafe").unwrap();
+
+        let profile = |account, private_key: Option<AccountPrivateKey>| ProfileConfig {
+            account,
+            private_key,
+            ..Default::default()
+        };
+        assert_eq!(
+            profile_account_address(profile(Some(rotated), Some(private_key()))),
+            Some(rotated)
+        );
+        assert_eq!(
+            profile_account_address(profile(None, Some(private_key()))),
+            Some(derived)
+        );
+        assert_eq!(
+            profile_account_address(profile(Some(rotated), None)),
+            Some(rotated)
+        );
+        assert_eq!(profile_account_address(profile(None, None)), None);
+    }
+
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn confidential_file_has_mode_0600_when_created_or_overwritten() {
         let dir = tempfile::tempdir().unwrap();

@@ -13,6 +13,7 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 - `aptos account rotate-key` refuses a rotation to a `slh-dsa-sha2-128s` or `ml-dsa-44` key when the network's framework cannot parse that key type yet (its `0x1::single_key::AnyPublicKey` has no variant for it), in which case the rotation would abort with `E_INVALID_PUBLIC_KEY_TYPE`.
 - `aptos account rotate-key --replay-protection-type nonce` refuses a rotation to or from a `slh-dsa-sha2-128s` or `ml-dsa-44` key for an account that has no `0x1::account::Account` resource yet. Rotate with `--replay-protection-type seqnum` instead.
 - `aptos init` no longer has the faucet fund an account that already holds APT.
+- `--named-addresses <NAME>=<PROFILE>` now resolves to the profile's `account`, as `--account <PROFILE>` does. Before, it used the address derived from the profile's key, which is not the account's address after a key rotation.
 - `aptos key generate` now sets the private key file's mode to 0600 on Unix also when it overwrites an existing file. Before, the file kept its old mode, such as 0644.
 
 ## [9.7.0]
