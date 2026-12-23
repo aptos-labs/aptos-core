@@ -4,7 +4,17 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 
 # Unreleased
 
-- _No changes yet._
+- Add `slh-dsa-sha2-128s` accounts. `aptos key generate --key-type slh-dsa-sha2-128s` writes an AIP-80 key pair, and a `slh-dsa-sha2-128s-priv-` key from a profile, `--private-key` or `--private-key-file` signs transactions, including simulation and `--local`. The account address is derived from the SingleKey authentication key, so `aptos init` accepts such a key. Ledger and other commands that need an Ed25519 key return an error for it.
+- Add `ml-dsa-44` accounts, which work like `slh-dsa-sha2-128s` accounts: `aptos key generate --key-type ml-dsa-44` writes an AIP-80 key pair, and a `ml-dsa-44-priv-` key signs transactions with a SingleKey authenticator.
+- `aptos account rotate-key` rotates an account to and from `slh-dsa-sha2-128s` and `ml-dsa-44` keys. It refuses a key whose signatures the network does not accept yet, which would leave the account unable to send transactions. Such a rotation does not add the new key to the on-chain address lookup table, so `aptos account lookup-address` cannot find the account by it.
+- `aptos init` returns an error when the account it finds is no longer controlled by the given key, because the account's authentication key was rotated away from it. `aptos account lookup-address` returns an error when the on-chain address lookup table maps the key to an account that has since rotated away from it.
+- Add `aptos init --account <ADDRESS>`, which sets up the profile for that account after checking that the key controls it. Use it for an account that rotated to the key without a rotation proof, which `init` cannot find by the key.
+- `aptos init` refuses a `slh-dsa-sha2-128s` or `ml-dsa-44` key whose signatures the network does not accept yet, before funding an account or saving a profile.
+- `aptos account rotate-key` refuses a rotation to a `slh-dsa-sha2-128s` or `ml-dsa-44` key when the network's framework cannot parse that key type yet (its `0x1::single_key::AnyPublicKey` has no variant for it), in which case the rotation would abort with `E_INVALID_PUBLIC_KEY_TYPE`.
+- `aptos account rotate-key --replay-protection-type nonce` refuses a rotation to or from a `slh-dsa-sha2-128s` or `ml-dsa-44` key for an account that has no `0x1::account::Account` resource yet. Rotate with `--replay-protection-type seqnum` instead.
+- `aptos init` no longer has the faucet fund an account that already holds APT.
+- `--named-addresses <NAME>=<PROFILE>` now resolves to the profile's `account`, as `--account <PROFILE>` does. Before, it used the address derived from the profile's key, which is not the account's address after a key rotation.
+- `aptos key generate` now sets the private key file's mode to 0600 on Unix also when it overwrites an existing file. Before, the file kept its old mode, such as 0644.
 
 ## [9.7.0]
 - Deprecate macOS x86_64 (Intel) CLI builds. This release still publishes an Intel binary and prints a deprecation warning on startup. The next macOS CLI release will be Apple Silicon (arm64) only.

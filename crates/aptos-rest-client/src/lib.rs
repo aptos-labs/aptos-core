@@ -548,6 +548,34 @@ impl Client {
         self.json(response).await
     }
 
+    /// Like `simulate_with_gas_estimation`, but returns the API's JSON without
+    /// decoding it.
+    pub async fn simulate_with_gas_estimation_json(
+        &self,
+        txn: &SignedTransaction,
+        estimate_max_gas_amount: bool,
+        estimate_max_gas_unit_price: bool,
+    ) -> AptosResult<Response<serde_json::Value>> {
+        let txn_payload = bcs::to_bytes(txn)?;
+
+        let url = self.build_path(&format!(
+            "transactions/simulate?estimate_max_gas_amount={}&estimate_gas_unit_price={}",
+            estimate_max_gas_amount, estimate_max_gas_unit_price
+        ))?;
+
+        let response = self
+            .http
+            .send(
+                self.http
+                    .post(url)
+                    .header(CONTENT_TYPE, BCS_SIGNED_TRANSACTION)
+                    .body(txn_payload),
+            )
+            .await?;
+
+        self.json(response).await
+    }
+
     pub async fn simulate_bcs(
         &self,
         txn: &SignedTransaction,
@@ -760,6 +788,22 @@ impl Client {
         .await
     }
 
+    /// Like `wait_for_signed_transaction`, but returns the API's JSON without
+    /// decoding it.
+    pub async fn wait_for_signed_transaction_json(
+        &self,
+        transaction: &SignedTransaction,
+    ) -> AptosResult<Response<Value>> {
+        let expiration_timestamp = transaction.expiration_timestamp_secs();
+        self.wait_for_transaction_by_hash_json(
+            transaction.committed_hash(),
+            expiration_timestamp,
+            Some(DEFAULT_MAX_SERVER_LAG_WAIT_DURATION),
+            None,
+        )
+        .await
+    }
+
     pub async fn wait_for_signed_transaction_bcs(
         &self,
         transaction: &SignedTransaction,
@@ -944,6 +988,47 @@ impl Client {
                 } else {
                     let error_response = parse_error(resp).await;
                     Ok(WaitForTransactionResult::NotFound(error_response))
+                }
+            },
+        )
+        .await
+    }
+
+    /// Like `wait_for_transaction_by_hash`, but returns the API's JSON without
+    /// decoding it. It reads only the `type`, `success` and `vm_status` fields.
+    pub async fn wait_for_transaction_by_hash_json(
+        &self,
+        hash: HashValue,
+        expiration_timestamp_secs: u64,
+        max_server_lag_wait: Option<Duration>,
+        timeout_from_call: Option<Duration>,
+    ) -> AptosResult<Response<Value>> {
+        self.wait_for_transaction_by_hash_inner(
+            hash,
+            expiration_timestamp_secs,
+            max_server_lag_wait,
+            timeout_from_call,
+            |hash| async move {
+                let resp = self.get_transaction_by_hash_inner(hash).await?;
+                if resp.status() == StatusCode::NOT_FOUND {
+                    return Ok(WaitForTransactionResult::NotFound(parse_error(resp).await));
+                }
+                let (transaction, state) = self.json::<Value>(resp).await?.into_parts();
+                if transaction["type"] == "pending_transaction" {
+                    return Ok(WaitForTransactionResult::Pending(state));
+                }
+                match transaction["success"].as_bool() {
+                    Some(true) => Ok(WaitForTransactionResult::Success(Response::new(
+                        transaction,
+                        state,
+                    ))),
+                    Some(false) => Ok(WaitForTransactionResult::FailedExecution(
+                        transaction["vm_status"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )),
+                    None => Err(anyhow!("committed transaction has no `success` field").into()),
                 }
             },
         )
@@ -2248,5 +2333,153 @@ mod tests {
             Some(&vec![X_APTOS_SDK_HEADER_VALUE.to_string()])
         );
         assert!(!requests[1].1.contains_key("x-forwarded-for"));
+    }
+
+    /// Serves `responses` in order, one per request, then repeats the last one.
+    /// Returns the server's URL and the request lines it received.
+    async fn spawn_scripted_server(
+        responses: Vec<(StatusCode, String)>,
+    ) -> (Url, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        // These are GETs, so each request ends with its headers.
+                        let end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        buf.drain(..end);
+                        let request_line = head.lines().next().unwrap_or_default().to_string();
+                        let (status, body) = {
+                            let mut recorded = recorded.lock();
+                            recorded.push(request_line);
+                            responses[(recorded.len() - 1).min(responses.len() - 1)].clone()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {} {}\r\n\
+                             content-type: application/json\r\n\
+                             content-length: {}\r\n\
+                             connection: keep-alive\r\n\
+                             x-aptos-chain-id: 4\r\n\
+                             x-aptos-ledger-version: 10\r\n\
+                             x-aptos-ledger-oldest-version: 0\r\n\
+                             x-aptos-ledger-timestampusec: 1700000000000000\r\n\
+                             x-aptos-epoch: 1\r\n\
+                             x-aptos-block-height: 5\r\n\
+                             x-aptos-oldest-block-height: 0\r\n\r\n{}",
+                            status.as_u16(),
+                            status.canonical_reason().unwrap_or_default(),
+                            body.len(),
+                            body,
+                        );
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (Url::parse(&format!("http://{}", addr)).unwrap(), requests)
+    }
+
+    async fn wait_json(url: Url) -> AptosResult<Response<Value>> {
+        let expiration = aptos_infallible::duration_since_epoch().as_secs() + 600;
+        wait_json_until(url, expiration).await
+    }
+
+    async fn wait_json_until(url: Url, expiration: u64) -> AptosResult<Response<Value>> {
+        Client::new(url)
+            .wait_for_transaction_by_hash_json(
+                HashValue::zero(),
+                expiration,
+                Some(DEFAULT_MAX_SERVER_LAG_WAIT_DURATION),
+                Some(Duration::from_secs(30)),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn wait_for_transaction_by_hash_json_waits_until_committed() {
+        let not_found = json!({
+            "message": "Transaction not found",
+            "error_code": "transaction_not_found",
+            "vm_error_code": null,
+        });
+        // A signature the Rust client cannot decode, which this wait must not
+        // try to decode.
+        let committed = json!({
+            "type": "user_transaction",
+            "version": "25",
+            "success": true,
+            "vm_status": "Executed successfully",
+            "signature": { "type": "single_sender" },
+        });
+        let (url, requests) = spawn_scripted_server(vec![
+            (StatusCode::NOT_FOUND, not_found.to_string()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable".to_string()),
+            (
+                StatusCode::OK,
+                json!({ "type": "pending_transaction" }).to_string(),
+            ),
+            (StatusCode::OK, committed.to_string()),
+        ])
+        .await;
+
+        let response = wait_json(url).await.unwrap();
+
+        assert_eq!(response.inner(), &committed);
+        assert_eq!(response.state().version, 10);
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        let by_hash = format!(
+            "/transactions/by_hash/{} ",
+            HashValue::zero().to_hex_literal()
+        );
+        assert!(
+            requests.iter().all(|r| r.contains(&by_hash)),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_transaction_by_hash_json_reports_failed_execution() {
+        let vm_status = "Move abort in 0x1::coin: EINSUFFICIENT_BALANCE(0x10006): Not enough coins to complete transaction";
+        let failed = json!({
+            "type": "user_transaction",
+            "success": false,
+            "vm_status": vm_status,
+        });
+        let (url, _) = spawn_scripted_server(vec![(StatusCode::OK, failed.to_string())]).await;
+
+        let err = wait_json(url).await.unwrap_err().to_string();
+
+        assert!(err.contains("failed execution"), "{err}");
+        assert!(err.contains(vm_status), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wait_for_transaction_by_hash_json_stops_when_pending_expires() {
+        let pending = json!({ "type": "pending_transaction" });
+        let (url, _) = spawn_scripted_server(vec![(StatusCode::OK, pending.to_string())]).await;
+
+        // The mock ledger's timestamp is 1_700_000_000s.
+        let err = wait_json_until(url, 1_700_000_000).await.unwrap_err();
+
+        assert!(err.to_string().contains("Transaction expired"), "{err}");
     }
 }

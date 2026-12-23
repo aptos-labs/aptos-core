@@ -3,23 +3,25 @@
 
 use super::types::FaucetOptions;
 use crate::{
-    account::key_rotation::lookup_address,
+    account::key_rotation::{check_key_controls_account, lookup_address},
     common::{
         types::{
-            account_address_from_public_key, get_mint_site_url, CliCommand, CliConfig, CliError,
-            CliTypedResult, ConfigSearchMode, EncodingOptions, HardwareWalletOptions,
-            PrivateKeyInputOptions, ProfileConfig, ProfileOptions, PromptOptions, RngArgs,
-            DEFAULT_PROFILE,
+            get_mint_site_url, CliCommand, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
+            EncodingOptions, HardwareWalletOptions, PrivateKeyInputOptions, ProfileConfig,
+            ProfileOptions, PromptOptions, RngArgs, DEFAULT_PROFILE,
         },
         utils::{
-            explorer_account_link, fund_account, prompt_yes_with_override, read_line,
-            strip_private_key_prefix,
+            check_key_type_enabled, explorer_account_link, fund_account, prompt_yes_with_override,
+            read_line, strip_private_key_prefix,
         },
     },
 };
-use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey, ValidCryptoMaterialStringExt};
+use aptos_cli_common::{AccountPrivateKey, AccountPublicKey};
+use aptos_crypto::encoding_type::EncodingType;
 use aptos_ledger;
-use aptos_rest_client::AptosBaseUrl;
+use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, AptosBaseUrl, Client};
+use aptos_sdk::types::APTOS_COIN_TYPE_STR;
+use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
 use async_trait::async_trait;
 use clap::Parser;
 use reqwest::Url;
@@ -32,6 +34,55 @@ fn public_rest_url(base: AptosBaseUrl) -> String {
 
 /// 1 APT (might not actually get that much, depending on the faucet)
 const NUM_DEFAULT_OCTAS: u64 = 100000000;
+
+/// Whether the account at `address` exists on chain: it has an `Account` resource or holds APT.
+/// With stateless accounts (AIP-115), the REST API returns an account for every address, so
+/// `get_account` cannot tell.
+async fn account_is_on_chain(client: &Client, address: AccountAddress) -> CliTypedResult<bool> {
+    match client
+        .get_account_resource(address, "0x1::account::Account")
+        .await
+    {
+        Ok(_) => return Ok(true),
+        Err(RestError::Api(err))
+            if matches!(
+                err.error.error_code,
+                AptosErrorCode::ResourceNotFound | AptosErrorCode::AccountNotFound
+            ) => {},
+        Err(err) => return Err(err.into()),
+    }
+    let balance = client
+        .get_account_balance(address, APTOS_COIN_TYPE_STR)
+        .await;
+    Ok(matches!(balance, Ok(res) if *res.inner() > 0))
+}
+
+/// Checks that the key with authentication key `auth_key` controls the account at `address`,
+/// given with `--account`. An account not on chain gets the authentication key of its address
+/// when it is created.
+async fn check_key_controls_given_account(
+    client: &Client,
+    address: AccountAddress,
+    auth_key: &AuthenticationKey,
+) -> CliTypedResult<()> {
+    let account_auth_key = match client.get_account(address).await {
+        Ok(account) => account.into_inner().authentication_key,
+        Err(RestError::Api(err))
+            if matches!(err.error.error_code, AptosErrorCode::AccountNotFound) =>
+        {
+            AuthenticationKey::new(address.into_bytes())
+        },
+        Err(err) => return Err(err.into()),
+    };
+    if account_auth_key == *auth_key {
+        return Ok(());
+    }
+    Err(CliError::CommandArgumentError(format!(
+        "The key with authentication key {} does not control account {}, whose authentication \
+         key is {}",
+        auth_key, address, account_auth_key
+    )))
+}
 
 /// Tool to initialize current directory for the aptos tool
 ///
@@ -64,6 +115,14 @@ pub struct InitTool {
 
     #[clap(flatten)]
     pub(crate) hardware_wallet_options: HardwareWalletOptions,
+
+    /// Address of the existing account that the key controls
+    ///
+    /// Without it, `init` looks the account up by the key. That does not find an account that
+    /// rotated to the key without a rotation proof, as every `aptos account rotate-key` to or
+    /// from an SLH-DSA-SHA2-128s or ML-DSA-44 key does.
+    #[clap(long, value_parser = crate::common::types::load_account_arg)]
+    pub account: Option<AccountAddress>,
 
     #[clap(flatten)]
     pub rng_args: RngArgs,
@@ -205,11 +264,12 @@ impl CliCommand<()> for InitTool {
         profile_config.derivation_path.clone_from(&derivation_path);
 
         // Private key
+        let mut key_generated = false;
         let private_key = if self.is_hardware_wallet() {
             // Private key stays in ledger
             None
         } else {
-            let ed25519_private_key = if let Some(key) = self
+            let private_key = if let Some(key) = self
                 .private_key_options
                 .extract_private_key_cli(self.encoding_options.encoding)?
             {
@@ -225,20 +285,24 @@ impl CliCommand<()> for InitTool {
                         key
                     } else {
                         eprintln!("No key given, generating key...");
-                        self.rng_args
-                            .key_generator()?
-                            .generate_ed25519_private_key()
+                        key_generated = true;
+                        AccountPrivateKey::Ed25519(
+                            self.rng_args
+                                .key_generator()?
+                                .generate_ed25519_private_key(),
+                        )
                     }
                 } else {
-                    let input_string = input.to_string();
-                    let stripped = strip_private_key_prefix(&input_string)?;
-                    Ed25519PrivateKey::from_encoded_string(stripped).map_err(|err| {
-                        CliError::UnableToParse("Ed25519PrivateKey", err.to_string())
-                    })?
+                    let stripped = strip_private_key_prefix(input)?;
+                    AccountPrivateKey::decode(
+                        EncodingType::Hex,
+                        "Private key",
+                        stripped.as_bytes().to_vec(),
+                    )?
                 }
             };
 
-            Some(ed25519_private_key)
+            Some(private_key)
         };
 
         // Public key
@@ -251,7 +315,7 @@ impl CliCommand<()> for InitTool {
                     .as_str(),
                 false,
             ) {
-                Ok(pub_key_str) => pub_key_str,
+                Ok(pub_key_str) => AccountPublicKey::Ed25519(pub_key_str),
                 Err(err) => {
                     return Err(CliError::UnexpectedError(format!(
                         "Unexpected Ledger Error: {:?}",
@@ -260,7 +324,7 @@ impl CliCommand<()> for InitTool {
                 },
             }
         } else {
-            private_key.clone().unwrap().public_key()
+            private_key.as_ref().unwrap().public_key()
         };
 
         let rest_url = Url::parse(
@@ -271,20 +335,51 @@ impl CliCommand<()> for InitTool {
         )
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
+        check_key_type_enabled(
+            &client,
+            &public_key,
+            "An account with this key cannot send transactions until the feature is enabled, \
+             so `init` does not fund it or save a profile for it",
+        )
+        .await?;
 
-        // lookup the address from onchain instead of deriving it
-        // if this is the rotated key, deriving it will outputs an incorrect address
-        let derived_address = account_address_from_public_key(&public_key);
-        let address = lookup_address(&client, derived_address, false).await?;
+        let auth_key = public_key.authentication_key();
+        let address = if let Some(address) = self.account {
+            check_key_controls_given_account(&client, address, &auth_key).await?;
+            address
+        } else {
+            // lookup the address from onchain instead of deriving it
+            // if this is the rotated key, deriving it will outputs an incorrect address
+            let derived_address = public_key.account_address();
+            let address = lookup_address(&client, derived_address, false).await?;
+            check_key_controls_account(&client, address, &auth_key).await?;
+            // A key generated just now controls no account yet, so only a given key may
+            // belong to an account that the lookup cannot find.
+            if !key_generated
+                && address == derived_address
+                && !account_is_on_chain(&client, address).await?
+            {
+                eprintln!(
+                    "Note: found no account for this key, so the profile uses the address \
+                     derived from the key, {}. `init` cannot find an account that rotated to \
+                     the key without a rotation proof, as every `aptos account rotate-key` to \
+                     or from an SLH-DSA-SHA2-128s or ML-DSA-44 key does. If the key controls \
+                     such an account, run `aptos init` again with `--account` set to its \
+                     address\n",
+                    address
+                );
+            }
+            address
+        };
 
         profile_config.private_key = private_key;
-        profile_config.public_key = Some(public_key);
+        profile_config.public_key = Some(public_key.clone());
         profile_config.account = Some(address);
 
         // Create account if it doesn't exist (and there's a faucet)
         // Check if account exists
         let funded = matches!(client
-            .get_account_balance(address, "0x1::AptosCoin::AptosCoin")
+            .get_account_balance(address, APTOS_COIN_TYPE_STR)
             .await, Ok(res) if *res.inner() > 0);
 
         // If you want to create a private key, but not fund the account, skipping the faucet is still possible
