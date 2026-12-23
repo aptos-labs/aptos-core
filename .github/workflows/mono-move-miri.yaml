@@ -36,8 +36,9 @@ jobs:
     outputs:
       mono_move: ${{ steps.filter.outputs.mono_move }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           # A PR checkout is the merge commit; HEAD^1 is the base branch tip.
           fetch-depth: 2
 
@@ -90,7 +91,9 @@ jobs:
       # this carefully.
       PROPTEST_CASES: ${{ github.event_name == 'pull_request' && '1' || '4' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Deliberately NOT the shared rust-setup action: it installs the stable
       # toolchain named by rust-toolchain.toml, and Miri is nightly-only.
@@ -106,7 +109,9 @@ jobs:
         # The same entry point developers run locally, so CI and local results
         # cannot diverge. UPBL is never set: baseline updates write to the
         # filesystem and must not happen in a Miri job.
-        run: third_party/move/mono-move/scripts/miri.sh ${{ matrix.pass }}
+        env:
+          MIRI_PASS: ${{ matrix.pass }}
+        run: third_party/move/mono-move/scripts/miri.sh "$MIRI_PASS"
 
   # The required check, under a fixed name (matrix check names vary with
   # `pass`). `always()` rather than `!cancelled()`: a cancelled run must fail,

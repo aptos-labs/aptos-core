@@ -39,8 +39,9 @@ jobs:
     outputs:
       sha: ${{ steps.check.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override }}
           sparse-checkout: crates/aptos/Cargo.toml
           sparse-checkout-cone-mode: false
@@ -63,14 +64,18 @@ jobs:
     needs: preflight
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "Ubuntu-22.04" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "false"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "Ubuntu-22.04" "$RELEASE_VERSION" "$SKIP_CHECKS" "false"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-ubuntu-22.04
           path: aptos-cli-*.zip
@@ -81,14 +86,18 @@ jobs:
     needs: preflight
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "Ubuntu-24.04" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "false"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "Ubuntu-24.04" "$RELEASE_VERSION" "$SKIP_CHECKS" "false"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-ubuntu-24.04
           path: aptos-cli-*.zip
@@ -101,14 +110,18 @@ jobs:
     needs: preflight
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "Linux" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "true"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "Linux" "$RELEASE_VERSION" "$SKIP_CHECKS" "true"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-linux
           path: aptos-cli-*.zip
@@ -119,14 +132,18 @@ jobs:
     needs: preflight
     runs-on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "Linux" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "false"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "Linux" "$RELEASE_VERSION" "$SKIP_CHECKS" "false"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-linux-arm
           path: aptos-cli-*.zip
@@ -139,14 +156,18 @@ jobs:
     needs: preflight
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "macOS" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "false"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "macOS" "$RELEASE_VERSION" "$SKIP_CHECKS" "false"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-macos-x86-64
           path: aptos-cli-*.zip
@@ -156,14 +177,18 @@ jobs:
     needs: preflight
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build CLI
-        run: scripts/cli/build_cli_release.sh "macOS" "${{inputs.release_version}}" "${{inputs.skip_checks}}" "false"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: scripts/cli/build_cli_release.sh "macOS" "$RELEASE_VERSION" "$SKIP_CHECKS" "false"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-macos-arm
           path: aptos-cli-*.zip
@@ -173,8 +198,9 @@ jobs:
     needs: preflight
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
       # Ensure that long paths work
       - name: Ensure long paths work
@@ -183,7 +209,7 @@ jobs:
       - name: Build CLI
         run: scripts\cli\build_cli_release.ps1
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-builds-windows
           path: aptos-cli-*.zip
@@ -206,7 +232,7 @@ jobs:
     if: ${{ !inputs.dry_run }}
     steps:
       - name: Download prebuilt binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: cli-builds-*
           merge-multiple: true

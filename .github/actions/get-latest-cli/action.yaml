@@ -10,12 +10,14 @@ runs:
   using: composite
   steps:
     - name: Setup python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
     - name: Get installation script
       shell: bash
       run: |
         curl -fsSL "https://aptos.dev/scripts/install_cli.py" > install_cli.py
     - name: Run installation script
       shell: bash
+      env:
+        DESTINATION_DIRECTORY: ${{ inputs.destination_directory }}
       run: |
-        python3 install_cli.py --bin-dir ${{ inputs.destination_directory }}
+        python3 install_cli.py --bin-dir "$DESTINATION_DIRECTORY"

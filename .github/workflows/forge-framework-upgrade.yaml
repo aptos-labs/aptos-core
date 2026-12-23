@@ -4,10 +4,7 @@
 name: Forge Framework Upgrade
 
 permissions:
-  issues: write
-  pull-requests: write
   contents: read
-  id-token: write
 
 on:
   workflow_dispatch:
@@ -53,12 +50,17 @@ jobs:
   # Actions are pinned @main, not `./`: a `./` ref loads the action from the dispatched
   # ref, running that branch's code with credentials configured. Same as forge-stable.
   determine-test-metadata:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check]
     if: |
       !failure() && !cancelled() && needs.permission-check.result == 'success'
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # The actions below interpolate their inputs unquoted into Bash, and `${{ }}` is
       # substituted before Bash parses. Git permits $( ) in branch names, so read the
@@ -141,6 +143,11 @@ jobs:
       FORGE_NAMESPACE_SUFFIX: ${{ steps.normalize.outputs.FORGE_NAMESPACE_SUFFIX }}
 
   forge-framework-upgrade-test:
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
     needs:
       - permission-check
       - determine-test-metadata

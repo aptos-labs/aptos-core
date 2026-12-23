@@ -58,27 +58,36 @@ on:
 
 permissions:
   contents: read
-  id-token: write #required for GCP Workload Identity federation which we use to login into Google Artifact Registry
-  issues: write
-  pull-requests: write
 
 jobs:
   determine-forge-run-metadata:
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
       - name: collect metadata
+        env:
+          GIT_SHA: ${{ inputs.GIT_SHA }}
+          IMAGE_TAG: ${{ inputs.IMAGE_TAG }}
+          FORGE_RUNNER_IMAGE_TAG: ${{ inputs.FORGE_RUNNER_IMAGE_TAG }}
+          FORGE_RUNNER_IMAGE_NAME: ${{ inputs.FORGE_RUNNER_IMAGE_NAME }}
+          FORGE_RUNNER_DURATION_SECS: ${{ inputs.FORGE_RUNNER_DURATION_SECS }}
+          FORGE_TEST_SUITE: ${{ inputs.FORGE_TEST_SUITE }}
+          FORGE_CLUSTER_NAME: ${{ inputs.FORGE_CLUSTER_NAME }}
+          FORGE_NUM_VALIDATORS: ${{ inputs.FORGE_NUM_VALIDATORS }}
+          FORGE_NUM_VALIDATOR_FULLNODES: ${{ inputs.FORGE_NUM_VALIDATOR_FULLNODES }}
+          FORGE_RETAIN_DEBUG_LOGS: ${{ inputs.FORGE_RETAIN_DEBUG_LOGS }}
+          FORGE_INDEXER_DEPLOYER_PROFILE: ${{ inputs.FORGE_INDEXER_DEPLOYER_PROFILE }}
         run: |
-          echo "GIT_SHA: ${{ inputs.GIT_SHA }}"
-          echo "IMAGE_TAG: ${{ inputs.IMAGE_TAG }}"
-          echo "FORGE_RUNNER_IMAGE_TAG: ${{ inputs.FORGE_RUNNER_IMAGE_TAG }}"
-          echo "FORGE_RUNNER_IMAGE_NAME: ${{ inputs.FORGE_RUNNER_IMAGE_NAME }}"
-          echo "FORGE_RUNNER_DURATION_SECS: ${{ inputs.FORGE_RUNNER_DURATION_SECS }}"
-          echo "FORGE_TEST_SUITE: ${{ inputs.FORGE_TEST_SUITE }}"
-          echo "FORGE_CLUSTER_NAME: ${{ inputs.FORGE_CLUSTER_NAME }}"
-          echo "FORGE_NUM_VALIDATORS: ${{ inputs.FORGE_NUM_VALIDATORS }}"
-          echo "FORGE_NUM_VALIDATOR_FULLNODES: ${{ inputs.FORGE_NUM_VALIDATOR_FULLNODES }}"
-          echo "FORGE_RETAIN_DEBUG_LOGS: ${{ inputs.FORGE_RETAIN_DEBUG_LOGS }}"
-          echo "FORGE_INDEXER_DEPLOYER_PROFILE: ${{ inputs.FORGE_INDEXER_DEPLOYER_PROFILE }}"
+          echo "GIT_SHA: $GIT_SHA"
+          echo "IMAGE_TAG: $IMAGE_TAG"
+          echo "FORGE_RUNNER_IMAGE_TAG: $FORGE_RUNNER_IMAGE_TAG"
+          echo "FORGE_RUNNER_IMAGE_NAME: $FORGE_RUNNER_IMAGE_NAME"
+          echo "FORGE_RUNNER_DURATION_SECS: $FORGE_RUNNER_DURATION_SECS"
+          echo "FORGE_TEST_SUITE: $FORGE_TEST_SUITE"
+          echo "FORGE_CLUSTER_NAME: $FORGE_CLUSTER_NAME"
+          echo "FORGE_NUM_VALIDATORS: $FORGE_NUM_VALIDATORS"
+          echo "FORGE_NUM_VALIDATOR_FULLNODES: $FORGE_NUM_VALIDATOR_FULLNODES"
+          echo "FORGE_RETAIN_DEBUG_LOGS: $FORGE_RETAIN_DEBUG_LOGS"
+          echo "FORGE_INDEXER_DEPLOYER_PROFILE: $FORGE_INDEXER_DEPLOYER_PROFILE"
     outputs:
       gitSha: ${{ inputs.GIT_SHA }}
       imageTag: ${{ inputs.IMAGE_TAG }}
@@ -92,6 +101,11 @@ jobs:
       forgeRetainDebugLogs: ${{ inputs.FORGE_RETAIN_DEBUG_LOGS }}
       forgeIndexerDeployerProfile: ${{ inputs.FORGE_INDEXER_DEPLOYER_PROFILE }}
   adhoc-forge-test:
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
     uses: aptos-labs/aptos-core/.github/workflows/workflow-run-forge.yaml@main
     needs: [determine-forge-run-metadata]
     secrets: inherit

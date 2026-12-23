@@ -33,8 +33,9 @@ jobs:
     outputs:
       mono_move: ${{ steps.filter.outputs.mono_move }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - id: filter
@@ -69,7 +70,9 @@ jobs:
     runs-on: runs-on,cpu=16,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: aptos-labs/aptos-core/.github/actions/rust-setup@main
         with:
