@@ -5,13 +5,13 @@
 //! shared by `aptos` and `aptos-move-cli` commands.
 
 use crate::{
-    CliConfig, CliError, CliTypedResult, ConfigSearchMode, Network, ProfileConfig,
-    DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
+    AccountPrivateKey, AccountPublicKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
+    Network, ProfileConfig, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
     encoding_type::EncodingType,
-    x25519, PrivateKey, ValidCryptoMaterialStringExt,
+    x25519, ValidCryptoMaterialStringExt,
 };
 use aptos_keygen::KeyGen;
 use aptos_rest_client::{AptosBaseUrl, Client};
@@ -82,7 +82,7 @@ impl ProfileOptions {
     pub fn public_key(&self) -> CliTypedResult<Ed25519PublicKey> {
         let profile = self.profile()?;
         if let Some(public_key) = profile.public_key {
-            return Ok(public_key);
+            return public_key.try_into_ed25519("This command");
         }
 
         Err(CliError::ConfigNotFoundError(
@@ -299,7 +299,7 @@ impl ExtractEd25519PublicKey for PublicKeyInputOptions {
         )?
         .map(|p| p.public_key)
         {
-            Ok(public_key)
+            public_key.try_into_ed25519("This command")
         } else {
             Err(CliError::CommandArgumentError(
                 "One of ['--public-key', '--public-key-file', '--profile'] must be used"
@@ -320,16 +320,34 @@ pub trait ParseEd25519PrivateKey {
         private_key_file: Option<PathBuf>,
         private_key: Option<String>,
     ) -> CliTypedResult<Option<Ed25519PrivateKey>> {
-        if let Some(ref file) = private_key_file {
-            Ok(Some(
-                encoding.load_key("--private-key-file", file.as_path())?,
-            ))
-        } else if let Some(ref key) = private_key {
-            let key = crate::strip_private_key_prefix(key)?.as_bytes().to_vec();
-            Ok(Some(encoding.decode_key("--private-key", key)?))
-        } else {
-            Ok(None)
-        }
+        parse_account_private_key(encoding, private_key_file, private_key)?
+            .map(|key| key.try_into_ed25519("This command"))
+            .transpose()
+    }
+}
+
+/// Parses a private key from a file or a string, typed by its AIP-80 prefix.
+pub fn parse_account_private_key(
+    encoding: EncodingType,
+    private_key_file: Option<PathBuf>,
+    private_key: Option<String>,
+) -> CliTypedResult<Option<AccountPrivateKey>> {
+    if let Some(ref file) = private_key_file {
+        let key = crate::read_from_file(file)?;
+        Ok(Some(AccountPrivateKey::decode(
+            encoding,
+            "--private-key-file",
+            key,
+        )?))
+    } else if let Some(ref key) = private_key {
+        let key = crate::strip_private_key_prefix(key)?.as_bytes().to_vec();
+        Ok(Some(AccountPrivateKey::decode(
+            encoding,
+            "--private-key",
+            key,
+        )?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -376,13 +394,13 @@ impl HardwareWalletOptions {
 
 #[derive(Debug, Default, Parser)]
 pub struct PrivateKeyInputOptions {
-    /// Signing Ed25519 private key file path
+    /// Signing private key file path
     ///
     /// Encoded with type from `--encoding`
     /// Mutually exclusive with `--private-key`
     #[clap(long, group = "private_key_input", value_parser)]
     pub private_key_file: Option<PathBuf>,
-    /// Signing Ed25519 private key
+    /// Signing private key
     ///
     /// Encoded with type from `--encoding`
     /// Mutually exclusive with `--private-key-file`
@@ -431,12 +449,12 @@ impl PrivateKeyInputOptions {
     /// With fallback to profile
     /// NOTE: Use this function instead of 'extract_private_key_and_address' if this is HardwareWallet profile
     /// HardwareWallet profile does not have private key in config
-    pub fn extract_ed25519_public_key_and_address(
+    pub fn extract_public_key_and_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
-    ) -> CliTypedResult<(Ed25519PublicKey, AccountAddress)> {
+    ) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
@@ -446,7 +464,7 @@ impl PrivateKeyInputOptions {
             if let Some(address) = maybe_address {
                 Ok((private_key.public_key(), address))
             } else {
-                let address = account_address_from_public_key(&private_key.public_key());
+                let address = private_key.public_key().account_address();
                 Ok((private_key.public_key(), address))
             }
         } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
@@ -459,7 +477,7 @@ impl PrivateKeyInputOptions {
                 (Some(address), _) => Ok((public_key, address)),
                 (_, Some(address)) => Ok((public_key, address)),
                 (None, None) => {
-                    let address = account_address_from_public_key(&public_key);
+                    let address = public_key.account_address();
                     Ok((public_key, address))
                 },
             }
@@ -487,7 +505,7 @@ impl PrivateKeyInputOptions {
 
         if let Some(private_key) = self.extract_private_key_cli(encoding)? {
             // If we use the CLI inputs, then we should derive or use the address from the input
-            let address = account_address_from_public_key(&private_key.public_key());
+            let address = private_key.public_key().account_address();
             Ok(address)
         } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
             profile.profile_name(),
@@ -498,7 +516,7 @@ impl PrivateKeyInputOptions {
             if let Some(address) = maybe_config_address {
                 Ok(address)
             } else {
-                let address = account_address_from_public_key(&public_key);
+                let address = public_key.account_address();
                 Ok(address)
             }
         } else {
@@ -514,7 +532,7 @@ impl PrivateKeyInputOptions {
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
-    ) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
+    ) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
@@ -524,7 +542,7 @@ impl PrivateKeyInputOptions {
             if let Some(address) = maybe_address {
                 Ok((key, address))
             } else {
-                let address = account_address_from_public_key(&key.public_key());
+                let address = key.public_key().account_address();
                 Ok((key, address))
             }
         } else if let Some((Some(key), maybe_config_address)) = CliConfig::load_profile(
@@ -537,7 +555,7 @@ impl PrivateKeyInputOptions {
                 (Some(address), _) => Ok((key, address)),
                 (_, Some(address)) => Ok((key, address)),
                 (None, None) => {
-                    let address = account_address_from_public_key(&key.public_key());
+                    let address = key.public_key().account_address();
                     Ok((key, address))
                 },
             }
@@ -553,7 +571,7 @@ impl PrivateKeyInputOptions {
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
-    ) -> CliTypedResult<Ed25519PrivateKey> {
+    ) -> CliTypedResult<AccountPrivateKey> {
         if let Some(key) = self.extract_private_key_cli(encoding)? {
             Ok(key)
         } else if let Some(Some(private_key)) = CliConfig::load_profile(
@@ -574,8 +592,8 @@ impl PrivateKeyInputOptions {
     pub fn extract_private_key_cli(
         &self,
         encoding: EncodingType,
-    ) -> CliTypedResult<Option<Ed25519PrivateKey>> {
-        self.parse_private_key(
+    ) -> CliTypedResult<Option<AccountPrivateKey>> {
+        parse_account_private_key(
             encoding,
             self.private_key_file.clone(),
             self.private_key.clone(),
@@ -623,14 +641,14 @@ impl ExtractEd25519PublicKey for PrivateKeyInputOptions {
         // 2. Get the public key from the config profile
         // 3. Else error
         if let Some(key) = private_key {
-            Ok(key.public_key())
+            key.public_key().try_into_ed25519("This command")
         } else if let Some(Some(public_key)) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
         )?
         .map(|p| p.public_key)
         {
-            Ok(public_key)
+            public_key.try_into_ed25519("This command")
         } else {
             Err(CliError::CommandArgumentError(
                 "Unable to extract public key from Private Key input nor Profile".to_string(),
@@ -677,13 +695,21 @@ impl SaveFile {
         crate::write_to_file(self.output_file.as_path(), name, bytes)
     }
 
-    /// Save to the `output_file` with restricted permissions (mode 0600)
+    /// Save to the `output_file` with restricted permissions (mode 0600). On Unix, an existing
+    /// file is set to mode 0600 before it is overwritten, as `OpenOptions::mode` only sets the
+    /// mode of a file that it creates.
     pub fn save_to_file_confidential(&self, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
         let mut opts = OpenOptions::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             opts.mode(0o600);
+            let user_only = std::fs::Permissions::from_mode(0o600);
+            if let Err(e) = std::fs::set_permissions(self.output_file.as_path(), user_only) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(CliError::IO(name.to_string(), e));
+                }
+            }
         }
         crate::write_to_file_with_opts(self.output_file.as_path(), name, bytes, &mut opts)
     }
@@ -797,8 +823,7 @@ pub fn load_account_arg(str: &str) -> Result<AccountAddress, CliError> {
         CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
             .map(|p| p.private_key)
     {
-        let public_key = private_key.public_key();
-        Ok(account_address_from_public_key(&public_key))
+        Ok(private_key.public_key().account_address())
     } else {
         Err(CliError::CommandArgumentError(
             "'--account' or '--profile' after using aptos init must be provided".to_string(),
@@ -832,17 +857,27 @@ pub fn load_manifest_account_arg(str: &str) -> Result<Option<AccountAddress>, Cl
         Ok(None)
     } else if let Ok(account_address) = AccountAddress::from_str(str) {
         Ok(Some(account_address))
-    } else if let Some(Some(private_key)) =
+    } else if let Some(account_address) =
         CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
-            .map(|p| p.private_key)
+            .and_then(profile_account_address)
     {
-        let public_key = private_key.public_key();
-        Ok(Some(account_address_from_public_key(&public_key)))
+        Ok(Some(account_address))
     } else {
         Err(CliError::CommandArgumentError(
             "Invalid Move manifest account address".to_string(),
         ))
     }
+}
+
+/// The address of a profile's account: its saved `account`, which stays the account's address
+/// after a key rotation, or else the address derived from its private key, as in
+/// [`load_account_arg`].
+fn profile_account_address(profile: ProfileConfig) -> Option<AccountAddress> {
+    profile.account.or_else(|| {
+        profile
+            .private_key
+            .map(|private_key| private_key.public_key().account_address())
+    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1075,7 +1110,7 @@ impl TransactionOptions {
 
     /// Retrieves the private key and the associated address
     /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
+    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
         self.private_key_options.extract_private_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
@@ -1083,13 +1118,12 @@ impl TransactionOptions {
         )
     }
 
-    pub fn get_public_key_and_address(&self) -> CliTypedResult<(Ed25519PublicKey, AccountAddress)> {
-        self.private_key_options
-            .extract_ed25519_public_key_and_address(
-                self.encoding_options.encoding,
-                &self.profile_options,
-                self.sender_account,
-            )
+    pub fn get_public_key_and_address(&self) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
+        self.private_key_options.extract_public_key_and_address(
+            self.encoding_options.encoding,
+            &self.profile_options,
+            self.sender_account,
+        )
     }
 
     pub fn sender_address(&self) -> CliTypedResult<AccountAddress> {
@@ -1154,4 +1188,70 @@ pub fn get_mint_site_url(address: Option<AccountAddress>) -> String {
         None => "".to_string(),
     };
     format!("https://aptos.dev/network/faucet{}", params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_crypto::ed25519::Ed25519PrivateKey;
+    #[cfg(unix)]
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    #[test]
+    fn profile_account_address_prefers_the_saved_account() {
+        let key_bytes = KeyGen::from_os_rng()
+            .generate_ed25519_private_key()
+            .to_bytes();
+        let private_key =
+            || AccountPrivateKey::from(Ed25519PrivateKey::try_from(&key_bytes[..]).unwrap());
+        let derived = private_key().public_key().account_address();
+        let rotated = AccountAddress::from_hex_literal("0xcafe").unwrap();
+
+        let profile = |account, private_key: Option<AccountPrivateKey>| ProfileConfig {
+            account,
+            private_key,
+            ..Default::default()
+        };
+        assert_eq!(
+            profile_account_address(profile(Some(rotated), Some(private_key()))),
+            Some(rotated)
+        );
+        assert_eq!(
+            profile_account_address(profile(None, Some(private_key()))),
+            Some(derived)
+        );
+        assert_eq!(
+            profile_account_address(profile(Some(rotated), None)),
+            Some(rotated)
+        );
+        assert_eq!(profile_account_address(profile(None, None)), None);
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confidential_file_has_mode_0600_when_created_or_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_file = SaveFile {
+            output_file: dir.path().join("key"),
+            prompt_options: PromptOptions::yes(),
+        };
+        let path = save_file.output_file.as_path();
+
+        save_file
+            .save_to_file_confidential("key", b"first")
+            .unwrap();
+        assert_eq!(mode(path), 0o600);
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_file
+            .save_to_file_confidential("key", b"second")
+            .unwrap();
+        assert_eq!(mode(path), 0o600);
+        assert_eq!(std::fs::read(path).unwrap(), b"second");
+    }
 }

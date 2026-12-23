@@ -9,15 +9,16 @@
 
 use aptos_cli_common::{
     explorer_transaction_link, format_txn_status, get_account_with_state, prompt_yes_with_override,
-    AccountType, CliError, CliTypedResult, Network, ReplayProtectionType, TransactionOptions,
-    TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    simulate_with_gas_estimation, wait_for_signed_transaction, AccountType, CliError,
+    CliTypedResult, Network, ReplayProtectionType, TransactionOptions, TransactionSummary,
+    ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
 };
-use aptos_crypto::ed25519::Ed25519Signature;
 use aptos_global_constants::adjust_gas_headroom;
+use aptos_move_cli::local_account;
 use aptos_move_debugger::aptos_debugger::AptosDebugger;
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
-    types::{HardwareWalletAccount, HardwareWalletType, LocalAccount, TransactionSigner},
+    types::{HardwareWalletAccount, HardwareWalletType, TransactionSigner},
 };
 use aptos_types::{
     account_config::AccountResource,
@@ -198,7 +199,7 @@ where
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut LocalAccount::new(sender_address, sender_key, sequence_number);
+    let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
     let transaction =
         sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
     let hash = transaction.committed_hash();
@@ -275,7 +276,7 @@ async fn simulate_using_session(
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut LocalAccount::new(sender_address, sender_key, seq_num);
+    let sender_account = &mut local_account(sender_address, sender_key, seq_num);
     let transaction =
         sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
     let hash = transaction.committed_hash();
@@ -376,16 +377,10 @@ async fn submit_to_chain(
             txn_builder.build()
         };
 
-        let signed_transaction = SignedTransaction::new(
-            unsigned_transaction,
-            sender_public_key.clone(),
-            Ed25519Signature::try_from([0u8; 64].as_ref()).unwrap(),
-        );
+        let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let txns = client
-            .simulate_with_gas_estimation(&signed_transaction, true, false)
-            .await?
-            .into_inner();
+        let txns =
+            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction).await?;
         let simulated_txn = txns.first().unwrap();
 
         // Check if the transaction will pass
@@ -419,8 +414,7 @@ async fn submit_to_chain(
     let transaction = match options.get_transaction_account_type() {
         Ok(AccountType::Local) => {
             let (private_key, _) = options.get_key_and_address()?;
-            let sender_account =
-                &mut LocalAccount::new(sender_address, private_key, sequence_number);
+            let sender_account = &mut local_account(sender_address, private_key, sequence_number);
             let mut txn_builder = transaction_factory.payload(payload);
             if options.replay_protection_type == ReplayProtectionType::Nonce {
                 let mut rng = rand::thread_rng();
@@ -431,7 +425,9 @@ async fn submit_to_chain(
         Ok(AccountType::HardwareWallet) => {
             let sender_account = &mut HardwareWalletAccount::new(
                 sender_address,
-                sender_public_key,
+                sender_public_key
+                    .clone()
+                    .try_into_ed25519("Hardware wallet signing")?,
                 options
                     .profile_options
                     .derivation_path()
@@ -482,10 +478,7 @@ async fn submit_to_chain(
         explorer_transaction_link(transaction_hash, network)
     );
 
-    let response = client
-        .wait_for_signed_transaction(&transaction)
-        .await
-        .map_err(|err| CliError::ApiError(err.to_string()))?;
+    let response = wait_for_signed_transaction(&client, &sender_public_key, &transaction).await?;
 
-    Ok(TransactionSummary::from(response.into_inner()))
+    Ok(TransactionSummary::from(response))
 }

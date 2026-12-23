@@ -3,9 +3,9 @@
 
 use crate::smoke_test_environment::SwarmBuilder;
 use aptos_cached_packages::aptos_stdlib;
-use aptos_crypto::SigningKey;
+use aptos_crypto::{ml_dsa_44, slh_dsa_sha2_128s, SigningKey, Uniform};
 use aptos_forge::Swarm;
-use aptos_sdk::types::{AccountKey, LocalAccount};
+use aptos_sdk::types::{AccountKey, LocalAccount, SingleKeyAccountKey};
 use aptos_types::function_info::FunctionInfo;
 use ethers::{
     core::rand::rngs::OsRng,
@@ -94,7 +94,67 @@ fn bytes_to_base58(bytes: &[u8]) -> String {
 async fn test_solana_derivable_account() {
     let swarm = SwarmBuilder::new_local(1).with_aptos().build().await;
     let mut info = swarm.aptos_public_info();
+    let account = solana_derivable_account();
 
+    // test some transaction
+    let create_txn = account.sign_aa_transaction_with_transaction_builder(
+        vec![],
+        Some(&info.root_account()),
+        info.transaction_factory()
+            .payload(aptos_stdlib::aptos_account_create_account(
+                AccountAddress::random(),
+            )),
+    );
+    info.client()
+        .submit_and_wait(&create_txn)
+        .await
+        .unwrap_or_else(|_| panic!("aa: {:?}", create_txn));
+}
+
+/// A Solana derivable account sends a transaction whose fee payer is a `SingleKey` account
+/// with an ML-DSA-44 or an SLH-DSA-SHA2-128s key, so the SDK signs the fee payer's part of
+/// the account abstraction transaction with that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_derivable_account_with_single_key_fee_payer() {
+    let swarm = SwarmBuilder::new_local(1).with_aptos().build().await;
+    let mut info = swarm.aptos_public_info();
+    let fee_payer_keys: [(&str, SingleKeyAccountKey); 2] = [
+        (
+            "ml-dsa-44",
+            ml_dsa_44::PrivateKey::generate(&mut thread_rng()).into(),
+        ),
+        (
+            "slh-dsa-sha2-128s",
+            slh_dsa_sha2_128s::PrivateKey::generate(&mut thread_rng()).into(),
+        ),
+    ];
+    for (key_type, key) in fee_payer_keys {
+        let address = key.authentication_key().account_address();
+        let fee_payer = LocalAccount::new_single_key(address, key, 0);
+        // SLH-DSA verification costs about 1 APT of gas.
+        info.mint(address, 10_0000_0000).await.unwrap();
+        let account = solana_derivable_account();
+        let create_txn = account.sign_aa_transaction_with_transaction_builder(
+            vec![],
+            Some(&fee_payer),
+            info.transaction_factory()
+                .payload(aptos_stdlib::aptos_account_create_account(
+                    AccountAddress::random(),
+                )),
+        );
+        let txn = info
+            .client()
+            .submit_and_wait(&create_txn)
+            .await
+            .unwrap_or_else(|err| panic!("fee payer {key_type}: {err}"))
+            .into_inner();
+        assert!(txn.success(), "fee payer {key_type}: {txn:?}");
+    }
+}
+
+/// A new Solana derivable account, whose transactions must call
+/// `0x1::aptos_account::create_account`.
+fn solana_derivable_account() -> LocalAccount {
     let function_info = FunctionInfo::new(
         AccountAddress::ONE,
         "solana_derivable_account".to_string(),
@@ -110,7 +170,7 @@ async fn test_solana_derivable_account() {
     })
     .unwrap();
 
-    let account = LocalAccount::new_domain_aa(
+    LocalAccount::new_domain_aa(
         function_info,
         account_identity,
         Arc::new(move |x: &[u8]| {
@@ -135,21 +195,7 @@ async fn test_solana_derivable_account() {
             bcs::to_bytes(&signature).unwrap()
         }),
         0,
-    );
-
-    // test some transaction
-    let create_txn = account.sign_aa_transaction_with_transaction_builder(
-        vec![],
-        Some(&info.root_account()),
-        info.transaction_factory()
-            .payload(aptos_stdlib::aptos_account_create_account(
-                AccountAddress::random(),
-            )),
-    );
-    info.client()
-        .submit_and_wait(&create_txn)
-        .await
-        .unwrap_or_else(|_| panic!("aa: {:?}", create_txn));
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

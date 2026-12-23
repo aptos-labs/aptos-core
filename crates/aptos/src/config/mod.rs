@@ -13,7 +13,6 @@ use crate::{
     Tool,
 };
 use aptos_cli_common::generate_cli_completions;
-use aptos_crypto::ValidCryptoMaterialStringExt;
 use async_trait::async_trait;
 use clap::{Parser, ValueEnum};
 use clap_complete::Shell;
