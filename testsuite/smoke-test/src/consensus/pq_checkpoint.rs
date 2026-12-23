@@ -61,12 +61,17 @@ async fn test_pq_checkpoints_form_certificates() {
 }
 
 async fn simple_it_swarm() -> aptos_forge::LocalSwarm {
+    comparison_swarm(Some(8)).await
+}
+
+async fn comparison_swarm(interval: Option<u64>) -> aptos_forge::LocalSwarm {
     use aptos_types::on_chain_config::{OnChainChunkyDKGConfig, OnChainRandomnessConfig};
     SwarmBuilder::new_local(4)
         .with_init_genesis_stake(Arc::new(|_, amount| *amount = 100_000_000_000_000))
-        .with_init_config(Arc::new(|_, config, _| {
+        .with_init_config(Arc::new(move |_, config, _| {
             config.api.failpoints_enabled = true;
-            config.consensus.simple_it_checkpoint_blocks = Some(8);
+            config.consensus.simple_it_checkpoint_blocks = interval;
+            config.consensus.simple_it_proven_batches = true;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
             config.consensus.enable_optimistic_proposal_tx = false;
@@ -81,6 +86,24 @@ async fn simple_it_swarm() -> aptos_forge::LocalSwarm {
         .with_aptos()
         .build()
         .await
+}
+
+/// A moving ledger alone is insufficient. The V1 fallback used by the
+/// first control committed metadata and discarded every V2 user batch.
+#[tokio::test]
+#[ignore = "requires a Simple-IT Forge binary running the ordinary BLS engine"]
+async fn simple_it_bls_control_commits_user_traffic() {
+    let mut swarm = comparison_swarm(None).await;
+    let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        generate_traffic_and_assert_committed(&mut swarm, &peers, Duration::from_secs(12)),
+    )
+    .await
+    .expect("BLS control failed to commit user transactions");
+    for peer in peers {
+        assert_eq!(pq_checkpoint_events(&swarm, peer, "ordered").await, 0);
+    }
 }
 
 /// Requires a local validator binary built with failpoints,simple-it,smoke-test.
