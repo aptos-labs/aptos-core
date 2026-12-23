@@ -5,6 +5,8 @@
 //! each peer. Only direct messages contribute to Bracha RBC and notification.
 //! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
 mod checkpoint;
+mod journal;
+pub(crate) use journal::Journal;
 mod round;
 mod rules;
 use self::{
@@ -131,7 +133,22 @@ struct SyncPlan {
     path: Vec<Block>,
 }
 
+// A parent descriptor for the existing block format. No signer bits and
+// no signature. Never accepted as evidence of agreement, or persisted as a QC.
+fn descriptor(b: &Block, n: usize) -> QuorumCert {
+    let info = b.gen_block_info(*ACCUMULATOR_PLACEHOLDER_HASH, 0, None);
+    let vote = VoteData::new(info, b.quorum_cert().certified_block().clone());
+    QuorumCert::new(
+        vote,
+        LedgerInfoWithSignatures::new(
+            LedgerInfo::new(BlockInfo::empty(), HashValue::zero()),
+            AggregateSignature::new(BitVec::with_num_bits(n as u16), None),
+        ),
+    )
+}
+
 pub(crate) struct Engine {
+    journal: Arc<Journal>,
     sync_plan: Option<SyncPlan>,
     epoch: Arc<EpochState>,
     peers: Vec<Author>,
@@ -161,7 +178,7 @@ impl Engine {
         net: Arc<NetworkSender>,
         cache: ProofCache,
         config: ConsensusConfig,
-        dir: &Path,
+        journal: Arc<Journal>,
     ) -> Result<Self> {
         let peers = epoch.verifier.get_ordered_account_addresses();
         ensure!(
@@ -182,19 +199,29 @@ impl Engine {
             rules::equivalent_quorums(&mut weights, epoch.verifier.quorum_voting_power()),
             "Simple-IT count and execution stake quorums must coincide"
         );
-        let genesis = store.highest_quorum_cert();
-        ensure!(
-            genesis.certified_block().round() == 0 && store.ordered_root().round() == 0,
-            "fresh epoch only"
-        );
-        // No durable RBC journal yet. Never vote twice after a process restart.
-        let marker = dir.join(format!(
-            "simple-it-{}-{}.started",
+        let genesis = journal.genesis.clone();
+        let root = store.ordered_root();
+        let mut history = BTreeMap::new();
+        let mut height = 0;
+        if root.round() > 0 {
+            let (h, block) = journal
+                .ordered(root.round())?
+                .ok_or_else(|| anyhow::anyhow!("missing restart root"))?;
+            ensure!(block.id() == root.id(), "restart root mismatch");
+            height = h;
+            history.insert(root.round(), (h, block));
+            count("restart");
+        }
+        let slots = journal.restore(
+            root.round().saturating_sub(WINDOW),
+            net.author(),
             epoch.epoch,
-            net.author()
-        ));
-        std::fs::File::create_new(marker)?.sync_all()?;
-        std::fs::File::open(dir)?.sync_all()?;
+            peers.len() / 3,
+        )?;
+        let current = root
+            .round()
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("round overflow"))?;
         info!(
             epoch = epoch.epoch,
             validators = peers.len(),
@@ -211,11 +238,12 @@ impl Engine {
             cache,
             config,
             genesis,
-            slots: BTreeMap::new(),
-            current: 1,
+            journal,
+            slots,
+            current,
             timer: Instant::now(),
-            height: 0,
-            history: BTreeMap::new(),
+            height,
+            history,
             proofs: BTreeMap::new(),
             retry: 0,
             execution_progress: (0, Instant::now()),
@@ -227,18 +255,8 @@ impl Engine {
         Message::wire(self.epoch.epoch, r, body)
     }
 
-    // A parent descriptor for the existing block format. No signer bits and
-    // no signature. Never accepted as evidence of agreement, or persisted as a QC.
     fn descriptor(&self, b: &Block) -> QuorumCert {
-        let info = b.gen_block_info(*ACCUMULATOR_PLACEHOLDER_HASH, 0, None);
-        let vote = VoteData::new(info, b.quorum_cert().certified_block().clone());
-        QuorumCert::new(
-            vote,
-            LedgerInfoWithSignatures::new(
-                LedgerInfo::new(BlockInfo::empty(), HashValue::zero()),
-                AggregateSignature::new(BitVec::with_num_bits(self.peers.len() as u16), None),
-            ),
-        )
+        descriptor(b, self.peers.len())
     }
 
     fn parent(&self, r: u64) -> Option<Arc<QuorumCert>> {
@@ -329,6 +347,17 @@ impl Engine {
             if !slot.state.record(s) {
                 return;
             }
+            self.journal
+                .save_send(r, slot)
+                .expect("cannot broadcast without durable send lock");
+            if let Signal::Echo(id) = s {
+                if slot.proposed {
+                    let data = slot.data[&id].block_data().clone();
+                    self.net
+                        .broadcast_without_self(self.wire(r, Body::Proposal(Box::new(data))));
+                }
+            }
+            let slot = self.slots.get_mut(&r).expect("recorded slot");
             next = slot
                 .state
                 .receive(self.net.author(), s, self.peers.len() / 3);
@@ -391,6 +420,9 @@ impl Engine {
                 AggregateSignature::empty(),
             ),
         );
+        self.journal
+            .save_path(self.height, path.iter().rev())
+            .expect("cannot execute without durable path");
         self.store.send_for_execution(proof).await?;
         self.record_path(path.into_iter().rev(), tip.round(), "ordered");
         Ok(())
@@ -463,9 +495,6 @@ impl Engine {
                         .generator
                         .generate_on_parent(r, self.leader.clone(), parent)
                         .await?;
-                    self.net.broadcast_without_self(
-                        self.wire(r, Body::Proposal(Box::new(data.clone()))),
-                    );
                     self.proposal(self.net.author(), r, data)?;
                 }
             }
@@ -490,6 +519,9 @@ impl Engine {
     }
 
     fn retain_proof(&mut self, proof: LedgerInfoWithSignatures) {
+        self.journal
+            .proof(&proof)
+            .expect("could not persist execution certificate");
         self.proofs.insert(proof.commit_info().round(), proof);
         while self.proofs.len() > HISTORY {
             self.proofs.pop_first();
@@ -525,6 +557,33 @@ impl Engine {
         } else {
             2_000_000
         };
+        if self
+            .history
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .next()
+            .is_none_or(|(_, (_, block))| block.quorum_cert().certified_block().round() != after)
+        {
+            self.last_reply.insert(peer, Instant::now());
+            let journal = self.journal.clone();
+            let net = self.net.clone();
+            let epoch = self.epoch.epoch;
+            tokio::spawn(async move {
+                if let Ok(Ok(Some(Body::History(chain, proof)))) =
+                    tokio::task::spawn_blocking(move || journal.segment(after, round, budget)).await
+                {
+                    let msg = Message::wire(
+                        epoch,
+                        proof.commit_info().round(),
+                        Body::History(chain, proof),
+                    );
+                    if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
+                        count("archive_served");
+                        net.send(msg, vec![peer]).await;
+                    }
+                }
+            });
+            return;
+        }
         let mut bytes = 0usize;
         let mut chain = vec![];
         let mut end = None;
@@ -605,6 +664,12 @@ impl Engine {
                 self.store
                     .simple_it_window(&proof, (*expected).clone(), &blocks)
             {
+                self.journal
+                    .save_path(self.height, blocks.iter())
+                    .expect("cannot sync without durable path");
+                self.journal
+                    .proof(&proof)
+                    .expect("cannot sync without durable execution certificate");
                 self.sync_plan = Some(SyncPlan {
                     root,
                     window,

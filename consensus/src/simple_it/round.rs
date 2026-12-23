@@ -43,7 +43,19 @@ impl Round {
         self.lock.undecided()
     }
 
+    /// Restore only the send lock and local contribution. Never infer a
+    /// delivered body or a safe parent from our own earlier vote.
+    pub fn restore(&mut self, s: Signal, author: Author, f: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.record_send(s, true), "contradictory persisted signals");
+        self.receive(author, s, f);
+        Ok(())
+    }
+
     pub fn record(&mut self, s: Signal) -> bool {
+        self.record_send(s, self.safe)
+    }
+
+    fn record_send(&mut self, s: Signal, safe: bool) -> bool {
         let a = match s {
             Signal::Echo(_) => Action::Echo,
             Signal::Ready(_) => Action::Ready,
@@ -51,7 +63,7 @@ impl Round {
             Signal::Timeout => Action::Timeout,
             Signal::Accept => Action::Accept,
         };
-        if !self.lock.record(a, self.safe) {
+        if !self.lock.record(a, safe) {
             return false;
         }
         self.sent.push(s);

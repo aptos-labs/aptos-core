@@ -329,3 +329,63 @@ async fn simple_it_partition_then_rotate() {
     assert_matching_roots(&swarm, &peers, target).await;
     println!("SimpleIT identical accumulator roots at version {target}");
 }
+
+/// Restart a voting validator while its peers advance, then require that
+/// particular validator for quorum. A passive state-sync follower cannot pass.
+#[tokio::test]
+#[ignore = "requires a Simple-IT validator with failpoints"]
+async fn simple_it_restart_restores_votes() {
+    let mut swarm = simple_it_swarm().await;
+    let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_future(Duration::from_secs(60), 32)
+        .await
+        .unwrap();
+    let node = swarm.validator_mut(peers[3]).unwrap();
+    node.stop();
+    generate_traffic_and_assert_committed(&mut swarm, &peers[..3], Duration::from_secs(12)).await;
+    let client = swarm.validator(peers[0]).unwrap().rest_client();
+    let before = client
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .version;
+    let node = swarm.validator_mut(peers[3]).unwrap();
+    node.start().unwrap();
+    node.wait_until_healthy(std::time::Instant::now() + Duration::from_secs(60))
+        .await
+        .unwrap();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(before + 10, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert!(pq_checkpoint_events(&swarm, peers[3], "restart").await > 0);
+    let fault = "consensus::process::any".to_string();
+    let other = swarm.validator(peers[2]).unwrap().rest_client();
+    other
+        .set_failpoint(fault.clone(), "return".into())
+        .await
+        .unwrap();
+    let live = [peers[0], peers[1], peers[3]];
+    tokio::time::timeout(
+        Duration::from_secs(75),
+        generate_traffic_and_assert_committed(&mut swarm, &live, Duration::from_secs(12)),
+    )
+    .await
+    .unwrap();
+    let after = client
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .version;
+    assert!(after > before + 64);
+    other.set_failpoint(fault, "off".into()).await.unwrap();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(after, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert_matching_roots(&swarm, &peers, after).await;
+    println!("SimpleIT restarted voter required for quorum, versions {before} to {after}");
+}

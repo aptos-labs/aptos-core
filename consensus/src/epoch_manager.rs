@@ -949,6 +949,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         &mut self,
         consensus_key: Arc<PrivateKey>,
         recovery_data: RecoveryData,
+        #[cfg(feature = "simple-it")] journal: Option<Arc<crate::simple_it::Journal>>,
         epoch_state: Arc<EpochState>,
         onchain_consensus_config: OnChainConsensusConfig,
         onchain_execution_config: OnChainExecutionConfig,
@@ -1144,9 +1145,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 network_sender,
                 self.proof_cache.clone(),
                 self.config.clone(),
-                &self.simple_it_dir,
+                journal.expect("Simple-IT requires a durable journal"),
             )
-            .expect("Simple-IT needs a fresh Forge epoch with equivalent count and stake quorums");
+            .expect("Simple-IT requires consistent durable state and equivalent quorums");
             self.round_manager_close_tx = Some(close_tx);
             self.simple_it_tx = Some(tx);
             tokio::spawn(engine.run(rx, close_rx, simple_commit_rx, consensus_key, interval));
@@ -1731,15 +1732,40 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         rand_msg_rx: aptos_channel::Receiver<AccountAddress, IncomingRandGenRequest>,
         secret_share_msg_rx: aptos_channel::Receiver<AccountAddress, IncomingSecretShareRequest>,
     ) {
-        match self.storage.start(
-            consensus_config.order_vote_enabled(),
-            consensus_config.window_size(),
-        ) {
+        let ordinary = || {
+            self.storage.start(
+                consensus_config.order_vote_enabled(),
+                consensus_config.window_size(),
+            )
+        };
+        #[cfg(feature = "simple-it")]
+        let (initial, journal) = if let Some(interval) = self.config.simple_it_checkpoint_blocks {
+            let (journal, recovery) = crate::simple_it::Journal::open(
+                &self.simple_it_dir,
+                self.author,
+                &epoch_state,
+                interval,
+                self.storage.aptos_db().as_ref(),
+                consensus_config.window_size(),
+            )
+            .expect("cannot start Simple-IT without a consistent journal");
+            (
+                LivenessStorageData::FullRecoveryData(recovery),
+                Some(journal),
+            )
+        } else {
+            (ordinary(), None)
+        };
+        #[cfg(not(feature = "simple-it"))]
+        let initial = ordinary();
+        match initial {
             LivenessStorageData::FullRecoveryData(initial_data) => {
                 self.recovery_mode = false;
                 self.start_round_manager(
                     consensus_key,
                     initial_data,
+                    #[cfg(feature = "simple-it")]
+                    journal,
                     epoch_state,
                     consensus_config,
                     execution_config,
