@@ -13,6 +13,7 @@ mod lookahead;
 #[cfg(unix)]
 pub mod provision;
 mod registry;
+mod repair;
 pub(crate) use journal::{witness::Witness, Journal};
 pub(crate) use registry::Registry;
 mod round;
@@ -224,6 +225,8 @@ pub(crate) struct Engine {
     history: BTreeMap<u64, (u64, Block)>,
     proofs: BTreeMap<u64, LedgerInfoWithSignatures>,
     retry: usize,
+    own_index: usize,
+    repair: repair::Repair,
     execution_progress: (u64, Instant),
     last_reply: HashMap<Author, Instant>,
     last_share: HashMap<Author, Instant>,
@@ -302,6 +305,10 @@ impl Engine {
             failed_limit: onchain.max_failed_authors_to_store(),
             policy,
             lookahead: lookahead::Lookahead::default(),
+            own_index: peers
+                .iter()
+                .position(|p| *p == net.author())
+                .expect("checked committee"),
             peers,
             store,
             generator: Arc::new(generator),
@@ -317,6 +324,7 @@ impl Engine {
             history,
             proofs: BTreeMap::new(),
             retry: 0,
+            repair: repair::Repair::default(),
             execution_progress: (0, Instant::now()),
             last_reply: HashMap::new(),
             last_share: HashMap::new(),
@@ -882,9 +890,7 @@ impl Engine {
             Body::Ahead(tip) => {
                 // Do not stream history to a node while its inbound link is down.
                 if rules::needs_sync(self.store.commit_root().round(), tip) && r <= self.current {
-                    self.net
-                        .send(self.wire(r, Body::Sync(root)), vec![peer])
-                        .await;
+                    self.repair.offer(peer, tip);
                 }
             },
             Body::Sync(after) => self.serve(peer, after).await,
@@ -1040,12 +1046,19 @@ impl Engine {
         }
         // Repair remains on the base timer even during timeout backoff.
         self.retry = self.retry.wrapping_add(1);
-        let peer = self.peers[self.retry % self.peers.len()];
-        if peer != self.net.author() {
+        let targets = repair::probes(&self.peers, self.own_index, self.retry);
+        if !targets.is_empty() {
             self.net
-                .send(self.wire(r, Body::Probe(executed)), vec![peer])
+                .send(self.wire(r, Body::Probe(executed)), targets)
                 .await;
         }
+        if let Some(source) = self.repair.request(root, executed, Instant::now()) {
+            count("repair_requested");
+            self.net
+                .send(self.wire(r, Body::Sync(root)), vec![source])
+                .await;
+        }
+        let peer = self.peers[self.retry % self.peers.len()];
         if !round_stalled {
             return;
         }
