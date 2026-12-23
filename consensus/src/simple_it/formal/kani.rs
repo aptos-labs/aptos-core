@@ -165,3 +165,30 @@ fn sync_only_forward_within_one_epoch() {
         !ends && count > 0 && gap > 0 && (gap >= 50_000 || count >= 128)
     );
 }
+
+// Each lock has five classes, of which COMMIT and TIMEOUT are mutually
+// exclusive. Four successful sends therefore cover every possible log.
+// Model a crash at any WAL boundary, including before the network send.
+#[kani::proof]
+#[kani::unwind(6)]
+fn reopen_preserves_every_durable_send() {
+    let mut live = Sent::default();
+    let mut reopened = Sent::default();
+    let crash_after: u8 = kani::any();
+    kani::assume(crash_after <= 4);
+    for i in 0..crash_after {
+        let a = action();
+        let safe = kani::any();
+        if live.record(a, safe) {
+            assert!(reopened.record(a, true));
+            assert!(!reopened.record(a, true));
+        }
+        assert!(!reopened.contains(Action::Commit) || !reopened.contains(Action::Timeout));
+        let prior = action();
+        assert_eq!(live.contains(prior), reopened.contains(prior));
+        assert!(i < 4);
+    }
+    let future = action();
+    let safe = kani::any();
+    assert_eq!(live.record(future, safe), reopened.record(future, safe));
+}

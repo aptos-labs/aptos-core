@@ -458,6 +458,41 @@ mod tests {
         assert!(share.verify(author, &epoch, genesis).is_err());
     }
 
+    #[cfg(all(unix, feature = "failpoints"))]
+    #[test]
+    fn pinned_startup_rejects_missing_changed_or_exposed_keys() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (validators, verifier) = random_validator_verifier(4, None, true);
+        let epoch = EpochState::new(4, verifier);
+        let root = tempfile::tempdir().unwrap();
+        let nodes = validators
+            .iter()
+            .enumerate()
+            .map(|(i, signer)| (signer.author(), root.path().join(i.to_string())))
+            .collect::<Vec<_>>();
+        let (author, dir) = &nodes[0];
+        let load = || Keys::load(Some(dir), *author, &epoch);
+        assert!(load().is_err());
+        provision_swarm_epoch(&nodes, epoch.epoch).unwrap();
+        let registry = load().unwrap().registry.unwrap();
+        assert!(Keys::load(Some(dir), nodes[1].0, &epoch).is_err());
+        let secret = dir.join("4/signing.key");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load().is_err());
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = dir.join("4/validators.bcs");
+        let mut changed = registry.clone();
+        changed.remove(&nodes[1].0);
+        fs::write(&file, bcs::to_bytes(&changed).unwrap()).unwrap();
+        assert!(load().is_err());
+        changed.insert(nodes[1].0, registry[author].clone());
+        fs::write(&file, bcs::to_bytes(&changed).unwrap()).unwrap();
+        assert!(load().is_err());
+        fs::write(&file, bcs::to_bytes(&registry).unwrap()).unwrap();
+        fs::write(&secret, [0u8; 95]).unwrap();
+        assert!(load().is_err());
+    }
+
     #[test]
     fn independent_registry_and_exact_ledger_quorum() {
         use aptos_types::block_info::BlockInfo;

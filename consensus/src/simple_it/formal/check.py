@@ -363,74 +363,177 @@ def rotating_quorum():
     )
 
 
-def signing_pipeline():
-    # Start with distinct scheduled digests while this epoch is running.
-    # Count only local jobs in the mixed channel. Remote shares may block
-    # transfers but cannot consume a local job. Lost/cancelled workers and
-    # teardown are explicitly outside this accounting model.
-    scheduled, pending, channel, queued, busy, signed, capacity = z.Ints(
-        "scheduled pending channel queued busy signed capacity"
+def crash_recovery():
+    # Fix an arbitrary author, epoch, round and exclusion class. -1 means
+    # absent. A value names a digest for ECHO and READY, or one of COMMIT
+    # and TIMEOUT. Keep the first observed packet as a ghost variable.
+    volatile, durable, observed, candidate = z.Ints(
+        "volatile durable observed candidate"
     )
 
-    def balance(total, held, inbox, jobs, running, done):
+    def consistent(v, d, o):
         return z.And(
-            0 <= held,
-            held <= 1,
-            0 <= inbox,
-            inbox <= 2048,
-            0 <= jobs,
-            jobs <= capacity,
-            0 <= running,
-            running <= 3,
-            0 <= done,
-            total == held + inbox + jobs + running + done,
+            v >= -1, d >= -1, o >= -1, z.Or(d == -1, v == d), z.Or(o == -1, d == o)
         )
 
-    state = [scheduled, pending, channel, queued, busy, signed]
-    invariant = z.And(capacity >= 64, balance(*state))
-    prove("empty signing pipeline", capacity >= 64, balance(0, 0, 0, 0, 0, 0))
-    for name, guard, changes in [
-        ("schedule", pending == 0, [1, 1, 0, 0, 0, 0]),
+    inv = consistent(volatile, durable, observed)
+    prove("empty journal", z.BoolVal(True), consistent(-1, -1, -1))
+    for name, guard, v, d, o in [
         (
-            "channel reservation",
-            z.And(pending == 1, channel < 2048),
-            [0, -1, 1, 0, 0, 0],
+            "choose before fsync",
+            z.And(volatile == -1, candidate >= 0),
+            candidate,
+            durable,
+            observed,
         ),
-        ("accept digest", z.And(channel > 0, queued < capacity), [0, 0, -1, 1, 0, 0]),
-        ("launch worker", z.And(queued > 0, busy < 3), [0, 0, 0, -1, 1, 0]),
-        ("finish worker", busy > 0, [0, 0, 0, 0, -1, 1]),
+        ("atomic WAL publish", volatile >= 0, volatile, volatile, observed),
+        (
+            "first network observation",
+            z.And(observed == -1, durable >= 0, volatile == durable),
+            volatile,
+            durable,
+            durable,
+        ),
+        (
+            "restart discards only unflushed choices",
+            z.BoolVal(True),
+            durable,
+            durable,
+            observed,
+        ),
     ]:
-        after = [v + d for v, d in zip(state, changes, strict=True)]
-        post = balance(*after)
-        if name != "schedule":
-
-            def rank_of(values):
-                return 4 * values[1] + 3 * values[2] + 2 * values[3] + values[4]
-
-            post = z.And(post, rank_of(after) == rank_of(state) - 1)
-        prove("signer accounting " + name, z.And(invariant, guard), post)
-    # Drain after the last arrival. The rank decreases by exactly one on
-    # every internal local transition, even when completion is out of order.
-    # Assume fair channel access and that every launched worker terminates.
-    rank = 4 * pending + 3 * channel + 2 * queued + busy
+        prove(name, z.And(inv, guard), consistent(v, d, o))
     prove(
-        "no full-queue deadlock under fair drainage",
-        z.And(invariant, scheduled > signed),
-        z.And(
-            rank > 0,
-            z.Or(
-                z.And(pending == 1, channel < 2048),
-                z.And(channel > 0, queued < capacity),
-                z.And(queued > 0, busy < 3),
-                busy > 0,
-            ),
-        ),
+        "replay and delayed delivery agree with first observation",
+        z.And(inv, observed >= 0, volatile == durable),
+        volatile == observed,
     )
-    # The previous nonblocking enqueue could consume a callback on overflow.
+    # If a voter can lose even one externally visible lock, a COMMIT
+    # quorum and a timeout quorum can overlap only in that voter and b.
     prove(
-        "discard on full queue violates accounting",
-        z.And(invariant, queued == capacity, channel > 0),
-        z.Not(balance(scheduled, pending, channel - 1, queued, busy, signed)),
+        "one rollback can exhaust the honest intersection", b == f, 2 * (q - b) - h == 1
+    )
+
+
+def commit_publication():
+    # Track one checkpoint covered by the current local execution proof.
+    # Assumptions: serialized commit futures, no rollback, no independent
+    # change to the committed tip until publication/recovery has finished.
+    # Each predicate is persistent across crashes. "published" includes
+    # jobs whose durable share has already replaced their pending row.
+    staged, committed, published = z.Bools("staged committed published")
+
+    def consistent(s, c, p):
+        return z.And(z.Implies(p, c), z.Implies(c, z.Xor(s, p)), z.Not(z.And(s, p)))
+
+    inv = consistent(staged, committed, published)
+    prove("empty local commit", z.BoolVal(True), consistent(False, False, False))
+    for name, guard, s, c, p in [
+        ("stage under the selected tip", z.Not(committed), True, False, False),
+        ("commit the exact tip", staged, True, True, False),
+        ("publish after commit", committed, False, True, True),
+        (
+            "reopen and reconcile",
+            z.BoolVal(True),
+            False,
+            committed,
+            z.Or(published, z.And(staged, committed)),
+        ),
+    ]:
+        prove(name, z.And(inv, guard), consistent(s, c, p))
+
+    # On reopen, publish only rows tagged with the current proof. A second
+    # reopen cannot create a duplicate job. In the one-tip model a different
+    # ledger is the old ledger and means the staged prefix never committed.
+    issued = z.Or(published, z.And(staged, committed))
+    prove("restart issues exactly committed jobs", inv, issued == committed)
+    prove(
+        "restart never requeues a previously issued job",
+        z.And(inv, published),
+        z.Not(z.And(staged, committed)),
+    )
+    prove(
+        "committing before staging would lose required work on restart",
+        z.And(inv, z.Not(staged), z.Not(committed)),
+        z.Not(consistent(staged, True, published)),
+    )
+
+
+def signing_pipeline():
+    # Pending rows include running jobs. A synchronous batch moves an
+    # arbitrary number of verified backfill statements into the outbox.
+    scheduled, pending, busy, signed, added = z.Ints(
+        "scheduled pending busy signed added"
+    )
+
+    def balance(s, p, b, d):
+        return z.And(s == p + d, d >= 0, p >= b, b >= 0, b <= 3)
+
+    inv = balance(scheduled, pending, busy, signed)
+    prove("empty disk outbox", z.BoolVal(True), balance(0, 0, 0, 0))
+
+    def rank(p, b):
+        return 2 * p - b
+
+    for name, guard, s, p, b, d in [
+        (
+            "atomic new or backfilled jobs",
+            added > 0,
+            scheduled + added,
+            pending + added,
+            busy,
+            signed,
+        ),
+        (
+            "worker starts",
+            z.And(pending > busy, busy < 3),
+            scheduled,
+            pending,
+            busy + 1,
+            signed,
+        ),
+        ("atomic completion", busy > 0, scheduled, pending - 1, busy - 1, signed + 1),
+        ("process stops", z.BoolVal(True), scheduled, pending, 0, signed),
+    ]:
+        post = balance(s, p, b, d)
+        if name in ("worker starts", "atomic completion"):
+            post = z.And(post, rank(p, b) == rank(pending, busy) - 1)
+        prove("disk outbox " + name, z.And(inv, guard), post)
+    prove(
+        "pending work has a start or completion after the last crash",
+        z.And(inv, pending > 0),
+        z.And(rank(pending, busy) > 0, z.Or(busy > 0, z.And(pending > busy, busy < 3))),
+    )
+    prove(
+        "deletion without durable share loses a job",
+        z.And(inv, pending > 0),
+        z.Not(balance(scheduled, pending - 1, 0, signed)),
+    )
+
+
+def archive():
+    # Ordered heights, independent of the number of disabled rounds.
+    start, tip, limit, cut = z.Ints("start tip limit cut")
+    step = z.And(start >= 0, limit > 0, start < cut, cut <= tip, cut - start <= limit)
+    prove(
+        "segmented disk history strictly reduces a stationary deficit",
+        step,
+        z.And(0 <= tip - cut, tip - cut < tip - start),
+    )
+    # A certified endpoint reached by one or more segments may cover a
+    # partial interval. Its global event index is independent of segmentation.
+    base, offset, distance = z.Ints("base offset distance")
+    prove(
+        "stable block index for reconstructed checkpoints",
+        z.And(
+            step,
+            base >= 0,
+            offset >= 0,
+            distance >= 0,
+            distance <= cut - start,
+            offset == cut - start - distance,
+        ),
+        base + cut - distance == base + start + offset,
     )
 
 
@@ -545,6 +648,9 @@ if __name__ == "__main__":
     repair()
     state_sync()
     rotating_quorum()
+    crash_recovery()
+    commit_publication()
     signing_pipeline()
+    archive()
     progress()
     print(f"{checked} non-vacuous obligations proved")

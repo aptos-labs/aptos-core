@@ -400,6 +400,20 @@ async fn simple_it_restart_restores_votes() {
 #[tokio::test]
 #[ignore = "requires Simple-IT validators and a multi-minute outage"]
 async fn simple_it_pinned_checkpoint_sync() {
+    pinned_checkpoint_repair(false).await;
+}
+
+/// Interrupt the returning node after it has verified a checkpoint and
+/// aborted execution, but before state sync can transfer any new data.
+#[cfg(all(unix, feature = "simple-it"))]
+#[tokio::test]
+#[ignore = "requires pinned Simple-IT validators and a process restart"]
+async fn simple_it_pinned_restart_during_repair() {
+    pinned_checkpoint_repair(true).await;
+}
+
+#[cfg(all(unix, feature = "simple-it"))]
+async fn pinned_checkpoint_repair(interrupt: bool) {
     use aptos_forge::{ActiveNodesGuard, LocalSwarm, LocalVersion, Version};
     use aptos_types::on_chain_config::{OnChainChunkyDKGConfig, OnChainRandomnessConfig};
     let bin = std::path::PathBuf::from(std::env::var_os("SMOKE_TEST_BIN_DIR").unwrap())
@@ -490,12 +504,41 @@ async fn simple_it_pinned_checkpoint_sync() {
         .unwrap()
         .into_inner()
         .version;
+    if interrupt {
+        returning
+            .set_failpoint("consensus::sync_to_target".into(), "return".into())
+            .await
+            .unwrap();
+    }
     returning.set_failpoint(fault, "off".into()).await.unwrap();
+    if interrupt {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await == 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .expect("no failed state sync before restart");
+        assert!(pq_checkpoint_events(&swarm, peers[3], "checkpoint_verified_repair").await > 0);
+        assert_eq!(
+            pq_checkpoint_events(&swarm, peers[3], "state_synced").await,
+            0
+        );
+        let node = swarm.validator_mut(peers[3]).unwrap();
+        node.stop();
+        node.start().unwrap();
+        node.wait_until_healthy(std::time::Instant::now() + Duration::from_secs(120))
+            .await
+            .unwrap();
+    }
     swarm
         .wait_for_all_nodes_to_catchup_to_version(target + 10, Duration::from_secs(150))
         .await
         .unwrap();
     assert_matching_roots(&swarm, &peers, target).await;
+    if interrupt {
+        assert!(pq_checkpoint_events(&swarm, peers[3], "restart").await > 0);
+    }
     let anchored = pq_checkpoint_events(&swarm, peers[3], "checkpoint_verified_repair").await;
     let restored = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
     let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
