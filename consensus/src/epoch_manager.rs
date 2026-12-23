@@ -245,6 +245,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
     ) -> Self {
         let author = node_config.validator_network.as_ref().unwrap().peer_id();
         let config = node_config.consensus.clone();
+        assert!(
+            config.simple_it_key_dir.is_none() || config.simple_it_checkpoint_blocks.is_some(),
+            "Simple-IT keys require Simple-IT consensus"
+        );
         if let Some(interval) = config.simple_it_checkpoint_blocks {
             assert!(
                 cfg!(all(feature = "simple-it", feature = "failpoints"))
@@ -1035,10 +1039,8 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         let public_key = signer.public_key();
         let mut pipeline_builder = self.execution_client.pipeline_builder(signer);
         #[cfg(feature = "simple-it")]
-        let (simple_commit_tx, simple_commit_rx) = tokio::sync::mpsc::unbounded_channel();
-        #[cfg(feature = "simple-it")]
-        if self.config.simple_it_checkpoint_blocks.is_some() {
-            pipeline_builder = pipeline_builder.with_pq_checkpoint_sender(simple_commit_tx);
+        if let Some(journal) = &journal {
+            pipeline_builder = pipeline_builder.with_simple_it_journal(journal.clone());
         }
         if self.config.pq_checkpoint_interval_ms > 0 {
             let (committed_tx, committed_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1150,7 +1152,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             .expect("Simple-IT requires consistent durable state and equivalent quorums");
             self.round_manager_close_tx = Some(close_tx);
             self.simple_it_tx = Some(tx);
-            tokio::spawn(engine.run(rx, close_rx, simple_commit_rx, consensus_key, interval));
+            tokio::spawn(engine.run(rx, close_rx, consensus_key, interval));
             return;
         }
         let (round_manager_tx, round_manager_rx) = aptos_channel::new(
@@ -1742,6 +1744,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         let (initial, journal) = if let Some(interval) = self.config.simple_it_checkpoint_blocks {
             let (journal, recovery) = crate::simple_it::Journal::open(
                 &self.simple_it_dir,
+                self.config.simple_it_key_dir.as_deref(),
                 self.author,
                 &epoch_state,
                 interval,

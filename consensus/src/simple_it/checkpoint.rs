@@ -16,7 +16,7 @@ use slh_dsa::{
     Sha2_192s, Signature, SigningKey, VerifyingKey,
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -88,12 +88,130 @@ impl Share {
     }
 }
 
+/// Optional locally provisioned public registry. An empty or incomplete
+/// registry is an error, never a reason to fall back to peer-supplied keys.
+pub(super) struct Keys {
+    pub(super) registry: Option<BTreeMap<Author, Vec<u8>>>,
+    signer: Option<Arc<SigningKey<Sha2_192s>>>,
+}
+
+impl Keys {
+    pub(super) fn load(
+        dir: Option<&std::path::Path>,
+        author: Author,
+        epoch: &EpochState,
+    ) -> Result<Self> {
+        let Some(dir) = dir else {
+            return Ok(Self {
+                registry: None,
+                signer: None,
+            });
+        };
+        let dir = dir.join(epoch.epoch.to_string());
+        let registry: BTreeMap<Author, Vec<u8>> =
+            bcs::from_bytes(&std::fs::read(dir.join("validators.bcs"))?)?;
+        ensure!(
+            registry.len() == epoch.verifier.len()
+                && registry.values().collect::<BTreeSet<_>>().len() == registry.len(),
+            "incomplete or duplicate SLH-DSA registry"
+        );
+        for (peer, pk) in &registry {
+            ensure!(
+                epoch.verifier.get_voting_power(peer).is_some()
+                    && VerifyingKey::<Sha2_192s>::try_from(pk.as_slice()).is_ok(),
+                "invalid checkpoint registry member"
+            );
+        }
+        let mut file = std::fs::File::open(dir.join("signing.key"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                file.metadata()?.permissions().mode() & 0o077 == 0,
+                "SLH-DSA secret key must be owner-only"
+            );
+        }
+        use std::io::Read;
+        ensure!(
+            file.metadata()?.is_file() && file.metadata()?.len() == 96,
+            "expected SLH-DSA-SHA2-192s key"
+        );
+        let mut bytes = [0u8; 96];
+        file.read_exact(&mut bytes)?;
+        let result = SigningKey::<Sha2_192s>::try_from(bytes.as_slice());
+        bytes.fill(0);
+        let signer = result.map_err(|_| anyhow::anyhow!("invalid SLH-DSA secret key"))?;
+        ensure!(
+            registry.get(&author) == Some(&signer.verifying_key().to_bytes().to_vec()),
+            "SLH-DSA key mismatch"
+        );
+        let challenge = b"aptos::simple_it::key_self_test";
+        let sig: Signature<Sha2_192s> = signer.sign(challenge);
+        ensure!(
+            signer.verifying_key().verify(challenge, &sig).is_ok(),
+            "SLH-DSA self-test failed"
+        );
+        Ok(Self {
+            registry: Some(registry),
+            signer: Some(Arc::new(signer)),
+        })
+    }
+
+    fn check(&self, s: &Share) -> Result<()> {
+        if let Some(registry) = &self.registry {
+            ensure!(
+                registry.get(&s.identity.author) == Some(&s.identity.public),
+                "unregistered SLH-DSA key"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Certificate {
+    ledger: LedgerInfo,
+    shares: Vec<Share>,
+}
+
+impl Certificate {
+    pub(super) fn verify(
+        &self,
+        target: &LedgerInfo,
+        epoch: &EpochState,
+        genesis: HashValue,
+        keys: &Keys,
+    ) -> Result<()> {
+        ensure!(
+            self.ledger == *target && target.epoch() == epoch.epoch,
+            "wrong checkpoint target"
+        );
+        let expected = SimpleItCheckpoint {
+            genesis,
+            ledger: target.clone(),
+        }
+        .hash();
+        let quorum = epoch.verifier.len() * 2 / 3 + 1;
+        ensure!(self.shares.len() == quorum, "wrong checkpoint quorum");
+        let mut authors = BTreeSet::new();
+        for s in &self.shares {
+            ensure!(
+                authors.insert(s.identity.author) && s.digest == expected,
+                "duplicate or mismatched checkpoint share"
+            );
+            keys.check(s)?;
+            s.verify(s.identity.author, epoch, genesis)?;
+        }
+        epoch.verifier.check_voting_power(authors.iter(), true)?;
+        Ok(())
+    }
+}
+
 pub(super) enum Event {
-    Commit(LedgerInfo),
     Receive(Author, u64, Share),
 }
 
-fn collectors(peers: &[Author], round: u64) -> Vec<Author> {
+pub(super) fn collectors(peers: &[Author], round: u64) -> Vec<Author> {
     let n = peers.len();
     let start = round as usize % n;
     (0..=n / 3)
@@ -108,6 +226,7 @@ pub(super) async fn run(
     net: Arc<NetworkSender>,
     mut rx: mpsc::Receiver<Event>,
     interval: u64,
+    journal: Arc<super::Journal>,
 ) {
     let author = net.author();
     let peers = epoch.verifier.get_ordered_account_addresses();
@@ -116,8 +235,10 @@ pub(super) async fn run(
     // SLH-DSA is stateless. Share one immutable epoch key across three
     // blocking jobs. Queue digests only and retain a whole catch-up window.
     let retained = (super::HISTORY as u64).div_ceil(interval).max(64) as usize;
+    let configured = journal.keys.signer.clone();
     let Ok(Some((key, identity, binding))) = tokio::task::spawn_blocking(move || {
-        let secret = SigningKey::<Sha2_192s>::new(&mut Entropy);
+        let secret =
+            configured.unwrap_or_else(|| Arc::new(SigningKey::<Sha2_192s>::new(&mut Entropy)));
         let identity = SimpleItIdentity {
             author,
             epoch: epoch_number,
@@ -125,64 +246,83 @@ pub(super) async fn run(
             public: secret.verifying_key().to_bytes().to_vec(),
         };
         let binding = key.sign(&identity).ok()?;
-        Some((Arc::new(secret), identity, binding))
+        Some((secret, identity, binding))
     })
     .await
     else {
         count("binding_failed");
         return;
     };
-    let mut jobs = VecDeque::<(u64, HashValue)>::new();
+    let mut active = BTreeSet::new();
     let mut signing = tokio::task::JoinSet::new();
-    let mut local = BTreeMap::new();
     let mut votes: BTreeMap<u64, HashMap<Author, Share>> = BTreeMap::new();
-    let mut certified = std::collections::BTreeSet::new();
+    let mut certified = BTreeSet::new();
+    let mut scan = true;
+    let mut retry = tokio::time::interval(std::time::Duration::from_secs(2));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor = 0u64;
     loop {
-        while signing.len() < 3 {
-            let Some((round, digest)) = jobs.pop_front() else {
-                break;
-            };
-            let secret = key.clone();
-            signing.spawn_blocking(move || {
-                let timer = PQ_CHECKPOINT_SIGN_SECONDS.start_timer();
-                let signature: Signature<Sha2_192s> = secret.sign(digest.as_ref());
-                timer.observe_duration();
-                (round, digest, signature.to_bytes().to_vec())
-            });
+        if scan && active.len() < 3 {
+            scan = false;
+            for ledger in journal.pending(3).expect("checkpoint outbox read failed") {
+                let round = ledger.round();
+                if !active.insert(round) {
+                    continue;
+                }
+                let digest = SimpleItCheckpoint { genesis, ledger }.hash();
+                count("committed");
+                let secret = key.clone();
+                signing.spawn_blocking(move || {
+                    let timer = PQ_CHECKPOINT_SIGN_SECONDS.start_timer();
+                    let signature: Signature<Sha2_192s> = secret.sign(digest.as_ref());
+                    timer.observe_duration();
+                    (round, digest, signature.to_bytes().to_vec())
+                });
+            }
         }
-        // When full, drain completions before accepting more work. Never
-        // discard a scheduled signature or wait on our own completion path.
         let r = tokio::select! {
+            _=retry.tick() => {
+                // Request one incomplete checkpoint at a time, rotating
+                // across the retained vote sets. Never manufacture shares.
+                let next = votes.range((std::ops::Bound::Excluded(cursor),std::ops::Bound::Unbounded))
+                    .next().or_else(||votes.first_key_value());
+                if let Some((&round,known))=next {
+                    cursor=round;
+                    if journal.read::<LedgerInfo>(super::journal::LEDGER,round).is_ok_and(|li|li.is_some()) {
+                        let missing=peers.iter().copied().filter(|p|*p!=author && !known.contains_key(p)).collect::<Vec<_>>();
+                        if !missing.is_empty(){
+                            net.send(Message::wire(epoch_number,round,Body::RequestShare),missing).await;
+                        }
+                    }
+                }
+                continue;
+            },
+            _=journal.wake.notified(), if active.len() < 3 => {scan=true;continue;},
             result = signing.join_next(), if !signing.is_empty() => {
                 let Some(Ok((round,digest,signature))) = result else {
                     count("sign_failed");
                     return;
                 };
-                count("signed");
+                active.remove(&round);
+                scan=true;
                 let share = Share { identity: identity.clone(), binding: binding.clone(), digest, signature };
+                journal.complete(round,&share).expect("checkpoint outbox completion failed");
+                count("signed");
                 let recipients = collectors(&peers,round);
                 net.send(Message::wire(epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
                          recipients.iter().copied().filter(|p| *p!=author).collect()).await;
                 if recipients.contains(&author) { votes.entry(round).or_default().insert(author,share); }
                 round
             },
-            event = rx.recv(), if jobs.len() < retained => match event {
+            event = rx.recv() => match event {
                 None => break,
-                Some(Event::Commit(ledger)) => {
-                    let r = ledger.round();
-                    let digest = SimpleItCheckpoint{genesis,ledger}.hash();
-                    if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(r) {
-                        entry.insert(digest);
-                        count("committed");
-                        jobs.push_back((r,digest));
-                        if jobs.len() == retained { count("sign_queue_full"); }
-                    }
-                    r
-                },
                 Some(Event::Receive(peer,r,share)) => {
-                    if !collectors(&peers,r).contains(&author) || votes.get(&r).is_some_and(|v|v.contains_key(&peer)){continue;}
+                    if !collectors(&peers,r).contains(&author) || certified.contains(&r)
+                        ||votes.get(&r).is_some_and(|v|v.contains_key(&peer)){continue;}
                     let verifier = epoch.clone();
-                    let Ok(Some(share)) = tokio::task::spawn_blocking(move || share.verify(peer,&verifier,genesis).ok().map(|_|share)).await else {
+                    let keys = journal.keys.clone();
+                    let Ok(Some(share)) = tokio::task::spawn_blocking(move || keys.check(&share)
+                        .and_then(|_|share.verify(peer,&verifier,genesis)).ok().map(|_|share)).await else {
                         count("vote_invalid"); continue;
                     };
                     votes.entry(r).or_default().insert(peer,share);
@@ -190,16 +330,37 @@ pub(super) async fn run(
                 },
             }
         };
-        if let (Some(d), Some(shares)) = (local.get(&r), votes.get(&r)) {
-            if shares.values().filter(|s| s.digest == *d).count() >= quorum && certified.insert(r) {
-                count("certified");
+        if let Some(shares) = votes.get(&r) {
+            if shares.len() >= quorum && !certified.contains(&r) {
+                if let Ok(Some(ledger)) = journal.read::<LedgerInfo>(super::journal::LEDGER, r) {
+                    let d = SimpleItCheckpoint {
+                        genesis,
+                        ledger: ledger.clone(),
+                    }
+                    .hash();
+                    let matching: Vec<_> = shares
+                        .values()
+                        .filter(|s| s.digest == d)
+                        .take(quorum)
+                        .cloned()
+                        .collect();
+                    if matching.len() == quorum {
+                        let cert = Certificate {
+                            ledger,
+                            shares: matching,
+                        };
+                        journal
+                            .put(super::journal::CHECKPOINT, r, &cert)
+                            .expect("checkpoint persistence failed");
+                        votes.remove(&r);
+                        certified.insert(r);
+                        count("certified");
+                    }
+                }
             }
         }
         while votes.len() > retained {
             votes.pop_first();
-        }
-        while local.len() > retained {
-            local.pop_first();
         }
         while certified.len() > retained {
             certified.pop_first();
@@ -242,5 +403,75 @@ mod tests {
         share.digest = digest;
         share.identity.epoch = 4;
         assert!(share.verify(author, &epoch, genesis).is_err());
+    }
+
+    #[test]
+    fn independent_registry_and_exact_ledger_quorum() {
+        use aptos_types::block_info::BlockInfo;
+        let (validators, verifier) = random_validator_verifier(4, None, true);
+        let epoch = EpochState::new(7, verifier);
+        let genesis = HashValue::random();
+        let ledger = LedgerInfo::new(
+            BlockInfo::new(
+                7,
+                33,
+                HashValue::random(),
+                HashValue::random(),
+                300,
+                123,
+                None,
+            ),
+            HashValue::zero(),
+        );
+        let digest = SimpleItCheckpoint {
+            genesis,
+            ledger: ledger.clone(),
+        }
+        .hash();
+        let mut shares = vec![];
+        let mut registry = BTreeMap::new();
+        for validator in &validators {
+            let secret = SigningKey::<Sha2_192s>::new(&mut Entropy);
+            let identity = SimpleItIdentity {
+                author: validator.author(),
+                epoch: 7,
+                genesis,
+                public: secret.verifying_key().to_bytes().to_vec(),
+            };
+            registry.insert(identity.author, identity.public.clone());
+            if shares.len() < 3 {
+                let signature: Signature<Sha2_192s> = secret.sign(digest.as_ref());
+                shares.push(Share {
+                    binding: validator.private_key().sign(&identity).unwrap(),
+                    identity,
+                    digest,
+                    signature: signature.to_bytes().to_vec(),
+                });
+            }
+        }
+        let mut keys = Keys {
+            registry: Some(registry),
+            signer: None,
+        };
+        let cert = Certificate {
+            ledger: ledger.clone(),
+            shares,
+        };
+        cert.verify(&ledger, &epoch, genesis, &keys).unwrap();
+        let mut bad = cert.clone();
+        bad.shares[1] = bad.shares[0].clone();
+        assert!(bad.verify(&ledger, &epoch, genesis, &keys).is_err());
+        bad.shares.pop();
+        assert!(bad.verify(&ledger, &epoch, genesis, &keys).is_err());
+        let other = LedgerInfo::new(ledger.commit_info().clone(), HashValue::random());
+        assert!(cert.verify(&other, &epoch, genesis, &keys).is_err());
+        assert!(cert
+            .verify(&ledger, &epoch, HashValue::random(), &keys)
+            .is_err());
+        keys.registry.as_mut().unwrap().insert(
+            validators[0].author(),
+            cert.shares[1].identity.public.clone(),
+        );
+        assert!(cert.verify(&ledger, &epoch, genesis, &keys).is_err());
     }
 }

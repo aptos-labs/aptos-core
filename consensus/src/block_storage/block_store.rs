@@ -673,6 +673,7 @@ impl BlockStore {
         &self,
         root: &RootInfo,
         window: &[Block],
+        checkpoint_journal: Option<Arc<crate::simple_it::Journal>>,
     ) -> anyhow::Result<()> {
         let proof = root.commit_cert.ledger_info();
         let target = proof.ledger_info();
@@ -699,6 +700,11 @@ impl BlockStore {
                 && metadata.accu_hash == target.commit_info().executed_state_id(),
             "synced accumulator mismatch"
         );
+        if let Some(journal) = checkpoint_journal {
+            let ledger = target.clone();
+            tokio::task::spawn_blocking(move || journal.complete_sync(db.as_ref(), &ledger))
+                .await??;
+        }
         self.rebuild(root.clone(), metadata, window.to_vec(), vec![])
             .await;
         Ok(())

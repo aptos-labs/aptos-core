@@ -124,6 +124,9 @@ pub struct ConsensusConfig {
     /// Forge-only Simple-IT ordering. None runs the normal round manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simple_it_checkpoint_blocks: Option<u64>,
+    /// Per-epoch SLH-DSA public registry and validator-local signing key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simple_it_key_dir: Option<PathBuf>,
     pub proof_cache_capacity: u64,
     pub rand_rb_config: ReliableBroadcastConfig,
     pub secret_share_rb_config: ReliableBroadcastConfig,
@@ -425,6 +428,7 @@ impl Default for ConsensusConfig {
             slim_future_vote_rounds: None,
             pq_checkpoint_interval_ms: 0,
             simple_it_checkpoint_blocks: None,
+            simple_it_key_dir: None,
             proof_cache_capacity: 10_000,
             rand_rb_config: ReliableBroadcastConfig {
                 backoff_policy_base_ms: 2,

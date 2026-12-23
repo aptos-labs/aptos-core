@@ -22,7 +22,6 @@ use crate::{
     network::NetworkSender,
     network_interface::ConsensusMsg,
     persistent_liveness_storage::RootInfo,
-    pq_checkpoint::CommittedBlock,
 };
 use anyhow::{ensure, Result};
 use aptos_bitvec::BitVec;
@@ -94,7 +93,12 @@ enum Body {
     Ahead(u64),
     Sync(u64),
     Decision(Box<LedgerInfoWithSignatures>),
-    History(Vec<BlockData>, Box<LedgerInfoWithSignatures>),
+    History(
+        Vec<BlockData>,
+        Box<LedgerInfoWithSignatures>,
+        Option<Box<checkpoint::Certificate>>,
+    ),
+    RequestShare,
     Checkpoint(Box<checkpoint::Share>),
 }
 impl Message {
@@ -111,9 +115,12 @@ impl Message {
             Body::Vote(Signal::Timeout) => "SimpleITTimeout",
             Body::Vote(Signal::Accept) => "SimpleITAccept",
             Body::Checkpoint(_) => "SimpleITCheckpoint",
-            Body::Probe(_) | Body::Ahead(_) | Body::Replay | Body::Fetch(_) | Body::Sync(_) => {
-                "SimpleITRequest"
-            },
+            Body::RequestShare
+            | Body::Probe(_)
+            | Body::Ahead(_)
+            | Body::Replay
+            | Body::Fetch(_)
+            | Body::Sync(_) => "SimpleITRequest",
             Body::Data(_) | Body::Decision(_) | Body::History(..) => "SimpleITRepair",
         }
     }
@@ -128,6 +135,7 @@ struct Slot {
 }
 
 struct SyncPlan {
+    anchored: bool,
     root: RootInfo,
     window: Vec<Block>,
     path: Vec<Block>,
@@ -168,6 +176,8 @@ pub(crate) struct Engine {
     retry: usize,
     execution_progress: (u64, Instant),
     last_reply: HashMap<Author, Instant>,
+    last_share: HashMap<Author, Instant>,
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl Engine {
@@ -248,6 +258,8 @@ impl Engine {
             retry: 0,
             execution_progress: (0, Instant::now()),
             last_reply: HashMap::new(),
+            last_share: HashMap::new(),
+            reads: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -557,72 +569,39 @@ impl Engine {
         } else {
             2_000_000
         };
-        if self
-            .history
-            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-            .next()
-            .is_none_or(|(_, (_, block))| block.quorum_cert().certified_block().round() != after)
-        {
-            self.last_reply.insert(peer, Instant::now());
-            let journal = self.journal.clone();
-            let net = self.net.clone();
-            let epoch = self.epoch.epoch;
-            tokio::spawn(async move {
-                if let Ok(Ok(Some(Body::History(chain, proof)))) =
-                    tokio::task::spawn_blocking(move || journal.segment(after, round, budget)).await
-                {
-                    let msg = Message::wire(
-                        epoch,
-                        proof.commit_info().round(),
-                        Body::History(chain, proof),
-                    );
+        // A bounded number of concurrent reads prevents repair requests
+        // from queueing an unbounded number of large block chains.
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            return;
+        };
+        self.last_reply.insert(peer, Instant::now());
+        let journal = self.journal.clone();
+        let net = self.net.clone();
+        let epoch = self.epoch.epoch;
+        tokio::spawn(async move {
+            let _permit = permit;
+            match tokio::task::spawn_blocking(move || journal.segment(after, round, budget)).await {
+                Ok(Ok(Some(body @ Body::History(..)))) => {
+                    let Body::History(_, ref proof, _) = body else {
+                        unreachable!()
+                    };
+                    let msg = Message::wire(epoch, proof.commit_info().round(), body);
                     if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
                         count("archive_served");
                         net.send(msg, vec![peer]).await;
                     }
-                }
-            });
-            return;
-        }
-        let mut bytes = 0usize;
-        let mut chain = vec![];
-        let mut end = None;
-        for (&r, (_, block)) in self
-            .history
-            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-        {
-            if chain.is_empty() && block.quorum_cert().certified_block().round() != after {
-                return;
+                },
+                Ok(Ok(_)) => {},
+                _ => count("archive_error"),
             }
-            bytes = bytes.saturating_add(bcs::serialized_size(block).unwrap_or(usize::MAX));
-            if bytes > budget && end.is_some() {
-                break;
-            }
-            chain.push(block.block_data().clone());
-            if let Some(proof) = self.proofs.get(&r) {
-                end = Some((chain.len(), proof));
-            }
-            if bytes > budget.max(5_000_000) {
-                break;
-            }
-        }
-        if let Some((len, proof)) = end {
-            chain.truncate(len);
-            let msg = self.wire(
-                proof.commit_info().round(),
-                Body::History(chain, Box::new(proof.clone())),
-            );
-            if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
-                self.last_reply.insert(peer, Instant::now());
-                self.net.send(msg, vec![peer]).await;
-            }
-        }
+        });
     }
 
     async fn recover(
         &mut self,
         chain: Vec<BlockData>,
         proof: LedgerInfoWithSignatures,
+        certificate: Option<Box<checkpoint::Certificate>>,
     ) -> Result<()> {
         let root = self.store.ordered_root();
         let tip = proof.commit_info();
@@ -635,6 +614,24 @@ impl Engine {
             "stale history"
         );
         proof.verify_signatures(&self.epoch.verifier)?;
+        ensure!(
+            certificate.is_some() || self.journal.keys.registry.is_none(),
+            "missing required SLH checkpoint"
+        );
+        let anchored = certificate.is_some();
+        if let Some(cert) = certificate {
+            let epoch = self.epoch.clone();
+            let keys = self.journal.keys.clone();
+            let genesis = self.genesis.certified_block().id();
+            let target = proof.ledger_info().clone();
+            let cert = tokio::task::spawn_blocking(move || {
+                cert.verify(&target, &epoch, genesis, &keys)?;
+                Ok::<_, anyhow::Error>(cert)
+            })
+            .await??;
+            self.journal.put(journal::CHECKPOINT, tip.round(), &cert)?;
+            count("checkpoint_verified_repair");
+        }
         let mut expected = self
             .parent(root.round())
             .ok_or_else(|| anyhow::anyhow!("missing root"))?;
@@ -670,7 +667,12 @@ impl Engine {
                 self.journal
                     .proof(&proof)
                     .expect("cannot sync without durable execution certificate");
+                if anchored {
+                    self.journal
+                        .prepare_sync(proof.ledger_info(), blocks.len())?;
+                }
                 self.sync_plan = Some(SyncPlan {
+                    anchored,
                     root,
                     window,
                     path: blocks,
@@ -698,12 +700,15 @@ impl Engine {
     fn finish_sync(&mut self, plan: SyncPlan, interval: u64) {
         let proof = plan.root.commit_cert.ledger_info();
         let tip = proof.commit_info().round();
-        // No local execution callbacks for this prefix. Keep the height
-        // schedule aligned without signing skipped checkpoint statements.
+        // Only a verified SLH checkpoint authorizes historical signing.
+        // Forge compatibility mode can also import a BLS-only segment.
+
         let before = self.height / interval;
         self.record_path(plan.path.into_iter(), tip, "state_synced_blocks");
-        for _ in before..self.height / interval {
-            count("state_sync_skipped_checkpoint");
+        if !plan.anchored {
+            for _ in before..self.height / interval {
+                count("state_sync_skipped_checkpoint");
+            }
         }
         // The rebuilt tree no longer contains speculative descendants.
         // Revalidate and reinsert them in drive(). Keep all send locks.
@@ -772,10 +777,28 @@ impl Engine {
                     count("execution_repaired");
                 }
             },
-            Body::History(chain, proof) => {
+            Body::History(chain, proof, certificate) => {
                 ensure!(r == proof.commit_info().round(), "wrong history round");
                 if r > root {
-                    self.recover(chain, *proof).await?;
+                    self.recover(chain, *proof, certificate).await?;
+                }
+            },
+            Body::RequestShare => {
+                if checkpoint::collectors(&self.peers, r).contains(&peer)
+                    && !self
+                        .last_share
+                        .get(&peer)
+                        .is_some_and(|time| time.elapsed() < Duration::from_millis(250))
+                {
+                    self.last_share.insert(peer, Instant::now());
+                    if let Some(share) =
+                        self.journal.read::<checkpoint::Share>(journal::SHARE, r)?
+                    {
+                        self.net
+                            .send(self.wire(r, Body::Checkpoint(Box::new(share))), vec![peer])
+                            .await;
+                        count("share_replayed");
+                    }
                 }
             },
             Body::Checkpoint(s) => {
@@ -789,38 +812,31 @@ impl Engine {
                 }
             },
             Body::Replay => {
-                if let Some(slot) = self.slots.get(&r) {
-                    for &s in &slot.state.sent {
-                        self.net.send(self.wire(r, Body::Vote(s)), vec![peer]).await;
+                // Replay exactly what we durably sent, even after pruning
+                // the in-memory slot. Never sign or cast on this path.
+                if let Some((sent, echoed)) = self.journal.replay(r)? {
+                    for signal in sent {
+                        self.net
+                            .send(self.wire(r, Body::Vote(signal)), vec![peer])
+                            .await;
                     }
-                    if slot.proposed {
-                        if let Some(b) = slot
-                            .data
-                            .values()
-                            .find(|b| slot.state.sent.contains(&Signal::Echo(b.id())))
-                        {
-                            self.net
-                                .send(
-                                    self.wire(r, Body::Proposal(Box::new(b.block_data().clone()))),
-                                    vec![peer],
-                                )
-                                .await;
-                        }
+                    if let Some(data) = echoed.filter(|b| b.author() == Some(self.net.author())) {
+                        self.net
+                            .send(self.wire(r, Body::Proposal(Box::new(data))), vec![peer])
+                            .await;
                     }
                 }
             },
             Body::Fetch(id) => {
-                if let Some(block) =
-                    self.slots
-                        .get(&r)
-                        .and_then(|s| s.data.get(&id))
-                        .or_else(|| {
-                            self.history
-                                .get(&r)
-                                .map(|(_, b)| b)
-                                .filter(|b| b.id() == id)
-                        })
-                {
+                let block = if let Some(block) = self.slots.get(&r).and_then(|s| s.data.get(&id)) {
+                    Some(block.clone())
+                } else {
+                    self.journal.ordered(r)?.map(|(_, b)| b).or(self
+                        .journal
+                        .replay(r)?
+                        .and_then(|(_, b)| b.map(Block::for_reliable_broadcast)))
+                };
+                if let Some(block) = block.filter(|b| b.id() == id) {
                     self.net
                         .send(
                             self.wire(r, Body::Data(Box::new(block.block_data().clone()))),
@@ -919,7 +935,7 @@ impl Engine {
         mut self,
         mut rx: mpsc::Receiver<(Author, Message)>,
         mut stop: oneshot::Receiver<oneshot::Sender<()>>,
-        mut commits: mpsc::UnboundedReceiver<CommittedBlock>,
+
         key: Arc<bls12381::PrivateKey>,
         interval: u64,
     ) {
@@ -931,8 +947,8 @@ impl Engine {
             self.net.clone(),
             events,
             interval,
+            self.journal.clone(),
         ));
-        let mut pending = None;
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -940,7 +956,19 @@ impl Engine {
             // execution. Retry only the pinned, independently verified target.
             // Let an in-flight database operation finish before epoch shutdown.
             if let Some(plan) = self.sync_plan.take() {
-                if let Err(e) = self.store.sync_simple_it(&plan.root, &plan.window).await {
+                if let Err(e) = self
+                    .store
+                    .sync_simple_it(
+                        &plan.root,
+                        &plan.window,
+                        if plan.anchored {
+                            Some(self.journal.clone())
+                        } else {
+                            None
+                        },
+                    )
+                    .await
+                {
                     count("state_sync_retry");
                     warn!(error=?e, "[SimpleIT] retrying certified state sync");
                     self.sync_plan = Some(plan);
@@ -960,25 +988,6 @@ impl Engine {
                     return;
                 },
                 _=tick.tick()=>self.tick().await,
-                // Keep one local checkpoint until the worker accepts it.
-                // Continue processing network events and timers meanwhile.
-                permit = tx.reserve(), if pending.is_some() => {
-                    let Ok(permit) = permit else {
-                        count("checkpoint_queue_full");
-                        pending = None;
-                        continue;
-                    };
-                    if let Some(event) = pending.take() { permit.send(event); }
-                    continue;
-                },
-                Some(block)=commits.recv(), if pending.is_none() =>{
-                    let li=block.ledger_info;
-                    if self.history.get(&li.round()).is_some_and(|(h,b)|b.id()==li.consensus_block_id() && (*h%interval==0 || li.ends_epoch())) {
-                        count("scheduled");
-                        pending = Some(checkpoint::Event::Commit(li));
-                    }
-                    continue;
-                },
                 received=rx.recv()=>{
                     let Some((peer,msg))=received else{return;};
                     if let Err(e)=self.process(peer,msg,&tx).await {

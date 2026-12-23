@@ -182,7 +182,11 @@ async fn simple_it_isolation(extra_delay: Duration) {
     } else {
         assert!(synced >= 128);
         assert!(retries >= 1);
-        assert!(pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await > 0);
+        let restored =
+            pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
+        let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
+        assert!(restored + skipped >= synced / 8);
+        println!("SimpleIT checkpoint repair restored={restored}, skipped={skipped}");
         // Rotate the omission. With three reachable validators, every new
         // quorum needs the peer whose execution tree was just rebuilt.
         let other = swarm.validator(peers[2]).unwrap().rest_client();

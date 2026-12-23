@@ -163,6 +163,8 @@ pub struct PipelineBuilder {
     secret_share_config: Option<SecretShareConfig>,
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
     enable_v2_observer_messages: bool,
+    #[cfg(feature = "simple-it")]
+    simple_it_journal: Option<Arc<crate::simple_it::Journal>>,
     /// EXPERIMENT ONLY. Receives each block that commits, for post-quantum checkpoints.
     pq_checkpoint_tx: Option<tokio::sync::mpsc::UnboundedSender<CommittedBlock>>,
 }
@@ -315,6 +317,8 @@ impl PipelineBuilder {
             secret_share_config,
             consensus_publisher,
             enable_v2_observer_messages,
+            #[cfg(feature = "simple-it")]
+            simple_it_journal: None,
             pq_checkpoint_tx: None,
         }
     }
@@ -325,6 +329,15 @@ impl PipelineBuilder {
         pq_checkpoint_tx: tokio::sync::mpsc::UnboundedSender<CommittedBlock>,
     ) -> Self {
         self.pq_checkpoint_tx = Some(pq_checkpoint_tx);
+        self
+    }
+
+    #[cfg(feature = "simple-it")]
+    pub(crate) fn with_simple_it_journal(
+        mut self,
+        journal: Arc<crate::simple_it::Journal>,
+    ) -> Self {
+        self.simple_it_journal = Some(journal);
         self
     }
 
@@ -716,6 +729,10 @@ impl PipelineBuilder {
                 self.payload_manager.clone(),
                 block_store_callback,
                 block.clone(),
+                #[cfg(feature = "simple-it")]
+                self.simple_it_journal.clone(),
+                #[cfg(feature = "simple-it")]
+                commit_vote_fut.clone(),
             ),
             None,
         );
@@ -1402,6 +1419,8 @@ impl PipelineBuilder {
             dyn FnOnce(WrappedLedgerInfo, LedgerInfoWithSignatures) + Send + Sync,
         >,
         block: Arc<Block>,
+        #[cfg(feature = "simple-it")] journal: Option<Arc<crate::simple_it::Journal>>,
+        #[cfg(feature = "simple-it")] commit_vote: TaskFuture<CommitVoteResult>,
     ) -> TaskResult<PostCommitResult> {
         let mut tracker = Tracker::start_waiting("post_commit_ledger", &block);
         parent_post_commit.await?;
@@ -1418,6 +1437,17 @@ impl PipelineBuilder {
         let payload_vec = payload.into_iter().collect();
         payload_manager.notify_commit(timestamp, payload_vec);
 
+        #[cfg(feature = "simple-it")]
+        if let Some(journal) = journal {
+            // Journal inside the ordered post-commit chain. The signer can
+            // lag or restart without retaining a stream of callback tasks.
+            let ledger = commit_vote.await?.ledger_info().clone();
+            let proof = maybe_ledger_info_with_sigs.clone();
+            tokio::task::spawn_blocking(move || journal.executed(&ledger, proof.as_ref()))
+                .await
+                .expect("checkpoint journal task failed")
+                .expect("checkpoint journal write failed");
+        }
         if let Some(ledger_info_with_sigs) = maybe_ledger_info_with_sigs {
             let order_proof = order_proof_fut.await?;
             block_store_callback(order_proof, ledger_info_with_sigs);

@@ -21,6 +21,9 @@ const ORDER: u8 = 2;
 const PROOF: u8 = 3;
 pub(super) const CHECKPOINT: u8 = 4;
 pub(super) const SHARE: u8 = 5;
+const PENDING: u8 = 6;
+pub(super) const LEDGER: u8 = 7;
+const SYNC: u8 = 8;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Key(u8, u64);
@@ -58,12 +61,16 @@ struct Sends {
 
 pub(crate) struct Journal {
     db: DB,
+    interval: u64,
+    pub(super) keys: Arc<checkpoint::Keys>,
+    pub(super) wake: tokio::sync::Notify,
     pub(super) genesis: Arc<QuorumCert>,
 }
 
 impl Journal {
     pub(crate) fn open(
         dir: &Path,
+        keys_dir: Option<&Path>,
         author: Author,
         epoch: &EpochState,
         interval: u64,
@@ -98,11 +105,22 @@ impl Journal {
             previous.ledger_info(),
             genesis_block.id(),
         );
-        let header = bcs::to_bytes(&(1u32, author, epoch, genesis_block.id(), interval))?;
+        let keys = Arc::new(checkpoint::Keys::load(keys_dir, author, epoch)?);
+        let header = bcs::to_bytes(&(
+            2u32,
+            author,
+            epoch,
+            genesis_block.id(),
+            interval,
+            &keys.registry,
+        ))?;
         let name = format!("simple-it-{}-{}", epoch.epoch, author);
         let db = Self::open_db(dir, &name, &header, fresh)?;
         let journal = Arc::new(Self {
             db,
+            interval,
+            keys,
+            wake: tokio::sync::Notify::new(),
             genesis: Arc::new(genesis),
         });
         let mut blocks = vec![];
@@ -160,6 +178,9 @@ impl Journal {
                 && metadata.version() == latest.ledger_info().version(),
             "wrong execution accumulator"
         );
+        if !fresh {
+            journal.complete_sync(ledger, latest.ledger_info())?;
+        }
         let recovery = RecoveryData::new(
             None,
             LedgerRecoveryData::new(latest),
@@ -237,6 +258,10 @@ impl Journal {
         self.put(SEND, round, &Sends { sent, echoed })
     }
 
+    pub(super) fn replay(&self, r: u64) -> Result<Option<(Vec<Signal>, Option<BlockData>)>> {
+        Ok(self.read::<Sends>(SEND, r)?.map(|v| (v.sent, v.echoed)))
+    }
+
     pub(super) fn restore(
         &self,
         start: u64,
@@ -309,6 +334,150 @@ impl Journal {
         Ok(self.db.write_schemas(batch)?)
     }
 
+    pub(crate) fn executed(
+        &self,
+        li: &LedgerInfo,
+        proof: Option<&LedgerInfoWithSignatures>,
+    ) -> Result<()> {
+        let r = li.round();
+        let (h, block) = self.ordered(r)?.context("missing executed block")?;
+        ensure!(
+            block.id() == li.consensus_block_id() && block.epoch() == li.epoch(),
+            "unexpected executed block"
+        );
+        let mut batch = SchemaBatch::new();
+        if let Some(proof) = proof {
+            ensure!(li == proof.ledger_info(), "execution certificate mismatch");
+            batch.put::<Records>(&Key(PROOF, r), &bcs::to_bytes(proof)?)?;
+        }
+        let scheduled = (h.is_multiple_of(self.interval) || li.ends_epoch())
+            && match self.read::<LedgerInfo>(LEDGER, r)? {
+                None => true,
+                Some(old) => {
+                    ensure!(old == *li, "refusing to sign a different executed ledger");
+                    false
+                },
+            };
+        if scheduled {
+            let bytes = bcs::to_bytes(li)?;
+            batch.put::<Records>(&Key(LEDGER, r), &bytes)?;
+            batch.put::<Records>(&Key(PENDING, r), &bytes)?;
+        }
+        if scheduled || proof.is_some() {
+            self.db.write_schemas(batch)?;
+        }
+        if scheduled {
+            count("scheduled");
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    // This record is written only after the verified SLH checkpoint and
+    // its full ordered ancestry are durable, before invoking state sync.
+    pub(super) fn prepare_sync(&self, target: &LedgerInfo, count: usize) -> Result<()> {
+        self.put(SYNC, 0, &(target, count as u64))
+    }
+
+    pub(crate) fn complete_sync(&self, db: &dyn DbReader, latest: &LedgerInfo) -> Result<()> {
+        let Some((target, len)) = self.read::<(LedgerInfo, u64)>(SYNC, 0)? else {
+            return Ok(());
+        };
+        if target != *latest {
+            return Ok(());
+        }
+        ensure!(
+            !target.ends_epoch() && len > 0 && len <= HISTORY as u64,
+            "invalid checkpoint repair range"
+        );
+        let (_, end, event) = db.get_block_info_by_version(target.version())?;
+        ensure!(
+            end == target.version()
+                && event.hash()? == target.consensus_block_id()
+                && db.get_accumulator_root_hash(end)? == target.transaction_accumulator_hash(),
+            "state sync ledger does not match certified tip"
+        );
+        let mut r = target.round();
+        let mut expected = target.consensus_block_id();
+        let mut batch = SchemaBatch::new();
+        let mut scheduled = 0;
+        // Derive a checkpoint only from the exact block and the committed
+        // accumulator at its final version. Validate every boundary before
+        // atomically publishing any newly scheduled work.
+        for distance in 0..len {
+            let (h, b) = self.ordered(r)?.context("missing sync ancestor")?;
+            ensure!(
+                b.id() == expected && b.epoch() == target.epoch(),
+                "sync ancestry changed"
+            );
+            if h.is_multiple_of(self.interval) {
+                let global = event
+                    .height()
+                    .checked_sub(distance)
+                    .context("invalid block height")?;
+                let (_, v, meta) = db.get_block_info_by_height(global)?;
+                ensure!(
+                    meta.height() == global
+                        && meta.round() == r
+                        && meta.epoch() == b.epoch()
+                        && meta.hash()? == b.id()
+                        && meta.proposed_time() == b.timestamp_usecs()
+                        && v <= target.version(),
+                    "synced checkpoint metadata mismatch"
+                );
+                let li = LedgerInfo::new(
+                    b.gen_block_info(db.get_accumulator_root_hash(v)?, v, None),
+                    HashValue::zero(),
+                );
+                ensure!(
+                    distance != 0 || li == target,
+                    "checkpoint reconstruction mismatch"
+                );
+                if let Some(old) = self.read::<LedgerInfo>(LEDGER, r)? {
+                    ensure!(old == li, "refusing conflicting checkpoint");
+                } else {
+                    let bytes = bcs::to_bytes(&li)?;
+                    batch.put::<Records>(&Key(LEDGER, r), &bytes)?;
+                    batch.put::<Records>(&Key(PENDING, r), &bytes)?;
+                    scheduled += 1;
+                }
+            }
+            expected = b.parent_id();
+            r = b.quorum_cert().certified_block().round();
+        }
+        batch.delete::<Records>(&Key(SYNC, 0))?;
+        self.db.write_schemas(batch)?;
+        for _ in 0..scheduled {
+            count("scheduled");
+            count("state_sync_checkpoint_restored");
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn pending(&self, limit: usize) -> Result<Vec<LedgerInfo>> {
+        let mut iter = self.db.iter::<Records>()?;
+        iter.seek(&Key(PENDING, 0))?;
+        let mut jobs = vec![];
+        for item in iter.take(limit) {
+            let (Key(kind, r), value) = item?;
+            if kind != PENDING {
+                break;
+            }
+            let li: LedgerInfo = bcs::from_bytes(&value)?;
+            ensure!(li.round() == r, "mismatched checkpoint task");
+            jobs.push(li);
+        }
+        Ok(jobs)
+    }
+
+    pub(super) fn complete(&self, r: u64, share: &checkpoint::Share) -> Result<()> {
+        let mut batch = SchemaBatch::new();
+        batch.put::<Records>(&Key(SHARE, r), &bcs::to_bytes(share)?)?;
+        batch.delete::<Records>(&Key(PENDING, r))?;
+        Ok(self.db.write_schemas(batch)?)
+    }
+
     pub(super) fn proof(&self, proof: &LedgerInfoWithSignatures) -> Result<()> {
         self.put(PROOF, proof.commit_info().round(), proof)
     }
@@ -319,6 +488,7 @@ impl Journal {
         let mut bytes = 0usize;
         let mut chain = vec![];
         let mut end = None;
+        let mut anchored = None;
         let mut parent = after;
         for item in iter.take(HISTORY) {
             let (Key(kind, r), value) = item?;
@@ -336,12 +506,22 @@ impl Journal {
             parent = r;
             chain.push(data);
             if let Some(proof) = self.read::<LedgerInfoWithSignatures>(PROOF, r)? {
-                end = Some((chain.len(), proof));
+                if let Some(cert) = self.read::<checkpoint::Certificate>(CHECKPOINT, r)? {
+                    anchored = Some((chain.len(), proof.clone(), Some(Box::new(cert))));
+                }
+                end = Some((chain.len(), proof, None));
             }
         }
-        Ok(end.map(|(len, proof)| {
+        let selected = if self.keys.registry.is_some() {
+            anchored
+        } else if through.saturating_sub(after) >= 64 {
+            anchored.or(end)
+        } else {
+            end
+        };
+        Ok(selected.map(|(len, proof, cert)| {
             chain.truncate(len);
-            Body::History(chain, Box::new(proof))
+            Body::History(chain, Box::new(proof), cert)
         }))
     }
 }
@@ -360,5 +540,98 @@ mod tests {
         drop(open(b"alice", false).unwrap());
         std::fs::remove_dir_all(dir.path().join("test.journal")).unwrap();
         assert!(open(b"alice", true).is_err());
+    }
+
+    fn journal(dir: &Path) -> Journal {
+        Journal {
+            db: Journal::open_db(dir, "test", b"key", true).unwrap(),
+            genesis: Arc::new(QuorumCert::certificate_for_genesis_from_ledger_info(
+                &LedgerInfo::mock_genesis(None),
+                HashValue::zero(),
+            )),
+            interval: 1,
+            keys: Arc::new(
+                checkpoint::Keys::load(None, Author::ONE, &EpochState::empty()).unwrap(),
+            ),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[test]
+    fn restart_preserves_send_locks_even_before_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = HashValue::random();
+        let author = Author::ONE;
+        {
+            let j = journal(dir.path());
+            let mut slot = Slot::default();
+            slot.state.safe = true;
+            assert!(slot.state.record(Signal::Ready(id)));
+            j.save_send(12, &slot).unwrap();
+            assert!(slot.state.record(Signal::Commit));
+            j.save_send(12, &slot).unwrap();
+        }
+        let j = journal(dir.path());
+        let mut slots = j.restore(1, author, 1, 1).unwrap();
+        let state = &mut slots.get_mut(&12).unwrap().state;
+        assert!(!state.safe && state.delivered.is_none());
+        assert!(!state.record(Signal::Timeout));
+        assert!(!state.record(Signal::Ready(HashValue::random())));
+        assert_eq!(state.sent, vec![Signal::Ready(id), Signal::Commit]);
+        let mut conflict = Slot::default();
+        assert!(conflict.state.record(Signal::Timeout));
+        assert!(j.save_send(12, &conflict).is_err());
+        j.put(SEND, 13, &Sends {
+            sent: vec![Signal::Timeout, Signal::Commit],
+            echoed: None,
+        })
+        .unwrap();
+        assert!(j.restore(1, author, 1, 1).is_err());
+    }
+
+    #[test]
+    fn restart_recovers_pending_digest_and_segments_older_than_memory() {
+        use aptos_consensus_types::common::Payload;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        let mut parent = (*j.genesis).clone();
+        let mut path = vec![];
+        for round in 1..=HISTORY as u64 + 10 {
+            let block = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                round,
+                round,
+                parent,
+            ));
+            parent = super::super::descriptor(&block, 4);
+            path.push(block);
+        }
+        j.save_path(0, path.iter()).unwrap();
+        let b = &path[HISTORY - 1];
+        let ledger = LedgerInfo::new(
+            b.gen_block_info(HashValue::random(), 4000, None),
+            HashValue::zero(),
+        );
+        let proof = LedgerInfoWithSignatures::new(ledger.clone(), AggregateSignature::empty());
+        j.executed(&ledger, Some(&proof)).unwrap();
+        drop(j);
+        let j = journal(dir.path());
+        assert_eq!(j.pending(3).unwrap(), vec![ledger.clone()]);
+        let conflict = LedgerInfo::new(
+            b.gen_block_info(HashValue::random(), 4000, None),
+            HashValue::zero(),
+        );
+        assert!(j.executed(&conflict, None).is_err());
+        let Some(Body::History(blocks, tip, None)) =
+            j.segment(0, HISTORY as u64 + 10, 16_000_000).unwrap()
+        else {
+            panic!("missing archived boundary")
+        };
+        assert_eq!(blocks.len(), HISTORY);
+        assert_eq!(blocks[0].round(), 1);
+        assert_eq!(*tip, proof);
+        assert!(j.segment(0, 10, 16_000_000).unwrap().is_none());
     }
 }
