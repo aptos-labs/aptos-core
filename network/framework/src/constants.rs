@@ -13,6 +13,20 @@ pub const INBOUND_RPC_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_CONCURRENT_OUTBOUND_RPCS: u32 = 100;
 /// Limit on concurrent Inbound RPC requests before backpressure is applied
 pub const MAX_CONCURRENT_INBOUND_RPCS: u32 = 100;
+/// Limit on concurrent pending inbound connection upgrades (e.g. Noise
+/// handshakes). Accepted sockets beyond this limit are dropped before the
+/// handshake starts, so a dial flood cannot spawn unbounded upgrade futures.
+/// This is intentionally well above the default limit on established inbound
+/// connections to tolerate legitimate reconnect bursts.
+pub const MAX_PENDING_INBOUND_CONNECTIONS: usize = 256;
+/// Minimum interval between inbound/inbound connection replacements for the
+/// same PeerId. A duplicate inbound connection arriving within this window
+/// after a replacement is rejected and the existing connection is kept,
+/// bounding handshake/teardown churn from a peer dialing repeatedly with the
+/// same PeerId. The first replacement (e.g. a legitimate reconnect) is not
+/// delayed.
+pub const INBOUND_CONNECTION_REPLACEMENT_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 // These are only used in tests
 // TODO: Fix this so the tests and the defaults in config are the same
