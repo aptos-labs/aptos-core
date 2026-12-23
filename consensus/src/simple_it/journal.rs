@@ -24,6 +24,7 @@ pub(super) const SHARE: u8 = 5;
 const PENDING: u8 = 6;
 pub(super) const LEDGER: u8 = 7;
 const SYNC: u8 = 8;
+const STAGED: u8 = 9;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Key(u8, u64);
@@ -68,6 +69,22 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    #[cfg(test)]
+    pub(super) fn test(dir: &Path) -> Self {
+        Journal {
+            db: Journal::open_db(dir, "test", b"key", true).unwrap(),
+            genesis: Arc::new(QuorumCert::certificate_for_genesis_from_ledger_info(
+                &LedgerInfo::mock_genesis(None),
+                HashValue::zero(),
+            )),
+            interval: 1,
+            keys: Arc::new(
+                checkpoint::Keys::load(None, Author::ONE, &EpochState::empty()).unwrap(),
+            ),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
     pub(crate) fn open(
         dir: &Path,
         keys_dir: Option<&Path>,
@@ -107,7 +124,7 @@ impl Journal {
         );
         let keys = Arc::new(checkpoint::Keys::load(keys_dir, author, epoch)?);
         let header = bcs::to_bytes(&(
-            2u32,
+            3u32,
             author,
             epoch,
             genesis_block.id(),
@@ -180,6 +197,9 @@ impl Journal {
         );
         if !fresh {
             journal.complete_sync(ledger, latest.ledger_info())?;
+            // A crash may separate AptosDB commit from outbox publication.
+            // Only the exact committed proof may release staged statements.
+            journal.finish_execution(&latest)?;
         }
         let recovery = RecoveryData::new(
             None,
@@ -334,40 +354,68 @@ impl Journal {
         Ok(self.db.write_schemas(batch)?)
     }
 
-    pub(crate) fn executed(
-        &self,
-        li: &LedgerInfo,
-        proof: Option<&LedgerInfoWithSignatures>,
-    ) -> Result<()> {
+    // A single serialized execution pipeline stages checkpoints until
+    // the proof covering the whole prefix is visible in AptosDB. Neither
+    // workers nor collectors can see STAGED as an executed statement.
+    pub(crate) fn stage_execution(&self, li: &LedgerInfo, target: &LedgerInfo) -> Result<()> {
         let r = li.round();
         let (h, block) = self.ordered(r)?.context("missing executed block")?;
         ensure!(
-            block.id() == li.consensus_block_id() && block.epoch() == li.epoch(),
-            "unexpected executed block"
+            block.id() == li.consensus_block_id()
+                && block.epoch() == li.epoch()
+                && li.epoch() == target.epoch()
+                && li.version() <= target.version()
+                && (r < target.round() || li == target),
+            "unexpected executed block or commit proof"
         );
+        if !h.is_multiple_of(self.interval) && !li.ends_epoch() {
+            return Ok(());
+        }
+        if let Some(old) = self.read::<LedgerInfo>(LEDGER, r)? {
+            ensure!(old == *li, "refusing to sign a different executed ledger");
+            return Ok(());
+        }
+        let mut jobs = self
+            .read::<(LedgerInfo, Vec<LedgerInfo>)>(STAGED, 0)?
+            .filter(|(tip, _)| tip == target)
+            .map(|(_, jobs)| jobs)
+            .unwrap_or_default();
+        if let Some(prior) = jobs.iter().find(|job| job.round() == r) {
+            ensure!(prior == li, "conflicting staged statement");
+            return Ok(());
+        }
+        jobs.push(li.clone());
+        self.put(STAGED, 0, &(target, jobs))
+    }
+
+    pub(crate) fn finish_execution(&self, proof: &LedgerInfoWithSignatures) -> Result<()> {
+        let tip = proof.ledger_info();
         let mut batch = SchemaBatch::new();
-        if let Some(proof) = proof {
-            ensure!(li == proof.ledger_info(), "execution certificate mismatch");
-            batch.put::<Records>(&Key(PROOF, r), &bcs::to_bytes(proof)?)?;
+        batch.put::<Records>(&Key(PROOF, tip.round()), &bcs::to_bytes(proof)?)?;
+        let mut scheduled = 0;
+        if let Some((target, jobs)) = self.read::<(LedgerInfo, Vec<LedgerInfo>)>(STAGED, 0)? {
+            // On restart, an uncommitted prefix may be ahead of the real
+            // ledger. Discard its speculative work. Replay will stage it again.
+            if target == *tip {
+                for li in jobs {
+                    let r = li.round();
+                    if let Some(old) = self.read::<LedgerInfo>(LEDGER, r)? {
+                        ensure!(old == li, "conflicting executed checkpoint");
+                        continue;
+                    }
+                    let bytes = bcs::to_bytes(&li)?;
+                    batch.put::<Records>(&Key(LEDGER, r), &bytes)?;
+                    batch.put::<Records>(&Key(PENDING, r), &bytes)?;
+                    scheduled += 1;
+                }
+            }
+            batch.delete::<Records>(&Key(STAGED, 0))?;
         }
-        let scheduled = (h.is_multiple_of(self.interval) || li.ends_epoch())
-            && match self.read::<LedgerInfo>(LEDGER, r)? {
-                None => true,
-                Some(old) => {
-                    ensure!(old == *li, "refusing to sign a different executed ledger");
-                    false
-                },
-            };
-        if scheduled {
-            let bytes = bcs::to_bytes(li)?;
-            batch.put::<Records>(&Key(LEDGER, r), &bytes)?;
-            batch.put::<Records>(&Key(PENDING, r), &bytes)?;
-        }
-        if scheduled || proof.is_some() {
-            self.db.write_schemas(batch)?;
-        }
-        if scheduled {
+        self.db.write_schemas(batch)?;
+        for _ in 0..scheduled {
             count("scheduled");
+        }
+        if scheduled > 0 {
             self.wake.notify_one();
         }
         Ok(())
@@ -471,6 +519,28 @@ impl Journal {
         Ok(jobs)
     }
 
+    // A collector can crash after persisting its own share but before
+    // getting any remote votes. Seed retries even when no peer resends.
+    pub(super) fn unfinished_shares(
+        &self,
+        limit: usize,
+        collect: impl Fn(u64) -> bool,
+    ) -> Result<Vec<(u64, checkpoint::Share)>> {
+        let mut iter = self.db.rev_iter::<Records>()?;
+        iter.seek_for_prev(&Key(SHARE, u64::MAX))?;
+        let mut shares = Vec::new();
+        for item in iter.take(limit) {
+            let (Key(kind, r), value) = item?;
+            if kind != SHARE {
+                break;
+            }
+            if collect(r) && self.db.get::<Records>(&Key(CHECKPOINT, r))?.is_none() {
+                shares.push((r, bcs::from_bytes(&value)?));
+            }
+        }
+        Ok(shares)
+    }
+
     pub(super) fn complete(&self, r: u64, share: &checkpoint::Share) -> Result<()> {
         let mut batch = SchemaBatch::new();
         batch.put::<Records>(&Key(SHARE, r), &bcs::to_bytes(share)?)?;
@@ -496,7 +566,14 @@ impl Journal {
                 break;
             }
             bytes = bytes.saturating_add(value.len());
-            if bytes > budget && end.is_some() || bytes > 30 * 1024 * 1024 {
+            // Only stop at the soft budget when a usable reply exists.
+            // A BLS proof alone cannot terminate a pinned history segment.
+            let usable = if self.keys.registry.is_some() {
+                anchored.is_some()
+            } else {
+                end.is_some()
+            };
+            if bytes > budget && usable || bytes > 30 * 1024 * 1024 {
                 break;
             }
             let (_, data): (u64, BlockData) = bcs::from_bytes(&value)?;
@@ -542,28 +619,13 @@ mod tests {
         assert!(open(b"alice", true).is_err());
     }
 
-    fn journal(dir: &Path) -> Journal {
-        Journal {
-            db: Journal::open_db(dir, "test", b"key", true).unwrap(),
-            genesis: Arc::new(QuorumCert::certificate_for_genesis_from_ledger_info(
-                &LedgerInfo::mock_genesis(None),
-                HashValue::zero(),
-            )),
-            interval: 1,
-            keys: Arc::new(
-                checkpoint::Keys::load(None, Author::ONE, &EpochState::empty()).unwrap(),
-            ),
-            wake: tokio::sync::Notify::new(),
-        }
-    }
-
     #[test]
     fn restart_preserves_send_locks_even_before_broadcast() {
         let dir = tempfile::tempdir().unwrap();
         let id = HashValue::random();
         let author = Author::ONE;
         {
-            let j = journal(dir.path());
+            let j = Journal::test(dir.path());
             let mut slot = Slot::default();
             slot.state.safe = true;
             assert!(slot.state.record(Signal::Ready(id)));
@@ -571,7 +633,7 @@ mod tests {
             assert!(slot.state.record(Signal::Commit));
             j.save_send(12, &slot).unwrap();
         }
-        let j = journal(dir.path());
+        let j = Journal::test(dir.path());
         let mut slots = j.restore(1, author, 1, 1).unwrap();
         let state = &mut slots.get_mut(&12).unwrap().state;
         assert!(!state.safe && state.delivered.is_none());
@@ -590,10 +652,68 @@ mod tests {
     }
 
     #[test]
+    fn prefix_waits_for_exact_durable_commit_and_pinned_segment_uses_soft_budget() {
+        use aptos_consensus_types::common::Payload;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::test(dir.path());
+        let mut parent = (*journal.genesis).clone();
+        let mut chain = vec![];
+        let mut ledgers = vec![];
+        for r in [2, 5, 7] {
+            let b = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                r,
+                r,
+                parent,
+            ));
+            parent = super::super::descriptor(&b, 4);
+            ledgers.push(LedgerInfo::new(
+                b.gen_block_info(HashValue::random(), 100 * r, None),
+                HashValue::zero(),
+            ));
+            chain.push(b);
+        }
+        journal.save_path(0, chain.iter()).unwrap();
+        let proof = |i: usize| {
+            LedgerInfoWithSignatures::new(ledgers[i].clone(), AggregateSignature::empty())
+        };
+        journal.stage_execution(&ledgers[1], &ledgers[2]).unwrap();
+        drop(journal);
+        let mut journal = Journal::test(dir.path());
+        // AptosDB stayed on the old tip. No prefix statement is signable.
+        journal.finish_execution(&proof(0)).unwrap();
+        assert!(journal.pending(3).unwrap().is_empty());
+        for li in &ledgers[1..] {
+            journal.stage_execution(li, &ledgers[2]).unwrap();
+        }
+        assert!(journal.pending(3).unwrap().is_empty());
+        journal.finish_execution(&proof(2)).unwrap();
+        assert_eq!(journal.pending(3).unwrap(), ledgers[1..]);
+        Arc::get_mut(&mut journal.keys).unwrap().registry = Some(BTreeMap::new());
+        assert!(journal.segment(0, 7, 1).unwrap().is_none());
+        // The archive selects a boundary. Certificate validation is done by
+        // the receiver and independently exercised by the checkpoint tests.
+        journal
+            .put(
+                CHECKPOINT,
+                7,
+                &checkpoint::Certificate::test(ledgers[2].clone()),
+            )
+            .unwrap();
+        let Some(Body::History(blocks, tip, Some(_))) = journal.segment(0, 7, 1).unwrap() else {
+            panic!("missing pinned boundary beyond soft budget");
+        };
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(*tip, proof(2));
+    }
+
+    #[test]
     fn restart_recovers_pending_digest_and_segments_older_than_memory() {
         use aptos_consensus_types::common::Payload;
         let dir = tempfile::tempdir().unwrap();
-        let j = journal(dir.path());
+        let j = Journal::test(dir.path());
         let mut parent = (*j.genesis).clone();
         let mut path = vec![];
         for round in 1..=HISTORY as u64 + 10 {
@@ -615,15 +735,21 @@ mod tests {
             HashValue::zero(),
         );
         let proof = LedgerInfoWithSignatures::new(ledger.clone(), AggregateSignature::empty());
-        j.executed(&ledger, Some(&proof)).unwrap();
+        j.stage_execution(&ledger, &ledger).unwrap();
+        assert!(j.pending(3).unwrap().is_empty());
         drop(j);
-        let j = journal(dir.path());
+        let j = Journal::test(dir.path());
+        assert!(j.pending(3).unwrap().is_empty());
+        j.finish_execution(&proof).unwrap();
+        j.finish_execution(&proof).unwrap();
+        drop(j);
+        let j = Journal::test(dir.path());
         assert_eq!(j.pending(3).unwrap(), vec![ledger.clone()]);
         let conflict = LedgerInfo::new(
             b.gen_block_info(HashValue::random(), 4000, None),
             HashValue::zero(),
         );
-        assert!(j.executed(&conflict, None).is_err());
+        assert!(j.stage_execution(&conflict, &conflict).is_err());
         let Some(Body::History(blocks, tip, None)) =
             j.segment(0, HISTORY as u64 + 10, 16_000_000).unwrap()
         else {

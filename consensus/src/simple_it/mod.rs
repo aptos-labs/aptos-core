@@ -5,6 +5,8 @@
 //! each peer. Only direct messages contribute to Bracha RBC and notification.
 //! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
 mod checkpoint;
+#[cfg(all(unix, feature = "failpoints"))]
+pub use checkpoint::provision_swarm_epoch;
 mod journal;
 pub(crate) use journal::Journal;
 mod round;

@@ -696,6 +696,10 @@ impl PipelineBuilder {
                 parent.commit_ledger_fut.clone(),
                 self.executor.clone(),
                 block.clone(),
+                #[cfg(feature = "simple-it")]
+                self.simple_it_journal.clone(),
+                #[cfg(feature = "simple-it")]
+                commit_vote_fut.clone(),
             ),
             None,
         );
@@ -729,10 +733,6 @@ impl PipelineBuilder {
                 self.payload_manager.clone(),
                 block_store_callback,
                 block.clone(),
-                #[cfg(feature = "simple-it")]
-                self.simple_it_journal.clone(),
-                #[cfg(feature = "simple-it")]
-                commit_vote_fut.clone(),
             ),
             None,
         );
@@ -1372,11 +1372,25 @@ impl PipelineBuilder {
         parent_block_commit_fut: TaskFuture<CommitLedgerResult>,
         executor: Arc<dyn BlockExecutorTrait>,
         block: Arc<Block>,
+        #[cfg(feature = "simple-it")] journal: Option<Arc<crate::simple_it::Journal>>,
+        #[cfg(feature = "simple-it")] commit_vote: TaskFuture<CommitVoteResult>,
     ) -> TaskResult<CommitLedgerResult> {
         let mut tracker = Tracker::start_waiting("commit_ledger", &block);
         parent_block_commit_fut.await?;
         pre_commit_fut.await?;
         let ledger_info_with_sigs = commit_proof_fut.await?;
+
+        // The parent commit future serializes all blocks covered by a
+        // proof. Stage local checkpoint statements before the database
+        // commit, including any prefix blocks without their own proof.
+        #[cfg(feature = "simple-it")]
+        if let Some(journal) = journal.clone() {
+            let ledger = commit_vote.await?.ledger_info().clone();
+            let target = ledger_info_with_sigs.ledger_info().clone();
+            tokio::task::spawn_blocking(move || journal.stage_execution(&ledger, &target))
+                .await
+                .expect("checkpoint staging task failed")?;
+        }
 
         // it's committed as prefix
         if ledger_info_with_sigs.commit_info().id() != block.id() {
@@ -1393,6 +1407,13 @@ impl PipelineBuilder {
         })
         .await
         .expect("spawn blocking failed")?;
+        #[cfg(feature = "simple-it")]
+        if let Some(journal) = journal {
+            let proof = ledger_info_with_sigs.clone();
+            tokio::task::spawn_blocking(move || journal.finish_execution(&proof))
+                .await
+                .expect("checkpoint publish task failed")?;
+        }
         // Record Committed tracing stage after ledger commit completes.
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
@@ -1419,8 +1440,6 @@ impl PipelineBuilder {
             dyn FnOnce(WrappedLedgerInfo, LedgerInfoWithSignatures) + Send + Sync,
         >,
         block: Arc<Block>,
-        #[cfg(feature = "simple-it")] journal: Option<Arc<crate::simple_it::Journal>>,
-        #[cfg(feature = "simple-it")] commit_vote: TaskFuture<CommitVoteResult>,
     ) -> TaskResult<PostCommitResult> {
         let mut tracker = Tracker::start_waiting("post_commit_ledger", &block);
         parent_post_commit.await?;
@@ -1437,17 +1456,6 @@ impl PipelineBuilder {
         let payload_vec = payload.into_iter().collect();
         payload_manager.notify_commit(timestamp, payload_vec);
 
-        #[cfg(feature = "simple-it")]
-        if let Some(journal) = journal {
-            // Journal inside the ordered post-commit chain. The signer can
-            // lag or restart without retaining a stream of callback tasks.
-            let ledger = commit_vote.await?.ledger_info().clone();
-            let proof = maybe_ledger_info_with_sigs.clone();
-            tokio::task::spawn_blocking(move || journal.executed(&ledger, proof.as_ref()))
-                .await
-                .expect("checkpoint journal task failed")
-                .expect("checkpoint journal write failed");
-        }
         if let Some(ledger_info_with_sigs) = maybe_ledger_info_with_sigs {
             let order_proof = order_proof_fut.await?;
             block_store_callback(order_proof, ledger_info_with_sigs);

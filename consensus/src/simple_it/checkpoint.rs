@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Forge measurement only. Epoch SLH keys are fresh and bound to each validator
-//! by the existing BLS registry. Only locally executed checkpoints are certified.
+//! Forge checkpoint signing and collection. Independently pinned SLH keys
+//! are optional. All shares also carry a validator BLS binding.
 use super::{Author, Body, EpochState, HashValue, Message, NetworkSender};
 use crate::counters::{PQ_CHECKPOINT_EVENTS, PQ_CHECKPOINT_SIGN_SECONDS};
 use anyhow::{ensure, Result};
@@ -175,6 +175,14 @@ pub(super) struct Certificate {
 }
 
 impl Certificate {
+    #[cfg(test)]
+    pub(super) fn test(ledger: LedgerInfo) -> Self {
+        Self {
+            ledger,
+            shares: vec![],
+        }
+    }
+
     pub(super) fn verify(
         &self,
         target: &LedgerInfo,
@@ -256,6 +264,18 @@ pub(super) async fn run(
     let mut active = BTreeSet::new();
     let mut signing = tokio::task::JoinSet::new();
     let mut votes: BTreeMap<u64, HashMap<Author, Share>> = BTreeMap::new();
+    let restore = journal.clone();
+    let committee = peers.clone();
+    let prior = tokio::task::spawn_blocking(move || {
+        restore.unfinished_shares(retained, |r| collectors(&committee, r).contains(&author))
+    })
+    .await
+    .expect("checkpoint recovery task failed")
+    .expect("checkpoint recovery read failed");
+    for (r, share) in prior {
+        votes.entry(r).or_default().insert(author, share);
+        count("collector_restored");
+    }
     let mut certified = BTreeSet::new();
     let mut scan = true;
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -311,7 +331,9 @@ pub(super) async fn run(
                 let recipients = collectors(&peers,round);
                 net.send(Message::wire(epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
                          recipients.iter().copied().filter(|p| *p!=author).collect()).await;
-                if recipients.contains(&author) { votes.entry(round).or_default().insert(author,share); }
+                if recipients.contains(&author) && !certified.contains(&round) {
+                    votes.entry(round).or_default().insert(author,share);
+                }
                 round
             },
             event = rx.recv() => match event {
@@ -366,6 +388,37 @@ pub(super) async fn run(
             certified.pop_first();
         }
     }
+}
+
+/// Create disposable keys in a private local smoke-test directory only.
+/// Real validators must never share a provisioning process or a secret store.
+#[cfg(all(unix, feature = "failpoints"))]
+pub fn provision_swarm_epoch(nodes: &[(Author, std::path::PathBuf)], epoch: u64) -> Result<()> {
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+    let mut registry = BTreeMap::new();
+    for (peer, dir) in nodes {
+        let dir = dir.join(epoch.to_string());
+        fs::create_dir_all(&dir)?;
+        let sk = SigningKey::<Sha2_192s>::new(&mut Entropy);
+        ensure!(
+            registry
+                .insert(*peer, sk.verifying_key().to_bytes().to_vec())
+                .is_none(),
+            "duplicate validator"
+        );
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("signing.key"))?;
+        file.write_all(sk.to_bytes().as_slice())?;
+    }
+    let bytes = bcs::to_bytes(&registry)?;
+    for (_, dir) in nodes {
+        fs::File::create_new(dir.join(epoch.to_string()).join("validators.bcs"))?
+            .write_all(&bytes)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -458,6 +511,19 @@ mod tests {
             shares,
         };
         cert.verify(&ledger, &epoch, genesis, &keys).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = super::super::Journal::test(dir.path());
+        journal.complete(33, &cert.shares[0]).unwrap();
+        drop(journal);
+        let journal = super::super::Journal::test(dir.path());
+        assert!(journal.unfinished_shares(10, |_| false).unwrap().is_empty());
+        let restored = journal.unfinished_shares(10, |r| r == 33).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].1.digest, digest);
+        journal
+            .put(super::super::journal::CHECKPOINT, 33, &cert)
+            .unwrap();
+        assert!(journal.unfinished_shares(10, |_| true).unwrap().is_empty());
         let mut bad = cert.clone();
         bad.shares[1] = bad.shares[0].clone();
         assert!(bad.verify(&ledger, &epoch, genesis, &keys).is_err());

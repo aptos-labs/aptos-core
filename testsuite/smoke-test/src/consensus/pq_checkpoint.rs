@@ -393,3 +393,117 @@ async fn simple_it_restart_restores_votes() {
     assert_matching_roots(&swarm, &peers, after).await;
     println!("SimpleIT restarted voter required for quorum, versions {before} to {after}");
 }
+
+/// Provision independent SLH keys before launch. The isolated validator
+/// must restore at least one checkpoint with an actual quorum certificate.
+#[cfg(all(unix, feature = "simple-it"))]
+#[tokio::test]
+#[ignore = "requires Simple-IT validators and a multi-minute outage"]
+async fn simple_it_pinned_checkpoint_sync() {
+    use aptos_forge::{ActiveNodesGuard, LocalSwarm, LocalVersion, Version};
+    use aptos_types::on_chain_config::{OnChainChunkyDKGConfig, OnChainRandomnessConfig};
+    let bin = std::path::PathBuf::from(std::env::var_os("SMOKE_TEST_BIN_DIR").unwrap())
+        .join("aptos-node");
+    let version = Version::new(usize::MAX, "simple-it".to_owned());
+    let versions = Arc::new(HashMap::from([(
+        version.clone(),
+        LocalVersion::new(bin, version.clone()),
+    )]));
+    let keys = tempfile::tempdir().unwrap();
+    let root = keys.path().to_owned();
+    let mut swarm = LocalSwarm::build(
+        rand::rngs::OsRng,
+        std::num::NonZeroUsize::new(4).unwrap(),
+        versions,
+        Some(version),
+        Some(Arc::new(move |i, config, _| {
+            config.api.failpoints_enabled = true;
+            config.consensus.simple_it_key_dir = Some(root.join(i.to_string()));
+            config.consensus.simple_it_checkpoint_blocks = Some(32);
+            config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
+            config.consensus.enable_optimistic_proposal_tx = false;
+            config.consensus.quorum_store.enable_opt_quorum_store = false;
+            config.consensus.round_initial_timeout_ms = 500;
+        })),
+        Some(Arc::new(|_, amount| *amount = 100_000_000_000_000)),
+        Some(Arc::new(|config| {
+            config.epoch_duration_secs = 3600;
+            config.randomness_config_override = Some(OnChainRandomnessConfig::default_disabled());
+            config.chunky_dkg_config_override = Some(OnChainChunkyDKGConfig::default_disabled());
+        })),
+        None,
+        None,
+        ActiveNodesGuard::grab(8, Arc::new(aptos_infallible::Mutex::new(0))).await,
+        vec![],
+        vec![],
+        4,
+        false,
+    )
+    .unwrap();
+    let nodes = swarm
+        .validators()
+        .map(|v| {
+            (
+                v.peer_id(),
+                v.config().consensus.simple_it_key_dir.clone().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for epoch in 1..=2 {
+        aptos_consensus::simple_it::provision_swarm_epoch(&nodes, epoch).unwrap();
+    }
+    swarm.launch().await.unwrap();
+    swarm
+        .wait_all_alive(Duration::from_secs(120))
+        .await
+        .unwrap();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_future(Duration::from_secs(180), 20)
+        .await
+        .unwrap();
+    let peers = nodes.iter().map(|n| n.0).collect::<Vec<_>>();
+    let active = swarm.validator(peers[0]).unwrap().rest_client();
+    let returning = swarm.validator(peers[3]).unwrap().rest_client();
+    let fault = "consensus::process::any".to_string();
+    returning
+        .set_failpoint(fault.clone(), "return".into())
+        .await
+        .unwrap();
+    generate_traffic_and_assert_committed(&mut swarm, &peers[..3], Duration::from_secs(12)).await;
+    tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            let mut signed = i64::MAX;
+            for peer in &peers[..3] {
+                signed = signed.min(pq_checkpoint_events(&swarm, *peer, "signed").await);
+            }
+            if signed >= 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .expect("could not form a sufficiently long checkpoint history");
+    let target = active
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .version;
+    returning.set_failpoint(fault, "off".into()).await.unwrap();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(target + 10, Duration::from_secs(150))
+        .await
+        .unwrap();
+    assert_matching_roots(&swarm, &peers, target).await;
+    let anchored = pq_checkpoint_events(&swarm, peers[3], "checkpoint_verified_repair").await;
+    let restored = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
+    let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
+    println!("SimpleIT pinned checkpoint recovery version={target}, verified={anchored}, restored={restored}, skipped={skipped}");
+    assert!(anchored > 0 && restored > 0);
+    assert_eq!(skipped, 0);
+    assert_eq!(
+        pq_checkpoint_events(&swarm, peers[3], "vote_invalid").await,
+        0
+    );
+}
