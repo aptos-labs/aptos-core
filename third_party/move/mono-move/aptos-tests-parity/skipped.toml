@@ -151,6 +151,10 @@ name = "mono-move-aptos-transaction-executor::e2e$public_enum_out_of_range_tag_r
 note = "Differential against V1, but the reference side is a FakeExecutor, which runs MonoMove under this variable."
 
 [[test]]
+name = "mono-move-aptos-transaction-executor::e2e$public_struct_vector_length_past_argument_bytes_rejected_like_v1"
+note = "Differential against V1, but the reference side is a FakeExecutor, which runs MonoMove under this variable."
+
+[[test]]
 name = "mono-move-aptos-transaction-executor::e2e$randomness_api_matches_v1"
 note = "Differential against V1, but the reference side is a FakeExecutor, which runs MonoMove under this variable."
 
@@ -200,5 +204,9 @@ note = "Differential against V1, but the reference side is a FakeExecutor, which
 
 [[test]]
 name = "mono-move-aptos-transaction-executor::e2e$undecrypted_payload_kept_like_v1"
+note = "Differential against V1, but the reference side is a FakeExecutor, which runs MonoMove under this variable."
+
+[[test]]
+name = "mono-move-aptos-transaction-executor::e2e$vector_length_past_argument_bytes_rejected"
 note = "Differential against V1, but the reference side is a FakeExecutor, which runs MonoMove under this variable."
 

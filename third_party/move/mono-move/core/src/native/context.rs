@@ -228,11 +228,14 @@ pub trait NativeContext {
         ty: InternedType,
     ) -> VMResult<Option<usize>>;
 
-    /// Deserializes `bytes` as a value of type `ty`, returning its in-frame
-    /// representation, or `None` when `bytes` is not a valid encoding of `ty`.
-    /// Padding may be uninitialized. Read typed fields with the matching accessors
-    /// and copy the full representation through [`MemoryRegion::as_uninit_slice`];
-    /// do not read it as `&[u8]`.
+    /// Returns the decoded in-frame representation of `ty`, or `None` if the
+    /// decoder rejects the BCS input. Allocation failures, including heap
+    /// exhaustion after GC, propagate as VM errors even if later input is
+    /// malformed.
+    ///
+    /// The region may contain uninitialized padding. Read typed fields with
+    /// their accessors and copy the full representation with
+    /// [`MemoryRegion::as_uninit_slice`]. Never read the full region as `&[u8]`.
     ///
     /// The returned bytes may embed pointers to freshly allocated, unrooted heap
     /// objects, so they must be written into a frame slot before any further

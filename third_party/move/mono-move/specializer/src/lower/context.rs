@@ -29,7 +29,7 @@ use mono_move_core::{
         EMPTY_TYPE_LIST,
     },
     value_layout::REF_LAYOUT_ID,
-    Code, DescriptorId, FieldDecl, FieldValueLayout, FrameLayoutInfo, FrameOffset,
+    BcsSize, Code, DescriptorId, FieldDecl, FieldValueLayout, FrameLayoutInfo, FrameOffset,
     FrameworkSymbols, Function, Interner, LayoutFlags, LayoutId, LayoutProvider, NominalFields,
     PreparedModule, SizedSlot, SortedSafePointEntries, VMInternalError, VMResult, ValueLayout,
     VariantValueLayout, FRAME_METADATA_SIZE, MAX_ALIGN,
@@ -1481,8 +1481,7 @@ fn try_build_inline_value_layout(
     align: u32,
 ) -> VMResult<Option<ValueLayout>> {
     let mut layout_fields = Vec::with_capacity(field_layouts.len());
-    let mut fixed_bcs_total: u64 = 0;
-    let mut data_dependent = false;
+    let mut bcs_size = BcsSize::Fixed(0);
     let mut packed_size: u64 = 0;
     let mut fields_no_pointers_no_padding = true;
     let mut all_bytes_valid = true;
@@ -1500,23 +1499,16 @@ fn try_build_inline_value_layout(
             id,
             name: field.name,
         });
-        match child.fixed_bcs_size {
-            Some(bcs_sz) => fixed_bcs_total = fixed_bcs_total.saturating_add(bcs_sz as u64),
-            None => data_dependent = true,
-        }
+        bcs_size = bcs_size.followed_by(child.bcs_size);
         packed_size = packed_size.saturating_add(child.size as u64);
         fields_no_pointers_no_padding &= child.has_no_pointers_no_padding();
         all_bytes_valid &= child.all_byte_patterns_valid();
     }
 
-    let fixed_bcs_size = if data_dependent || fixed_bcs_total > u32::MAX as u64 {
-        None
-    } else {
-        Some(fixed_bcs_total as u32)
-    };
-    // No pointers and no padding exactly when every field is itself pointer-
-    // and padding-free and the fields fill `total` with no alignment gaps. Not
-    // derived from `fixed_bcs_size`: `signer` is pointer-free yet `None`.
+    // `NO_POINTERS_NO_PADDING` holds exactly when every field is pointer- and
+    // padding-free and the fields fill all `total` bytes without alignment gaps.
+    // A fixed BCS size is not a substitute: a `signer` has no pointers or
+    // padding, but its BCS size is only a lower bound.
     let mut flags = LayoutFlags::empty();
     if fields_no_pointers_no_padding && packed_size == total as u64 {
         flags |= LayoutFlags::NO_POINTERS_NO_PADDING;
@@ -1530,7 +1522,7 @@ fn try_build_inline_value_layout(
         ty,
         total,
         align,
-        fixed_bcs_size,
+        bcs_size,
         flags,
         layout_fields.into_boxed_slice(),
     )))
@@ -1851,6 +1843,9 @@ fn discover_type_metadata(
                         // reuses them rather than orphaning a fresh set.
                         if all_value_layouts {
                             debug_assert_eq!(variant_value_layouts.len(), variants.len());
+                            let bcs_size = BcsSize::enum_of_variants(
+                                variant_value_layouts.iter().map(|layout| layout.bcs_size),
+                            );
                             let variant_ids =
                                 ctx.publish_variant_layouts(ty, variant_value_layouts);
                             let variant_layouts = variants
@@ -1861,8 +1856,13 @@ fn discover_type_metadata(
                                     id,
                                 })
                                 .collect::<Box<[_]>>();
-                            let value_layout =
-                                ValueLayout::frozen_enum(ty, descriptor_id, variant_layouts, size);
+                            let value_layout = ValueLayout::frozen_enum(
+                                ty,
+                                descriptor_id,
+                                variant_layouts,
+                                size,
+                                bcs_size,
+                            );
                             let id = ctx
                                 .publish_layout(value_layout)
                                 .ok_or(LoweringError::LayoutWithoutType)?;

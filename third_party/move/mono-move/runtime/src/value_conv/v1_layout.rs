@@ -155,7 +155,7 @@ mod tests {
             SIGNER_LAYOUT_ID, U128_LAYOUT_ID, U16_LAYOUT_ID, U256_LAYOUT_ID, U32_LAYOUT_ID,
             U64_LAYOUT_ID, U8_LAYOUT_ID,
         },
-        DescriptorId, LayoutFlags, ValueLayoutTable, VariantValueLayout,
+        BcsSize, DescriptorId, LayoutFlags, ValueLayoutTable, VariantValueLayout,
     };
 
     fn field(name: &'static str, offset: u32, id: LayoutId) -> FieldValueLayout {
@@ -171,7 +171,7 @@ mod tests {
             None,
             size,
             8,
-            None,
+            BcsSize::AtLeast(0),
             LayoutFlags::empty(),
             fields.into_boxed_slice(),
         )
@@ -238,6 +238,9 @@ mod tests {
         let mut layouts = ValueLayoutTable::new();
         let none = layouts.push_anonymous(struct_layout(0, vec![]));
         let some = layouts.push_anonymous(struct_layout(8, vec![field("x", 0, U64_LAYOUT_ID)]));
+        let bcs_size = BcsSize::enum_of_variants(
+            [none, some].map(|variant| layouts.layout(variant).unwrap().bcs_size),
+        );
         let id = layouts.push(ValueLayout::frozen_enum(
             U64_TY,
             DescriptorId(3),
@@ -253,6 +256,7 @@ mod tests {
             ]
             .into_boxed_slice(),
             16,
+            bcs_size,
         ));
         let expected = MoveTypeLayout::Struct(Arc::new(MoveStructLayout::RuntimeVariants(vec![
             vec![],

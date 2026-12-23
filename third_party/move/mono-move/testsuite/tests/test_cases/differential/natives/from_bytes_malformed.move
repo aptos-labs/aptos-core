@@ -1,9 +1,11 @@
-// `from_bcs::from_bytes` on malformed encodings, each aborting with code 65537: a bool byte of 2,
-// bad enum tags, non-minimal and overflowing ULEB128 lengths (two read by an overflow-blind
-// decoder as a length the payload satisfies, each after its canonical control), lengths at and
-// past the BCS sequence limit (2^31 - 1, 2^31, 2^32), and lengths longer than the input, one past
-// the single-allocation cap. A non-UTF-8 `String` decodes unchecked. `nested_after_churn` collects
-// in the decode after its first allocation (see `nested_fill`); `more` = 6800 adds two more.
+// Both VMs abort with code 65537 on these invalid booleans, enum tags, length prefixes, and
+// truncated payloads. The canonical-length controls use the same payloads as the overflow cases.
+// The small-heap cases require MonoMove to detect truncation with zero collections because the
+// vector or enum allocation would fail first if attempted.
+//
+// Raw `from_bytes<String>` accepts invalid UTF-8. The `nested_fill` control shows the first
+// allocation fits without GC. `nested_after_churn` collects during decoding and reads the
+// decoded value after two additional collections when `more = 6800`.
 
 // RUN: publish
 module 0x1::from_bcs {
@@ -15,6 +17,16 @@ module 0x1::main {
     enum Two has drop { X, Y { v: u8 } }
 
     struct Wrap has drop { items: vector<vector<u8>> }
+
+    // A `Wide` occupies 72 bytes in memory and needs at least 65 BCS bytes,
+    // including the length prefix of its `bytes` field.
+    struct Wide has drop { first: u256, second: u256, bytes: vector<u8> }
+
+    // Either variant encodes to one tag byte and eight bytes for the u64.
+    enum Tagged has drop { First { value: u64 }, Second { value: u64 } }
+
+    // MonoMove reserves 144 heap bytes for either variant to accommodate `Full`.
+    enum Choice has drop { Empty, Full { first: u256, second: u256, third: u256, fourth: u256 } }
 
     public fun bool_two(): bool {
         0x1::from_bcs::from_bytes<bool>(x"02")
@@ -84,7 +96,7 @@ module 0x1::main {
         0x1::from_bcs::from_bytes<vector<u8>>(x"8080808010").length()
     }
 
-    // Length 3 MiB with one byte of input: the allocation fits the heap.
+    // The prefix declares 3 MiB of data. Only one payload byte follows.
     public fun len_3mib_u8(): u64 {
         0x1::from_bcs::from_bytes<vector<u8>>(x"8080c00100").length()
     }
@@ -94,8 +106,7 @@ module 0x1::main {
         0x1::from_bcs::from_bytes<vector<u64>>(x"a0c21e00").length()
     }
 
-    // Length 500000 vectors: the first element decodes as empty, the second
-    // hits the end of input.
+    // The prefix declares 500,000 inner vectors. The payload encodes one empty vector.
     public fun len_500k_nested(): u64 {
         0x1::from_bcs::from_bytes<vector<vector<u8>>>(x"a0c21e00").length()
     }
@@ -103,6 +114,44 @@ module 0x1::main {
     // Length 5000000: past the single-allocation cap.
     public fun len_5m_u8(): u64 {
         0x1::from_bcs::from_bytes<vector<u8>>(x"c096b10200").length()
+    }
+
+    // The payload is shorter than the BCS lower bound. The vector would occupy 14,416 heap bytes.
+    public fun len_200_wide(): u64 {
+        let bytes = x"c801";
+        let count = 0;
+        while (count < 200) {
+            bytes.push_back(0);
+            count += 1;
+        };
+        0x1::from_bcs::from_bytes<vector<Wide>>(bytes).length()
+    }
+
+    // The payload has room for the tags alone. The vector of 600 pointers would use 4,816 bytes.
+    public fun len_600_tagged(): u64 {
+        let bytes = x"d804";
+        let count = 0;
+        while (count < 600) {
+            bytes.push_back(0);
+            count += 1;
+        };
+        0x1::from_bcs::from_bytes<vector<Tagged>>(bytes).length()
+    }
+
+    // Each closure needs at least 46 BCS bytes. The vector of 600 pointers would use 4,816 bytes.
+    public fun len_600_functions(): u64 {
+        let bytes = x"d804";
+        let count = 0;
+        while (count < 600) {
+            bytes.push_back(0);
+            count += 1;
+        };
+        0x1::from_bcs::from_bytes<vector<|u64|u64 has copy + drop + store>>(bytes).length()
+    }
+
+    // The tag selects `Full`, but all four u256 fields are missing.
+    public fun choice_full_tag_only() {
+        0x1::from_bcs::from_bytes<Choice>(x"01");
     }
 
     // Neither VM checks UTF-8 when decoding a `String` here.
@@ -194,6 +243,34 @@ module 0x1::main {
 
 // RUN: execute 0x1::main::len_5m_u8
 // CHECK: aborted: code 65537 in 0x1::from_bcs
+
+// RUN: execute 0x1::main::len_3mib_u8 --heap-size 65536
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::len_500k_u64 --heap-size 65536
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::len_500k_nested --heap-size 65536
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::len_200_wide --heap-size 8192
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::len_600_tagged --heap-size 4096
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::len_600_functions --heap-size 4096
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
+
+// RUN: execute 0x1::main::choice_full_tag_only --heap-size 128
+// CHECK: aborted: code 65537 in 0x1::from_bcs
+// CHECK-GC-COUNT: 0
 
 // RUN: execute 0x1::main::string_not_utf8
 // CHECK: results: 0xff61
