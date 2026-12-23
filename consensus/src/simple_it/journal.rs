@@ -26,6 +26,10 @@ const PENDING: u8 = 6;
 pub(super) const LEDGER: u8 = 7;
 const SYNC: u8 = 8;
 const STAGED: u8 = 9;
+// 10 is the independent witness cursor.
+const HEIGHT: u8 = 11;
+const FLOOR: u8 = 12;
+const PRUNE_STEP: u64 = 128;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Key(u8, u64);
@@ -64,6 +68,9 @@ struct Sends {
 pub(crate) struct Journal {
     db: DB,
     fence: Option<witness::Fence>,
+    retain: Option<u64>,
+    // Serialize the discard boundary with writers that could recreate a row.
+    floor: aptos_infallible::Mutex<(u64, u64)>,
     interval: u64,
     pub(super) keys: Arc<checkpoint::Keys>,
     pub(super) auth: Option<auth::Auth>,
@@ -74,9 +81,12 @@ pub(crate) struct Journal {
 impl Journal {
     #[cfg(test)]
     pub(super) fn test(dir: &Path) -> Self {
+        let db = Journal::open_db(dir, "test", b"key", true).unwrap();
         Journal {
             fence: None,
-            db: Journal::open_db(dir, "test", b"key", true).unwrap(),
+            retain: None,
+            floor: aptos_infallible::Mutex::new(Self::read_floor(&db).unwrap()),
+            db,
             genesis: Arc::new(QuorumCert::certificate_for_genesis_from_ledger_info(
                 &LedgerInfo::mock_genesis(None),
                 HashValue::zero(),
@@ -93,7 +103,7 @@ impl Journal {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         dir: &Path,
-        keys_dir: Option<&Path>,
+        config: &ConsensusConfig,
         witness: Option<&Arc<Witness>>,
         required: Option<HashValue>,
         author: Author,
@@ -102,6 +112,7 @@ impl Journal {
         ledger: &dyn DbReader,
         window: Option<u64>,
     ) -> Result<(Arc<Self>, RecoveryData)> {
+        let keys_dir = config.simple_it_key_dir.as_deref();
         let latest = ledger.get_latest_ledger_info()?;
         let fresh = latest.ledger_info().ends_epoch();
         let previous = if fresh {
@@ -154,7 +165,7 @@ impl Journal {
             );
         }
         let header = bcs::to_bytes(&(
-            5u32,
+            6u32,
             author,
             epoch,
             genesis_block.id(),
@@ -167,7 +178,17 @@ impl Journal {
         let fence = witness
             .map(|w| w.bind(&db, epoch.epoch, &header, fresh))
             .transpose()?;
+        let (height_floor, round_floor) = Self::read_floor(&db)?;
+        ensure!(
+            round_floor == 0 || (!fresh && latest.commit_info().round() > round_floor),
+            "ledger behind retained history"
+        );
         let journal = Arc::new(Self {
+            floor: aptos_infallible::Mutex::new((height_floor, round_floor)),
+            retain: config.simple_it_history_blocks.map(|n| {
+                n.max(4 * HISTORY as u64)
+                    .max(window.unwrap_or_default().saturating_add(1))
+            }),
             fence,
             db,
             interval,
@@ -184,7 +205,7 @@ impl Journal {
                 .ordered(tip.round())?
                 .context("missing durable commit")?;
             ensure!(
-                height > 0 && block.id() == tip.id() && block.epoch() == epoch.epoch,
+                height > height_floor && block.id() == tip.id() && block.epoch() == epoch.epoch,
                 "journal/ledger mismatch"
             );
             let descriptor = super::descriptor(&block, epoch.verifier.len());
@@ -250,6 +271,15 @@ impl Journal {
         Ok((journal, recovery))
     }
 
+    fn read_floor(db: &DB) -> Result<(u64, u64)> {
+        let Some(value) = db.get::<Records>(&Key(FLOOR, 0))? else {
+            return Ok((0, 0));
+        };
+        let (h, r) = bcs::from_bytes(&value)?;
+        ensure!(h > 0 && r >= h, "invalid journal floor");
+        Ok((h, r))
+    }
+
     fn open_db(dir: &Path, name: &str, header: &[u8], fresh: bool) -> Result<DB> {
         let marker = dir.join(format!("{name}.started"));
         let path = dir.join(format!("{name}.journal"));
@@ -285,6 +315,10 @@ impl Journal {
     }
 
     pub(super) fn put<T: Serialize>(&self, kind: u8, round: u64, value: &T) -> Result<()> {
+        let floor = self.floor.lock();
+        if matches!(kind, CHECKPOINT | PROOF) && round <= floor.1 {
+            return Ok(());
+        }
         Ok(self
             .db
             .put::<Records>(&Key(kind, round), &bcs::to_bytes(value)?)?)
@@ -299,6 +333,8 @@ impl Journal {
     }
 
     pub(super) fn save_send(&self, round: u64, slot: &Slot) -> Result<()> {
+        let floor = self.floor.lock();
+        ensure!(round > floor.1, "cannot vote below the journal floor");
         let sent = slot.state.sent.clone();
         if let Some(old) = self.read::<Sends>(SEND, round)? {
             ensure!(
@@ -385,12 +421,19 @@ impl Journal {
         path: impl Iterator<Item = &'a Block>,
     ) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        let floor = self.floor.lock();
+        ensure!(height >= floor.0, "order starts below the journal floor");
         let mut tip = None;
         for (offset, block) in path.enumerate() {
+            ensure!(block.round() > floor.1, "cannot reorder pruned round");
             tip = Some((block.round(), block.id()));
             let h = height
                 .checked_add(offset as u64 + 1)
                 .context("height overflow")?;
+            if let Some(r) = self.read::<u64>(HEIGHT, h)? {
+                ensure!(r == block.round(), "conflicting ordered height");
+            }
+            batch.put::<Records>(&Key(HEIGHT, h), &bcs::to_bytes(&block.round())?)?;
             if let Some((prior, old)) = self.ordered(block.round())? {
                 ensure!(
                     prior == h && old.id() == block.id(),
@@ -473,6 +516,68 @@ impl Journal {
         if scheduled > 0 {
             self.wake.notify_one();
         }
+        self.prune(tip, PRUNE_STEP)
+    }
+
+    // The serialized commit pipeline (or verified state sync) has already
+    // made this tip durable in AptosDB. Retire a prefix in a single witnessed
+    // batch. A slow signer postpones pruning, never loses its outbox entry.
+    fn prune(&self, tip: &LedgerInfo, step: u64) -> Result<()> {
+        let Some(keep) = self.retain else {
+            return Ok(());
+        };
+        let mut floor = self.floor.lock();
+        let Some(cut) = floor.0.checked_add(step) else {
+            return Ok(());
+        };
+        if tip.round().saturating_sub(floor.1) < keep.saturating_add(step) {
+            return Ok(());
+        }
+        let (height, block) = self
+            .ordered(tip.round())?
+            .context("missing pruning anchor")?;
+        ensure!(
+            block.id() == tip.consensus_block_id() && block.epoch() == tip.epoch(),
+            "wrong pruning anchor"
+        );
+        if height.saturating_sub(cut) < keep {
+            return Ok(());
+        }
+        let through = self
+            .read::<u64>(HEIGHT, cut)?
+            .context("missing pruning boundary")?;
+        ensure!(
+            through > floor.1
+                && through < tip.round()
+                && self.ordered(through)?.is_some_and(|(h, _)| h == cut),
+            "invalid pruning boundary"
+        );
+        if self
+            .pending(1)?
+            .first()
+            .is_some_and(|li| li.round() <= through)
+        {
+            count("prune_pending");
+            return Ok(());
+        }
+        let mut batch = SchemaBatch::new();
+        for kind in [SEND, ORDER, PROOF, CHECKPOINT, SHARE, LEDGER, HEIGHT] {
+            let end = if kind == HEIGHT { cut } else { through };
+            let mut rows = self.db.iter::<Records>()?;
+            rows.seek(&Key(kind, 0))?;
+            for row in rows {
+                let (key, _) = row?;
+                if key.0 != kind || key.1 > end {
+                    break;
+                }
+                batch.delete::<Records>(&key)?;
+            }
+        }
+        let next = (cut, through);
+        batch.put::<Records>(&Key(FLOOR, 0), &bcs::to_bytes(&next)?)?;
+        self.publish(batch, &(FLOOR, next, tip))?;
+        *floor = next;
+        count("pruned_prefix");
         Ok(())
     }
 
@@ -555,7 +660,7 @@ impl Journal {
             count("state_sync_checkpoint_restored");
         }
         self.wake.notify_one();
-        Ok(())
+        self.prune(latest, PRUNE_STEP)
     }
 
     pub(super) fn pending(&self, limit: usize) -> Result<Vec<LedgerInfo>> {
@@ -773,6 +878,67 @@ mod tests {
         };
         assert_eq!(blocks.len(), 3);
         assert_eq!(*tip, proof(2));
+    }
+
+    #[test]
+    fn pruning_waits_for_pending_jobs_and_preserves_a_durable_vote_floor() {
+        use aptos_consensus_types::common::Payload;
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::test(dir.path());
+        let mut parent = (*j.genesis).clone();
+        let mut chain = vec![];
+        for r in [2, 7, 9, 12] {
+            let b = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                r,
+                r,
+                parent,
+            ));
+            parent = super::super::descriptor(&b, 4);
+            chain.push(b);
+        }
+        let ledger = |i: usize| {
+            LedgerInfo::new(
+                chain[i].gen_block_info(HashValue::random(), 100 * chain[i].round(), None),
+                HashValue::zero(),
+            )
+        };
+        j.save_path(0, chain.iter()).unwrap();
+        let mut slot = Slot::default();
+        assert!(slot.state.record(Signal::Timeout));
+        for r in [1, 6, 8, 13] {
+            j.save_send(r, &slot).unwrap();
+        }
+        let tip = ledger(3);
+        let pending = ledger(1);
+        j.stage_execution(&pending, &tip).unwrap();
+        j.finish_execution(&LedgerInfoWithSignatures::new(
+            tip.clone(),
+            AggregateSignature::empty(),
+        ))
+        .unwrap();
+        j.retain = Some(2);
+        j.prune(&tip, 2).unwrap();
+        assert!(j.replay(1).unwrap().is_some());
+        assert_eq!(j.pending(1).unwrap(), vec![pending]);
+        // Simulate completion by removing the pending row.
+        j.db.delete::<Records>(&Key(PENDING, 7)).unwrap();
+        j.prune(&tip, 2).unwrap();
+        drop(j);
+        let j = Journal::test(dir.path());
+        assert_eq!(*j.floor.lock(), (2, 7));
+        assert!(j.ordered(7).unwrap().is_none());
+        assert!(j.ordered(9).unwrap().is_some());
+        assert!(j.replay(6).unwrap().is_none());
+        assert!(j.replay(8).unwrap().is_some());
+        assert!(j.replay(13).unwrap().is_some());
+        assert!(j.save_send(6, &slot).is_err());
+        assert!(j.save_path(0, chain.iter()).is_err());
+        j.save_path(2, chain[2..].iter()).unwrap();
+        j.put(CHECKPOINT, 7, &1u64).unwrap();
+        assert!(j.read::<u64>(CHECKPOINT, 7).unwrap().is_none());
     }
 
     #[test]

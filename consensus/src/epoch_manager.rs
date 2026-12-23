@@ -259,6 +259,12 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 .is_none_or(|e| e > 0 && config.simple_it_key_dir.is_some()),
             "registry activation requires pinned Simple-IT keys and a positive epoch"
         );
+        assert!(
+            config
+                .simple_it_history_blocks
+                .is_none_or(|n| n > 0 && config.simple_it_key_dir.is_some()),
+            "history pruning requires pinned Simple-IT keys and a positive horizon"
+        );
         if let Some(interval) = config.simple_it_checkpoint_blocks {
             assert!(
                 cfg!(all(feature = "simple-it", feature = "failpoints"))
@@ -1774,7 +1780,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         let (initial, journal) = if let Some(interval) = self.config.simple_it_checkpoint_blocks {
             let (journal, recovery) = crate::simple_it::Journal::open(
                 &self.simple_it_dir,
-                self.config.simple_it_key_dir.as_deref(),
+                &self.config,
                 self.simple_it_witness.as_ref(),
                 self.simple_it_commitment,
                 self.author,

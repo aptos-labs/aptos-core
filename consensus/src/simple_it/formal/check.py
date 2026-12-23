@@ -367,6 +367,70 @@ def crash_recovery():
     )
 
 
+def fenced_history():
+    # One epoch, serialized local writes, immutable linked positions. The
+    # trusted volume persists independently. Treat digest equality as equality
+    # of the entire prefix. This model does not prove the filesystem contract.
+    local, external, visible = z.Ints("journal_seq witness_seq visible_seq")
+
+    def invariant(disk, witness, sent):
+        return z.And(sent >= 0, witness >= sent, disk >= witness, disk <= witness + 1)
+
+    inv = invariant(local, external, visible)
+    prove("initial witness", z.BoolVal(True), invariant(0, 0, 0))
+    prove(
+        "a single unpublished local batch preserves visibility",
+        z.And(inv, local == external),
+        invariant(local + 1, external, visible),
+    )
+    prove(
+        "adopt the direct successor after a crash",
+        z.And(inv, local == external + 1),
+        invariant(local, local, visible),
+    )
+    prove(
+        "voting and outbox reads require matching positions",
+        z.And(inv, local == external),
+        invariant(local, external, local),
+    )
+    restored = z.Int("restored_seq")
+    allowed = z.Or(restored == external, restored == external + 1)
+    prove(
+        "no accepted restore precedes a published lock",
+        z.And(inv, allowed),
+        restored >= visible,
+    )
+    # Heights start at one. Ordered rounds strictly increase by at least
+    # one per height. A slot can vote only above the permanent round floor.
+    old, cut, tip, window, next_round = z.Ints("old cut tip window next_round")
+    old_r, cut_r, tip_r = z.Ints("old_round cut_round tip_round")
+    prune = z.And(
+        old >= 0,
+        cut > old,
+        window > 0,
+        tip - cut > window,
+        old_r >= old,
+        cut_r - old_r >= cut - old,
+        tip_r - cut_r >= tip - cut,
+    )
+    prove(
+        "execution window remains above the pruning floor",
+        prune,
+        tip_r + 1 - window > cut_r,
+    )
+    prove(
+        "no new vote can revisit either discarded prefix",
+        z.And(prune, next_round > cut_r),
+        z.And(next_round > old_r, next_round > cut_r),
+    )
+    oldest, pending = z.Ints("oldest_job pending_job")
+    prove(
+        "the first pending job protects the entire outbox",
+        z.And(prune, oldest > cut_r, pending >= oldest),
+        pending > cut_r,
+    )
+
+
 def commit_publication():
     # Track one checkpoint covered by the current local execution proof.
     # Assumptions: serialized commit futures, no rollback, no independent
@@ -606,6 +670,7 @@ if __name__ == "__main__":
     state_sync()
     rotating_quorum()
     crash_recovery()
+    fenced_history()
     commit_publication()
     signing_pipeline()
     archive()

@@ -130,6 +130,9 @@ pub struct ConsensusConfig {
     /// From this epoch onward every pinned key manifest must match governance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simple_it_registry_activation_epoch: Option<u64>,
+    /// Optional committed history horizon for pinned replicas. Keep archival peers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simple_it_history_blocks: Option<u64>,
     pub proof_cache_capacity: u64,
     pub rand_rb_config: ReliableBroadcastConfig,
     pub secret_share_rb_config: ReliableBroadcastConfig,
@@ -433,6 +436,7 @@ impl Default for ConsensusConfig {
             simple_it_checkpoint_blocks: None,
             simple_it_key_dir: None,
             simple_it_registry_activation_epoch: None,
+            simple_it_history_blocks: None,
             proof_cache_capacity: 10_000,
             rand_rb_config: ReliableBroadcastConfig {
                 backoff_policy_base_ms: 2,
