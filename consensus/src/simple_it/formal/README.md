@@ -47,7 +47,7 @@ can prevent progress indefinitely.
 
 | Check | Coverage | Boundary |
 | --- | --- | --- |
-| Kani in `kani.rs` | Ten harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold and weighted thresholds. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
+| Kani in `kani.rs` | Eleven harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold, weighted thresholds and early proposal eligibility. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
 | Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
 | Z3 in `check.py` | 76 non-vacuous obligations including inductive counter invariants for arbitrary positive total stake, witness positions, pruning, pairwise disagreement, prefix and repair lemmas, persisted sends, local commit publication, outbox accounting and conditional progress. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
 | State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
@@ -89,6 +89,19 @@ and f + 1. The explicit state search remains a four-party unit-weight model.
    an honest signer who had already ordered the bad prefix. This is impossible
    under the execution-signing assumption. A proof-only response must match
    an already ordered block. The Rust actor checks signatures separately.
+
+### One-round lookahead
+
+A private payload pull cannot send, vote or execute. The actor rechecks
+the parent and acquires the ordinary ECHO lock before early publication.
+The first safety argument is independent of when ECHO occurs or which
+candidate the local election returned. READY for a parent does not establish
+its delivery. A speculative child can therefore become unextendable. The
+safe-parent rule in step 3 must still hold before COMMIT or order. After
+a timeout the actor may discard a private draft, but never replace a
+published child. Kani checks the early-send predicate and the child vote
+guard. The caller's digest comparison, scheduling and journal writes remain
+outside that harness.
 
 ## State sync and retries
 
@@ -140,8 +153,11 @@ usable parent chain. Assume entry skew at most 2Δ, proposal preparation at
 most Δ, and three authenticated delivery and processing phases each bounded
 by Δ, including clock waits. A deadline strictly above 6Δ suffices for all
 honest votes before timeout. Eventual delivery of those votes yields order.
-A full rotation has at least one correct leader. Infinitely many such
-timely rotations imply infinitely many ordered blocks. The solver checks
+The full-rotation lemma applies only to schedules that visit each validator.
+With reputation or other non-rotating schedules, assume infinitely many
+timely rounds with common election results, a correct proposer and a usable
+parent. A child already bound to an unavailable parent does not qualify.
+These assumptions imply infinitely many ordered blocks. The solver checks
 the conditional implications. It does not derive timing bounds from Tokio,
 queue capacity, system clocks, backpressure or the network. The timeout
 uses saturating arithmetic and cannot exceed the machine limit.

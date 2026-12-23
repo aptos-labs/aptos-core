@@ -19,7 +19,8 @@ peer authentication. Pinned nodes also verify ML-DSA-65 signatures on
 each Simple-IT message. A forwarded proposal can supply a missing body
 but cannot cast a vote on behalf of its original sender.
 
-* The proposer rotates once per round. The leader sends the proposal body once.
+* The epoch manager supplies the same proposer election as the BLS round
+  manager. The leader sends the proposal body once before any replay.
   ECHO and READY carry its hash. A process sends READY on 27 matching ECHOs
   or 14 matching READYs in the 40-validator suite. Delivery requires 27 READYs
   and the matching proposal body. A relay may supply a missing body, never the
@@ -37,6 +38,49 @@ but cannot cast a vote on behalf of its original sender.
   These have no certificate authority. The node never relaxes QC signature
   verification. The actual executed LedgerInfo still needs an ordinary BLS
   quorum for storage and state sync.
+
+## Proposer election and lookahead
+
+The election supports the configured leader reputation, rotation, fixed
+leader or per-round schedule. Live admission checks the authenticated sender,
+elected author, capped suffix of failed leaders, epoch genesis, inline
+transaction filter, payload proofs and batch limits. Validator transactions
+must be enabled, expected by the epoch configuration and verified. Their
+count and bytes consume the same block budget as user transactions.
+
+The reputation implementation reads committed proposer successes, failures
+and the configured seed. Simple-IT parent descriptors have no voter bits.
+Consequently voter participation, chain health and subsequent leader choices
+can differ from BLS, even for identical proposer histories. Future election
+queries require the committed prefix through the configured exclusion lag.
+A lagging replica cannot safely populate the live reputation cache from a
+historical repair. It checks the authors belong to the committee and that
+the skipped rounds form the exact required suffix. A relayed body must match
+the delivered digest. A history path must link the ordered root to a verified
+execution proof, including a matching checkpoint in pinned mode. Neither
+path authorizes a new ECHO. Static elections are rechecked on repair too.
+
+A validator can have one payload pull in progress. Pulls use the ordinary
+proposal generator and run outside the ordering actor. Both the normal
+round deadline and the 150 ms repair tick continue during a slow pull.
+
+| Event | Action |
+| --- | --- |
+| Local ECHO for a parent extending the immediately preceding safe block | With optimistic transmission enabled, the elected next leader can pull a private draft. The pending parent contributes to transaction exclusion and backpressure without entering the block store. |
+| Matching local READY while the parent round is still open | Recheck the parent, local election, child slot and backpressure. Journal the child ECHO and body before broadcasting the ordinary Simple-IT proposal. |
+| READY for a different digest | The private draft cannot be announced on that evidence. |
+| Parent becomes safe and gets our COMMIT before the pull completes | Keep the matching job for round entry and revalidate the safe descriptor before sending. |
+| Timeout, disablement, state sync or a jump past the target | Drop private results. A published child keeps its lock and may itself time out if the parent cannot become safe. |
+| Early reception disabled | Defer the validated next-round proposal until entering that round. Replay can supply a lost body after restart. |
+| Restart | Restore the durable sends and echoed bodies. Discard all private work. Re-establish delivery and parent safety before voting. |
+
+The counter `optimistic_prepared` counts started drafts. Only
+`optimistic_proposal` counts broadcasts before entering the child round.
+`prepared_proposal` counts drafts published at round entry or later.
+`regular_proposal` tracks the ordinary path. Early ECHO and READY do not
+permit early COMMIT or execution. Optimistic **batch** selection remains
+disabled. Without a transferable parent signer set, a recovering validator
+needs a proof of store or inline transactions to retrieve the payload.
 
 ## Checkpoints and keys
 
@@ -168,8 +212,9 @@ same-epoch restart can finish that batch when the committed tip matches
 exactly. A different tip does not release staged signatures. A pending row
 remains on disk while signing. Completion replaces it with the share in one
 batch. This requires a single writer and intact local storage. The databases
-do not share a transaction. Journal schema 6 rejects older experimental
-formats. There is no supported in-place migration.
+do not share a transaction. Journal schema 7 binds the on-chain consensus
+configuration, including proposer election, and rejects older formats.
+There is no supported in-place migration.
 
 Pinned nodes link sends, ordered paths, outbox publication and pruning to
 an independent witness. Each update persists a previous and next position
@@ -198,6 +243,15 @@ The sender can read its own earlier messages from disk. A separate execution
 timer requests a proof if ordering advanced ahead of execution. A proof alone
 must match a locally ordered block ID and have a valid execution quorum.
 It cannot supply a new ordered block.
+
+A stalled validator probes up to three rotating peers per repair tick.
+It retains one advertised height per peer and coalesces replies into a
+single history request for its current ordered root. A new root allows
+another request immediately. At an unchanged root it waits 900 ms before
+retrying. Late replies can overlap a retry. The selector alternates the
+highest advertised tip with round-robin selection among remaining offers
+so a peer advertising an impossible height cannot monopolize a stalled
+root. Advertisements grant no authority to import a block.
 
 A history reply starts at the requester's ordered ID. The receiver checks
 the full parent chain, proposer, payloads, timestamps and terminal proof.
@@ -228,8 +282,9 @@ traffic between protocols.
 The suite disables optimistic batches and extends Quorum Store retention
 after expiry from 60 to 600 seconds. Proof validity is unchanged and batch
 store quotas still apply. The epoch lasts one hour after initial
-reconfiguration. Timeout doubles after each complete leader rotation
-without ordering. Repair continues on the initial timeout. The actor defers
+reconfiguration. The timeout doubles after each committee-sized group of
+unsuccessful rounds. The deadline runs independently of repair polling.
+Repair continues on the initial timeout. The actor defers
 future-dated blocks until the local clock catches up.
 
 ## Production blockers
@@ -278,6 +333,7 @@ full nodes, a 390-second duration and the matching runner image.
 | --- | ---: | --- |
 | `simple_it_40_bls` | Ordinary BLS | 13 rotating every 53 seconds |
 | `simple_it_40` | 8 | 13 rotating every 53 seconds |
+| `simple_it_40_no_opt` | 8, optimistic proposal transmission off | 13 rotating every 53 seconds |
 | `simple_it_40_16` | 16 | 13 rotating every 53 seconds |
 | `simple_it_40_healthy` | 8 | None |
 
@@ -473,3 +529,66 @@ The sum per transaction fell 0.6%. During the rotation itself ledger TPS
 fell 46.0%. Differences in elapsed time, work and repair pressure limit
 attribution. One pair of runs cannot establish a repeatable bandwidth
 saving or predict the cost of pinned operation.
+
+### Configured election and optimistic proposals on December 23, 2026
+
+The two later runs used the same `simple_it_40` workload and deadlines.
+Both used unpinned checkpoint keys, BLS execution proofs and proven V2
+Quorum Store batches. The earlier BLS control sent ordinary votes and
+optimistic proposals. Its reference numbers below come from that existing
+run. The two Simple-IT revisions differ in how they schedule repair
+requests. Several features changed together between the original build
+and the first revision. These samples cannot isolate the effects of
+individual changes or establish repeatability.
+
+| Measurement | [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51414470018) | [Original Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51410229788) | [Lookahead, 335ce3eabb](https://github.com/aptos-labs/aptos-core/actions/runs/51429051539) | [Coalesced repair, 0bb339668c](https://github.com/aptos-labs/aptos-core/actions/runs/51437972697) |
+| --- | ---: | ---: | ---: | ---: |
+| Checks passed | 4/5 | 5/5 | 4/5 | 4/5 |
+| Ledger TPS over six fault windows | 4,977 | 2,686 | 3,524 | 3,711 |
+| First window ledger TPS | 10,104 | 3,984 | 4,571 | 9,778 |
+| Remaining five windows ledger TPS | 3,952 | 2,427 | 3,315 | 2,497 |
+| Whole-sample blocks per second | 8.551 | 4.245 | 5.770 | 7.686 |
+| Encoded consensus outbound, GB | 24.096 | 15.957 | 20.891 | 20.601 |
+| Encoded storage RPC outbound, GB | 25.438 | 17.951 | 19.612 | 20.593 |
+| Combined kB per sampled ledger transaction | 21.625 | 21.487 | 21.667 | 21.332 |
+| Validators below the final target at 30 seconds | 1 | 0 | 1 | 6 |
+| Largest deficit against the fixed target in versions | 10 | 0 | 420,811 | 43,540 |
+
+In the final sample, the first 53 seconds accounted for 17,393 of the
+402,958 fewer ledger transactions than BLS. The remaining 95.7% of that
+gap arose after rotation began. The previous revision had a much slower
+first window and faster subsequent windows. The available counters do not
+separate time spent waiting on consensus, downloading data or executing it.
+
+| Validator counters across the swarm | 335ce3eabb | 0bb339668c |
+| --- | ---: | ---: |
+| Early proposals broadcast | 1,490 | 2,464 |
+| Private drafts published at or after round entry | 552 | 496 |
+| Ordinary proposals | 314 | 199 |
+| Archive replies | 847 | 293 |
+| Completed history repairs | 138 | 138 |
+| Serialized SimpleITRepair messages, GB | 7.422 | 2.053 |
+| State sync operations | 59 | 93 |
+| State-synced blocks | 7,259 | 12,297 |
+| Rebuilt checkpoint jobs | 892 | 1,505 |
+| Skipped checkpoint boundaries | 25 | 35 |
+| Largest pending signature count per validator at sampling | 3 | 4 |
+
+Serialized message counts and bytes precede network compression. Do not add
+them to the encoded egress numbers. The final run recorded 342 history
+requests. Five validators reached 1,485,475 and one reached 1,491,570
+against a target of 1,529,015. The revised run sent fewer archive replies
+and still missed the recovery deadline. The previous
+run missed by more versions on fewer nodes. Neither run qualifies for
+production. The dedicated no-lookahead suite is available for a separate
+ablation.
+
+The final local build passed all ten Simple-IT swarm tests. Disabling early
+reception yielded zero early broadcasts with transmission off and 65 with
+transmission on. Both committees committed user traffic and agreed on roots.
+A 32-block gap recovered by replay alone. The long unpinned outage synced
+762 blocks after a forced retry, restored 34 signing jobs and skipped 61.
+The two pinned recovery cases skipped zero. The weighted epoch transition
+rejected a stale journal and recovered after restoring the current journal.
+These checks cover local schedules and cannot substitute for a pinned
+40-validator performance and recovery run.
