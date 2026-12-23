@@ -21,8 +21,8 @@ cp "$d/rules.rs" "$work/"
 cp "$d/formal/kani.rs" "$work/formal/"
 (cd "$work" && kani formal/kani.rs --output-format terse)
 cargo test --locked -p aptos-consensus --lib --features simple-it,failpoints simple_it
-cargo build --locked -p aptos-node --features failpoints,simple-it,smoke-test
-SMOKE_TEST_BIN_DIR="$PWD/target/debug" cargo test --locked -p smoke-test --lib simple_it_ -- --ignored --nocapture --test-threads=1
+cargo --config 'profile.dev.package.aptos-consensus.opt-level=2' build --locked -p aptos-node --features failpoints,simple-it,smoke-test
+SMOKE_TEST_BIN_DIR="$PWD/target/debug" cargo test --locked -p smoke-test --lib --features simple-it simple_it_ -- --ignored --nocapture --test-threads=1
 ```
 
 ## Trust and fault model
@@ -47,11 +47,11 @@ can prevent progress indefinitely.
 
 | Check | Coverage | Boundary |
 | --- | --- | --- |
-| Kani in `kani.rs` | Nine harnesses import the runtime `rules.rs` by path. They check send locks, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold and voting-power admission. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The Rust stake check covers four validators with 0–255 units each. A separate full-width Kani run did not finish. Send, network and storage effects are outside Kani. |
+| Kani in `kani.rs` | Ten harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold and voting-power admission. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The Rust stake check covers four validators with 0–255 units each. A separate full-width Kani run did not finish. Send, network and storage effects are outside Kani. |
 | Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
-| Z3 in `check.py` | Inductive counter invariants for arbitrary f ≥ 1, pairwise disagreement, prefix and repair lemmas, conditional progress and counterexamples to stronger claims. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
+| Z3 in `check.py` | 66 non-vacuous obligations including inductive counter invariants for arbitrary f ≥ 1, pairwise disagreement, prefix and repair lemmas, persisted sends, local commit publication, outbox accounting and conditional progress. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
 | State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
-| Swarm tests | Real validator binaries, transactions, message drops and catch-up. The rotation test compares transaction accumulator roots at a common version. | Finite runs cover particular schedules. A loss failpoint is weaker than arbitrary Byzantine behavior. |
+| Swarm tests | Real validator binaries, transactions, message drops and catch-up. Rotation, restart and pinned recovery tests compare transaction accumulator roots at a common version. | Finite runs cover particular schedules. A loss failpoint is weaker than arbitrary Byzantine behavior. |
 
 ## Stake admission
 
@@ -99,7 +99,7 @@ the target while the old tree remains unusable. The next attempt can
 skip the transfer but must still pass the ledger and accumulator checks.
 The Z3 model checks these transitions, monotonicity and conditional
 activation given eventual success. It also checks that splitting a
-verified path preserves the number of skipped checkpoint heights.
+verified path preserves the number of checkpoint boundaries and the global index of a recovered block. These arithmetic checks assume the block events and accumulator API return the correct data.
 The Rust threshold check in Kani covers full-width versions and block counts.
 
 These checks assume one pinned target, preserved voting locks, agreement
@@ -109,8 +109,9 @@ or that the async implementation maintains those assumptions. The long
 swarm test injects a failure before the first transfer and checks the
 accumulator after catch-up. It then rotates the omission and requires the
 returning voter to make progress and sign again. A separate execution proxy
-test injects notification and reset errors for the same target. Neither test
-models a mid-write crash.
+test injects notification and reset errors for the same target. The pinned restart test also stops a validator after a verified
+target and failed transfer, then compares common ledger roots on recovery.
+These tests do not model a mid-write crash.
 
 ## Progress argument and limits
 
@@ -165,38 +166,52 @@ repair, a reachable source with a complete path and proof, fair retries and
 successful transfers. They give no 53-second deadline guarantee. Ledger
 versions, elapsed rounds and ordered blocks are different units.
 
-## Checkpoint signing under overload
+## Crash and signing model
 
-The solver checks conservation of unique local jobs between scheduling and
-signature completion during an active epoch. Let P be the pending local
-event (0 or 1), C local events in the shared channel, J queued digests and
-B workers whose completions have yet to be consumed. The scheduled count
-equals P + C + J + B + completed. A full queue must wait for space.
-Discarding an event on a full queue violates this invariant.
+Fix an epoch, validator, round and exclusion class. ECHO and READY each
+lock one digest. COMMIT and TIMEOUT share one lock. Before a network
+observation the durable record must agree with the emitted value. The
+induction allows a crash before or after an atomic journal write. A
+restart discards the unflushed choice and restores the durable value.
+Replay agrees with the first observation. If even one correct identity
+can roll back, two size-2f+1 quorums can intersect in the f Byzantine
+identities and that one voter. No local marker can detect a complete
+rollback to a previously valid snapshot.
 
-Once arrivals stop, every local transfer or completion decreases
-4P + 3C + 2J + B by one. If this quantity is positive, at least one
-transition can proceed assuming the channel drains fairly, signing tasks
-succeed and the worker remains alive. The proof covers the queue model.
-It excludes callbacks still upstream of scheduling, epoch teardown, failed
-workers, sustained overload and receipt of remote shares. Nothing here
-implies that each scheduled height gets a certificate. A working quorum
-can change before the last share arrives.
+For a local checkpoint covered by one proof, distinguish staged, committed
+and published. A committed checkpoint is either staged or published,
+exclusively. Publication implies commitment. Stage before committing the
+exact tip, then publish the pending row and clear the stage atomically.
+Reopen compares the persistent stage against the committed tip. A matching
+stage is published once. An uncommitted stage can be discarded. The model
+assumes a serialized commit chain, correct coverage of all prefix blocks
+and no independent change of the tip during reconciliation. It does not
+cover an external state sync jumping over a locally committed target.
+
+Let P be durable pending statements including active jobs, B the busy workers
+and D the durable completed shares. Scheduled = P + D and 0 ≤ B ≤ min(3, P).
+A crash sets B to zero. Each start or atomic completion decreases 2P − B by
+one. Once arrivals and crashes stop, the backlog drains under fair selection,
+successful signing and storage, and continued processing in the same epoch.
+A stalled or stopped worker, sustained overload or epoch shutdown violates
+those premises. This proves no guarantee about delivery of remote shares.
 
 ## Remaining obligations before production
 
-* Prove the actor, storage and execution pipeline refine these transitions.
-  The restart marker intentionally refuses same-epoch re-entry. A persistent
-  send journal, crash-consistent recovery and epoch transfer need a separate proof.
-* Establish eventual repair with pruning and bounded channels. Peers retain
-  1,536 ordered blocks and a limited replay window. Recovery can fail if
-  the first needed block was evicted or no verified boundary fits in a reply.
-  If Quorum Store deletes a payload earlier, a correct history proof alone
-  cannot recover the transaction bytes. The experimental 600-second buffer
-  extends this retrieval window, subject to storage quotas.
-* Establish liveness of checkpoint collection under dropped shares and queue
-  pressure. Sending to f+1 collectors guarantees at least one honest recipient
-  under static faults. It does not guarantee that recipient receives a quorum.
-* Specify durable checkpoint distribution, independently registered keys,
-  authenticated post-quantum channels, and a verified recovery trust root.
-  Current state sync and Quorum Store still depend on BLS.
+* Prove refinement for the asynchronous actor, peer authentication,
+  execution, storage, checkpoint scheduler and epoch transition. SchemaDB
+  atomicity and the DB APIs are assumptions. Unit tests reopen a real
+  journal across stage, publish and send boundaries. They do not simulate
+  power loss or prove cross-store atomicity.
+* Establish catch-up with bounded disk retention, pruning and finite
+  channels. Archive replies can cross the memory window if a reachable
+  source has contiguous data and a valid boundary within each message.
+  The positive-import ranking argument assumes this availability. The
+  600-second Quorum Store buffer remains subject to storage quotas.
+* Establish eventual checkpoint collection. Sending to f+1 collectors
+  includes at least one honest recipient under static faults. Rotating
+  retries and local share recovery still require enough signers, message
+  delivery and a sufficiently long retention interval.
+* Verify agreement on registered keys and the bootstrap root, implement
+  post-quantum channel and epoch authentication, and cover actual weighted
+  committees. State sync, execution and Quorum Store still depend on BLS.
