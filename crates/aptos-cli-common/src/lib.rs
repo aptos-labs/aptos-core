@@ -4,14 +4,18 @@
 //! Common CLI types, configuration, and utilities shared between the full Aptos CLI
 //! and the standalone Move CLI.
 
+mod account_key;
 mod config;
 mod options;
+mod transaction_json;
 mod types;
 mod utils;
 
 // Re-export everything for convenient use
+pub use account_key::*;
 pub use config::*;
 pub use options::*;
+pub use transaction_json::*;
 pub use types::*;
 pub use utils::*;
 

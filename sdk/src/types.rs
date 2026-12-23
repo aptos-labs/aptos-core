@@ -1,5 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+
+mod single_key;
+
 use crate::{
     crypto::{
         ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
@@ -27,8 +30,10 @@ use aptos_types::{
         KeylessSignature, OpenIdSig, Pepper, ZeroKnowledgeSig,
     },
     transaction::{
-        authenticator::{AnyPublicKey, EphemeralPublicKey, EphemeralSignature},
-        Auth,
+        authenticator::{
+            AccountAuthenticator, AnyPublicKey, EphemeralPublicKey, EphemeralSignature,
+        },
+        Auth, RawTransactionWithData,
     },
 };
 use bip39::{Language, Mnemonic, Seed};
@@ -37,6 +42,7 @@ use keyless::FederatedKeylessPublicKey;
 use lazy_static::lazy_static;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+pub use single_key::{SingleKeyAccountKey, SingleKeyPrivateKey};
 use std::{
     fmt,
     str::FromStr,
@@ -46,6 +52,9 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Panic message of the Ed25519-only methods of [`LocalAccount`].
+const NOT_ED25519: &str = "This LocalAccount does not have an Ed25519 key";
 
 pub const APTOS_COIN_TYPE_STR: &str = "0x1::aptos_coin::AptosCoin";
 lazy_static! {
@@ -59,6 +68,7 @@ lazy_static! {
 #[derive(Debug)]
 enum LocalAccountAuthenticator {
     PrivateKey(AccountKey),
+    SingleKey(SingleKeyAccountKey),
     Keyless(KeylessAccount),
     FederatedKeyless(FederatedKeylessAccount),
     Abstraction(AbstractedAccount), // TODO: Add support for keyless authentication
@@ -72,6 +82,10 @@ impl LocalAccountAuthenticator {
                 .sign(key.private_key(), key.public_key().clone())
                 .expect("Signing a txn can't fail")
                 .into_inner(),
+            LocalAccountAuthenticator::SingleKey(key) => {
+                let authenticator = key.sign(&txn).expect("Signing a txn can't fail");
+                SignedTransaction::new_single_sender(txn, authenticator)
+            },
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 let sig = self.build_keyless_signature(txn.clone(), &keyless_account);
                 SignedTransaction::new_keyless(txn, keyless_account.public_key.clone(), sig)
@@ -86,6 +100,25 @@ impl LocalAccountAuthenticator {
             },
             LocalAccountAuthenticator::Abstraction(..) => unreachable!(),
             LocalAccountAuthenticator::DerivableAbstraction(..) => unreachable!(),
+        }
+    }
+
+    /// Signs `message` as one signer of a multi-agent or fee-payer transaction.
+    fn sign_as_signer(&self, message: &RawTransactionWithData) -> AccountAuthenticator {
+        match self {
+            LocalAccountAuthenticator::PrivateKey(key) => AccountAuthenticator::ed25519(
+                key.public_key().clone(),
+                key.private_key()
+                    .sign(message)
+                    .expect("Signing a txn can't fail"),
+            ),
+            LocalAccountAuthenticator::SingleKey(key) => {
+                key.sign(message).expect("Signing a txn can't fail")
+            },
+            LocalAccountAuthenticator::Keyless(_) => todo!(),
+            LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
+            LocalAccountAuthenticator::Abstraction(..) => todo!(),
+            LocalAccountAuthenticator::DerivableAbstraction(..) => todo!(),
         }
     }
 
@@ -166,6 +199,20 @@ impl LocalAccount {
         Self {
             address,
             auth: LocalAccountAuthenticator::from(key),
+            sequence_number: AtomicU64::new(sequence_number),
+        }
+    }
+
+    /// Like [`LocalAccount::new`], but for a key that signs with a `SingleKey`
+    /// authenticator.
+    pub fn new_single_key<T: Into<SingleKeyAccountKey>>(
+        address: AccountAddress,
+        key: T,
+        sequence_number: u64,
+    ) -> Self {
+        Self {
+            address,
+            auth: LocalAccountAuthenticator::SingleKey(key.into()),
             sequence_number: AtomicU64::new(sequence_number),
         }
     }
@@ -378,10 +425,6 @@ impl LocalAccount {
             .iter()
             .map(|signer| signer.address())
             .collect();
-        let secondary_signer_privkeys = secondary_signers
-            .iter()
-            .map(|signer| signer.private_key())
-            .collect();
         let additional_auth_keys = secondary_signers
             .iter()
             .filter_map(|s| {
@@ -391,14 +434,20 @@ impl LocalAccount {
             .collect();
         let raw_txn =
             self.build_raw_transaction(builder.additional_signer_auth_keys(additional_auth_keys));
-        raw_txn
-            .sign_multi_agent(
-                self.private_key(),
-                secondary_signer_addresses,
-                secondary_signer_privkeys,
-            )
-            .expect("Signing multi agent txn failed")
-            .into_inner()
+        let message = RawTransactionWithData::new_multi_agent(
+            raw_txn.clone(),
+            secondary_signer_addresses.clone(),
+        );
+        let secondary_signer_auths = secondary_signers
+            .iter()
+            .map(|signer| signer.auth.sign_as_signer(&message))
+            .collect();
+        SignedTransaction::new_multi_agent(
+            raw_txn,
+            self.auth.sign_as_signer(&message),
+            secondary_signer_addresses,
+            secondary_signer_auths,
+        )
     }
 
     pub fn sign_fee_payer_with_transaction_builder(
@@ -410,10 +459,6 @@ impl LocalAccount {
         let secondary_signer_addresses: Vec<_> = secondary_signers
             .iter()
             .map(|signer| signer.address())
-            .collect();
-        let secondary_signer_privkeys = secondary_signers
-            .iter()
-            .map(|signer| signer.private_key())
             .collect();
         let mut additional_auth_keys: Vec<_> = secondary_signers
             .iter()
@@ -427,16 +472,23 @@ impl LocalAccount {
         }
         let raw_txn =
             self.build_raw_transaction(builder.additional_signer_auth_keys(additional_auth_keys));
-        raw_txn
-            .sign_fee_payer(
-                self.private_key(),
-                secondary_signer_addresses,
-                secondary_signer_privkeys,
-                fee_payer_signer.address(),
-                fee_payer_signer.private_key(),
-            )
-            .expect("Signing multi agent txn failed")
-            .into_inner()
+        let message = RawTransactionWithData::new_fee_payer(
+            raw_txn.clone(),
+            secondary_signer_addresses.clone(),
+            fee_payer_signer.address(),
+        );
+        let secondary_signer_auths = secondary_signers
+            .iter()
+            .map(|signer| signer.auth.sign_as_signer(&message))
+            .collect();
+        SignedTransaction::new_fee_payer(
+            raw_txn,
+            self.auth.sign_as_signer(&message),
+            secondary_signer_addresses,
+            secondary_signer_auths,
+            fee_payer_signer.address(),
+            fee_payer_signer.auth.sign_as_signer(&message),
+        )
     }
 
     pub fn sign_aa_transaction_with_transaction_builder(
@@ -466,9 +518,14 @@ impl LocalAccount {
         self.address
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn private_key(&self) -> &Ed25519PrivateKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.private_key(),
+            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -476,9 +533,14 @@ impl LocalAccount {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn public_key(&self) -> &Ed25519PublicKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.public_key(),
+            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -489,6 +551,7 @@ impl LocalAccount {
     pub fn authentication_key(&self) -> AuthenticationKey {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => key.authentication_key(),
+            LocalAccountAuthenticator::SingleKey(key) => key.authentication_key(),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 keyless_account.authentication_key()
             },
@@ -503,6 +566,7 @@ impl LocalAccount {
     fn optional_authentication_key(&self) -> Option<AuthenticationKey> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Some(key.authentication_key()),
+            LocalAccountAuthenticator::SingleKey(key) => Some(key.authentication_key()),
             LocalAccountAuthenticator::Keyless(keyless_account) => {
                 Some(keyless_account.authentication_key())
             },
@@ -522,6 +586,9 @@ impl LocalAccount {
     pub fn auth(&self) -> Auth<'_> {
         match &self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => Auth::Ed25519(key.private_key()),
+            LocalAccountAuthenticator::SingleKey(key) => {
+                Auth::SingleKey(Arc::new(move |message| key.sign(message)))
+            },
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(aa) => {
@@ -563,9 +630,14 @@ impl LocalAccount {
             .store(sequence_number, Ordering::SeqCst);
     }
 
+    /// # Panics
+    ///
+    /// Panics if the account does not sign with an Ed25519 key, as a `SingleKey` account
+    /// created by [`LocalAccount::new_single_key`] does.
     pub fn rotate_key<T: Into<AccountKey>>(&mut self, new_key: T) -> AccountKey {
         match &mut self.auth {
             LocalAccountAuthenticator::PrivateKey(key) => std::mem::replace(key, new_key.into()),
+            LocalAccountAuthenticator::SingleKey(_) => panic!("{}", NOT_ED25519),
             LocalAccountAuthenticator::Keyless(_) => todo!(),
             LocalAccountAuthenticator::FederatedKeyless(_) => todo!(),
             LocalAccountAuthenticator::Abstraction(..) => todo!(),
@@ -1257,6 +1329,67 @@ mod tests {
 
         // Return an error for empty mnemonic phrase.
         assert!(LocalAccount::from_derive_path(derive_path, "", 0).is_err());
+    }
+
+    /// Ed25519 accounts sign multi-agent and fee-payer transactions exactly as
+    /// `RawTransaction::sign_multi_agent` and `RawTransaction::sign_fee_payer` do, which
+    /// these methods called before they could sign with `SingleKey` accounts.
+    #[test]
+    fn ed25519_multi_agent_and_fee_payer_signing_matches_raw_transaction_signing() {
+        use crate::transaction_builder::TransactionFactory;
+        use aptos_types::chain_id::ChainId;
+        use rand::rngs::OsRng;
+
+        let sender = LocalAccount::generate(&mut OsRng);
+        let secondaries = [
+            LocalAccount::generate(&mut OsRng),
+            LocalAccount::generate(&mut OsRng),
+        ];
+        let fee_payer = LocalAccount::generate(&mut OsRng);
+        let factory = TransactionFactory::new(ChainId::test());
+        let secondary_addresses: Vec<_> = secondaries.iter().map(LocalAccount::address).collect();
+        let secondary_keys: Vec<_> = secondaries.iter().map(LocalAccount::private_key).collect();
+
+        let txn = sender.sign_multi_agent_with_transaction_builder(
+            secondaries.iter().collect(),
+            factory.transfer(sender.address(), 1),
+        );
+        let expected = txn
+            .clone()
+            .into_raw_transaction()
+            .sign_multi_agent(
+                sender.private_key(),
+                secondary_addresses.clone(),
+                secondary_keys.clone(),
+            )
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            bcs::to_bytes(&txn).unwrap(),
+            bcs::to_bytes(&expected).unwrap()
+        );
+
+        let txn = sender.sign_fee_payer_with_transaction_builder(
+            secondaries.iter().collect(),
+            &fee_payer,
+            factory.transfer(sender.address(), 1),
+        );
+        let expected = txn
+            .clone()
+            .into_raw_transaction()
+            .sign_fee_payer(
+                sender.private_key(),
+                secondary_addresses,
+                secondary_keys,
+                fee_payer.address(),
+                fee_payer.private_key(),
+            )
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            bcs::to_bytes(&txn).unwrap(),
+            bcs::to_bytes(&expected).unwrap()
+        );
     }
 
     #[test]

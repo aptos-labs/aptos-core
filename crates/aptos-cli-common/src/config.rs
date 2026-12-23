@@ -9,12 +9,9 @@
 use crate::{
     create_dir_if_not_exist, current_dir, read_from_file,
     types::{APTOS_FOLDER_GIT_IGNORE, CONFIG_FOLDER, DEFAULT_PROFILE, GIT_IGNORE},
-    utils::{
-        deserialize_address_str, deserialize_material_with_prefix, serialize_material_with_prefix,
-    },
-    write_to_user_only_file, CliError, CliTypedResult,
+    utils::deserialize_address_str,
+    write_to_user_only_file, AccountPrivateKey, AccountPublicKey, CliError, CliTypedResult,
 };
-use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 use aptos_types::account_address::AccountAddress;
 use clap::ValueEnum;
 use serde::{Deserialize as DeserializeTrait, Serialize};
@@ -81,20 +78,15 @@ pub struct ProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     /// Private key for commands.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        default,
-        serialize_with = "serialize_material_with_prefix",
-        deserialize_with = "deserialize_material_with_prefix"
-    )]
-    pub private_key: Option<Ed25519PrivateKey>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub private_key: Option<AccountPrivateKey>,
     /// Public key for commands
+    // `Option::deserialize` keeps this field required, as it was before.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_material_with_prefix",
-        deserialize_with = "deserialize_material_with_prefix"
+        deserialize_with = "Option::deserialize"
     )]
-    pub public_key: Option<Ed25519PublicKey>,
+    pub public_key: Option<AccountPublicKey>,
     /// Account for commands
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -120,12 +112,8 @@ pub struct ProfileSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     pub has_private_key: bool,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_material_with_prefix",
-        deserialize_with = "deserialize_material_with_prefix"
-    )]
-    pub public_key: Option<Ed25519PublicKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<AccountPublicKey>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_address_str"

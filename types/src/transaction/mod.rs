@@ -111,6 +111,9 @@ pub enum Auth<'a> {
         account_identity: Vec<u8>,
         sign_function: Arc<dyn Fn(&[u8]) -> Vec<u8>>,
     },
+    /// A `SingleKey` account. The function signs the message with the account's key and
+    /// returns the account's `SingleKey` authenticator.
+    SingleKey(Arc<dyn Fn(&RawTransactionWithData) -> Result<AccountAuthenticator> + 'a>),
 }
 
 #[derive(
@@ -757,6 +760,7 @@ fn gen_auth(
                 account_identity.clone(),
             )
         },
+        Auth::SingleKey(sign) => sign(user_signed_message)?,
     })
 }
 

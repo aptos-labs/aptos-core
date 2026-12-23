@@ -16,8 +16,8 @@ use crate::{
 };
 use aptos_config::config::{Peer, PeerRole};
 use aptos_crypto::{
-    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType, x25519, PrivateKey,
-    ValidCryptoMaterial,
+    bls12381, ed25519, ed25519::Ed25519PrivateKey, encoding_type::EncodingType, ml_dsa_44,
+    slh_dsa_sha2_128s, x25519, PrivateKey, ValidCryptoMaterial, ValidCryptoMaterialStringExt,
 };
 use aptos_genesis::config::HostAndPort;
 use aptos_types::account_address::{
@@ -169,15 +169,16 @@ impl NetworkKeyInputOptions {
     }
 }
 
-/// Generates a `x25519`, `ed25519` or `bls12381` key.
+/// Generates a `x25519`, `ed25519`, `bls12381`, `slh-dsa-sha2-128s` or `ml-dsa-44` key.
 ///
 /// This can be used for generating an identity.  Two files will be created
 /// `output_file` and `output_file.pub`.  `output_file` will contain the private
 /// key encoded with the `encoding` and `output_file.pub` will contain the public
-/// key encoded with the `encoding`.
+/// key encoded with the `encoding`. A `slh-dsa-sha2-128s` or `ml-dsa-44` key is
+/// saved in AIP-80 form, which requires the `hex` encoding.
 #[derive(Debug, Parser)]
 pub struct GenerateKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381]
+    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s, ml-dsa-44]
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
     /// Vanity prefix that resultant account address should start with, e.g. 0xaceface or d00d. Each
@@ -264,6 +265,15 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for GenerateKey {
                 let private_key = keygen.generate_bls12381_private_key();
                 self.save_params.save_bls_key(&private_key, "bls12381")
             },
+            KeyType::SlhDsaSha2_128s => {
+                let private_key = keygen.generate_slh_dsa_sha2_128s_private_key();
+                self.save_params
+                    .save_aip_80_key(&private_key, "slh-dsa-sha2-128s")
+            },
+            KeyType::MlDsa44 => {
+                let private_key = keygen.generate_ml_dsa_44_private_key();
+                self.save_params.save_aip_80_key(&private_key, "ml-dsa-44")
+            },
         }
     }
 }
@@ -323,7 +333,7 @@ impl GenerateKey {
 /// ```
 #[derive(Debug, Parser)]
 pub struct ExtractPublicKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381]
+    /// Key type to generate. Must be one of [x25519, ed25519, bls12381, slh-dsa-sha2-128s, ml-dsa-44]
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
     #[clap(flatten)]
@@ -391,6 +401,36 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for ExtractPublicKey {
                     )?,
                 ]
             },
+            KeyType::SlhDsaSha2_128s => {
+                let key = self
+                    .save_params
+                    .encoding_options
+                    .encoding
+                    .decode_key::<slh_dsa_sha2_128s::PrivateKey>(
+                    "slh-dsa-sha2-128s private key",
+                    private_key_bytes,
+                )?;
+                vec![self.save_params.save_aip_80_material(
+                    &key.public_key(),
+                    "slh-dsa-sha2-128s public key",
+                    PUBLIC_KEY_EXTENSION,
+                )?]
+            },
+            KeyType::MlDsa44 => {
+                let key = self
+                    .save_params
+                    .encoding_options
+                    .encoding
+                    .decode_key::<ml_dsa_44::PrivateKey>(
+                        "ml-dsa-44 private key",
+                        private_key_bytes,
+                    )?;
+                vec![self.save_params.save_aip_80_material(
+                    &key.public_key(),
+                    "ml-dsa-44 public key",
+                    PUBLIC_KEY_EXTENSION,
+                )?]
+            },
         };
         Ok(HashMap::from_iter(files))
     }
@@ -451,6 +491,57 @@ impl SaveKey {
         map.insert("PrivateKey Path", self.file_options.output_file);
         map.insert("PublicKey Path", public_key_file);
         Ok(map)
+    }
+
+    /// Saves a key pair in AIP-80 form, which carries the key type
+    pub fn save_aip_80_key<Key: PrivateKey + ValidCryptoMaterial>(
+        self,
+        key: &Key,
+        key_name: &'static str,
+    ) -> CliTypedResult<HashMap<&'static str, PathBuf>> {
+        let encoded_private_key = self.encode_aip_80(key_name, key)?;
+        let encoded_public_key = self.encode_aip_80(key_name, &key.public_key())?;
+
+        // Write private and public keys to files
+        let public_key_file = self.public_key_file()?;
+        self.file_options
+            .save_to_file_confidential(key_name, &encoded_private_key)?;
+        write_to_file(&public_key_file, key_name, &encoded_public_key)?;
+
+        let mut map = HashMap::new();
+        map.insert("PrivateKey Path", self.file_options.output_file);
+        map.insert("PublicKey Path", public_key_file);
+        Ok(map)
+    }
+
+    /// Saves material to a file in AIP-80 form, which carries the key type
+    pub fn save_aip_80_material<Key: ValidCryptoMaterial>(
+        self,
+        material: &Key,
+        name: &'static str,
+        extension: &'static str,
+    ) -> CliTypedResult<(&'static str, PathBuf)> {
+        let encoded_material = self.encode_aip_80(name, material)?;
+        let file = append_file_extension(self.file_options.output_file.as_path(), extension)?;
+        write_to_file(&file, name, &encoded_material)?;
+        Ok((name, file))
+    }
+
+    /// AIP-80 is a hex form, so other encodings are rejected
+    fn encode_aip_80<Key: ValidCryptoMaterial>(
+        &self,
+        name: &str,
+        material: &Key,
+    ) -> CliTypedResult<Vec<u8>> {
+        match self.encoding_options.encoding {
+            EncodingType::Hex => Ok(material.to_aip_80_string()?.into_bytes()),
+            EncodingType::BCS | EncodingType::Base64 => {
+                Err(CliError::CommandArgumentError(format!(
+                    "{} must be saved in AIP-80 form, which requires --encoding hex",
+                    name
+                )))
+            },
+        }
     }
 
     /// Saves material to an enocded file

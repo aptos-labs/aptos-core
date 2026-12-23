@@ -8,15 +8,15 @@
 // crate::common::utils::...` paths continue to work.
 use crate::common::types::{account_address_from_public_key, CliError, CliTypedResult};
 use aptos_build_info::build_information;
+use aptos_cli_common::AccountPublicKey;
 pub use aptos_cli_common::{
     append_file_extension, check_if_file_exists, create_dir_if_not_exist, current_dir,
-    deserialize_address_str, deserialize_material_with_prefix, dir_default_to_current,
-    explorer_account_link, explorer_transaction_link, fund_account, get_account,
-    get_account_with_state, get_auth_key, get_sequence_number, parse_json_file, parse_map,
-    prompt_yes, prompt_yes_with_override, read_dir_files, read_from_file, read_line,
-    serialize_address_str, serialize_material_with_prefix, start_logger, strip_private_key_prefix,
-    to_common_result, to_common_success_result, view_json_option_str, wait_for_transactions,
-    write_to_file, write_to_file_with_opts, write_to_user_only_file,
+    deserialize_address_str, dir_default_to_current, explorer_account_link,
+    explorer_transaction_link, fund_account, get_account, get_account_with_state, get_auth_key,
+    get_sequence_number, parse_json_file, parse_map, prompt_yes, prompt_yes_with_override,
+    read_dir_files, read_from_file, read_line, serialize_address_str, start_logger,
+    strip_private_key_prefix, to_common_result, to_common_success_result, view_json_option_str,
+    wait_for_transactions, write_to_file, write_to_file_with_opts, write_to_user_only_file,
 };
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 use aptos_keygen::KeyGen;
@@ -45,6 +45,30 @@ pub async fn get_feature_flag(client: &Client, flag: FeatureFlag) -> CliTypedRes
         .await?
         .into_inner();
     Ok(features.is_enabled(flag))
+}
+
+/// Refuses `public_key` if the network does not accept its signatures yet. `consequence` says
+/// what using the key would do while the feature is disabled.
+pub async fn check_key_type_enabled(
+    client: &Client,
+    public_key: &AccountPublicKey,
+    consequence: &str,
+) -> CliTypedResult<()> {
+    let flag = match public_key {
+        AccountPublicKey::Ed25519(_) => return Ok(()),
+        AccountPublicKey::SlhDsaSha2_128s(_) => FeatureFlag::SLH_DSA_SHA2_128S_SIGNATURE,
+        AccountPublicKey::MlDsa44(_) => FeatureFlag::ML_DSA_44_SIGNATURE,
+    };
+    if get_feature_flag(client, flag).await? {
+        return Ok(());
+    }
+    Err(CliError::CommandArgumentError(format!(
+        "The network does not accept {} signatures yet: feature {:?} ({}) is disabled. {}",
+        public_key.key_type(),
+        flag,
+        flag as u64,
+        consequence
+    )))
 }
 
 /// Retrieves the chain id from the rest client.

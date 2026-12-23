@@ -556,6 +556,7 @@ impl CliTestFramework {
             skip_faucet: false,
             ledger: false,
             hardware_wallet_options: Default::default(),
+            account: None,
         }
         .execute()
         .await
