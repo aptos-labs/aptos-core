@@ -61,10 +61,10 @@ async fn test_pq_checkpoints_form_certificates() {
 }
 
 async fn simple_it_swarm() -> aptos_forge::LocalSwarm {
-    comparison_swarm(Some(8)).await
+    comparison_swarm(Some(8), true, true).await
 }
 
-async fn comparison_swarm(interval: Option<u64>) -> aptos_forge::LocalSwarm {
+async fn comparison_swarm(interval: Option<u64>, tx: bool, rx: bool) -> aptos_forge::LocalSwarm {
     use aptos_types::on_chain_config::{OnChainChunkyDKGConfig, OnChainRandomnessConfig};
     SwarmBuilder::new_local(4)
         .with_init_genesis_stake(Arc::new(|_, amount| *amount = 100_000_000_000_000))
@@ -74,7 +74,8 @@ async fn comparison_swarm(interval: Option<u64>) -> aptos_forge::LocalSwarm {
             config.consensus.simple_it_proven_batches = true;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
-            config.consensus.enable_optimistic_proposal_tx = true;
+            config.consensus.enable_optimistic_proposal_tx = tx;
+            config.consensus.enable_optimistic_proposal_rx = rx;
             config.consensus.quorum_store.enable_opt_quorum_store = false;
             config.consensus.round_initial_timeout_ms = 500;
         }))
@@ -93,7 +94,7 @@ async fn comparison_swarm(interval: Option<u64>) -> aptos_forge::LocalSwarm {
 #[tokio::test]
 #[ignore = "requires a Simple-IT Forge binary running the ordinary BLS engine"]
 async fn simple_it_bls_control_commits_user_traffic() {
-    let mut swarm = comparison_swarm(None).await;
+    let mut swarm = comparison_swarm(None, true, true).await;
     let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
     tokio::time::timeout(
         Duration::from_secs(90),
@@ -106,11 +107,124 @@ async fn simple_it_bls_control_commits_user_traffic() {
     }
 }
 
+/// Run both the ordinary path and a committee that defers every incoming
+/// early proposal until its target round. The sender still holds its lock.
+#[tokio::test]
+#[ignore = "requires the Forge Simple-IT validator image"]
+async fn simple_it_optimistic_proposal_switches() {
+    for tx in [false, true] {
+        let mut swarm = comparison_swarm(Some(8), tx, false).await;
+        let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            generate_traffic_and_assert_committed(&mut swarm, &peers, Duration::from_secs(12)),
+        )
+        .await
+        .expect("failed to commit user traffic with early reception disabled");
+        let target = swarm
+            .validator(peers[0])
+            .unwrap()
+            .rest_client()
+            .get_ledger_information()
+            .await
+            .unwrap()
+            .into_inner()
+            .version;
+        swarm
+            .wait_for_all_nodes_to_catchup_to_version(target, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_matching_roots(&swarm, &peers, target).await;
+        let mut early = 0;
+        let mut regular = 0;
+        for peer in &peers {
+            early += pq_checkpoint_events(&swarm, *peer, "optimistic_proposal").await;
+            regular += pq_checkpoint_events(&swarm, *peer, "regular_proposal").await;
+            if !tx {
+                assert_eq!(
+                    pq_checkpoint_events(&swarm, *peer, "optimistic_prepared").await,
+                    0
+                );
+            }
+        }
+        assert!(regular > 0);
+        assert_eq!(early > 0, tx);
+        println!(
+            "SimpleIT tx={tx} rx=false early={early} regular={regular} common_version={target}"
+        );
+    }
+}
+
 /// Requires a local validator binary built with failpoints,simple-it,smoke-test.
 #[tokio::test]
 #[ignore = "requires the Forge Simple-IT validator image"]
 async fn simple_it_recovers_missing_validator() {
     simple_it_isolation(Duration::ZERO).await;
+}
+
+/// Bound the gap by height. At higher block rates even a twelve-second
+/// traffic run can exceed the 128-block state-sync threshold.
+#[tokio::test]
+#[ignore = "requires the Forge Simple-IT validator image"]
+async fn simple_it_replays_short_gap_under_traffic() {
+    let mut swarm = simple_it_swarm().await;
+    let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    swarm
+        .wait_for_all_nodes_to_catchup(Duration::from_secs(60))
+        .await
+        .unwrap();
+    let live = swarm.validator(peers[0]).unwrap().rest_client();
+    let isolated = swarm.validator(peers[3]).unwrap().rest_client();
+    let before = isolated
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner();
+    let prior = pq_checkpoint_events(&swarm, peers[3], "recovered").await;
+    let fault = "consensus::process::any".to_string();
+    isolated
+        .set_failpoint(fault.clone(), "return".into())
+        .await
+        .unwrap();
+    let release = async {
+        loop {
+            let tip = live.get_ledger_information().await.unwrap().into_inner();
+            if tip.block_height >= before.block_height + 32 {
+                let lag = isolated
+                    .get_ledger_information()
+                    .await
+                    .unwrap()
+                    .into_inner();
+                isolated.set_failpoint(fault, "off".into()).await.unwrap();
+                let gap = tip.block_height - lag.block_height;
+                assert!((1..128).contains(&gap) && tip.version - lag.version < 50_000);
+                println!("SimpleIT replay gap={gap} blocks");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (_, released) = tokio::join!(
+        generate_traffic_and_assert_committed(&mut swarm, &peers[..3], Duration::from_secs(12)),
+        tokio::time::timeout(Duration::from_secs(60), release)
+    );
+    released.expect("no progress during short omission");
+    let target = live
+        .get_ledger_information()
+        .await
+        .unwrap()
+        .into_inner()
+        .version;
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(target, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert_matching_roots(&swarm, &peers, target).await;
+    assert!(pq_checkpoint_events(&swarm, peers[3], "recovered").await > prior);
+    assert_eq!(
+        pq_checkpoint_events(&swarm, peers[3], "state_synced_blocks").await,
+        0
+    );
 }
 
 /// Hold the peer offline beyond a 60s batch TTL plus the old 60s GC buffer.
@@ -206,9 +320,10 @@ async fn simple_it_isolation(extra_delay: Duration) {
     let retries = pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await;
     println!("SimpleIT identical roots at {target}, synced={synced}, retries={retries}");
     let scheduled = pq_checkpoint_events(&swarm, peers[3], "scheduled").await;
-    if extra_delay.is_zero() {
-        assert_eq!(synced, 0);
-    } else {
+    // A timed omission may require replay or state sync. Exercise the
+    // replay-only assertion separately with a bounded height gap.
+    assert!(pq_checkpoint_events(&swarm, peers[3], "recovered").await > 0);
+    if !extra_delay.is_zero() {
         assert!(synced >= 128);
         assert!(retries >= 1);
         let restored =
