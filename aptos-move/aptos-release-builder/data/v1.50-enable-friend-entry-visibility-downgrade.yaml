@@ -1,0 +1,13 @@
+---
+remote_endpoint: ~
+name: "v1.50-enable-friend-entry-visibility-downgrade"
+proposals:
+  - name: step_1_enable_friend_entry_visibility_downgrade
+    metadata:
+      title: "Allow downgrading friend entry functions to private entry"
+      description: "Enables ALLOW_FRIEND_ENTRY_VISIBILITY_DOWNGRADE (114)."
+    execution_mode: MultiStep
+    update_sequence:
+      - FeatureFlag:
+          enabled:
+            - allow_friend_entry_visibility_downgrade
