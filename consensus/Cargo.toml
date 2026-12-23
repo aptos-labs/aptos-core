@@ -134,3 +134,7 @@ tempfile = { workspace = true }
 
 [lints.clippy]
 unwrap_used = "deny"
+
+[[example]]
+name = "simple_it_keys"
+required-features = ["simple-it"]

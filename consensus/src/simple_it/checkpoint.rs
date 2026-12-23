@@ -47,7 +47,7 @@ pub(super) fn count(event: &str) {
     PQ_CHECKPOINT_EVENTS.with_label_values(&[event]).inc();
 }
 
-struct Entropy;
+pub(super) struct Entropy;
 impl slh_dsa::signature::rand_core::TryRng for Entropy {
     type Error = std::convert::Infallible;
 
