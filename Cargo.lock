@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "aptos-move-flow"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "aptos-cli-common",

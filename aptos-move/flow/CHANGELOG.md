@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-23
+
+### Added
+- `move_package_verify` accepts `functions`, a list of functions to verify
+  together, as an alternative to `filter`.
+- `move_package_query` accepts `module` to scope `module_summary` and `facts`
+  to one module; an unqualified name must be unambiguous.
+- `--aborts-if-is-strict` (or `MOVE_FLOW_ABORTS_IF_IS_STRICT`): WP inference
+  reports an abort characterization it cannot make exact as an error instead of
+  emitting `aborts_if_is_partial`.
+- `move-flow mcp --package-root <dir>` refuses packages and local dependencies
+  outside the given directory.
+- `--platform codex` generates the plugin tree without the Claude Code plugin
+  manifest.
+- The prover supports `pragma split_vcs_by_assert`, which checks the conditions
+  of one function one at a time, and `old(p)` of a value parameter in loop
+  invariants.
+
+### Changed
+- `move_package_wp` returns the inferred specification blocks with their line
+  numbers, and returns its warnings when it infers nothing.
+- WP inference reads an opaque callee through its contract only, and a callee
+  without a specification through its body when the body has no loops and no
+  global memory access. It reports writes it cannot express as errors instead of
+  dropping them, and limits the size of generated conditions.
+- The inference skill no longer adds or changes callee contracts, and the skills
+  make fewer routine status, manifest, and package-wide query calls.
+- The prover checks callee `requires` at every call site and the frames of
+  function-typed parameters at every use, and reports Boogie errors it
+  previously dropped. Specifications that verified under 2.1.0 may now fail.
+- `move-flow update` uses the released `self_update` crate instead of a fork.
+
+### Fixed
+- Packages the Move Prover accepts no longer fail to compile in the MCP tools
+  with "function argument may modify resource ... not declared in
+  `modifies_of`".
+- Prover soundness: false specifications could verify through type reflection,
+  type-parameter aliasing, enum field updates, opaque callees that change spec
+  variables or global invariants, function-value results and frames,
+  intermediate state labels, and schema include arguments.
+- Receiver-style calls in schema includes, spec variable updates, and proof
+  blocks resolve instead of producing invalid Boogie.
+
 ## [2.1.0] - 2026-09-21
 
 ### Added
@@ -90,7 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `x86_64-apple-darwin`, `aarch64-apple-darwin`, and
   `x86_64-pc-windows-msvc`.
 
-[Unreleased]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v2.1.0...HEAD
+[Unreleased]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v2.2.0...HEAD
+[2.2.0]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v2.1.0...move-flow-v2.2.0
 [2.1.0]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v2.0.0...move-flow-v2.1.0
 [2.0.0]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v1.1.0...move-flow-v2.0.0
 [1.1.0]: https://github.com/aptos-labs/aptos-core/compare/move-flow-v1.0.4...move-flow-v1.1.0
