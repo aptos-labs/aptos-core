@@ -85,10 +85,11 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
-        "simple_it_40_bls" => Some(simple_it_suite(None, 13)),
-        "simple_it_40" => Some(simple_it_suite(Some(8), 13)),
-        "simple_it_40_healthy" => Some(simple_it_suite(Some(8), 0)),
-        "simple_it_40_16" => Some(simple_it_suite(Some(16), 13)),
+        "simple_it_40_bls" => Some(simple_it_suite(None, 13, true)),
+        "simple_it_40" => Some(simple_it_suite(Some(8), 13, true)),
+        "simple_it_40_no_opt" => Some(simple_it_suite(Some(8), 13, false)),
+        "simple_it_40_healthy" => Some(simple_it_suite(Some(8), 0, true)),
+        "simple_it_40_16" => Some(simple_it_suite(Some(16), 13, true)),
         "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2, false)),
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
@@ -545,7 +546,7 @@ fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
         .add_network_test(ReportConsensusTimeoutReasons)
 }
 
-fn simple_it_suite(interval: Option<u64>, down: usize) -> ForgeConfig {
+fn simple_it_suite(interval: Option<u64>, down: usize, optimistic: bool) -> ForgeConfig {
     let mut suite = pq_slim_qs_vote_test(false, 0);
     let genesis = suite.genesis_helm_config_fn.take().unwrap();
     let validator = suite.validator_override_node_config_fn.take().unwrap();
@@ -563,7 +564,7 @@ fn simple_it_suite(interval: Option<u64>, down: usize) -> ForgeConfig {
             config.consensus.simple_it_proven_batches = true;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
-            config.consensus.enable_optimistic_proposal_tx = false;
+            config.consensus.enable_optimistic_proposal_tx = optimistic;
             config.consensus.slim_vote_msgs = false;
             config.consensus.slim_round_timeout_msgs = false;
             config.consensus.quorum_store.enable_opt_quorum_store = false;
@@ -582,12 +583,14 @@ fn simple_it_suite(interval: Option<u64>, down: usize) -> ForgeConfig {
             Box::new(ReportBlockTransactions),
             Box::new(ReportRecovery {
                 simple_it: interval.is_some(),
+                optimistic,
             }),
         ])
 }
 
 struct ReportRecovery {
     simple_it: bool,
+    optimistic: bool,
 }
 impl Test for ReportRecovery {
     fn name(&self) -> &'static str {
@@ -625,19 +628,24 @@ impl NetworkTest for ReportRecovery {
         ))
         .await;
         if !self.simple_it {
-            let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator",type=~"VoteMsg|SimpleIT.*"})"#;
+            let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator",type=~"VoteMsg|OptProposalMsg|SimpleIT.*"})"#;
             let metrics = swarm.read().await.query_metrics(query, None, None).await?;
             let mut voted = false;
+            let mut optimistic = false;
             for sample in metrics.as_instant().unwrap_or_default() {
                 if sample.sample().value() > 0.0 {
-                    anyhow::ensure!(
-                        sample.metric().get("type").is_some_and(|t| t == "VoteMsg"),
-                        "unexpected Simple-IT traffic in BLS control"
-                    );
-                    voted = true;
+                    match sample.metric().get("type").map(String::as_str) {
+                        Some("VoteMsg") => voted = true,
+                        Some("OptProposalMsg") => optimistic = true,
+                        _ => anyhow::bail!("unexpected Simple-IT traffic in BLS control"),
+                    }
                 }
             }
             anyhow::ensure!(voted, "missing ordinary BLS votes");
+            anyhow::ensure!(
+                optimistic == self.optimistic,
+                "unexpected BLS optimistic proposal activity"
+            );
             return Ok(());
         }
         let query = r#"sum by (event) (aptos_consensus_pq_checkpoint_events{role="validator"})"#;
@@ -658,6 +666,13 @@ impl NetworkTest for ReportRecovery {
                 "missing {name} events"
             );
         }
+        let optimistic = events
+            .get("optimistic_proposal")
+            .is_some_and(|value| *value > 0.0);
+        anyhow::ensure!(
+            optimistic == self.optimistic,
+            "unexpected Simple-IT optimistic proposal activity"
+        );
         // A larger recovery buffer must not mask sustained signing lag.
         // Check each validator against the previous queue capacity even
         // when a validator has yet to finish its first signature.
@@ -1923,6 +1938,12 @@ mod tests {
         let (control, genesis) = configs("simple_it_40_bls");
         let (mut test, test_genesis) = configs("simple_it_40");
         assert_eq!(genesis, test_genesis);
+        let (mut disabled, _) = configs("simple_it_40_no_opt");
+        let flag =
+            &mut disabled["validator"]["config"]["consensus"]["enable_optimistic_proposal_tx"];
+        assert_eq!(flag.as_bool(), Some(false));
+        *flag = true.into();
+        assert_eq!(disabled, test);
         let consensus = &mut test["validator"]["config"]["consensus"];
         assert_eq!(consensus["simple_it_proven_batches"].as_bool(), Some(true));
         assert_eq!(

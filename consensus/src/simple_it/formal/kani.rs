@@ -181,3 +181,23 @@ fn reopen_preserves_every_durable_send() {
     let safe = kani::any();
     assert_eq!(live.record(future, safe), reopened.record(future, safe));
 }
+
+#[kani::proof]
+fn early_announcement_never_votes_the_child() {
+    let (r, p, c) = (kani::any::<u64>(), kani::any::<u64>(), kani::any::<u64>());
+    let (open, disabled, ready, free) = (kani::any(), kani::any(), kani::any(), kani::any());
+    let publish = rules::can_announce_child(r, p, c, open, disabled, ready, free);
+    assert_eq!(
+        publish,
+        p == r && u128::from(c) == u128::from(r) + 1 && open && !disabled && ready && free
+    );
+    if publish {
+        assert!(!rules::should_vote(c, r, true, true));
+        let mut sent = Sent::default();
+        assert!(sent.record(Action::Echo, false));
+        assert!(!sent.record(Action::Echo, false));
+        assert!(!sent.record(Action::Commit, false));
+        assert!(sent.record(Action::Timeout, false));
+        assert!(!sent.record(Action::Commit, true));
+    }
+}

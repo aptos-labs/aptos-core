@@ -1176,12 +1176,22 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 epoch_state,
                 block_store,
                 proposal_generator,
+                proposer_election,
+                &onchain_consensus_config,
+                crate::simple_it::ProposalPolicy {
+                    filter: self.consensus_txn_filter_config.clone(),
+                    quorum_store: self.quorum_store_enabled,
+                    validator: onchain_consensus_config.effective_validator_txn_config(),
+                    randomness: onchain_randomness_config,
+                    jwk: onchain_jwk_consensus_config,
+                    chunky_dkg: onchain_chunky_dkg_config,
+                },
                 network_sender,
                 self.proof_cache.clone(),
                 self.config.clone(),
                 journal.expect("Simple-IT requires a durable journal"),
             )
-            .expect("Simple-IT requires consistent durable state and equivalent quorums");
+            .expect("Simple-IT requires consistent durable state and a valid stake committee");
             self.round_manager_close_tx = Some(close_tx);
             self.simple_it_tx = Some(tx);
             tokio::spawn(engine.run(rx, close_rx, consensus_key, interval));
@@ -1796,7 +1806,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 &epoch_state,
                 interval,
                 self.storage.aptos_db().as_ref(),
-                consensus_config.window_size(),
+                &consensus_config,
             )
             .expect("cannot start Simple-IT without a consistent journal");
             (

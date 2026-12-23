@@ -336,9 +336,12 @@ impl ForgeConfig {
             helm_values["fullnode"]["config"]["consensus_observer"]
                 ["subscription_peer_change_interval_ms"] = 5_000.into();
 
-            // enable opt proposal
-            helm_values["validator"]["config"]["consensus"]["enable_optimistic_proposal_tx"] =
-                true.into();
+            // Preserve explicit suite overrides, including false.
+            let optimistic = &mut helm_values["validator"]["config"]["consensus"]
+                ["enable_optimistic_proposal_tx"];
+            if optimistic.is_null() {
+                *optimistic = true.into();
+            }
 
             let execution_backpressure =
                 &mut helm_values["validator"]["config"]["consensus"]["execution_backpressure"];

@@ -238,3 +238,76 @@ async fn test_correct_failed_authors() {
     assert_eq!(result.failed_authors().unwrap()[3], (4, peer1));
     assert_eq!(result.failed_authors().unwrap()[4], (5, peer2));
 }
+
+#[cfg(feature = "simple-it")]
+#[tokio::test]
+async fn simple_it_private_child_does_not_consume_the_fallback_proposal() {
+    use crate::util::time_service::TimeService;
+    use aptos_consensus_types::block::block_test_utils::placeholder_certificate_for_block;
+
+    let signer = ValidatorSigner::random(None);
+    let store = build_default_empty_tree();
+    let clock = Arc::new(SimulatedTimeService::new());
+    let generator = ProposalGenerator::new(
+        signer.author(),
+        store.clone(),
+        Arc::new(MockPayloadManager::new(None)),
+        clock.clone(),
+        Duration::ZERO,
+        PayloadTxnsSize::new(100, 100_000),
+        100,
+        PayloadTxnsSize::new(1, 10),
+        10,
+        1,
+        Some(MAX_BLOCK_GAS_LIMIT),
+        PipelineBackpressureConfig::new_no_backoff(),
+        ChainHealthBackoffConfig::new_no_backoff(),
+        false,
+        ValidatorTxnConfig::default_disabled(),
+        Arc::new(MockOptQSPayloadProvider {}),
+    );
+    let election = Arc::new(RotatingProposer::new(vec![signer.author()], 1));
+    clock.sleep(Duration::from_secs(1)).await;
+    let parent = Block::for_reliable_broadcast(
+        generator
+            .generate_proposal(1, election.clone())
+            .await
+            .unwrap(),
+    );
+    assert!(store.get_block(parent.id()).is_none());
+    let descriptor = placeholder_certificate_for_block(
+        std::slice::from_ref(&signer),
+        parent.id(),
+        1,
+        parent.parent_id(),
+        0,
+    );
+    assert!(generator
+        .prepare_simple_it_child(&parent, certificate_for_genesis(), election.clone())
+        .await
+        .is_err());
+    assert!(generator
+        .prepare_simple_it_child(&parent, descriptor.clone(), election.clone())
+        .await
+        .is_err());
+    clock.sleep(Duration::from_secs(1)).await;
+    let draft = generator
+        .prepare_simple_it_child(&parent, descriptor, election.clone())
+        .await
+        .unwrap();
+    assert_eq!(draft.round(), 2);
+    assert_eq!(draft.parent_id(), parent.id());
+    assert!(draft.failed_authors().unwrap().is_empty());
+    assert!(store.get_block(parent.id()).is_none());
+    assert!(generator.can_propose_in_round(2));
+    let fallback = generator
+        .generate_proposal(2, election.clone())
+        .await
+        .unwrap();
+    assert_eq!(fallback.parent_id(), store.ordered_root().id());
+    assert_eq!(fallback.failed_authors().unwrap(), &vec![(
+        1,
+        signer.author()
+    )]);
+    assert!(generator.generate_proposal(2, election).await.is_err());
+}

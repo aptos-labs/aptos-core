@@ -522,6 +522,7 @@ impl ProposalGenerator {
                 hqc.certified_block().id(),
                 proposer_election.clone(),
                 maybe_optqs_payload_pull_params,
+                None,
             )
             .await?
         };
@@ -558,14 +559,63 @@ impl ProposalGenerator {
         Ok(block)
     }
 
+    /// Prepare, but never publish, a child while its parent is still in
+    /// reliable broadcast. Only the grandparent is in BlockStore. The actor
+    /// rechecks the parent and acquires its durable send lock on publication.
+    #[cfg(feature = "simple-it")]
+    pub(crate) async fn prepare_simple_it_child(
+        &self,
+        parent: &Block,
+        descriptor: QuorumCert,
+        election: Arc<dyn ProposerElection + Send + Sync>,
+    ) -> anyhow::Result<BlockData> {
+        let round = parent.round().checked_add(1).context("round overflow")?;
+        ensure!(
+            descriptor.certified_block().id() == parent.id()
+                && descriptor.certified_block().round() == parent.round()
+                && !descriptor.certified_block().has_reconfiguration()
+                && self.can_propose_in_round(round),
+            "invalid optimistic parent"
+        );
+        let (txns, payload, timestamp) = self
+            .generate_proposal_inner(
+                round,
+                parent.parent_id(),
+                election,
+                self.opt_qs_payload_param_provider.get_params(),
+                Some(parent),
+            )
+            .await?;
+        ensure!(
+            timestamp > parent.timestamp_usecs(),
+            "parent timestamp ahead"
+        );
+        Ok(if self.vtxn_config.enabled() {
+            BlockData::new_proposal_ext(
+                txns,
+                payload,
+                self.author,
+                vec![],
+                round,
+                timestamp,
+                descriptor,
+            )
+        } else {
+            BlockData::new_proposal(payload, self.author, vec![], round, timestamp, descriptor)
+        })
+    }
+
     async fn generate_proposal_inner(
         &self,
         round: Round,
         parent_id: HashValue,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
         maybe_optqs_payload_pull_params: Option<OptQSPayloadPullParams>,
+        pending_parent: Option<&Block>,
     ) -> anyhow::Result<(Vec<ValidatorTransaction>, Payload, u64)> {
-        {
+        // Unpublished drafts may be discarded without consuming the normal
+        // proposal for this round. Only Simple-IT can request such a draft.
+        if pending_parent.is_none() {
             let mut last_round_generated = self.last_round_generated.lock();
             if *last_round_generated < round {
                 *last_round_generated = round;
@@ -585,10 +635,13 @@ impl ProposalGenerator {
 
         // Exclude all the pending transactions: these are all the ancestors of
         // parent (including) up to the root (including).
-        let exclude_payload: Vec<_> = pending_blocks
-            .iter()
-            .flat_map(|block| block.payload())
-            .collect();
+        let pending = || {
+            pending_blocks
+                .iter()
+                .map(|b| b.block())
+                .chain(pending_parent)
+        };
+        let exclude_payload: Vec<_> = pending().flat_map(|block| block.payload()).collect();
         let payload_filter = PayloadFilter::from(&exclude_payload);
 
         let pending_ordering = self
@@ -596,7 +649,8 @@ impl ProposalGenerator {
             .path_from_ordered_root(parent_id)
             .ok_or_else(|| format_err!("Parent block {} already pruned", parent_id))?
             .iter()
-            .any(|block| !block.payload().is_none_or(|txns| txns.is_empty()));
+            .any(|block| !block.payload().is_none_or(|txns| txns.is_empty()))
+            || pending_parent.is_some_and(|b| b.payload().is_some_and(|p| !p.is_empty()));
 
         // All proposed blocks in a branch are guaranteed to have increasing timestamps
         // since their predecessor block will not be added to the BlockStore until
@@ -625,8 +679,7 @@ impl ProposalGenerator {
             tokio::time::sleep(proposal_delay).await;
         }
 
-        let max_pending_block_size = pending_blocks
-            .iter()
+        let max_pending_block_size = pending()
             .map(|block| {
                 block.payload().map_or(PayloadTxnsSize::zero(), |p| {
                     PayloadTxnsSize::new(p.len() as u64, p.size() as u64)
@@ -640,11 +693,11 @@ impl ProposalGenerator {
                 max_pending_block_size.size_in_bytes() as f32
                     / self.max_block_txns.size_in_bytes() as f32,
             );
-        PROPOSER_PENDING_BLOCKS_COUNT.set(pending_blocks.len() as i64);
+        let pending_count = pending_blocks.len() + usize::from(pending_parent.is_some());
+        PROPOSER_PENDING_BLOCKS_COUNT.set(pending_count as i64);
         PROPOSER_PENDING_BLOCKS_FILL_FRACTION.set(max_fill_fraction as f64);
 
-        let pending_validator_txn_hashes: HashSet<HashValue> = pending_blocks
-            .iter()
+        let pending_validator_txn_hashes: HashSet<HashValue> = pending()
             .filter_map(|block| block.validator_txns())
             .flatten()
             .map(ValidatorTransaction::hash)
@@ -665,7 +718,7 @@ impl ProposalGenerator {
                     maybe_optqs_payload_pull_params,
                     user_txn_filter: payload_filter,
                     pending_ordering,
-                    pending_uncommitted_blocks: pending_blocks.len(),
+                    pending_uncommitted_blocks: pending_count,
                     recent_max_fill_fraction: max_fill_fraction,
                     block_timestamp: timestamp,
                 },
@@ -715,6 +768,7 @@ impl ProposalGenerator {
                 parent.id(),
                 proposer_election,
                 maybe_optqs_payload_pull_params,
+                None,
             )
             .await?
         };

@@ -106,3 +106,22 @@ pub fn decision_matches(
 pub fn use_state_sync(local: u64, target: u64, blocks: usize, ends_epoch: bool) -> bool {
     !ends_epoch && target > local && blocks > 0 && (target - local >= 50_000 || blocks >= 128)
 }
+
+/// One-round speculation is only a permission to start reliable broadcast.
+/// It does not change delivery, voting or ordering eligibility.
+pub fn can_announce_child(
+    current: u64,
+    parent: u64,
+    child: u64,
+    undecided: bool,
+    disabled: bool,
+    matching_ready: bool,
+    child_free: bool,
+) -> bool {
+    current == parent
+        && current.checked_add(1) == Some(child)
+        && undecided
+        && !disabled
+        && matching_ready
+        && child_free
+}

@@ -74,7 +74,7 @@ async fn comparison_swarm(interval: Option<u64>) -> aptos_forge::LocalSwarm {
             config.consensus.simple_it_proven_batches = true;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
-            config.consensus.enable_optimistic_proposal_tx = false;
+            config.consensus.enable_optimistic_proposal_tx = true;
             config.consensus.quorum_store.enable_opt_quorum_store = false;
             config.consensus.round_initial_timeout_ms = 500;
         }))
@@ -193,6 +193,12 @@ async fn simple_it_isolation(extra_delay: Duration) {
         .unwrap()
         .into_inner()
         .version;
+    let mut early = 0;
+    for peer in &peers {
+        early += pq_checkpoint_events(&swarm, *peer, "optimistic_proposal").await;
+    }
+    assert!(early > 0, "no optimistic child broadcast");
+    println!("SimpleIT optimistic proposals={early}");
     println!("SimpleIT fault recovery: before={before}, target={target}, after={after}");
     assert!(after >= target + 10);
     assert_matching_roots(&swarm, &peers, target).await;
@@ -570,7 +576,7 @@ async fn pinned_swarm(
             config.consensus.simple_it_registry_activation_epoch = weighted.then_some(3);
             config.consensus.simple_it_checkpoint_blocks = Some(32);
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
-            config.consensus.enable_optimistic_proposal_tx = false;
+            config.consensus.enable_optimistic_proposal_tx = true;
             config.consensus.quorum_store.enable_opt_quorum_store = false;
             config.consensus.round_initial_timeout_ms = 500;
         })),

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Forge-only, non-speculative Simple-IT. The validator transport authenticates
+//! Forge-only Simple-IT with one-round proposal lookahead. The validator transport authenticates
 //! each peer. Only direct messages contribute to Bracha RBC and notification.
 //! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
 mod auth;
@@ -9,6 +9,7 @@ mod checkpoint;
 #[cfg(all(unix, feature = "failpoints"))]
 pub use checkpoint::provision_swarm_epoch;
 mod journal;
+mod lookahead;
 #[cfg(unix)]
 pub mod provision;
 mod registry;
@@ -22,17 +23,14 @@ use self::{
 };
 use crate::{
     block_storage::{BlockReader, BlockStore},
-    liveness::{
-        proposal_generator::ProposalGenerator, proposer_election::ProposerElection,
-        rotating_proposer_election::RotatingProposer,
-    },
+    liveness::{proposal_generator::ProposalGenerator, proposer_election::ProposerElection},
     network::NetworkSender,
     network_interface::ConsensusMsg,
     persistent_liveness_storage::RootInfo,
 };
 use anyhow::{ensure, Result};
 use aptos_bitvec::BitVec;
-use aptos_config::config::ConsensusConfig;
+use aptos_config::config::{BlockTransactionFilterConfig, ConsensusConfig};
 use aptos_consensus_types::{
     block::Block,
     block_data::{BlockData, BlockType},
@@ -50,6 +48,10 @@ use aptos_types::{
     block_info::BlockInfo,
     epoch_state::EpochState,
     ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
+    on_chain_config::{
+        OnChainChunkyDKGConfig, OnChainConsensusConfig, OnChainJWKConsensusConfig,
+        OnChainRandomnessConfig, ProposerElectionType, ValidatorTxnConfig,
+    },
 };
 use futures::channel::oneshot;
 use serde::{Deserialize, Serialize};
@@ -152,7 +154,20 @@ struct Slot {
     // At most one ECHO candidate and the digest actually delivered by RBC.
     data: HashMap<HashValue, Block>,
     proposed: bool,
+    started: bool,
+    prepared_child: bool,
+    deferred_echo: Option<HashValue>,
     restored_relays: Vec<Signal>,
+}
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    Leader,
+    // Only a digest already delivered by a READY quorum is accepted.
+    Delivered(HashValue),
+    // Every link must match and the terminal id must match the verified
+    // execution certificate before any block enters the store.
+    CertifiedPath,
 }
 
 struct SyncPlan {
@@ -176,14 +191,28 @@ fn descriptor(b: &Block, n: usize) -> QuorumCert {
     )
 }
 
+/// Epoch-specific admission rules also used by the ordinary round manager.
+pub(crate) struct ProposalPolicy {
+    pub(crate) filter: BlockTransactionFilterConfig,
+    pub(crate) quorum_store: bool,
+    pub(crate) validator: ValidatorTxnConfig,
+    pub(crate) randomness: OnChainRandomnessConfig,
+    pub(crate) jwk: OnChainJWKConsensusConfig,
+    pub(crate) chunky_dkg: OnChainChunkyDKGConfig,
+}
+
 pub(crate) struct Engine {
     journal: Arc<Journal>,
     sync_plan: Option<SyncPlan>,
     epoch: Arc<EpochState>,
     peers: Vec<Author>,
-    leader: Arc<RotatingProposer>,
+    leader: Arc<dyn ProposerElection + Send + Sync>,
+    reputation_lag: Option<u64>,
+    failed_limit: usize,
+    policy: ProposalPolicy,
+    lookahead: lookahead::Lookahead,
     store: Arc<BlockStore>,
-    generator: ProposalGenerator,
+    generator: Arc<ProposalGenerator>,
     net: Arc<NetworkSender>,
     cache: ProofCache,
     config: ConsensusConfig,
@@ -202,10 +231,14 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         epoch: Arc<EpochState>,
         store: Arc<BlockStore>,
         generator: ProposalGenerator,
+        leader: Arc<dyn ProposerElection + Send + Sync>,
+        onchain: &OnChainConsensusConfig,
+        policy: ProposalPolicy,
         net: Arc<NetworkSender>,
         cache: ProofCache,
         config: ConsensusConfig,
@@ -260,10 +293,18 @@ impl Engine {
         Ok(Self {
             sync_plan: None,
             epoch,
-            leader: Arc::new(RotatingProposer::new(peers.clone(), 1)),
+            leader,
+            reputation_lag: matches!(
+                onchain.proposer_election_type(),
+                ProposerElectionType::LeaderReputation(_)
+            )
+            .then(|| onchain.leader_reputation_exclude_round()),
+            failed_limit: onchain.max_failed_authors_to_store(),
+            policy,
+            lookahead: lookahead::Lookahead::default(),
             peers,
             store,
-            generator,
+            generator: Arc::new(generator),
             net,
             cache,
             config,
@@ -321,18 +362,49 @@ impl Engine {
         )
     }
 
-    fn validate(&self, r: u64, data: BlockData) -> Result<Block> {
+    // Live ECHO admission always checks the election. A repair may be
+    // hundreds of rounds beyond our execution tip. Reading local reputation
+    // there would seed the live election cache with a different history.
+    fn validate(&self, r: u64, data: BlockData, source: Evidence) -> Result<Block> {
+        let live = matches!(source, Evidence::Leader) || self.reputation_lag.is_none();
         ensure!(
             matches!(
                 data.block_type(),
                 BlockType::Proposal { .. } | BlockType::ProposalExt(_)
             ) && data.round() == r
+                && data.quorum_cert().certified_block().round() < r
                 && data.epoch() == self.epoch.epoch
-                && data.author() == Some(self.leader.get_valid_proposer(r)),
+                && data.author().is_some_and(|a| self.peers.contains(&a))
+                && (!live || data.author() == Some(self.leader.get_valid_proposer(r))),
             "invalid leader or proposal"
         );
         let block = Block::for_reliable_broadcast(data);
         block.verify_well_formed()?;
+        if block.quorum_cert().certified_block().round() == 0 {
+            ensure!(
+                block.quorum_cert() == self.genesis.as_ref(),
+                "wrong genesis descriptor"
+            );
+        }
+        let policy = &self.policy;
+        ensure!(
+            policy.validator.enabled()
+                || !matches!(block.block_data().block_type(), BlockType::ProposalExt(_)),
+            "validator transactions disabled"
+        );
+        let txns = block.validator_txns().map_or(&[][..], Vec::as_slice);
+        let count = txns.len() as u64;
+        ensure!(
+            count <= policy.validator.per_block_limit_txn_count(),
+            "too many validator transactions"
+        );
+        let bytes = txns
+            .iter()
+            .fold(0u64, |n, txn| n.saturating_add(txn.size_in_bytes() as u64));
+        ensure!(
+            bytes <= policy.validator.per_block_limit_total_bytes(),
+            "oversize validator transactions"
+        );
         let payload = block
             .payload()
             .ok_or_else(|| anyhow::anyhow!("missing payload"))?;
@@ -342,33 +414,58 @@ impl Engine {
         );
         let qs = &self.config.quorum_store;
         ensure!(
-            payload.len() as u64 <= self.config.max_receiving_block_txns
-                && payload.size() as u64 <= self.config.max_receiving_block_bytes,
+            (payload.len() as u64).saturating_add(count) <= self.config.max_receiving_block_txns
+                && (payload.size() as u64).saturating_add(bytes)
+                    <= self.config.max_receiving_block_bytes,
             "oversize block"
         );
         payload.verify(
             &self.epoch.verifier,
             &self.cache,
-            true,
+            policy.quorum_store,
             qs.enable_opt_qs_v2_payload_rx,
             qs.receiver_max_batch_txns as u64,
             qs.receiver_max_batch_bytes as u64,
         )?;
-        if let Some(txns) = block.validator_txns() {
-            for txn in txns {
-                txn.verify(&self.epoch.verifier)?;
-            }
+        for txn in txns {
+            ensure!(
+                crate::util::is_vtxn_expected(
+                    &policy.randomness,
+                    &policy.jwk,
+                    &policy.chunky_dkg,
+                    txn
+                ),
+                "unexpected validator transaction"
+            );
+            txn.verify(&self.epoch.verifier)?;
         }
+        // Local filters govern new proposals. A node must still be able to
+        // recover a prefix already decided by the committee.
+        if !matches!(source, Evidence::CertifiedPath) {
+            self.store
+                .check_denied_inline_transactions(&block, &policy.filter)?;
+        }
+        let parent = block.quorum_cert().certified_block().round();
+        let failed = block
+            .block_data()
+            .failed_authors()
+            .ok_or_else(|| anyhow::anyhow!("missing skipped leaders"))?;
+        let start = (parent + 1).max(r.saturating_sub(self.failed_limit as u64));
         ensure!(
-            block.block_data().failed_authors()
-                == Some(&self.generator.compute_failed_authors(
-                    r,
-                    block.quorum_cert().certified_block().round(),
-                    false,
-                    self.leader.clone()
-                )),
+            failed.len() as u64 == r - start
+                && failed
+                    .iter()
+                    .zip(start..r)
+                    .all(|((round, author), expected)| {
+                        *round == expected
+                            && self.peers.contains(author)
+                            && (!live || self.leader.is_valid_proposer(*author, *round))
+                    }),
             "incorrect skipped leaders"
         );
+        if let Evidence::Delivered(id) = source {
+            ensure!(block.id() == id, "wrong repair digest");
+        }
         Ok(block)
     }
 
@@ -398,17 +495,29 @@ impl Engine {
     }
 
     fn proposal(&mut self, peer: Author, r: u64, data: BlockData) -> Result<()> {
+        ensure!(data.author() == Some(peer), "proposal from wrong peer");
+        // Do not let far-future traffic populate the reputation cache before
+        // we have its committed prefix. Replay can supply the proposal later.
         ensure!(
-            self.leader.is_valid_proposer(peer, r),
-            "unexpected proposer"
+            r <= self.current || (r == self.current.saturating_add(1) && self.can_elect_ahead(r)),
+            "premature election"
         );
-        if !self.slots.entry(r).or_default().state.can_echo() {
+        let slot = self.slots.entry(r).or_default();
+        if !slot.state.can_echo() || slot.deferred_echo.is_some() {
             return Ok(());
         }
-        let b = self.validate(r, data)?;
+        let b = self.validate(r, data, Evidence::Leader)?;
         let id = b.id();
-        self.slots.entry(r).or_default().data.insert(id, b);
-        self.cast(r, Signal::Echo(id));
+        let slot = self.slots.entry(r).or_default();
+        slot.proposed = peer == self.net.author();
+        slot.data.insert(id, b);
+        if r > self.current && !slot.proposed && !self.config.enable_optimistic_proposal_rx {
+            // The wire format is also used by ordinary leaders one round
+            // ahead of us. Hold their validated body until round entry.
+            slot.deferred_echo = Some(id);
+        } else {
+            self.cast(r, Signal::Echo(id));
+        }
         Ok(())
     }
 
@@ -515,28 +624,24 @@ impl Engine {
                 self.advance(r + 1);
                 continue;
             }
-            if !slot.proposed
-                && self.leader.is_valid_proposer(self.net.author(), r)
-                && !self.store.vote_back_pressure()
-            {
-                let root = self.store.ordered_root().round();
-                if let Some(p) = (root..r).rev().find(|&p| self.safe_parent(r, p)) {
-                    self.slots.entry(r).or_default().proposed = true;
-                    let parent = self.parent(p).expect("checked parent");
-                    let data = self
-                        .generator
-                        .generate_on_parent(r, self.leader.clone(), parent)
-                        .await?;
-                    self.proposal(self.net.author(), r, data)?;
-                }
+            if self.publish_proposal()? {
+                continue;
             }
+            self.prepare_proposal();
             return Ok(());
         }
     }
 
     fn advance(&mut self, r: u64) {
+        let voted = self.slots.get(&self.current).is_some_and(|s| {
+            s.state.safe && !s.state.disabled && s.state.sent.contains(&Signal::Commit)
+        });
+        self.lookahead.advance(r, voted);
         self.current = r;
         self.timer = Instant::now();
+        if let Some(id) = self.slots.get_mut(&r).and_then(|s| s.deferred_echo.take()) {
+            self.cast(r, Signal::Echo(id));
+        }
         count("entered");
     }
 
@@ -662,7 +767,7 @@ impl Engine {
                 data.quorum_cert() == expected.as_ref(),
                 "history link mismatch"
             );
-            let block = self.validate(data.round(), data)?;
+            let block = self.validate(data.round(), data, Evidence::CertifiedPath)?;
             ensure!(Self::due(&block), "history timestamp ahead of local clock");
             expected = Arc::new(self.descriptor(&block));
             blocks.push(block);
@@ -829,7 +934,9 @@ impl Engine {
                 }
             },
             Body::Checkpoint(s) => {
-                if r <= self.current + WINDOW && r.saturating_add(HISTORY as u64) >= root {
+                if r <= self.current.saturating_add(WINDOW)
+                    && r.saturating_add(HISTORY as u64) >= root
+                {
                     if checkpoints
                         .try_send(checkpoint::Event::Receive(peer, r, *s))
                         .is_err()
@@ -872,7 +979,7 @@ impl Engine {
                         .await;
                 }
             },
-            _ if r <= root || r > self.current + WINDOW => {},
+            _ if r <= root || r > self.current.saturating_add(WINDOW) => {},
             Body::Vote(s) => {
                 if let Some(reply) =
                     self.slots
@@ -890,8 +997,7 @@ impl Engine {
                 // It can never authorize an ECHO or contribute another vote.
                 if let Some(id) = self.slots.get(&r).and_then(|s| s.state.delivered) {
                     if !self.slots[&r].data.contains_key(&id) {
-                        let b = self.validate(r, *data)?;
-                        ensure!(b.id() == id, "wrong repair digest");
+                        let b = self.validate(r, *data, Evidence::Delivered(id))?;
                         self.slots.entry(r).or_default().data.insert(id, b);
                     }
                 }
@@ -900,15 +1006,27 @@ impl Engine {
         Ok(())
     }
 
+    fn timeout_deadline(&self) -> Option<Instant> {
+        if self
+            .slots
+            .get(&self.current)
+            .is_some_and(|s| !s.state.undecided())
+        {
+            return None;
+        }
+        let ms = rules::deadline_ms(
+            self.config.round_initial_timeout_ms,
+            self.current
+                .saturating_sub(self.store.ordered_root().round()),
+            self.peers.len() as u64,
+        );
+        self.timer.checked_add(Duration::from_millis(ms))
+    }
+
     async fn tick(&mut self) {
         self.remember_proof();
         let r = self.current;
         let root = self.store.ordered_root().round();
-        let timeout = rules::deadline_ms(
-            self.config.round_initial_timeout_ms,
-            r.saturating_sub(root),
-            self.peers.len() as u64,
-        );
         let executed = self.store.commit_root().round();
         if executed > self.execution_progress.0 {
             self.execution_progress = (executed, Instant::now());
@@ -921,12 +1039,6 @@ impl Engine {
             return;
         }
         // Repair remains on the base timer even during timeout backoff.
-        if self.timer.elapsed() >= Duration::from_millis(timeout)
-            && self.slots.entry(r).or_default().state.undecided()
-        {
-            self.cast(r, Signal::Timeout);
-            count("timeout");
-        }
         self.retry = self.retry.wrapping_add(1);
         let peer = self.peers[self.retry % self.peers.len()];
         if peer != self.net.author() {
@@ -998,6 +1110,7 @@ impl Engine {
             // execution. Retry only the pinned, independently verified target.
             // Let an in-flight database operation finish before epoch shutdown.
             if let Some(plan) = self.sync_plan.take() {
+                self.lookahead.cancel();
                 if let Err(e) = self
                     .store
                     .sync_simple_it(
@@ -1024,12 +1137,23 @@ impl Engine {
                 }
                 self.finish_sync(plan, interval);
             }
+            let deadline = self.timeout_deadline();
             tokio::select! {
                 close=&mut stop => {
                     if let Ok(ack)=close {let _=ack.send(());}
                     return;
                 },
                 _=tick.tick()=>self.tick().await,
+                result=self.lookahead.jobs.join_next(), if !self.lookahead.jobs.is_empty() => {
+                    self.lookahead.complete(result);
+                },
+                _=async {
+                    if let Some(at) = deadline { tokio::time::sleep_until(at).await; }
+                    else { std::future::pending::<()>().await; }
+                } => {
+                    self.cast(self.current, Signal::Timeout);
+                    count("timeout");
+                },
                 received=rx.recv()=>{
                     let Some((peer,msg))=received else{return;};
                     if let Err(e)=self.process(peer,msg,&tx).await {

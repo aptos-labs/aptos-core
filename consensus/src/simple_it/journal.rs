@@ -110,8 +110,9 @@ impl Journal {
         epoch: &EpochState,
         interval: u64,
         ledger: &dyn DbReader,
-        window: Option<u64>,
+        onchain: &OnChainConsensusConfig,
     ) -> Result<(Arc<Self>, RecoveryData)> {
+        let window = onchain.window_size();
         let keys_dir = config.simple_it_key_dir.as_deref();
         let latest = ledger.get_latest_ledger_info()?;
         let fresh = latest.ledger_info().ends_epoch();
@@ -165,7 +166,8 @@ impl Journal {
             );
         }
         let header = bcs::to_bytes(&(
-            6u32,
+            7u32,
+            onchain,
             author,
             epoch,
             genesis_block.id(),
