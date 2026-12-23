@@ -85,9 +85,10 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
-        "simple_it_40" => Some(simple_it_suite(8, 13)),
-        "simple_it_40_healthy" => Some(simple_it_suite(8, 0)),
-        "simple_it_40_16" => Some(simple_it_suite(16, 13)),
+        "simple_it_40_bls" => Some(simple_it_suite(None, 13)),
+        "simple_it_40" => Some(simple_it_suite(Some(8), 13)),
+        "simple_it_40_healthy" => Some(simple_it_suite(Some(8), 0)),
+        "simple_it_40_16" => Some(simple_it_suite(Some(16), 13)),
         "pq_slim_buffer_2" => Some(pq_slim_buffer_test(2, false)),
         "pq_slim_buffer_30" => Some(pq_slim_buffer_test(30, false)),
         "pq_slim_paced_falcon_2" => Some(pq_slim_cadence_test(true)),
@@ -544,7 +545,7 @@ fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
         .add_network_test(ReportConsensusTimeoutReasons)
 }
 
-fn simple_it_suite(interval: u64, down: usize) -> ForgeConfig {
+fn simple_it_suite(interval: Option<u64>, down: usize) -> ForgeConfig {
     let mut suite = pq_slim_qs_vote_test(false, 0);
     let genesis = suite.genesis_helm_config_fn.take().unwrap();
     let validator = suite.validator_override_node_config_fn.take().unwrap();
@@ -556,7 +557,7 @@ fn simple_it_suite(interval: u64, down: usize) -> ForgeConfig {
         }))
         .with_validator_override_node_config_fn(Arc::new(move |config, base| {
             validator(config, base);
-            config.consensus.simple_it_checkpoint_blocks = Some(interval);
+            config.consensus.simple_it_checkpoint_blocks = interval;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
             config.consensus.enable_optimistic_proposal_tx = false;
@@ -576,20 +577,66 @@ fn simple_it_suite(interval: u64, down: usize) -> ForgeConfig {
             Box::new(ReportConsensusEgressAndCadence { paced: false }),
             Box::new(super::super::ReportConsensusMessageBytes { slim: false }),
             Box::new(ReportBlockTransactions),
-            Box::new(ReportSimpleIt),
+            Box::new(ReportRecovery {
+                simple_it: interval.is_some(),
+            }),
         ])
 }
 
-struct ReportSimpleIt;
-impl Test for ReportSimpleIt {
+struct ReportRecovery {
+    simple_it: bool,
+}
+impl Test for ReportRecovery {
     fn name(&self) -> &'static str {
-        "network::simple-it-checkpoints"
+        if self.simple_it {
+            "network::simple-it-checkpoints"
+        } else {
+            "network::bls-storage-egress"
+        }
     }
 }
 #[async_trait]
-impl NetworkTest for ReportSimpleIt {
+impl NetworkTest for ReportRecovery {
     async fn run<'a>(&self, ctx: NetworkContextSynchronizer<'a>) -> Result<()> {
         let swarm = ctx.ctx.lock().await.swarm.clone();
+        // State sync moves traffic out of the consensus protocols. Report
+        // all storage RPC requests and replies separately, including baseline
+        // polling that would occur even without a large repair.
+        let storage_query = r#"sum(aptos_network_app_outbound_traffic_sum{role="validator",metric="size",protocol_id="StorageServiceRpc"})"#;
+        let storage = swarm
+            .read()
+            .await
+            .query_metrics(storage_query, None, None)
+            .await?;
+        let total = storage
+            .as_instant()
+            .and_then(|v| v.first())
+            .map(|s| s.sample().value())
+            .ok_or_else(|| anyhow::anyhow!("missing validator storage RPC bytes"))?;
+        anyhow::ensure!(
+            total.is_finite() && total > 0.0,
+            "invalid storage RPC bytes"
+        );
+        ctx.report_text(format!(
+            "Encoded validator storage RPC outbound bytes total={total:.0}"
+        ))
+        .await;
+        if !self.simple_it {
+            let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator",type=~"VoteMsg|SimpleIT.*"})"#;
+            let metrics = swarm.read().await.query_metrics(query, None, None).await?;
+            let mut voted = false;
+            for sample in metrics.as_instant().unwrap_or_default() {
+                if sample.sample().value() > 0.0 {
+                    anyhow::ensure!(
+                        sample.metric().get("type").is_some_and(|t| t == "VoteMsg"),
+                        "unexpected Simple-IT traffic in BLS control"
+                    );
+                    voted = true;
+                }
+            }
+            anyhow::ensure!(voted, "missing ordinary BLS votes");
+            return Ok(());
+        }
         let query = r#"sum by (event) (aptos_consensus_pq_checkpoint_events{role="validator"})"#;
         let metrics = swarm.read().await.query_metrics(query, None, None).await?;
         let events: std::collections::BTreeMap<_, _> = metrics
@@ -607,22 +654,6 @@ impl NetworkTest for ReportSimpleIt {
                 events.get(name).is_some_and(|value| *value > 0.0),
                 "missing {name} events"
             );
-        }
-        // State sync moves traffic out of the consensus protocols. Report
-        // all storage RPC requests and replies separately, including baseline
-        // polling that would occur even without a large repair.
-        let storage_query = r#"sum(aptos_network_app_outbound_traffic_sum{role="validator",metric="size",protocol_id="StorageServiceRpc"})"#;
-        let storage = swarm
-            .read()
-            .await
-            .query_metrics(storage_query, None, None)
-            .await?;
-        if let Some(sample) = storage.as_instant().and_then(|v| v.first()) {
-            ctx.report_text(format!(
-                "Encoded validator storage RPC outbound bytes total={:.0}",
-                sample.sample().value()
-            ))
-            .await;
         }
         // A larger recovery buffer must not mask sustained signing lag.
         // Check each validator against the previous queue capacity even
@@ -1875,6 +1906,32 @@ pub(crate) async fn gather_metrics_to_file(url: Url, outpath: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_it_bls_control_differs_only_in_engine_selection() {
+        let configs = |name| {
+            let suite = get_ungrouped_test(name, Duration::from_secs(390)).unwrap();
+            let mut nodes = serde_yaml::Value::Mapping(Default::default());
+            let mut genesis = nodes.clone();
+            suite.build_node_helm_config_fn(false).unwrap()(&mut nodes);
+            suite.genesis_helm_config_fn.as_ref().unwrap()(&mut genesis);
+            (nodes, genesis)
+        };
+        let (control, genesis) = configs("simple_it_40_bls");
+        let (mut test, test_genesis) = configs("simple_it_40");
+        assert_eq!(genesis, test_genesis);
+        let consensus = &mut test["validator"]["config"]["consensus"];
+        assert_eq!(
+            consensus
+                .as_mapping_mut()
+                .unwrap()
+                .remove(&serde_yaml::Value::from("simple_it_checkpoint_blocks"))
+                .unwrap()
+                .as_u64(),
+            Some(8)
+        );
+        assert_eq!(control, test);
+    }
 
     #[test]
     fn simple_it_isolated_helm_config() {
