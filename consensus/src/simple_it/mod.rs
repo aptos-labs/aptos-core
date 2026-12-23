@@ -9,7 +9,9 @@ mod checkpoint;
 #[cfg(all(unix, feature = "failpoints"))]
 pub use checkpoint::provision_swarm_epoch;
 mod journal;
-pub(crate) use journal::Journal;
+mod registry;
+pub(crate) use journal::{witness::Witness, Journal};
+pub(crate) use registry::Registry;
 mod round;
 mod rules;
 use self::{

@@ -189,6 +189,10 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     simple_it_tx: Option<crate::simple_it::Inbox>,
     #[cfg(feature = "simple-it")]
     simple_it_dir: std::path::PathBuf,
+    #[cfg(feature = "simple-it")]
+    simple_it_witness: Option<Arc<crate::simple_it::Witness>>,
+    #[cfg(feature = "simple-it")]
+    simple_it_commitment: Option<aptos_crypto::HashValue>,
     /// EXPERIMENT ONLY. Sends received post-quantum checkpoint signatures to the checkpointer.
     pq_checkpoint_vote_tx: Option<tokio::sync::mpsc::UnboundedSender<PqCheckpointVote>>,
     // channels to round manager
@@ -249,6 +253,12 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             config.simple_it_key_dir.is_none() || config.simple_it_checkpoint_blocks.is_some(),
             "Simple-IT keys require Simple-IT consensus"
         );
+        assert!(
+            config
+                .simple_it_registry_activation_epoch
+                .is_none_or(|e| e > 0 && config.simple_it_key_dir.is_some()),
+            "registry activation requires pinned Simple-IT keys and a positive epoch"
+        );
         if let Some(interval) = config.simple_it_checkpoint_blocks {
             assert!(
                 cfg!(all(feature = "simple-it", feature = "failpoints"))
@@ -292,6 +302,13 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             simple_it_tx: None,
             #[cfg(feature = "simple-it")]
             simple_it_dir: node_config.get_data_dir().to_owned(),
+            #[cfg(feature = "simple-it")]
+            simple_it_witness: node_config.consensus.simple_it_key_dir.as_ref().map(|dir| {
+                crate::simple_it::Witness::open(dir, &node_config.get_data_dir(), author)
+                    .expect("cannot open independent Simple-IT witness")
+            }),
+            #[cfg(feature = "simple-it")]
+            simple_it_commitment: None,
             pq_checkpoint_vote_tx: None,
             round_manager_tx: None,
             round_manager_close_tx: None,
@@ -1422,6 +1439,19 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             verifier: verifier.into(),
         });
 
+        #[cfg(feature = "simple-it")]
+        {
+            self.simple_it_commitment = self
+                .config
+                .simple_it_registry_activation_epoch
+                .filter(|e| payload.epoch() >= *e)
+                .map(|_| {
+                    payload
+                        .get::<crate::simple_it::Registry>()
+                        .and_then(|registry| registry.commitment(payload.epoch()))
+                        .expect("missing required Simple-IT registry commitment")
+                });
+        }
         self.epoch_state = Some(epoch_state.clone());
 
         let onchain_consensus_config: anyhow::Result<OnChainConsensusConfig> = payload.get();
@@ -1745,6 +1775,8 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             let (journal, recovery) = crate::simple_it::Journal::open(
                 &self.simple_it_dir,
                 self.config.simple_it_key_dir.as_deref(),
+                self.simple_it_witness.as_ref(),
+                self.simple_it_commitment,
                 self.author,
                 &epoch_state,
                 interval,

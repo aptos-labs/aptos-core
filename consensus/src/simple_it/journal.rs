@@ -4,6 +4,7 @@
 //! Local Simple-IT write-ahead records. SchemaDB uses synchronous WAL writes.
 //! A lock must reach storage before its packet reaches the network. The
 //! committed execution database, never a journal cursor, selects the root.
+pub(crate) mod witness;
 use super::{round::Signal, *};
 use crate::persistent_liveness_storage::{LedgerRecoveryData, RecoveryData, RootMetadata};
 use anyhow::{ensure, Context};
@@ -62,6 +63,7 @@ struct Sends {
 
 pub(crate) struct Journal {
     db: DB,
+    fence: Option<witness::Fence>,
     interval: u64,
     pub(super) keys: Arc<checkpoint::Keys>,
     pub(super) auth: Option<auth::Auth>,
@@ -73,6 +75,7 @@ impl Journal {
     #[cfg(test)]
     pub(super) fn test(dir: &Path) -> Self {
         Journal {
+            fence: None,
             db: Journal::open_db(dir, "test", b"key", true).unwrap(),
             genesis: Arc::new(QuorumCert::certificate_for_genesis_from_ledger_info(
                 &LedgerInfo::mock_genesis(None),
@@ -87,9 +90,12 @@ impl Journal {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         dir: &Path,
         keys_dir: Option<&Path>,
+        witness: Option<&Arc<Witness>>,
+        required: Option<HashValue>,
         author: Author,
         epoch: &EpochState,
         interval: u64,
@@ -137,8 +143,18 @@ impl Journal {
             (None, None) => None,
             _ => anyhow::bail!("inconsistent Simple-IT key configuration"),
         };
+        ensure!(
+            auth.is_some() == witness.is_some(),
+            "pinned keys require a separate witness"
+        );
+        if let Some(expected) = required {
+            ensure!(
+                auth.as_ref().is_some_and(|a| a.commitment == expected),
+                "unapproved Simple-IT key registry"
+            );
+        }
         let header = bcs::to_bytes(&(
-            4u32,
+            5u32,
             author,
             epoch,
             genesis_block.id(),
@@ -148,7 +164,11 @@ impl Journal {
         ))?;
         let name = format!("simple-it-{}-{}", epoch.epoch, author);
         let db = Self::open_db(dir, &name, &header, fresh)?;
+        let fence = witness
+            .map(|w| w.bind(&db, epoch.epoch, &header, fresh))
+            .transpose()?;
         let journal = Arc::new(Self {
+            fence,
             db,
             interval,
             keys,
@@ -270,6 +290,14 @@ impl Journal {
             .put::<Records>(&Key(kind, round), &bcs::to_bytes(value)?)?)
     }
 
+    fn publish<T: Serialize>(&self, batch: SchemaBatch, statement: &T) -> Result<()> {
+        if let Some(fence) = &self.fence {
+            fence.write(&self.db, batch, statement)
+        } else {
+            Ok(self.db.write_schemas(batch)?)
+        }
+    }
+
     pub(super) fn save_send(&self, round: u64, slot: &Slot) -> Result<()> {
         let sent = slot.state.sent.clone();
         if let Some(old) = self.read::<Sends>(SEND, round)? {
@@ -291,7 +319,10 @@ impl Journal {
                     .context("missing echo body")
             })
             .transpose()?;
-        self.put(SEND, round, &Sends { sent, echoed })
+        let mut batch = SchemaBatch::new();
+        let sends = Sends { sent, echoed };
+        batch.put::<Records>(&Key(SEND, round), &bcs::to_bytes(&sends)?)?;
+        self.publish(batch, &(SEND, round, &sends.sent))
     }
 
     pub(super) fn replay(&self, r: u64) -> Result<Option<(Vec<Signal>, Option<BlockData>)>> {
@@ -354,7 +385,9 @@ impl Journal {
         path: impl Iterator<Item = &'a Block>,
     ) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        let mut tip = None;
         for (offset, block) in path.enumerate() {
+            tip = Some((block.round(), block.id()));
             let h = height
                 .checked_add(offset as u64 + 1)
                 .context("height overflow")?;
@@ -369,7 +402,7 @@ impl Journal {
                 &bcs::to_bytes(&(h, block.block_data()))?,
             )?;
         }
-        Ok(self.db.write_schemas(batch)?)
+        self.publish(batch, &(ORDER, height, tip.context("empty path")?))
     }
 
     // A single serialized execution pipeline stages checkpoints until
@@ -429,7 +462,11 @@ impl Journal {
             }
             batch.delete::<Records>(&Key(STAGED, 0))?;
         }
-        self.db.write_schemas(batch)?;
+        if scheduled > 0 {
+            self.publish(batch, &(LEDGER, tip))?;
+        } else {
+            self.db.write_schemas(batch)?;
+        }
         for _ in 0..scheduled {
             count("scheduled");
         }
@@ -512,7 +549,7 @@ impl Journal {
             r = b.quorum_cert().certified_block().round();
         }
         batch.delete::<Records>(&Key(SYNC, 0))?;
-        self.db.write_schemas(batch)?;
+        self.publish(batch, &(SYNC, target))?;
         for _ in 0..scheduled {
             count("scheduled");
             count("state_sync_checkpoint_restored");
@@ -522,6 +559,15 @@ impl Journal {
     }
 
     pub(super) fn pending(&self, limit: usize) -> Result<Vec<LedgerInfo>> {
+        match &self.fence {
+            Some(fence) => Ok(fence
+                .published(&self.db, || self.read_jobs(limit))?
+                .unwrap_or_default()),
+            None => self.read_jobs(limit),
+        }
+    }
+
+    fn read_jobs(&self, limit: usize) -> Result<Vec<LedgerInfo>> {
         let mut iter = self.db.iter::<Records>()?;
         iter.seek(&Key(PENDING, 0))?;
         let mut jobs = vec![];

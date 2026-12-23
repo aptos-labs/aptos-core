@@ -16,6 +16,7 @@ use std::{
 pub(super) struct Auth {
     author: Author,
     pub(super) domain: HashValue,
+    pub(super) commitment: HashValue,
     signer: MlDsa65PrivateKey,
     public: BTreeMap<Author, MlDsa65PublicKey>,
 }
@@ -71,6 +72,12 @@ impl Auth {
         Ok(Self {
             author,
             domain,
+            commitment: super::registry::commitment(
+                epoch.epoch,
+                interval,
+                checkpoint_keys,
+                &public,
+            )?,
             signer,
             public,
         })
@@ -108,6 +115,7 @@ pub(super) fn provision(nodes: &[(Author, std::path::PathBuf)], epoch: u64) -> R
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut public = BTreeMap::new();
     for (peer, dir) in nodes {
+        fs::create_dir_all(dir.join("safety"))?;
         let mut seed = [0; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
         let signer = MlDsa65PrivateKey::from_seed(&seed);
