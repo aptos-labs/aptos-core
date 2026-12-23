@@ -111,6 +111,13 @@ pub const UNROLL_PRAGMA: &str = "unroll";
 /// Default (unset): infer both ensures and aborts_if.
 pub const INFERENCE_PRAGMA: &str = "inference";
 
+/// In the function carrying this pragma, a loop invariant of an
+/// expanded inline higher-order function keeps `aborts_of` over a lambda
+/// whose abort condition reads global state, with the state reads evaluated
+/// at function entry, instead of weakening the invariant. The kept invariant
+/// is a proof obligation like any other loop invariant.
+pub const INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA: &str = "inline_keep_entry_state_aborts";
+
 /// # Pragmas for intrinsic table declaration
 
 /// The intrinsic type for `Map<K, V>`
@@ -729,6 +736,7 @@ const MODULE_PRAGMAS: &[&str] = &[
     INTRINSIC_PRAGMA,
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
+    INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a function specification block.
@@ -759,6 +767,7 @@ const FUNCTION_PRAGMAS: &[&str] = &[
     BV_INTERNAL_PRAGMA,
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
+    INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a struct specification block, besides the associated

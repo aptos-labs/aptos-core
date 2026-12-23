@@ -63,7 +63,10 @@ use move_model::{
         FunId, FunctionEnv, GlobalEnv, Loc, NodeId, Parameter, QualifiedId, SpecFunId,
         TypeParameter, TypeParameterKind,
     },
-    pragmas::{ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP, WEIGHT_PROP},
+    pragmas::{
+        ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP,
+        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, WEIGHT_PROP,
+    },
     pureness_checker::{FunctionPurenessChecker, FunctionPurenessCheckerMode},
     spec_derivation::{self, DerivedSpec},
     symbol::Symbol,
@@ -2362,6 +2365,24 @@ fn substitute_bp_by_lambda_spec(
             || source
                 .iter()
                 .any(|c| condition_needs_anchor(env, c, &param_set));
+        // Opt-in by pragma on the enclosing function: a single-state abort
+        // condition which needs the anchor only because it reads global
+        // state is kept in a loop invariant, with its state reads at function
+        // entry (the `old(..)` wrapping below). A loop invariant is a proof
+        // obligation, so keeping it cannot make a false property provable; it
+        // can make a proof fail which passes with the weakened invariant.
+        let keep_entry_state = env.is_verify_mode()
+            && context == BpContext::LoopInvariant
+            && kind == BehaviorKind::AbortsOf
+            && reads_state
+            && mutated_captures.is_empty()
+            && !source
+                .iter()
+                .any(|c| condition_needs_anchor(env, c, &param_set))
+            && target_fun.is_some_and(|qid| {
+                env.get_function(qid)
+                    .is_pragma_true(INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, || false)
+            });
         let conds = source
             .into_iter()
             .map(&substitute)
@@ -2374,6 +2395,9 @@ fn substitute_bp_by_lambda_spec(
             })
             .collect();
         let joined = env.new_bool_join(&loc, join, conds, empty);
+        if keep_entry_state {
+            return joined;
+        }
         finalize(env, needs_anchor, joined)
     };
     // A two-state spec function — one whose body (transitively) uses
