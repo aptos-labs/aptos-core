@@ -140,8 +140,11 @@ pub fn can_announce_child(
 pub const MAX_SYNC_BLOCKS: u64 = 3072;
 
 pub fn sync_range(executed: u64, ordered: u64, incoming: u64) -> Option<u64> {
-    let gap = ordered.checked_sub(executed)?;
-    let len = gap.checked_add(incoming)?;
+    let tip = ordered.checked_add(incoming)?;
+    let len = tip.checked_sub(executed)?;
+    if executed > ordered {
+        return None;
+    }
     (incoming > 0 && len <= MAX_SYNC_BLOCKS).then_some(len)
 }
 
@@ -161,6 +164,7 @@ mod recovery_tests {
         assert_eq!(sync_range(25, 25, 140), Some(140));
         assert_eq!(sync_range(25, 24, 140), None);
         assert_eq!(sync_range(0, u64::MAX, 1), None);
+        assert_eq!(sync_range(u64::MAX, u64::MAX, 1), None);
         assert_eq!(sync_range(0, MAX_SYNC_BLOCKS, 1), None);
     }
 }

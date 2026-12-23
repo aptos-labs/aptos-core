@@ -705,6 +705,9 @@ impl BlockStore {
                 && metadata.accu_hash == target.commit_info().executed_state_id(),
             "synced accumulator mismatch"
         );
+        fail::fail_point!("consensus::simple_it::before_outbox", |_| {
+            Err(anyhow::anyhow!("interrupted before checkpoint publication"))
+        });
         let ledger = target.clone();
         tokio::task::spawn_blocking(move || checkpoint_journal.complete_sync(db.as_ref(), &ledger))
             .await??;

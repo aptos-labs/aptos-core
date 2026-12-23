@@ -403,6 +403,35 @@ async fn simple_it_isolation(extra_delay: Duration) {
 async fn simple_it_partition_then_rotate() {
     let mut swarm = simple_it_swarm().await;
     let peers = swarm.validators().map(|v| v.peer_id()).collect::<Vec<_>>();
+    partition_then_rotate(&mut swarm, &peers).await;
+}
+
+/// Rotate the omission before allowing the returning validator to catch up.
+/// No BLS-only archive is admissible on these nodes.
+#[cfg(all(unix, feature = "simple-it"))]
+#[tokio::test]
+#[ignore = "requires pinned Simple-IT validators and rotating omissions"]
+async fn simple_it_pinned_partition_then_rotate() {
+    let (mut swarm, peers, _keys) = pinned_swarm(false).await;
+    partition_then_rotate(&mut swarm, &peers).await;
+    let mut verified = 0;
+    for &peer in &peers {
+        verified += pq_checkpoint_events(&swarm, peer, "checkpoint_verified_repair").await;
+        let requests = pq_checkpoint_events(&swarm, peer, "repair_requested").await;
+        let ahead = pq_checkpoint_events(&swarm, peer, "tail_replay_requested").await;
+        println!(
+            "SimpleIT pinned rotation {peer} archive_requests={requests} early_replays={ahead}"
+        );
+        assert_eq!(pq_checkpoint_events(&swarm, peer, "vote_invalid").await, 0);
+        assert_eq!(
+            pq_checkpoint_events(&swarm, peer, "state_sync_skipped_checkpoint").await,
+            0
+        );
+    }
+    assert!(verified > 0);
+}
+
+async fn partition_then_rotate(swarm: &mut aptos_forge::LocalSwarm, peers: &[aptos_types::PeerId]) {
     let clients = peers
         .iter()
         .map(|p| swarm.validator(*p).unwrap().rest_client())
@@ -443,6 +472,7 @@ async fn simple_it_partition_then_rotate() {
             .collect::<Vec<_>>();
         // A returning endpoint may be behind the emitter account creation
         // version. Require the new live quorum to make progress first.
+        let recovery_start = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(60), async {
             for (i, client) in clients.iter().enumerate() {
                 if i != down {
@@ -461,9 +491,13 @@ async fn simple_it_partition_then_rotate() {
         })
         .await
         .expect("new quorum failed to advance");
+        println!(
+            "SimpleIT quorum advance after {:?} with peer {down} offline",
+            recovery_start.elapsed()
+        );
         tokio::time::timeout(
             Duration::from_secs(75),
-            generate_traffic_and_assert_committed(&mut swarm, &up, Duration::from_secs(12)),
+            generate_traffic_and_assert_committed(swarm, &up, Duration::from_secs(12)),
         )
         .await
         .expect("traffic did not finish");
@@ -480,7 +514,7 @@ async fn simple_it_partition_then_rotate() {
         .wait_for_all_nodes_to_catchup_to_version(target + 1, Duration::from_secs(90))
         .await
         .unwrap();
-    assert_matching_roots(&swarm, &peers, target).await;
+    assert_matching_roots(swarm, peers, target).await;
     println!("SimpleIT identical accumulator roots at version {target}");
 }
 
@@ -550,7 +584,7 @@ async fn simple_it_restart_restores_votes() {
 #[tokio::test]
 #[ignore = "requires Simple-IT validators and a multi-minute outage"]
 async fn simple_it_pinned_checkpoint_sync() {
-    pinned_checkpoint_repair(false).await;
+    pinned_checkpoint_repair(None).await;
 }
 
 /// Interrupt the returning node after it has verified a checkpoint and
@@ -559,14 +593,26 @@ async fn simple_it_pinned_checkpoint_sync() {
 #[tokio::test]
 #[ignore = "requires pinned Simple-IT validators and a process restart"]
 async fn simple_it_pinned_restart_during_repair() {
-    pinned_checkpoint_repair(true).await;
+    pinned_checkpoint_repair(Some("consensus::sync_to_target")).await;
 }
 
 #[cfg(all(unix, feature = "simple-it"))]
-async fn pinned_checkpoint_repair(interrupt: bool) {
+#[tokio::test]
+#[ignore = "requires pinned validators and restart after durable state sync"]
+async fn simple_it_pinned_restart_before_outbox() {
+    pinned_checkpoint_repair(Some("consensus::simple_it::before_outbox")).await;
+}
+
+#[cfg(all(unix, feature = "simple-it"))]
+async fn pinned_checkpoint_repair(interruption: Option<&str>) {
     let (mut swarm, peers, _keys) = pinned_swarm(false).await;
     let active = swarm.validator(peers[0]).unwrap().rest_client();
     let returning = swarm.validator(peers[3]).unwrap().rest_client();
+    // Exercise a warm restart with a committed root in the current epoch.
+    swarm
+        .wait_for_all_nodes_to_catchup_to_future(Duration::from_secs(60), 10)
+        .await
+        .unwrap();
     let fault = "consensus::process::any".to_string();
     returning
         .set_failpoint(fault.clone(), "return".into())
@@ -593,14 +639,15 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
         .unwrap()
         .into_inner()
         .version;
-    if interrupt {
+    if let Some(point) = interruption {
         returning
-            .set_failpoint("consensus::sync_to_target".into(), "return".into())
+            .set_failpoint(point.into(), "return".into())
             .await
             .unwrap();
     }
     returning.set_failpoint(fault, "off".into()).await.unwrap();
-    if interrupt {
+    let mut required_version = target + 10;
+    if interruption.is_some() {
         tokio::time::timeout(Duration::from_secs(120), async {
             while pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await == 0 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -613,6 +660,17 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
             pq_checkpoint_events(&swarm, peers[3], "state_synced").await,
             0
         );
+        // With the post-transfer failpoint the restarted REST API can
+        // serve the old target from disk before consensus even starts.
+        // Require a new commit beyond the actual pre-crash ledger too.
+        let at_stop = returning
+            .get_ledger_information()
+            .await
+            .unwrap()
+            .into_inner()
+            .version;
+        required_version = required_version.max(at_stop + 10);
+        println!("SimpleIT restart at version {at_stop}, require {required_version}");
         let node = swarm.validator_mut(peers[3]).unwrap();
         node.stop();
         node.start().unwrap();
@@ -621,12 +679,16 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
             .unwrap();
     }
     swarm
-        .wait_for_all_nodes_to_catchup_to_version(target + 10, Duration::from_secs(150))
+        .wait_for_all_nodes_to_catchup_to_version(required_version, Duration::from_secs(150))
         .await
         .unwrap();
-    assert_matching_roots(&swarm, &peers, target).await;
-    if interrupt {
+    assert_matching_roots(&swarm, &peers, required_version).await;
+    if interruption.is_some() {
         assert!(pq_checkpoint_events(&swarm, peers[3], "restart").await > 0);
+        assert_eq!(
+            pq_checkpoint_events(&swarm, peers[3], "state_sync_intent_reconciled").await,
+            1
+        );
     }
     for peer in &peers {
         let signed = pq_checkpoint_events(&swarm, *peer, "message_signed").await;
@@ -638,7 +700,12 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
     let restored = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
     let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
     println!("SimpleIT pinned checkpoint recovery version={target}, verified={anchored}, restored={restored}, skipped={skipped}");
-    assert!(anchored > 0 && restored > 0);
+    // After the DB commit the original repair was verified before exit.
+    // Require signing coverage from restart even if no further import ran.
+    if interruption != Some("consensus::simple_it::before_outbox") {
+        assert!(anchored > 0);
+    }
+    assert!(restored > 0);
     let expected = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_expected").await;
     let existing = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_existing").await;
     assert_eq!(restored + existing, expected);

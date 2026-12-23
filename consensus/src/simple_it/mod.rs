@@ -1087,6 +1087,11 @@ impl Engine {
                 .send(self.wire(r, Body::Probe(executed)), targets)
                 .await;
         }
+        let through = if round_stalled && self.journal.auth.is_some() {
+            self.repair.replay_through(r, &self.epoch.verifier)
+        } else {
+            r
+        };
         if let Some(source) = self.repair.request(root, executed, Instant::now()) {
             count("repair_requested");
             self.net
@@ -1097,7 +1102,7 @@ impl Engine {
         if !round_stalled {
             return;
         }
-        for (&k, slot) in self.slots.range(root + 1..=r) {
+        for (&k, slot) in self.slots.range(root + 1..=through) {
             if let Some(id) = slot.state.delivered {
                 if !slot.data.contains_key(&id) {
                     self.net
@@ -1108,6 +1113,17 @@ impl Engine {
         }
         if self.retry.is_multiple_of(4) {
             self.net.broadcast_without_self(self.wire(r, Body::Replay));
+            for k in (r..through).map(|round| round + 1) {
+                if self
+                    .slots
+                    .get(&k)
+                    .is_some_and(|s| s.state.disabled || s.state.delivered.is_some())
+                {
+                    continue;
+                }
+                self.net.broadcast_without_self(self.wire(k, Body::Replay));
+                count("tail_replay_requested");
+            }
             // A leader may extend a late safe parent that we skipped. A
             // current-round replay alone cannot restore that parent's READYs.
             if r > root + 1 {

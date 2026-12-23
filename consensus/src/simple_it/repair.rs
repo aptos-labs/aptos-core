@@ -4,6 +4,7 @@
 //! A tip advertisement is a scheduling hint. Only the existing proof and
 //! path verification can authorize importing data from the selected peer.
 use super::{Author, BTreeMap, Duration, Instant};
+use aptos_types::validator_verifier::ValidatorVerifier;
 
 // Allow six repair ticks for an archive read and a large network reply.
 // Requests can overlap after this delay since packets may disappear.
@@ -20,6 +21,25 @@ pub(super) struct Repair {
 impl Repair {
     pub(super) fn offer(&mut self, peer: Author, tip: u64) {
         self.offers.insert(peer, tip);
+    }
+
+    // In pinned mode the final rounds after a certified boundary may
+    // require live replay from the original voters. Pipeline a small number
+    // only when more than the fault budget advertises that much progress.
+    // This grants no voting credit and never advances a round.
+    pub(super) fn replay_through(&self, current: u64, verifier: &ValidatorVerifier) -> u64 {
+        let mut end = current;
+        for _ in 0..3 {
+            let ahead = self
+                .offers
+                .iter()
+                .filter_map(|(author, tip)| (*tip > end).then_some(author));
+            if verifier.check_voting_power(ahead, false).is_err() {
+                break;
+            }
+            end += 1;
+        }
+        end
     }
 
     pub(super) fn request(&mut self, root: u64, executed: u64, now: Instant) -> Option<Author> {
@@ -100,6 +120,23 @@ mod tests {
             }
         }
         panic!("honest source never tried");
+    }
+
+    #[test]
+    fn replay_lookahead_requires_distinct_relay_power_at_every_height() {
+        let (signers, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier(4, None, true);
+        let mut repair = Repair::default();
+        for _ in 0..3 {
+            repair.offer(signers[0].author(), u64::MAX);
+        }
+        assert_eq!(repair.replay_through(10, &verifier), 10);
+        repair.offer(signers[1].author(), 12);
+        assert_eq!(repair.replay_through(10, &verifier), 12);
+        assert_eq!(repair.replay_through(12, &verifier), 12);
+        repair.offer(signers[2].author(), u64::MAX);
+        assert_eq!(repair.replay_through(12, &verifier), 15);
+        assert_eq!(repair.replay_through(u64::MAX - 1, &verifier), u64::MAX);
     }
 
     #[test]

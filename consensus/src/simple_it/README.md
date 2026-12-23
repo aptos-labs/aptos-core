@@ -91,7 +91,7 @@ Checkpoint collection is asynchronous and does not gate new proposals.
 
 | Validator configuration | Identity check | Required for a history import |
 | --- | --- | --- |
-| No `consensus.simple_it_key_dir` | A new SLH key generated on startup, bound to the validator address, epoch and genesis ID by BLS | Signed execution proof. Any attached SLH certificate must also verify. |
+| No `consensus.simple_it_key_dir` | A new SLH key generated on startup, bound to the validator address, epoch and genesis ID by BLS | Replay requires an execution proof and verification of any attached SLH certificate. Fast sync requires both proofs. |
 | Pinned `consensus.simple_it_key_dir` | The same binding plus pinned checkpoint and message keys | Both the execution proof and SLH quorum over exactly the same LedgerInfo |
 
 ### Pinned mode
@@ -253,6 +253,14 @@ highest advertised tip with round-robin selection among remaining offers
 so a peer advertising an impossible height cannot monopolize a stalled
 root. Advertisements grant no authority to import a block.
 
+Pinned replicas may need direct votes for a suffix after the last available
+joint proof. When stalled, a replica can request replay of up to three
+additional rounds on the existing four-tick replay schedule. For each
+round it needs advertisements at or above that round from distinct peers
+with at least W − Q + 1 stake. It skips disabled or delivered rounds.
+A missing body still requires a delivered digest. Votes still count only
+from the original authenticated senders.
+
 A history reply starts at the requester's ordered ID. The receiver checks
 the full parent chain, proposer, payloads, timestamps and terminal proof.
 The memory cache and each archive reply cover at most 1,536 ordered blocks.
@@ -263,19 +271,40 @@ stored path data and the serialized reply must fit 32 MiB. A missing
 certified boundary within those limits can stall repair.
 
 A same-epoch repair spanning at least 50,000 ledger versions or 128 blocks
-can use state sync after the tip and ancestry pass validation. Shorter
+can use state sync only if both a BLS execution quorum and an SLH checkpoint
+certify the same non-ending LedgerInfo. The validator checks payloads in
+parallel and checks links in order before importing any block. Shorter
 segments, epoch-ending targets and paths missing the execution window use
-replay. Before aborting execution the actor saves the path and proof and
-builds the window. While running, it retries only that target and suspends
-voting until the committed LedgerInfo and accumulator match. An operation
-that never returns can stall epoch shutdown.
+ordinary replay. Unpinned validators may also replay a BLS-only segment.
+For large gaps a source prefers the latest joint proof it can serve, then
+can send a separately proven replay suffix of up to 32 blocks. If no joint
+proof is available it prefers a short replay segment. Pinned receivers
+require both proofs even on replay.
 
-Only a verified SLH target authorizes reconstruction of historical signing
-jobs. For each boundary the validator checks the committed block event,
-height, round, timestamp and ID, then reads the accumulator at the block's
-final version. One batch publishes all recovered jobs and clears the sync
-intent. A restart at the exact target can finish this step. Imports with
-only BLS evidence count missed boundaries in `state_sync_skipped_checkpoint`.
+Before aborting execution the actor saves the path, proof, certificate and
+sync intent. The intent covers the ordered but unexecuted prefix plus
+the incoming path, with a combined limit of 3,072 blocks. While running, the
+actor retries the same target with voting suspended. Missing or changed
+intent, inconsistent ancestry, uncovered checkpoints, and mismatches in
+the committed ledger or accumulator prevent a successful return. An
+operation that never returns can stall epoch shutdown.
+
+For each checkpoint boundary the validator checks the committed block
+event, height, round, timestamp and ID, then reads the accumulator at the
+block's final version. Existing statements must match. One batch publishes
+all newly recovered jobs and clears the intent. On restart with an intent,
+the node verifies both saved proofs and walks the saved path back to its
+committed tip. With no progress it clears the plan. At an intermediate
+tip it reconstructs only the committed prefix, leaving the rest to fresh
+repair. At the target it reconciles the whole range. An unrelated local
+tip stops startup. Physical rollback of both stores is outside this model.
+
+For completed repairs compare `state_sync_checkpoint_expected` with the
+sum of `state_sync_checkpoint_existing` and `state_sync_checkpoint_restored`.
+These process counters reset on restart. Timing histograms distinguish
+archive reads, proof verification, path checks, plan persistence, pipeline
+abort, transfer, restoration and replay submission. The sum across
+validators includes overlapping work and cannot measure the critical path.
 Report storage RPC bytes with consensus egress, since state sync shifts
 traffic between protocols.
 

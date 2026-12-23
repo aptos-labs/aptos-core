@@ -209,7 +209,8 @@ fn sync_covers_unexecuted_ordered_prefix() {
         (kani::any::<u64>(), kani::any::<u64>(), kani::any::<u64>());
     let result = rules::sync_range(executed, ordered, incoming);
     let end = u128::from(ordered) + u128::from(incoming);
-    let fits = end <= u128::from(executed) + u128::from(rules::MAX_SYNC_BLOCKS);
+    let fits = end <= u128::from(u64::MAX)
+        && end <= u128::from(executed) + u128::from(rules::MAX_SYNC_BLOCKS);
     assert_eq!(
         result.is_some(),
         ordered >= executed && incoming > 0 && fits

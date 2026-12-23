@@ -254,8 +254,8 @@ impl Journal {
                 && metadata.version() == latest.ledger_info().version(),
             "wrong execution accumulator"
         );
+        journal.recover_sync(ledger, epoch, (!fresh).then_some(latest.ledger_info()))?;
         if !fresh {
-            journal.complete_sync(ledger, latest.ledger_info())?;
             // A crash may separate AptosDB commit from outbox publication.
             // Only the exact committed proof may release staged statements.
             journal.finish_execution(&latest)?;
@@ -590,18 +590,129 @@ impl Journal {
             count > 0 && count <= super::rules::MAX_SYNC_BLOCKS,
             "invalid sync range"
         );
-        self.put(SYNC, 0, &(target, count))
+        ensure!(!target.ends_epoch(), "cannot fast sync an epoch boundary");
+        ensure!(
+            self.db.get::<Records>(&Key(SYNC, 0))?.is_none(),
+            "outstanding sync intent"
+        );
+        let mut batch = SchemaBatch::new();
+        batch.put::<Records>(&Key(SYNC, 0), &bcs::to_bytes(&(target, count))?)?;
+        self.publish(batch, &(SYNC, target, count))
     }
 
+    // On the live path, missing or changed intent must keep the actor in
+    // recovery. Only cold startup can legitimately have no plan.
     pub(crate) fn complete_sync(&self, db: &dyn DbReader, latest: &LedgerInfo) -> Result<()> {
+        let (target, len) = self
+            .read::<(LedgerInfo, u64)>(SYNC, 0)?
+            .context("missing live sync intent")?;
+        ensure!(target == *latest, "unexpected live sync target");
+        self.publish_sync_prefix(db, latest, len)
+    }
+
+    // Startup has already verified the committed ledger and accumulator.
+    // Verify the original anchor again before releasing jobs for its prefix.
+    fn recover_sync(
+        &self,
+        db: &dyn DbReader,
+        epoch: &EpochState,
+        latest: Option<&LedgerInfo>,
+    ) -> Result<()> {
         let Some((target, len)) = self.read::<(LedgerInfo, u64)>(SYNC, 0)? else {
             return Ok(());
         };
-        if target != *latest {
-            return Ok(());
+        let proof = self
+            .read::<LedgerInfoWithSignatures>(PROOF, target.round())?
+            .context("missing saved sync proof")?;
+        ensure!(
+            proof.ledger_info() == &target && target.epoch() == epoch.epoch,
+            "wrong saved sync proof"
+        );
+        proof.verify_signatures(&epoch.verifier)?;
+        self.read::<checkpoint::Certificate>(CHECKPOINT, target.round())?
+            .context("missing saved sync certificate")?
+            .verify(
+                &target,
+                epoch,
+                self.genesis.certified_block().id(),
+                &self.keys,
+            )?;
+        self.reconcile_sync(db, latest, &target, len)?;
+        count("state_sync_intent_reconciled");
+        Ok(())
+    }
+
+    fn reconcile_sync(
+        &self,
+        db: &dyn DbReader,
+        latest: Option<&LedgerInfo>,
+        target: &LedgerInfo,
+        len: u64,
+    ) -> Result<()> {
+        ensure!(
+            !target.ends_epoch() && (1..=rules::MAX_SYNC_BLOCKS).contains(&len),
+            "invalid saved sync range"
+        );
+        let (height, _) = self
+            .ordered(target.round())?
+            .context("missing saved sync tip")?;
+        let base = height
+            .checked_sub(len)
+            .context("invalid saved sync height")?;
+        let tip = latest.map_or(self.genesis.certified_block(), LedgerInfo::commit_info);
+        let mut round = target.round();
+        let mut id = target.consensus_block_id();
+        let mut h = height;
+        // Prove the local tip lies on the saved chain, including the case
+        // where no block transferred. Rounds may have gaps.
+        while round > tip.round() {
+            ensure!(h > base, "committed ledger behind sync base");
+            let (at, block) = self
+                .ordered(round)?
+                .context("missing saved sync ancestor")?;
+            let parent = block.quorum_cert().certified_block().round();
+            ensure!(
+                at == h && block.id() == id && block.epoch() == target.epoch() && parent < round,
+                "broken saved sync chain"
+            );
+            round = parent;
+            id = block.parent_id();
+            h -= 1;
         }
         ensure!(
-            !target.ends_epoch() && len > 0 && len <= super::rules::MAX_SYNC_BLOCKS,
+            round == tip.round() && id == tip.id(),
+            "committed tip outside sync ancestry"
+        );
+        if let Some(li) = latest {
+            let (at, _) = self
+                .ordered(round)?
+                .context("missing committed sync ancestor")?;
+            ensure!(
+                at == h
+                    && li.epoch() == target.epoch()
+                    && (if h == height {
+                        li == target
+                    } else {
+                        li.version() < target.version()
+                    }),
+                "wrong committed sync prefix"
+            );
+        } else {
+            ensure!(h == 0, "unexpected genesis during sync");
+        }
+        if h == base {
+            // No new commit. The ordinary repair loop can request a fresh
+            // segment. Do not publish any of the speculative suffix.
+            let mut batch = SchemaBatch::new();
+            batch.delete::<Records>(&Key(SYNC, 0))?;
+            return self.publish(batch, &(SYNC, target, 0u64));
+        }
+        self.publish_sync_prefix(db, latest.context("missing committed prefix")?, h - base)
+    }
+
+    fn publish_sync_prefix(&self, db: &dyn DbReader, target: &LedgerInfo, len: u64) -> Result<()> {
+        ensure!(
+            !target.ends_epoch() && (1..=rules::MAX_SYNC_BLOCKS).contains(&len),
             "invalid checkpoint repair range"
         );
         let (_, end, event) = db.get_block_info_by_version(target.version())?;
@@ -648,7 +759,7 @@ impl Journal {
                     HashValue::zero(),
                 );
                 ensure!(
-                    distance != 0 || li == target,
+                    distance != 0 || &li == target,
                     "checkpoint reconstruction mismatch"
                 );
                 if let Some(old) = self.read::<LedgerInfo>(LEDGER, r)? {
@@ -668,6 +779,14 @@ impl Journal {
             existing + scheduled == boundaries,
             "incomplete sync checkpoint coverage"
         );
+        // Retention is at least twice MAX_SYNC_BLOCKS. Pruning cannot
+        // touch this range. Do fallible maintenance before consuming the
+        // intent, so a retry can still authenticate the same target.
+        ensure!(
+            self.retain.is_none_or(|keep| keep > len),
+            "sync exceeds retention"
+        );
+        self.prune(target, PRUNE_STEP)?;
         batch.delete::<Records>(&Key(SYNC, 0))?;
         self.publish(batch, &(SYNC, target))?;
         for _ in 0..boundaries {
@@ -681,7 +800,7 @@ impl Journal {
             count("state_sync_checkpoint_restored");
         }
         self.wake.notify_one();
-        self.prune(latest, PRUNE_STEP)
+        Ok(())
     }
 
     pub(super) fn pending(&self, limit: usize) -> Result<Vec<LedgerInfo>> {
@@ -918,6 +1037,143 @@ mod tests {
         };
         assert_eq!(blocks.len(), 3);
         assert_eq!(*tip, proof(2));
+    }
+
+    struct SyncDb(Vec<LedgerInfo>);
+
+    impl DbReader for SyncDb {
+        fn get_block_info_by_version(
+            &self,
+            v: u64,
+        ) -> aptos_storage_interface::Result<(u64, u64, aptos_types::account_config::NewBlockEvent)>
+        {
+            let i = self.0.iter().position(|li| li.version() == v).unwrap();
+            self.get_block_info_by_height(i as u64 + 41)
+        }
+
+        fn get_block_info_by_height(
+            &self,
+            height: u64,
+        ) -> aptos_storage_interface::Result<(u64, u64, aptos_types::account_config::NewBlockEvent)>
+        {
+            let li = &self.0[(height - 41) as usize];
+            let event = aptos_types::account_config::NewBlockEvent::new(
+                Author::from_bytes(li.consensus_block_id().as_ref()).unwrap(),
+                li.epoch(),
+                li.round(),
+                height,
+                vec![],
+                Author::ONE,
+                vec![],
+                li.timestamp_usecs(),
+            );
+            Ok((li.version() - 1, li.version(), event))
+        }
+
+        fn get_accumulator_root_hash(
+            &self,
+            version: u64,
+        ) -> aptos_storage_interface::Result<HashValue> {
+            Ok(self
+                .0
+                .iter()
+                .find(|li| li.version() == version)
+                .unwrap()
+                .transaction_accumulator_hash())
+        }
+    }
+
+    #[test]
+    fn interrupted_sync_only_releases_committed_prefix() {
+        use aptos_consensus_types::common::Payload;
+        for committed in 0..=6 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut j = Journal::test(dir.path());
+            j.interval = 2;
+            let mut parent = (*j.genesis).clone();
+            let mut chain = vec![];
+            let mut db = SyncDb(vec![]);
+            for r in [2, 5, 7, 9, 10, 13] {
+                let b = Block::for_reliable_broadcast(BlockData::new_proposal(
+                    Payload::empty(false),
+                    Author::ONE,
+                    vec![],
+                    r,
+                    r,
+                    parent,
+                ));
+                parent = super::super::descriptor(&b, 4);
+                db.0.push(LedgerInfo::new(
+                    b.gen_block_info(HashValue::random(), 100 * r, None),
+                    HashValue::zero(),
+                ));
+                chain.push(b);
+            }
+            let target = &db.0[5];
+            j.save_path(0, chain.iter()).unwrap();
+            assert!(j.complete_sync(&db, target).is_err());
+            j.prepare_sync(target, 6).unwrap();
+            assert!(j.prepare_sync(&db.0[3], 4).is_err());
+            assert!(j.complete_sync(&db, &db.0[3]).is_err());
+            // A normal pipeline commit can win the race with abort.
+            if committed >= 2 {
+                let li = &db.0[1];
+                j.stage_execution(li, li).unwrap();
+                j.finish_execution(&LedgerInfoWithSignatures::new(
+                    li.clone(),
+                    AggregateSignature::empty(),
+                ))
+                .unwrap();
+            }
+            drop(j);
+            let mut j = Journal::test(dir.path());
+            j.interval = 2;
+            let latest = db.0[..committed].last();
+            // No saved execution signature or checkpoint. Never schedule on
+            // the strength of the intent alone.
+            assert!(j.recover_sync(&db, &EpochState::empty(), latest).is_err());
+            assert_eq!(j.pending(6).unwrap().len(), usize::from(committed >= 2));
+            assert_eq!(
+                j.read::<(LedgerInfo, u64)>(SYNC, 0).unwrap(),
+                Some((target.clone(), 6))
+            );
+            // Exercise the post-verification reconciliation step separately.
+            if committed > 0 {
+                let wrong = LedgerInfo::new(
+                    chain[committed - 1].gen_block_info(
+                        HashValue::random(),
+                        latest.unwrap().version(),
+                        None,
+                    ),
+                    HashValue::zero(),
+                );
+                assert!(j.reconcile_sync(&db, Some(&wrong), target, 6).is_err());
+            }
+            j.reconcile_sync(&db, latest, target, 6).unwrap();
+            let expected = db.0[..committed]
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(j.pending(6).unwrap(), expected);
+            assert!(j.read::<(LedgerInfo, u64)>(SYNC, 0).unwrap().is_none());
+            if committed < 6 {
+                j.prepare_sync(target, 6 - committed as u64).unwrap();
+                j.complete_sync(&db, target).unwrap();
+            }
+            assert_eq!(j.pending(6).unwrap(), vec![
+                db.0[1].clone(),
+                db.0[3].clone(),
+                db.0[5].clone()
+            ]);
+            assert!(j.complete_sync(&db, target).is_err());
+            drop(j);
+            let j = Journal::test(dir.path());
+            j.recover_sync(&db, &EpochState::empty(), Some(target))
+                .unwrap();
+            assert_eq!(j.pending(6).unwrap().len(), 3);
+        }
     }
 
     #[test]

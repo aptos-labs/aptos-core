@@ -47,9 +47,9 @@ can prevent progress indefinitely.
 
 | Check | Coverage | Boundary |
 | --- | --- | --- |
-| Kani in `kani.rs` | Eleven harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the state sync threshold, weighted thresholds and early proposal eligibility. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
+| Kani in `kani.rs` | Twelve harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the anchored state sync threshold and span, weighted thresholds and early proposal eligibility. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
 | Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
-| Z3 in `check.py` | 76 non-vacuous obligations including inductive counter invariants for arbitrary positive total stake, witness positions, pruning, pairwise disagreement, prefix and repair lemmas, persisted sends, local commit publication, outbox accounting and conditional progress. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
+| Z3 in `check.py` | 80 non-vacuous obligations including inductive counter invariants for arbitrary positive total stake, witness positions, pruning, pairwise disagreement, prefix and repair lemmas, persisted sends, local commit publication, outbox accounting and conditional progress. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
 | State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
 | Swarm tests | Real validator binaries, transactions, message drops and catch-up. Rotation, restart and pinned recovery tests compare transaction accumulator roots at a common version. | Finite runs cover particular schedules. A loss failpoint is weaker than arbitrary Byzantine behavior. |
 
@@ -112,8 +112,14 @@ the target while the old tree remains unusable. The next attempt can
 skip the transfer but must still pass the ledger and accumulator checks.
 The Z3 model checks these transitions, monotonicity and conditional
 activation given eventual success. It also checks that splitting a
-verified path preserves the number of checkpoint boundaries and the global index of a recovered block. These arithmetic checks assume the block events and accumulator API return the correct data.
-The Rust threshold check in Kani covers full-width versions and block counts.
+verified path preserves the number of checkpoint boundaries and the
+global index of a recovered block. For heights B ≤ L ≤ D ≤ T, the checks
+partition eligible jobs into the already published local range (B, L],
+the committed range restored on restart (L, D] and the remaining suffix
+(D, T]. The model assumes a contiguous ordered chain, correct identification
+of existing jobs, and accurate block events and accumulator reads. Kani
+checks the anchored threshold and overflow handling for the combined span
+of locally ordered and incoming blocks.
 
 These checks assume one pinned target, preserved voting locks, agreement
 on the authenticated chain, correct state sync and no rollback. They do
@@ -122,9 +128,12 @@ or that the async implementation maintains those assumptions. The long
 swarm test injects a failure before the first transfer and checks the
 accumulator after catch-up. It then rotates the omission and requires the
 returning voter to make progress and sign again. A separate execution proxy
-test injects notification and reset errors for the same target. The pinned restart test also stops a validator after a verified
-target and failed transfer, then compares common ledger roots on recovery.
-These tests do not model a mid-write crash.
+test injects notification and reset errors for the same target. Pinned
+restart tests interrupt the validator before transfer and after the database
+commit but before outbox publication. A journal test uses a real SchemaDB
+with a simulated ledger at every committed prefix of six blocks. It tests
+reconciliation after the proof checks separately. These tests do not
+model a mid-write crash.
 
 ## Progress argument and limits
 

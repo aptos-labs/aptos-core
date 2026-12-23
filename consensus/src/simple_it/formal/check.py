@@ -259,9 +259,48 @@ def state_sync():
     mid = (height + first) / interval
     end = (height + first + second) / interval
     prove(
-        "splitting a path preserves skipped checkpoint counts",
+        "splitting a path preserves checkpoint boundary counts",
         boundaries,
         z.And(mid >= start, end >= mid, (mid - start) + (end - mid) == end - start),
+    )
+
+    # A commit may win the race with pipeline abort. At restart only
+    # boundaries through the committed tip are eligible, once each.
+    base, local, durable, anchor, step = z.Ints("base local durable anchor step")
+    valid_prefix = z.And(
+        0 <= base, base <= local, local <= durable, durable <= anchor,
+        base < anchor, anchor - base <= 3072, step > 0,
+    )
+    old = local / step - base / step
+    publish = durable / step - local / step
+    later = anchor / step - durable / step
+    prove(
+        "a racing local commit and interrupted repair partition the outbox",
+        valid_prefix,
+        z.And(old >= 0, publish >= 0, later >= 0,
+              old + publish + later == anchor / step - base / step),
+    )
+    block = z.Int("candidate_height")
+    boundary = z.And(valid_prefix, base < block, block <= anchor, block % step == 0)
+    released = z.And(local < block, block <= durable)
+    prove(
+        "every checkpoint has exactly one owner across restart",
+        boundary,
+        z.PbEq([(block <= local, 1), (released, 1), (block > durable, 1)], 1),
+    )
+    prove(
+        "an interrupted sync cannot release the uncommitted suffix",
+        z.And(boundary, block > durable),
+        z.And(block > local, z.Not(released)),
+    )
+    # Descending an authenticated suffix subtracts one height per parent,
+    # independent of any skipped rounds.
+    walked = z.Int("walked")
+    prove(
+        "walking to the committed tip leaves exactly the executed prefix",
+        z.And(valid_prefix, walked == anchor - durable),
+        z.And(0 <= walked, walked <= 3072,
+              anchor - base - walked == durable - base),
     )
 
 
