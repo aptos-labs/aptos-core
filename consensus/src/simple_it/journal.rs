@@ -585,8 +585,12 @@ impl Journal {
 
     // This record is written only after the verified SLH checkpoint and
     // its full ordered ancestry are durable, before invoking state sync.
-    pub(super) fn prepare_sync(&self, target: &LedgerInfo, count: usize) -> Result<()> {
-        self.put(SYNC, 0, &(target, count as u64))
+    pub(super) fn prepare_sync(&self, target: &LedgerInfo, count: u64) -> Result<()> {
+        ensure!(
+            count > 0 && count <= super::rules::MAX_SYNC_BLOCKS,
+            "invalid sync range"
+        );
+        self.put(SYNC, 0, &(target, count))
     }
 
     pub(crate) fn complete_sync(&self, db: &dyn DbReader, latest: &LedgerInfo) -> Result<()> {
@@ -597,7 +601,7 @@ impl Journal {
             return Ok(());
         }
         ensure!(
-            !target.ends_epoch() && len > 0 && len <= HISTORY as u64,
+            !target.ends_epoch() && len > 0 && len <= super::rules::MAX_SYNC_BLOCKS,
             "invalid checkpoint repair range"
         );
         let (_, end, event) = db.get_block_info_by_version(target.version())?;
@@ -609,6 +613,10 @@ impl Journal {
         );
         let mut r = target.round();
         let mut expected = target.consensus_block_id();
+        let (height, _) = self.ordered(r)?.context("missing sync tip")?;
+        let base = height.checked_sub(len).context("invalid sync height")?;
+        let boundaries = height / self.interval - base / self.interval;
+        let mut existing = 0u64;
         let mut batch = SchemaBatch::new();
         let mut scheduled = 0;
         // Derive a checkpoint only from the exact block and the committed
@@ -617,7 +625,7 @@ impl Journal {
         for distance in 0..len {
             let (h, b) = self.ordered(r)?.context("missing sync ancestor")?;
             ensure!(
-                b.id() == expected && b.epoch() == target.epoch(),
+                b.id() == expected && b.epoch() == target.epoch() && h == height - distance,
                 "sync ancestry changed"
             );
             if h.is_multiple_of(self.interval) {
@@ -645,6 +653,7 @@ impl Journal {
                 );
                 if let Some(old) = self.read::<LedgerInfo>(LEDGER, r)? {
                     ensure!(old == li, "refusing conflicting checkpoint");
+                    existing += 1;
                 } else {
                     let bytes = bcs::to_bytes(&li)?;
                     batch.put::<Records>(&Key(LEDGER, r), &bytes)?;
@@ -655,8 +664,18 @@ impl Journal {
             expected = b.parent_id();
             r = b.quorum_cert().certified_block().round();
         }
+        ensure!(
+            existing + scheduled == boundaries,
+            "incomplete sync checkpoint coverage"
+        );
         batch.delete::<Records>(&Key(SYNC, 0))?;
         self.publish(batch, &(SYNC, target))?;
+        for _ in 0..boundaries {
+            count("state_sync_checkpoint_expected");
+        }
+        for _ in 0..existing {
+            count("state_sync_checkpoint_existing");
+        }
         for _ in 0..scheduled {
             count("scheduled");
             count("state_sync_checkpoint_restored");
@@ -723,13 +742,16 @@ impl Journal {
         self.put(PROOF, proof.commit_info().round(), proof)
     }
 
-    pub(super) fn segment(&self, after: u64, through: u64, budget: usize) -> Result<Option<Body>> {
+    // The optional suffix is a second, independently proven ordinary history
+    // message. No new wire type or cross-message trust is required.
+    pub(super) fn segments(&self, after: u64, through: u64, budget: usize) -> Result<Vec<Body>> {
         let mut iter = self.db.iter::<Records>()?;
         iter.seek(&Key(ORDER, after.checked_add(1).context("round overflow")?))?;
         let mut bytes = 0usize;
         let mut chain = vec![];
         let mut end = None;
         let mut anchored = None;
+        let mut replay = None;
         let mut parent = after;
         for item in iter.take(HISTORY) {
             let (Key(kind, r), value) = item?;
@@ -757,20 +779,35 @@ impl Journal {
                 if let Some(cert) = self.read::<checkpoint::Certificate>(CHECKPOINT, r)? {
                     anchored = Some((chain.len(), proof.clone(), Some(Box::new(cert))));
                 }
+                if chain.len() <= WINDOW as usize || replay.is_none() {
+                    replay = Some((chain.len(), proof.clone(), None));
+                }
                 end = Some((chain.len(), proof, None));
             }
         }
-        let selected = if self.keys.registry.is_some() {
+        let pinned = self.keys.registry.is_some();
+        let selected = if pinned {
             anchored
-        } else if through.saturating_sub(after) >= 64 {
-            anchored.or(end)
+        } else if through.saturating_sub(after) >= 64 || chain.len() > WINDOW as usize {
+            anchored.or(replay)
         } else {
-            end
+            end.clone()
         };
-        Ok(selected.map(|(len, proof, cert)| {
-            chain.truncate(len);
-            Body::History(chain, Box::new(proof), cert)
-        }))
+        let Some((len, proof, cert)) = selected else {
+            return Ok(vec![]);
+        };
+        let suffix = if !pinned && cert.is_some() {
+            end.filter(|(last, _, _)| *last > len && *last - len <= WINDOW as usize)
+        } else {
+            None
+        };
+        chain.truncate(suffix.as_ref().map_or(len, |(last, _, _)| *last));
+        let tail = chain.split_off(len);
+        let mut replies = vec![Body::History(chain, Box::new(proof), cert)];
+        if let Some((_, tip, _)) = suffix {
+            replies.push(Body::History(tail, Box::new(tip), None));
+        }
+        Ok(replies)
     }
 }
 
@@ -865,7 +902,7 @@ mod tests {
         journal.finish_execution(&proof(2)).unwrap();
         assert_eq!(journal.pending(3).unwrap(), ledgers[1..]);
         Arc::get_mut(&mut journal.keys).unwrap().registry = Some(BTreeMap::new());
-        assert!(journal.segment(0, 7, 1).unwrap().is_none());
+        assert!(journal.segments(0, 7, 1).unwrap().is_empty());
         // The archive selects a boundary. Certificate validation is done by
         // the receiver and independently exercised by the checkpoint tests.
         journal
@@ -875,7 +912,8 @@ mod tests {
                 &checkpoint::Certificate::test(ledgers[2].clone()),
             )
             .unwrap();
-        let Some(Body::History(blocks, tip, Some(_))) = journal.segment(0, 7, 1).unwrap() else {
+        let Some(Body::History(blocks, tip, Some(_))) = journal.segments(0, 7, 1).unwrap().pop()
+        else {
             panic!("missing pinned boundary beyond soft budget");
         };
         assert_eq!(blocks.len(), 3);
@@ -984,14 +1022,78 @@ mod tests {
             HashValue::zero(),
         );
         assert!(j.stage_execution(&conflict, &conflict).is_err());
-        let Some(Body::History(blocks, tip, None)) =
-            j.segment(0, HISTORY as u64 + 10, 16_000_000).unwrap()
+        let Some(Body::History(blocks, tip, None)) = j
+            .segments(0, HISTORY as u64 + 10, 16_000_000)
+            .unwrap()
+            .pop()
         else {
             panic!("missing archived boundary")
         };
         assert_eq!(blocks.len(), HISTORY);
         assert_eq!(blocks[0].round(), 1);
         assert_eq!(*tip, proof);
-        assert!(j.segment(0, 10, 16_000_000).unwrap().is_none());
+        assert!(j.segments(0, 10, 16_000_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archived_suffix_is_independent_bounded_and_never_sent_to_pinned_nodes() {
+        use aptos_consensus_types::common::Payload;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::test(dir.path());
+        let mut parent = (*journal.genesis).clone();
+        let mut chain = vec![];
+        for r in 1..=100 {
+            let block = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                r,
+                r,
+                parent,
+            ));
+            parent = super::super::descriptor(&block, 4);
+            let li = LedgerInfo::new(
+                block.gen_block_info(HashValue::random(), 6000 * r, None),
+                HashValue::zero(),
+            );
+            journal
+                .proof(&LedgerInfoWithSignatures::new(
+                    li,
+                    AggregateSignature::empty(),
+                ))
+                .unwrap();
+            chain.push(block);
+        }
+        journal.save_path(0, chain.iter()).unwrap();
+        let replies = journal.segments(0, 100, usize::MAX).unwrap();
+        assert!(
+            matches!(&replies[..], [Body::History(path, _, None)] if path.len() == WINDOW as usize)
+        );
+        let li = journal
+            .read::<LedgerInfoWithSignatures>(PROOF, 64)
+            .unwrap()
+            .unwrap();
+        journal
+            .put(
+                CHECKPOINT,
+                64,
+                &checkpoint::Certificate::test(li.ledger_info().clone()),
+            )
+            .unwrap();
+        let replies = journal.segments(0, 96, usize::MAX).unwrap();
+        let [Body::History(prefix, proof, Some(_)), Body::History(tail, last, None)] = &replies[..]
+        else {
+            panic!("expected two proven segments")
+        };
+        assert_eq!(prefix.len(), 64);
+        assert_eq!(proof.commit_info().id(), chain[63].id());
+        assert_eq!(tail.len(), WINDOW as usize);
+        assert_eq!(tail[0].parent_id(), proof.commit_info().id());
+        assert_eq!(last.commit_info().id(), chain[95].id());
+        assert_eq!(journal.segments(0, 97, usize::MAX).unwrap().len(), 1);
+        Arc::get_mut(&mut journal.keys).unwrap().registry = Some(BTreeMap::new());
+        let replies = journal.segments(0, 96, usize::MAX).unwrap();
+        assert!(matches!(&replies[..], [Body::History(path, _, Some(_))] if path.len() == 64));
+        assert!(journal.segments(64, 96, usize::MAX).unwrap().is_empty());
     }
 }

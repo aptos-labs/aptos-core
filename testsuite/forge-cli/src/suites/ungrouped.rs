@@ -666,6 +666,32 @@ impl NetworkTest for ReportRecovery {
                 "missing {name} events"
             );
         }
+        let value = |key: &str| events.get(key).copied().unwrap_or_default();
+        anyhow::ensure!(
+            value("state_sync_skipped_checkpoint") == 0.0
+                && value("state_sync_checkpoint_expected")
+                    == value("state_sync_checkpoint_existing")
+                        + value("state_sync_checkpoint_restored")
+                && (value("state_synced") == 0.0
+                    || value("checkpoint_verified_repair") >= value("state_synced")),
+            "incomplete Simple-IT checkpoint coverage"
+        );
+        for suffix in ["sum", "count"] {
+            let query = format!(
+                r#"sum by (phase) (aptos_consensus_simple_it_repair_seconds_{suffix}{{role="validator"}})"#
+            );
+            let data = swarm.read().await.query_metrics(&query, None, None).await?;
+            let samples: std::collections::BTreeMap<_, _> = data
+                .as_instant()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|s| Some((s.metric().get("phase")?.clone(), s.sample().value())))
+                .collect();
+            ctx.report_text(format!(
+                "Simple-IT repair phase seconds {suffix}={samples:?}"
+            ))
+            .await;
+        }
         let optimistic = events
             .get("optimistic_proposal")
             .is_some_and(|value| *value > 0.0);

@@ -55,6 +55,7 @@ use aptos_types::{
     },
 };
 use futures::channel::oneshot;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -84,6 +85,12 @@ impl crate::liveness::proposal_status_tracker::TOptQSPullParamsProvider for Prov
 pub(crate) type Inbox = mpsc::Sender<(Author, Message)>;
 const HISTORY: usize = 1536;
 const WINDOW: u64 = 32;
+
+pub(crate) fn repair_timer(phase: &'static str) -> aptos_metrics_core::HistogramTimer {
+    crate::counters::SIMPLE_IT_REPAIR_SECONDS
+        .with_label_values(&[phase])
+        .start_timer()
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -172,7 +179,6 @@ enum Evidence {
 }
 
 struct SyncPlan {
-    anchored: bool,
     root: RootInfo,
     window: Vec<Block>,
     path: Vec<Block>,
@@ -714,18 +720,29 @@ impl Engine {
         tokio::spawn(async move {
             let _permit = permit;
             let reader = journal.clone();
-            match tokio::task::spawn_blocking(move || reader.segment(after, round, budget)).await {
-                Ok(Ok(Some(body @ Body::History(..)))) => {
-                    let Body::History(_, ref proof, _) = body else {
-                        unreachable!()
-                    };
-                    let msg = Message::wire(&journal, epoch, proof.commit_info().round(), body);
-                    if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
+            match tokio::task::spawn_blocking(move || {
+                let _timer = repair_timer("archive_read");
+                reader.segments(after, round, budget)
+            })
+            .await
+            {
+                Ok(Ok(replies)) => {
+                    for (i, body) in replies.into_iter().enumerate() {
+                        let Body::History(_, ref proof, _) = body else {
+                            unreachable!()
+                        };
+                        let msg = Message::wire(&journal, epoch, proof.commit_info().round(), body);
+                        if !bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
+                            count("archive_oversize");
+                            break;
+                        }
+                        if i > 0 {
+                            count("archive_tail");
+                        }
                         count("archive_served");
                         net.send(msg, vec![peer]).await;
                     }
                 },
-                Ok(Ok(_)) => {},
                 _ => count("archive_error"),
             }
         });
@@ -747,13 +764,13 @@ impl Engine {
                 && chain[0].parent_id() == root.id(),
             "stale history"
         );
+        let proof_timer = repair_timer("proof");
         proof.verify_signatures(&self.epoch.verifier)?;
         ensure!(
             certificate.is_some() || self.journal.keys.registry.is_none(),
             "missing required SLH checkpoint"
         );
-        let anchored = certificate.is_some();
-        if let Some(cert) = certificate {
+        let certificate = if let Some(cert) = certificate {
             let epoch = self.epoch.clone();
             let keys = self.journal.keys.clone();
             let genesis = self.genesis.certified_block().id();
@@ -763,50 +780,76 @@ impl Engine {
                 Ok::<_, anyhow::Error>(cert)
             })
             .await??;
-            self.journal.put(journal::CHECKPOINT, tip.round(), &cert)?;
-            count("checkpoint_verified_repair");
-        }
+            Some(cert)
+        } else {
+            None
+        };
+        drop(proof_timer);
+        let validate_timer = repair_timer("validate_path");
         let mut expected = self
             .parent(root.round())
             .ok_or_else(|| anyhow::anyhow!("missing root"))?;
-        let mut blocks = Vec::with_capacity(chain.len());
-        for data in chain {
+        // Independent payload checks may run in parallel. Preserve input
+        // order and check every parent link before publishing any result.
+        let blocks = chain
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|data| self.validate(data.round(), data, Evidence::CertifiedPath))
+            .collect::<Result<Vec<_>>>()?;
+        for block in &blocks {
             ensure!(
-                data.quorum_cert() == expected.as_ref(),
+                block.quorum_cert() == expected.as_ref(),
                 "history link mismatch"
             );
-            let block = self.validate(data.round(), data, Evidence::CertifiedPath)?;
-            ensure!(Self::due(&block), "history timestamp ahead of local clock");
-            expected = Arc::new(self.descriptor(&block));
-            blocks.push(block);
+            ensure!(Self::due(block), "history timestamp ahead of local clock");
+            expected = Arc::new(self.descriptor(block));
         }
         ensure!(
             expected.certified_block().match_ordered_only(tip),
             "history not covered by proof"
         );
+        drop(validate_timer);
+        let anchored = certificate.is_some();
+        if let Some(cert) = certificate {
+            self.journal.put(journal::CHECKPOINT, tip.round(), &cert)?;
+            count("checkpoint_verified_repair");
+        }
         if rules::use_state_sync(
             self.store.highest_commit_cert().commit_info().version(),
             tip.version(),
             blocks.len(),
             proof.ledger_info().ends_epoch(),
+            anchored,
         ) {
+            // Include ordered ancestors that the pipeline will abort. An
+            // overlapping local commit is safe because publication is idempotent.
+            let committed = self.store.commit_root();
+            let executed_height = if committed.round() == 0 {
+                0
+            } else {
+                let (h, b) = self
+                    .journal
+                    .ordered(committed.round())?
+                    .ok_or_else(|| anyhow::anyhow!("missing committed prefix"))?;
+                ensure!(b.id() == committed.id(), "wrong committed prefix");
+                h
+            };
+            let span = rules::sync_range(executed_height, self.height, blocks.len() as u64);
             // Missing window ancestry is still safe to replay before abort.
-            if let Ok((root, window)) =
+            if let (Some(span), Ok((root, window))) = (
+                span,
                 self.store
-                    .simple_it_window(&proof, (*expected).clone(), &blocks)
-            {
+                    .simple_it_window(&proof, (*expected).clone(), &blocks),
+            ) {
+                let _timer = repair_timer("persist_plan");
                 self.journal
                     .save_path(self.height, blocks.iter())
                     .expect("cannot sync without durable path");
                 self.journal
                     .proof(&proof)
                     .expect("cannot sync without durable execution certificate");
-                if anchored {
-                    self.journal
-                        .prepare_sync(proof.ledger_info(), blocks.len())?;
-                }
+                self.journal.prepare_sync(proof.ledger_info(), span)?;
                 self.sync_plan = Some(SyncPlan {
-                    anchored,
                     root,
                     window,
                     path: blocks,
@@ -815,6 +858,7 @@ impl Engine {
             }
             count("sync_window_unavailable");
         }
+        let _timer = repair_timer("replay_submit");
         for block in &blocks {
             self.insert(block).await?;
         }
@@ -831,19 +875,10 @@ impl Engine {
         Ok(())
     }
 
-    fn finish_sync(&mut self, plan: SyncPlan, interval: u64) {
+    fn finish_sync(&mut self, plan: SyncPlan) {
         let proof = plan.root.commit_cert.ledger_info();
         let tip = proof.commit_info().round();
-        // Only a verified SLH checkpoint authorizes historical signing.
-        // Forge compatibility mode can also import a BLS-only segment.
-
-        let before = self.height / interval;
         self.record_path(plan.path.into_iter(), tip, "state_synced_blocks");
-        if !plan.anchored {
-            for _ in before..self.height / interval {
-                count("state_sync_skipped_checkpoint");
-            }
-        }
         // The rebuilt tree no longer contains speculative descendants.
         // Revalidate and reinsert them in drive(). Keep all send locks.
         for (_, slot) in self
@@ -1126,15 +1161,7 @@ impl Engine {
                 self.lookahead.cancel();
                 if let Err(e) = self
                     .store
-                    .sync_simple_it(
-                        &plan.root,
-                        &plan.window,
-                        if plan.anchored {
-                            Some(self.journal.clone())
-                        } else {
-                            None
-                        },
-                    )
+                    .sync_simple_it(&plan.root, &plan.window, self.journal.clone())
                     .await
                 {
                     count("state_sync_retry");
@@ -1148,7 +1175,7 @@ impl Engine {
                         _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
                     }
                 }
-                self.finish_sync(plan, interval);
+                self.finish_sync(plan);
             }
             let deadline = self.timeout_deadline();
             tokio::select! {

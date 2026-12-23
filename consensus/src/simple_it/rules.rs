@@ -103,8 +103,18 @@ pub fn decision_matches(
 
 /// The caller first verifies the full path, terminal execution certificate
 /// and execution window. Small gaps are cheaper to re-execute.
-pub fn use_state_sync(local: u64, target: u64, blocks: usize, ends_epoch: bool) -> bool {
-    !ends_epoch && target > local && blocks > 0 && (target - local >= 50_000 || blocks >= 128)
+pub fn use_state_sync(
+    local: u64,
+    target: u64,
+    blocks: usize,
+    ends_epoch: bool,
+    anchored: bool,
+) -> bool {
+    anchored
+        && !ends_epoch
+        && target > local
+        && blocks > 0
+        && (target - local >= 50_000 || blocks >= 128)
 }
 
 /// One-round speculation is only a permission to start reliable broadcast.
@@ -124,4 +134,33 @@ pub fn can_announce_child(
         && !disabled
         && matching_ready
         && child_free
+}
+
+// Bound the local unexecuted prefix plus one incoming segment.
+pub const MAX_SYNC_BLOCKS: u64 = 3072;
+
+pub fn sync_range(executed: u64, ordered: u64, incoming: u64) -> Option<u64> {
+    let gap = ordered.checked_sub(executed)?;
+    let len = gap.checked_add(incoming)?;
+    (incoming > 0 && len <= MAX_SYNC_BLOCKS).then_some(len)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn sync_requires_a_checkpoint_and_includes_interrupted_execution() {
+        for anchored in [false, true] {
+            assert_eq!(use_state_sync(1, 50_001, 1, false, anchored), anchored);
+            assert_eq!(use_state_sync(1, 2, 128, false, anchored), anchored);
+            assert!(!use_state_sync(1, 50_000, 127, false, anchored));
+            assert!(!use_state_sync(1, 50_001, 128, true, anchored));
+        }
+        assert_eq!(sync_range(20, 25, 140), Some(145));
+        assert_eq!(sync_range(25, 25, 140), Some(140));
+        assert_eq!(sync_range(25, 24, 140), None);
+        assert_eq!(sync_range(0, u64::MAX, 1), None);
+        assert_eq!(sync_range(0, MAX_SYNC_BLOCKS, 1), None);
+    }
 }

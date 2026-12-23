@@ -147,11 +147,12 @@ fn weighted_thresholds_match_execution() {
 fn sync_only_forward_within_one_epoch() {
     let (local, target) = (kani::any::<u64>(), kani::any::<u64>());
     let (count, ends) = (kani::any::<usize>(), kani::any::<bool>());
-    let sync = rules::use_state_sync(local, target, count, ends);
+    let anchored = kani::any();
+    let sync = rules::use_state_sync(local, target, count, ends, anchored);
     let gap = u128::from(target).saturating_sub(u128::from(local));
     assert_eq!(
         sync,
-        !ends && count > 0 && gap > 0 && (gap >= 50_000 || count >= 128)
+        anchored && !ends && count > 0 && gap > 0 && (gap >= 50_000 || count >= 128)
     );
 }
 
@@ -199,5 +200,22 @@ fn early_announcement_never_votes_the_child() {
         assert!(!sent.record(Action::Commit, false));
         assert!(sent.record(Action::Timeout, false));
         assert!(!sent.record(Action::Commit, true));
+    }
+}
+
+#[kani::proof]
+fn sync_covers_unexecuted_ordered_prefix() {
+    let (executed, ordered, incoming) =
+        (kani::any::<u64>(), kani::any::<u64>(), kani::any::<u64>());
+    let result = rules::sync_range(executed, ordered, incoming);
+    let end = u128::from(ordered) + u128::from(incoming);
+    let fits = end <= u128::from(executed) + u128::from(rules::MAX_SYNC_BLOCKS);
+    assert_eq!(
+        result.is_some(),
+        ordered >= executed && incoming > 0 && fits
+    );
+    if let Some(len) = result {
+        assert_eq!(u128::from(executed) + u128::from(len), end);
+        assert!(len >= incoming);
     }
 }

@@ -1717,3 +1717,14 @@ pub static TRUSTED_SETUP_NUM_ROUNDS: Lazy<IntGauge> = Lazy::new(|| {
     )
     .unwrap()
 });
+
+#[cfg(feature = "simple-it")]
+pub(crate) static SIMPLE_IT_REPAIR_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    register_histogram_vec!(
+        "aptos_consensus_simple_it_repair_seconds",
+        "Time spent in each Simple-IT recovery phase, including failed attempts",
+        &["phase"],
+        exponential_buckets(0.001, 2.0, 18).unwrap()
+    )
+    .unwrap()
+});

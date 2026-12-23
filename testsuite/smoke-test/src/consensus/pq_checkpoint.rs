@@ -329,7 +329,13 @@ async fn simple_it_isolation(extra_delay: Duration) {
         let restored =
             pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
         let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
-        assert!(restored + skipped >= synced / 8);
+        let expected =
+            pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_expected").await;
+        let existing =
+            pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_existing").await;
+        assert_eq!(skipped, 0);
+        assert!(expected >= synced / 8);
+        assert_eq!(restored + existing, expected);
         println!("SimpleIT checkpoint repair restored={restored}, skipped={skipped}");
         // Rotate the omission. With three reachable validators, every new
         // quorum needs the peer whose execution tree was just rebuilt.
@@ -633,6 +639,9 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
     let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
     println!("SimpleIT pinned checkpoint recovery version={target}, verified={anchored}, restored={restored}, skipped={skipped}");
     assert!(anchored > 0 && restored > 0);
+    let expected = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_expected").await;
+    let existing = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_existing").await;
+    assert_eq!(restored + existing, expected);
     assert_eq!(skipped, 0);
     assert_eq!(
         pq_checkpoint_events(&swarm, peers[3], "vote_invalid").await,

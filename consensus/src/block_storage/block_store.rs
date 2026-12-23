@@ -673,7 +673,7 @@ impl BlockStore {
         &self,
         root: &RootInfo,
         window: &[Block],
-        checkpoint_journal: Option<Arc<crate::simple_it::Journal>>,
+        checkpoint_journal: Arc<crate::simple_it::Journal>,
     ) -> anyhow::Result<()> {
         let proof = root.commit_cert.ledger_info();
         let target = proof.ledger_info();
@@ -686,8 +686,13 @@ impl BlockStore {
                 s.lock().resume();
             }
         }
+        let abort_timer = crate::simple_it::repair_timer("abort_pipeline");
         self.abort_pipeline_for_state_sync().await;
+        drop(abort_timer);
+        let transfer_timer = crate::simple_it::repair_timer("sync_to_target");
         self.execution_client.sync_to_target(proof.clone()).await?;
+        drop(transfer_timer);
+        let _timer = crate::simple_it::repair_timer("restore_and_rebuild");
         let db = self.storage.aptos_db();
         // Different valid signer subsets may certify the same statement.
         ensure!(
@@ -700,11 +705,9 @@ impl BlockStore {
                 && metadata.accu_hash == target.commit_info().executed_state_id(),
             "synced accumulator mismatch"
         );
-        if let Some(journal) = checkpoint_journal {
-            let ledger = target.clone();
-            tokio::task::spawn_blocking(move || journal.complete_sync(db.as_ref(), &ledger))
-                .await??;
-        }
+        let ledger = target.clone();
+        tokio::task::spawn_blocking(move || checkpoint_journal.complete_sync(db.as_ref(), &ledger))
+            .await??;
         self.rebuild(root.clone(), metadata, window.to_vec(), vec![])
             .await;
         Ok(())
