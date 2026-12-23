@@ -1251,13 +1251,16 @@ fn pretty_print_closure(
     write!(f, "(")?;
     let mut iter_captured = captured.iter();
     let mut first = true;
-    for i in 0..mask.max_captured().unwrap_or_default() {
+    for param_idx in 0..mask
+        .max_captured()
+        .map_or(0, |max_captured| max_captured + 1)
+    {
         if first {
             first = false
         } else {
             write!(f, ", ")?
         }
-        if mask.is_captured(i) {
+        if mask.is_captured(param_idx) {
             if let Some(val) = iter_captured.next() {
                 pretty_print_value(f, val, indent)?
             } else {

@@ -150,31 +150,12 @@ impl ClosureMask {
 
     /// Return the max index of captured argument, or None if none is captured.
     pub fn max_captured(&self) -> Option<usize> {
-        if self.0 == 0 {
-            return None;
-        }
-        let mut i = 0;
-        let mut mask = self.0;
-        loop {
-            mask >>= 1;
-            if mask == 0 {
-                return Some(i);
-            }
-            i += 1
-        }
+        self.0.checked_ilog2().map(|bit_idx| bit_idx as usize)
     }
 
     /// Return the # of captured arguments in the mask
     pub fn captured_count(&self) -> u16 {
-        let mut i = 0;
-        let mut mask = self.0;
-        while mask != 0 {
-            if mask & 0x1 != 0 {
-                i += 1
-            }
-            mask >>= 1;
-        }
-        i
+        self.0.count_ones() as u16
     }
 
     /// Given a vector of captured arguments (converted into strings), formats them as a vector of
@@ -240,6 +221,21 @@ mod closure_mask_tests {
                 .copied()
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn max_captured_and_captured_count_test() {
+        for (bits, max_captured, captured_count) in [
+            (0, None, 0),
+            (1, Some(0), 1),
+            (0b1010, Some(3), 2),
+            (1 << 63, Some(63), 1),
+            (u64::MAX, Some(63), 64),
+        ] {
+            let mask = ClosureMask::new(bits);
+            assert_eq!(mask.max_captured(), max_captured, "mask {bits:#b}");
+            assert_eq!(mask.captured_count(), captured_count, "mask {bits:#b}");
+        }
     }
 }
 
