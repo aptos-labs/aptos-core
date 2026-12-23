@@ -199,8 +199,10 @@ impl Certificate {
             ledger: target.clone(),
         }
         .hash();
-        let quorum = epoch.verifier.len() * 2 / 3 + 1;
-        ensure!(self.shares.len() == quorum, "wrong checkpoint quorum");
+        ensure!(
+            !self.shares.is_empty() && self.shares.len() <= epoch.verifier.len(),
+            "wrong checkpoint size"
+        );
         let mut authors = BTreeSet::new();
         for s in &self.shares {
             ensure!(
@@ -219,12 +221,28 @@ pub(super) enum Event {
     Receive(Author, u64, Share),
 }
 
-pub(super) fn collectors(peers: &[Author], round: u64) -> Vec<Author> {
+pub(super) fn collectors(
+    peers: &[Author],
+    verifier: &aptos_types::validator_verifier::ValidatorVerifier,
+    round: u64,
+) -> Vec<Author> {
     let n = peers.len();
-    let start = round as usize % n;
-    (0..=n / 3)
-        .map(|i| peers[super::rules::collector(start, i, n)])
-        .collect()
+    let start = (round % n as u64) as usize;
+    let mut selected = vec![];
+    let mut power = 0u128;
+    for i in 0..n {
+        let peer = peers[super::rules::collector(start, i, n)];
+        power += u128::from(
+            verifier
+                .get_voting_power(&peer)
+                .expect("validated committee"),
+        );
+        selected.push(peer);
+        if super::rules::relay(power, verifier.total_voting_power(), true) {
+            break;
+        }
+    }
+    selected
 }
 
 pub(super) async fn run(
@@ -238,7 +256,7 @@ pub(super) async fn run(
 ) {
     let author = net.author();
     let peers = epoch.verifier.get_ordered_account_addresses();
-    let quorum = 2 * peers.len() / 3 + 1;
+
     let epoch_number = epoch.epoch;
     // SLH-DSA is stateless. Share one immutable epoch key across three
     // blocking jobs. Queue digests only and retain a whole catch-up window.
@@ -266,8 +284,11 @@ pub(super) async fn run(
     let mut votes: BTreeMap<u64, HashMap<Author, Share>> = BTreeMap::new();
     let restore = journal.clone();
     let committee = peers.clone();
+    let verifier = epoch.verifier.clone();
     let prior = tokio::task::spawn_blocking(move || {
-        restore.unfinished_shares(retained, |r| collectors(&committee, r).contains(&author))
+        restore.unfinished_shares(retained, |r| {
+            collectors(&committee, &verifier, r).contains(&author)
+        })
     })
     .await
     .expect("checkpoint recovery task failed")
@@ -328,7 +349,7 @@ pub(super) async fn run(
                 let share = Share { identity: identity.clone(), binding: binding.clone(), digest, signature };
                 journal.complete(round,&share).expect("checkpoint outbox completion failed");
                 count("signed");
-                let recipients = collectors(&peers,round);
+                let recipients = collectors(&peers,&epoch.verifier,round);
                 net.send(Message::wire(epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
                          recipients.iter().copied().filter(|p| *p!=author).collect()).await;
                 if recipients.contains(&author) && !certified.contains(&round) {
@@ -339,7 +360,7 @@ pub(super) async fn run(
             event = rx.recv() => match event {
                 None => break,
                 Some(Event::Receive(peer,r,share)) => {
-                    if !collectors(&peers,r).contains(&author) || certified.contains(&r)
+                    if !collectors(&peers,&epoch.verifier,r).contains(&author) || certified.contains(&r)
                         ||votes.get(&r).is_some_and(|v|v.contains_key(&peer)){continue;}
                     let verifier = epoch.clone();
                     let keys = journal.keys.clone();
@@ -353,20 +374,33 @@ pub(super) async fn run(
             }
         };
         if let Some(shares) = votes.get(&r) {
-            if shares.len() >= quorum && !certified.contains(&r) {
+            if !certified.contains(&r)
+                && epoch
+                    .verifier
+                    .check_voting_power(shares.keys(), true)
+                    .is_ok()
+            {
                 if let Ok(Some(ledger)) = journal.read::<LedgerInfo>(super::journal::LEDGER, r) {
                     let d = SimpleItCheckpoint {
                         genesis,
                         ledger: ledger.clone(),
                     }
                     .hash();
-                    let matching: Vec<_> = shares
-                        .values()
-                        .filter(|s| s.digest == d)
-                        .take(quorum)
-                        .cloned()
-                        .collect();
-                    if matching.len() == quorum {
+                    let mut power = 0u128;
+                    let mut matching = vec![];
+                    for (peer, share) in shares.iter().filter(|(_, s)| s.digest == d) {
+                        power += u128::from(
+                            epoch
+                                .verifier
+                                .get_voting_power(peer)
+                                .expect("verified signer"),
+                        );
+                        matching.push(share.clone());
+                        if power >= epoch.verifier.quorum_voting_power() {
+                            break;
+                        }
+                    }
+                    if power >= epoch.verifier.quorum_voting_power() {
                         let cert = Certificate {
                             ledger,
                             shares: matching,
@@ -559,6 +593,44 @@ mod tests {
             .put(super::super::journal::CHECKPOINT, 33, &cert)
             .unwrap();
         assert!(journal.unfinished_shares(10, |_| true).unwrap().is_empty());
+        use aptos_types::validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier};
+        let weighted = |powers: [u64; 4]| {
+            EpochState::new(
+                7,
+                ValidatorVerifier::new(
+                    validators
+                        .iter()
+                        .zip(powers)
+                        .map(|(v, power)| {
+                            ValidatorConsensusInfo::new(v.author(), v.public_key(), power)
+                        })
+                        .collect(),
+                ),
+            )
+        };
+        let heavy = weighted([4, 4, 1, 1]);
+        let light = weighted([1, 1, 1, 7]);
+        let mut pair = cert.clone();
+        pair.shares.truncate(2);
+        pair.verify(&ledger, &heavy, genesis, &keys).unwrap();
+        assert!(pair.verify(&ledger, &epoch, genesis, &keys).is_err());
+        assert!(cert.verify(&ledger, &light, genesis, &keys).is_err());
+        let peers = light.verifier.get_ordered_account_addresses();
+        for r in 1..=4 {
+            let selected = collectors(&peers, &light.verifier, r);
+            assert_eq!(
+                selected.len(),
+                selected.iter().collect::<BTreeSet<_>>().len()
+            );
+            assert!(light
+                .verifier
+                .check_voting_power(selected.iter(), false)
+                .is_ok());
+            assert!(light
+                .verifier
+                .check_voting_power(selected[..selected.len() - 1].iter(), false)
+                .is_err());
+        }
         let mut bad = cert.clone();
         bad.shares[1] = bad.shares[0].clone();
         assert!(bad.verify(&ledger, &epoch, genesis, &keys).is_err());

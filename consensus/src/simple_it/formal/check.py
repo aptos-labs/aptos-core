@@ -3,7 +3,7 @@
 
 """Inductive obligations for the Simple-IT protocol. Requires z3-solver.
 
-Each counter counts *honest senders*, not packets. A Byzantine sender may
+Each counter sums the stake of distinct honest senders. A Byzantine sender may
 contribute to every competing value independently. No fairness is needed for
 safety. Liveness checks are conditional on the hypotheses in README.md.
 """
@@ -12,10 +12,12 @@ from typing import NamedTuple
 
 import z3 as z
 
-f, b = z.Ints("f b")
-n = 3 * f + 1
-h, q = n - b, 2 * f + 1
-domain = z.And(f >= 1, b >= 0, b <= f)
+# n is total voting power. Include all three residues, even a total
+# divisible by three. f is the largest admissible Byzantine power.
+n, b = z.Ints("total_power faulty_power")
+q = (2 * n) / 3 + 1
+h, f = n - b, n - q
+domain = z.And(n >= 1, b >= 0, b <= f)
 checked = 0
 
 
@@ -69,18 +71,21 @@ def safety():
     # reordering and changes to Byzantine messages alone are stutter steps.
     # Enabling whenever a threshold could be seen overapproximates delivery.
     # The local send guard and the authenticated sender sets impose capacity.
+    weight = z.Int("sender_power")
     steps = {
-        "ex": s.ex + s.ey < h,
-        "ey": s.ex + s.ey < h,
-        "rx": z.And(s.rx + s.ry < h, z.Or(s.ex + b >= q, s.rx + b > f)),
-        "ry": z.And(s.rx + s.ry < h, z.Or(s.ey + b >= q, s.ry + b > f)),
-        "commit": s.commit + s.timeout < h,
-        "timeout": s.commit + s.timeout < h,
-        "accept": z.And(s.accept < h, z.Or(s.timeout + b >= q, s.accept + b > f)),
+        "ex": s.ex + s.ey + weight <= h,
+        "ey": s.ex + s.ey + weight <= h,
+        "rx": z.And(s.rx + s.ry + weight <= h, z.Or(s.ex + b >= q, s.rx + b > f)),
+        "ry": z.And(s.rx + s.ry + weight <= h, z.Or(s.ey + b >= q, s.ry + b > f)),
+        "commit": s.commit + s.timeout + weight <= h,
+        "timeout": s.commit + s.timeout + weight <= h,
+        "accept": z.And(
+            s.accept + weight <= h, z.Or(s.timeout + b >= q, s.accept + b > f)
+        ),
     }
     for key, guard in steps.items():
-        nxt = s._replace(**{key: getattr(s, key) + 1})
-        prove("induction " + key, z.And(inv(s), guard), inv(nxt))
+        nxt = s._replace(**{key: getattr(s, key) + weight})
+        prove("induction " + key, z.And(inv(s), weight > 0, guard), inv(nxt))
     prove("two READY values impossible", inv(s), z.Or(s.rx == 0, s.ry == 0))
     prove(
         "unique delivered proposal", inv(s), z.Not(z.And(s.rx + b >= q, s.ry + b >= q))
@@ -133,70 +138,15 @@ def safety():
 
 
 def stake():
-    # w is the weight of an arbitrary subset of size k. In a sorted vector
-    # of positive weights, no subset of size <=2f can outweigh its largest
-    # 2f entries, and no subset of size >=2f+1 can weigh less than the
-    # smallest 2f+1. Apply the same facts to its complement.
-    total, heavy, light, k, w = z.Ints("total heavy light k weight")
-    threshold = (2 * total) / 3 + 1
-
-    def extrema(size, weight):
-        return z.And(
-            z.Implies(size <= 2 * f, weight <= heavy),
-            z.Implies(size >= q, weight >= light),
-        )
-
-    # Exchange proof of the extrema for any positive sorted powers.
-    # Start with the 2f largest. Removing an element loses at least
-    # the boundary weight, adding an outsider gains at most that much.
-    # For the smallest quorum the inequalities run the other way.
-    removed, added, pivot, loss, gain = z.Ints("removed added pivot loss gain")
-    exchange = z.And(removed >= 0, added >= 0, pivot > 0, loss >= 0, gain >= 0)
-    prove(
-        "heaviest 2f upper bound",
-        z.And(
-            exchange, added <= removed, loss >= removed * pivot, gain <= added * pivot
-        ),
-        gain <= loss,
-    )
-    prove(
-        "lightest quorum lower bound",
-        z.And(
-            exchange, added >= removed, loss <= removed * pivot, gain >= added * pivot
-        ),
-        gain >= loss,
-    )
-    admitted = z.And(
-        total >= n,
-        0 <= k,
-        k <= n,
-        0 <= w,
-        w <= total,
-        0 < heavy,
-        heavy < threshold,
-        threshold <= light,
-        light <= total,
-        extrema(k, w),
-        extrema(n - k, total - w),
-    )
-    prove(
-        "every admitted subset agrees on quorum", admitted, (k >= q) == (w >= threshold)
-    )
-    prove(
-        "f faults iff below one third by stake", admitted, (k <= f) == (3 * w < total)
-    )
-    # Check both sides of the threshold are realizable on a 40-node epoch
-    # with a reward paid to one proposer, including worst-case subsets.
-    scale = 100_000_000_000_000
-    reward = z.Int("reward")
-    forge = z.And(
-        f == 13, 0 < reward, reward <= scale // 1000, total == 40 * scale + reward
-    )
-    prove(
-        "Forge reward skew retains quorum equivalence",
-        forge,
-        z.And(26 * scale + reward < threshold, threshold <= 27 * scale),
-    )
+    w = z.Int("subset_power")
+    subset = z.And(w >= 0, w <= n)
+    prove("strict two-thirds is execution quorum", subset, (w >= q) == (3 * w > 2 * n))
+    prove("relay is complement of quorum", subset, (w > f) == (3 * w >= n))
+    prove("every relay has honest stake", z.And(subset, w > f), w > b)
+    prove("a full rotation can select a relay", z.BoolVal(True), n > f)
+    prove("two quorums share honest power", z.BoolVal(True), 2 * q - n > b)
+    prove("a quorum forces honest relay power", z.BoolVal(True), q - b > f)
+    prove("all honest validators suffice", z.BoolVal(True), h >= q)
 
 
 def repair():
@@ -411,7 +361,9 @@ def crash_recovery():
     # If a voter can lose even one externally visible lock, a COMMIT
     # quorum and a timeout quorum can overlap only in that voter and b.
     prove(
-        "one rollback can exhaust the honest intersection", b == f, 2 * (q - b) - h == 1
+        "one rollback can exhaust the honest intersection",
+        z.And(b == f, n == 3 * f + 1),
+        2 * (q - b) - h == 1,
     )
 
 
@@ -595,14 +547,19 @@ def progress():
         ),
         votes >= q,
     )
-    # At most b slots can be led by faulty validators in any full
-    # rotation. A correct slot in a stable, sufficiently long rotation
-    # has the preceding successful-leader guarantee.
-    failed, successes = z.Ints("faulty_slots successful_slots")
+    # One leader slot per distinct validator, regardless of stake.
+    # The total power of all faulty identities cannot cover the rotation.
+    slots, failed, successes = z.Ints("slots faulty_slots successful_slots")
     prove(
         "an entire timely rotation cannot miss all commits",
-        z.And(failed >= 0, failed <= b, successes >= n - failed, successes <= n),
-        successes >= q,
+        z.And(
+            slots >= 1,
+            failed >= 0,
+            failed <= slots,
+            z.Implies(failed == slots, b == n),
+            successes >= slots - failed,
+        ),
+        successes >= 1,
     )
     prove(
         "at least one live collector and enough honest shares",

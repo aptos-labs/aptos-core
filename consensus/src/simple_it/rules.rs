@@ -2,8 +2,8 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 //! Pure decision rules shared by the validator and the standalone Kani harness.
-//! Counts refer to distinct authenticated senders, for one epoch, round and
-//! digest (where applicable). The epoch constructor enforces n = 3f + 1.
+//! Power refers to distinct authenticated senders in one epoch and round,
+//! grouped by digest where applicable. Total power fits in 80 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Echo,
@@ -38,15 +38,17 @@ impl Sent {
     }
 }
 
-pub fn quorum(count: usize, f: usize) -> bool {
-    count > 2 * f
+/// W is the sum of at most u16::MAX positive u64 stakes. At most
+/// W-Q stake is faulty. A relay must therefore carry at least W-Q+1.
+pub fn quorum(power: u128, total: u128) -> bool {
+    power * 3 > total * 2
 }
 
-pub fn relay(count: usize, f: usize, cascade: bool) -> bool {
+pub fn relay(power: u128, total: u128, cascade: bool) -> bool {
     if cascade {
-        count > f
+        power * 3 >= total
     } else {
-        quorum(count, f)
+        quorum(power, total)
     }
 }
 
@@ -71,8 +73,8 @@ pub fn deadline_ms(base: u64, distance: u64, validators: u64) -> u64 {
     base.max(1).saturating_mul(1u64 << rotations.min(63))
 }
 
-/// A fixed group of three may all be Byzantine. Distinct consecutive indices
-/// guarantee a correct collector with f+1 destinations under a static fault set.
+/// Walk the committee once, starting at a rotating index, until the
+/// selected power exceeds the maximum possible faulty power.
 pub fn collector(start: usize, offset: usize, n: usize) -> usize {
     (start + offset) % n
 }
@@ -97,22 +99,6 @@ pub fn decision_matches(
     same_block: bool,
 ) -> bool {
     same_epoch && same_block && executed < round && round <= ordered
-}
-
-/// The heaviest 2f must fall short, and the lightest 2f+1 must qualify.
-/// These two extremal sets suffice for every subset of nonnegative weights.
-/// Reject unsupported committee sizes and nonstandard quorum thresholds.
-pub fn equivalent_quorums(weights: &mut [u64], quorum_power: u128) -> bool {
-    let n = weights.len();
-    if !(4..=u16::MAX as usize).contains(&n) || n % 3 != 1 || weights.contains(&0) {
-        return false;
-    }
-    weights.sort_unstable();
-    let power = |w: &[u64]| w.iter().copied().map(u128::from).sum::<u128>();
-    let f = n / 3;
-    quorum_power == 2 * power(weights) / 3 + 1
-        && power(&weights[n - 2 * f..]) < quorum_power
-        && power(&weights[..2 * f + 1]) >= quorum_power
 }
 
 /// The caller first verifies the full path, terminal execution certificate

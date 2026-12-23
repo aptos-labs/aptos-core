@@ -134,6 +134,7 @@ struct Slot {
     // At most one ECHO candidate and the digest actually delivered by RBC.
     data: HashMap<HashValue, Block>,
     proposed: bool,
+    restored_relays: Vec<Signal>,
 }
 
 struct SyncPlan {
@@ -193,23 +194,22 @@ impl Engine {
         journal: Arc<Journal>,
     ) -> Result<Self> {
         let peers = epoch.verifier.get_ordered_account_addresses();
+        let verifier = &epoch.verifier;
         ensure!(
-            peers.len() >= 4
+            !peers.is_empty()
                 && peers.len() <= u16::MAX as usize
-                && peers.len() % 3 == 1
-                && peers.contains(&net.author()),
-            "requires n=3f+1"
-        );
-        // The first reconfiguration distributes proposer rewards. Even
-        // tiny differences break strict equality. Require *all* quorums
-        // to coincide, including those with the smallest voting power.
-        let mut weights = peers
-            .iter()
-            .map(|peer| epoch.verifier.get_voting_power(peer).unwrap_or(0))
-            .collect::<Vec<_>>();
-        ensure!(
-            rules::equivalent_quorums(&mut weights, epoch.verifier.quorum_voting_power()),
-            "Simple-IT count and execution stake quorums must coincide"
+                && peers.contains(&net.author())
+                && peers
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == peers.len()
+                && peers
+                    .iter()
+                    .all(|p| verifier.get_voting_power(p).is_some_and(|w| w > 0))
+                && verifier.sum_voting_power(peers.iter())? == verifier.total_voting_power()
+                && verifier.quorum_voting_power() == 2 * verifier.total_voting_power() / 3 + 1,
+            "invalid Simple-IT stake committee"
         );
         let genesis = journal.genesis.clone();
         let root = store.ordered_root();
@@ -228,7 +228,7 @@ impl Engine {
             root.round().saturating_sub(WINDOW),
             net.author(),
             epoch.epoch,
-            peers.len() / 3,
+            verifier,
         )?;
         let current = root
             .round()
@@ -374,7 +374,7 @@ impl Engine {
             let slot = self.slots.get_mut(&r).expect("recorded slot");
             next = slot
                 .state
-                .receive(self.net.author(), s, self.peers.len() / 3);
+                .receive(self.net.author(), s, &self.epoch.verifier);
             self.net.broadcast_without_self(self.wire(r, Body::Vote(s)));
         }
     }
@@ -786,7 +786,7 @@ impl Engine {
                 }
             },
             Body::RequestShare => {
-                if checkpoint::collectors(&self.peers, r).contains(&peer)
+                if checkpoint::collectors(&self.peers, &self.epoch.verifier, r).contains(&peer)
                     && !self
                         .last_share
                         .get(&peer)
@@ -854,7 +854,7 @@ impl Engine {
                         .entry(r)
                         .or_default()
                         .state
-                        .receive(peer, s, self.peers.len() / 3)
+                        .receive(peer, s, &self.epoch.verifier)
                 {
                     self.cast(r, reply);
                 }
@@ -941,6 +941,21 @@ impl Engine {
         key: Arc<bls12381::PrivateKey>,
         interval: u64,
     ) {
+        // A large validator may have crashed after its own ECHO or
+        // TIMEOUT reached disk but before it cast READY or ACCEPT.
+        let root = self.store.ordered_root().round();
+        let pending: Vec<_> = self
+            .slots
+            .range_mut(root + 1..)
+            .flat_map(|(&r, slot)| {
+                std::mem::take(&mut slot.restored_relays)
+                    .into_iter()
+                    .map(move |s| (r, s))
+            })
+            .collect();
+        for (r, s) in pending {
+            self.cast(r, s);
+        }
         let (tx, events) = mpsc::channel(2048);
         tokio::spawn(checkpoint::run(
             self.epoch.clone(),

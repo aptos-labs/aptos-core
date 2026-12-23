@@ -58,10 +58,11 @@ fn exact_thresholds() {
     kani::assume(f > 0 && 3 * f + 1 <= 65535);
     let c = usize::from(kani::any::<u16>());
     kani::assume(c <= 3 * f + 1);
-    assert_eq!(rules::quorum(c, f), c >= 2 * f + 1);
-    assert_eq!(rules::relay(c, f, false), c >= 2 * f + 1);
-    assert_eq!(rules::relay(c, f, true), c >= f + 1);
-    assert!(!rules::relay(f, f, true));
+    let total = (3 * f + 1) as u128;
+    assert_eq!(rules::quorum(c as u128, total), c >= 2 * f + 1);
+    assert_eq!(rules::relay(c as u128, total, false), c >= 2 * f + 1);
+    assert_eq!(rules::relay(c as u128, total, true), c >= f + 1);
+    assert!(!rules::relay(f as u128, total, true));
 }
 
 #[kani::proof]
@@ -132,26 +133,14 @@ fn missing_execution_proof() {
 }
 
 #[kani::proof]
-#[kani::unwind(10)]
-fn reward_skew_does_not_change_four_validator_quorums() {
-    // Exhaust all four-byte weight vectors and all 16 choices of voters.
-    // The companion Z3 check handles arbitrary integer voting power.
-    let mut weights = kani::any::<[u8; 4]>().map(u64::from);
-    let mut power = 0u128;
-    let mut total = 0u128;
-    let mut count = 0;
-    for weight in weights {
-        total += u128::from(weight);
-        if kani::any() {
-            count += 1;
-            power += u128::from(weight);
-        }
-    }
-    let q = total * 2 / 3 + 1;
-    if rules::equivalent_quorums(&mut weights, q) {
-        assert_eq!(count >= 3, power >= q);
-        assert_eq!(count <= 1, power * 3 < total);
-    }
+fn weighted_thresholds_match_execution() {
+    let power = kani::any::<u128>();
+    let total = kani::any::<u128>();
+    kani::assume(total > 0 && total < (1u128 << 80) && power <= total);
+    let q = 2 * total / 3 + 1;
+    assert_eq!(rules::quorum(power, total), power >= q);
+    assert_eq!(rules::relay(power, total, true), power > total - q);
+    assert_eq!(rules::relay(power, total, false), power >= q);
 }
 
 #[kani::proof]

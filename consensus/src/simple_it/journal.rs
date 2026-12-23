@@ -124,7 +124,7 @@ impl Journal {
         );
         let keys = Arc::new(checkpoint::Keys::load(keys_dir, author, epoch)?);
         let header = bcs::to_bytes(&(
-            3u32,
+            4u32,
             author,
             epoch,
             genesis_block.id(),
@@ -287,7 +287,7 @@ impl Journal {
         start: u64,
         author: Author,
         epoch: u64,
-        f: usize,
+        verifier: &aptos_types::validator_verifier::ValidatorVerifier,
     ) -> Result<BTreeMap<u64, Slot>> {
         let mut iter = self.db.iter::<Records>()?;
         iter.seek(&Key(SEND, start))?;
@@ -314,7 +314,9 @@ impl Journal {
                 if let Signal::Echo(id) = s {
                     ensure!(slot.data.contains_key(&id), "echo body missing");
                 }
-                slot.state.restore(s, author, f)?;
+                if let Some(reply) = slot.state.restore(s, author, verifier)? {
+                    slot.restored_relays.push(reply);
+                }
             }
             slots.insert(r, slot);
         }
@@ -623,7 +625,9 @@ mod tests {
     fn restart_preserves_send_locks_even_before_broadcast() {
         let dir = tempfile::tempdir().unwrap();
         let id = HashValue::random();
-        let author = Author::ONE;
+        let (signers, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier(4, None, true);
+        let author = signers[0].author();
         {
             let j = Journal::test(dir.path());
             let mut slot = Slot::default();
@@ -634,7 +638,7 @@ mod tests {
             j.save_send(12, &slot).unwrap();
         }
         let j = Journal::test(dir.path());
-        let mut slots = j.restore(1, author, 1, 1).unwrap();
+        let mut slots = j.restore(1, author, 1, &verifier).unwrap();
         let state = &mut slots.get_mut(&12).unwrap().state;
         assert!(!state.safe && state.delivered.is_none());
         assert!(!state.record(Signal::Timeout));
@@ -648,7 +652,7 @@ mod tests {
             echoed: None,
         })
         .unwrap();
-        assert!(j.restore(1, author, 1, 1).is_err());
+        assert!(j.restore(1, author, 1, &verifier).is_err());
     }
 
     #[test]

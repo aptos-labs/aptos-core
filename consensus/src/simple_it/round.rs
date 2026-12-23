@@ -7,6 +7,7 @@ use super::{
     rules::{self, Action, Sent},
     Author, HashValue,
 };
+use aptos_types::validator_verifier::ValidatorVerifier;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -44,11 +45,16 @@ impl Round {
     }
 
     /// Restore only the send lock and local contribution. Never infer a
-    /// delivered body or a safe parent from our own earlier vote.
-    pub fn restore(&mut self, s: Signal, author: Author, f: usize) -> anyhow::Result<()> {
+    /// safe parent from our own earlier vote. A single large validator
+    /// can itself cross a threshold, including a relay still due at crash.
+    pub fn restore(
+        &mut self,
+        s: Signal,
+        author: Author,
+        verifier: &ValidatorVerifier,
+    ) -> anyhow::Result<Option<Signal>> {
         anyhow::ensure!(self.record_send(s, true), "contradictory persisted signals");
-        self.receive(author, s, f);
-        Ok(())
+        Ok(self.receive(author, s, verifier))
     }
 
     pub fn record(&mut self, s: Signal) -> bool {
@@ -70,8 +76,15 @@ impl Round {
         true
     }
 
-    pub fn receive(&mut self, sender: Author, signal: Signal, f: usize) -> Option<Signal> {
+    pub fn receive(
+        &mut self,
+        sender: Author,
+        signal: Signal,
+        verifier: &ValidatorVerifier,
+    ) -> Option<Signal> {
         use Signal::*;
+        verifier.get_voting_power(&sender)?;
+        let total = verifier.total_voting_power();
         match signal {
             Echo(id) | Ready(id) => {
                 let votes = if matches!(signal, Echo(_)) {
@@ -83,28 +96,43 @@ impl Round {
                     return None;
                 }
                 votes.insert(sender, id);
-                let count = votes.values().filter(|&&v| v == id).count();
-                if matches!(signal, Ready(_)) && rules::quorum(count, f) {
+                let power = verifier
+                    .sum_voting_power(
+                        votes
+                            .iter()
+                            .filter_map(|(peer, v)| (*v == id).then_some(peer)),
+                    )
+                    .ok()?;
+                if matches!(signal, Ready(_)) && rules::quorum(power, total) {
                     self.delivered = Some(id);
                 }
-                if rules::relay(count, f, matches!(signal, Ready(_)))
+                if rules::relay(power, total, matches!(signal, Ready(_)))
                     && !self.lock.contains(Action::Ready)
                 {
                     return Some(Ready(id));
                 }
             },
             Commit => {
-                self.commits.insert(sender);
-                self.committed = rules::quorum(self.commits.len(), f);
+                if !self.commits.insert(sender) {
+                    return None;
+                }
+                let power = verifier.sum_voting_power(self.commits.iter()).ok()?;
+                self.committed = rules::quorum(power, total);
             },
             Timeout | Accept => {
                 let threshold_met = if signal == Timeout {
-                    self.timeouts.insert(sender);
-                    rules::relay(self.timeouts.len(), f, false)
+                    if !self.timeouts.insert(sender) {
+                        return None;
+                    }
+                    let power = verifier.sum_voting_power(self.timeouts.iter()).ok()?;
+                    rules::relay(power, total, false)
                 } else {
-                    self.accepts.insert(sender);
-                    self.disabled = rules::quorum(self.accepts.len(), f);
-                    rules::relay(self.accepts.len(), f, true)
+                    if !self.accepts.insert(sender) {
+                        return None;
+                    }
+                    let power = verifier.sum_voting_power(self.accepts.iter()).ok()?;
+                    self.disabled = rules::quorum(power, total);
+                    rules::relay(power, total, true)
                 };
                 if threshold_met && !self.lock.contains(Action::Accept) {
                     return Some(Accept);
@@ -119,66 +147,102 @@ impl Round {
 mod tests {
     use super::{Signal::*, *};
     fn peer(i: u8) -> Author {
-        Author::new([i; 32])
+        let mut bytes = [0; 32];
+        bytes[0] = i;
+        Author::new(bytes)
     }
 
     #[test]
     fn equivocation_and_duplicate_senders() {
+        let (_, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier(40, None, true);
         let mut state = Round::default();
         let a = HashValue::zero();
         let b = HashValue::sha3_256_of(b"b");
         for i in 0..26 {
-            assert_eq!(state.receive(peer(i), Echo(a), 13), None);
-            assert_eq!(state.receive(peer(i), Echo(b), 13), None);
-            assert_eq!(state.receive(peer(i), Echo(a), 13), None);
+            assert_eq!(state.receive(peer(i), Echo(a), &verifier), None);
+            assert_eq!(state.receive(peer(i), Echo(b), &verifier), None);
+            assert_eq!(state.receive(peer(i), Echo(a), &verifier), None);
         }
-        assert_eq!(state.receive(peer(26), Echo(a), 13), Some(Ready(a)));
+        assert_eq!(state.receive(peer(26), Echo(a), &verifier), Some(Ready(a)));
         assert!(state.record(Ready(a)));
         for i in 0..13 {
-            assert_eq!(state.receive(peer(i), Ready(b), 13), None);
+            assert_eq!(state.receive(peer(i), Ready(b), &verifier), None);
         }
         assert_eq!(state.delivered, None);
         for i in 13..40 {
-            assert_eq!(state.receive(peer(i), Ready(a), 13), None);
+            assert_eq!(state.receive(peer(i), Ready(a), &verifier), None);
         }
         assert_eq!(state.delivered, Some(a));
     }
 
     #[test]
     fn cascading_and_timeout_exclusion() {
+        let (_, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier(40, None, true);
         let mut r = Round::default();
         let id = HashValue::zero();
         for i in 0..13 {
-            assert_eq!(r.receive(peer(i), Ready(id), 13), None);
-            assert_eq!(r.receive(peer(i), Accept, 13), None);
+            assert_eq!(r.receive(peer(i), Ready(id), &verifier), None);
+            assert_eq!(r.receive(peer(i), Accept, &verifier), None);
         }
-        assert_eq!(r.receive(peer(13), Ready(id), 13), Some(Ready(id)));
-        assert_eq!(r.receive(peer(13), Accept, 13), Some(Accept));
+        assert_eq!(r.receive(peer(13), Ready(id), &verifier), Some(Ready(id)));
+        assert_eq!(r.receive(peer(13), Accept, &verifier), Some(Accept));
         assert!(r.record(Timeout));
         assert!(r.record(Accept));
         assert!(!r.undecided());
         for i in 14..26 {
-            r.receive(peer(i), Accept, 13);
+            r.receive(peer(i), Accept, &verifier);
         }
         assert!(!r.disabled);
-        r.receive(peer(26), Accept, 13);
+        r.receive(peer(26), Accept, &verifier);
         assert!(r.disabled);
     }
 
     #[test]
+    fn heavy_validator_recovers_outstanding_relay() {
+        let (v, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier_with_voting_power(
+                4,
+                None,
+                true,
+                &[7, 1, 1, 1],
+            );
+        let mut r = Round::default();
+        assert_eq!(
+            r.restore(Timeout, v[0].author(), &verifier).unwrap(),
+            Some(Accept)
+        );
+        assert!(!r.disabled);
+        assert!(r.record(Accept));
+        r.receive(v[0].author(), Accept, &verifier);
+        assert!(r.disabled);
+        assert!(!r.record(Commit));
+        let mut r = Round::default();
+        let id = HashValue::zero();
+        assert_eq!(
+            r.restore(Echo(id), v[0].author(), &verifier).unwrap(),
+            Some(Ready(id))
+        );
+        assert!(r.delivered.is_none() && !r.safe);
+    }
+
+    #[test]
     fn timeout_votes_do_not_disable_without_accepts() {
+        let (_, verifier) =
+            aptos_types::validator_verifier::random_validator_verifier(40, None, true);
         let mut r = Round::default();
         for i in 0..26 {
-            assert_eq!(r.receive(peer(i), Timeout, 13), None);
+            assert_eq!(r.receive(peer(i), Timeout, &verifier), None);
         }
-        assert_eq!(r.receive(peer(26), Timeout, 13), Some(Accept));
+        assert_eq!(r.receive(peer(26), Timeout, &verifier), Some(Accept));
         assert!(!r.disabled);
         let mut r = Round::default();
         for i in 0..26 {
-            r.receive(peer(i), Commit, 13);
+            r.receive(peer(i), Commit, &verifier);
         }
         assert!(!r.committed);
-        r.receive(peer(26), Commit, 13);
+        r.receive(peer(26), Commit, &verifier);
         assert!(r.committed && !r.safe);
     }
 }
