@@ -1,11 +1,12 @@
 # Simple-IT in Forge
 
 This experiment replaces the round manager on a fresh validator swarm.
-It checks that voting by validator count and voting by stake select exactly
-the same quorums in every epoch. The swarm starts with equal stakes. The
-first block can trigger reconfiguration and distribute unequal proposer
-rewards. The heaviest 2f validators must still fall short of a stake quorum
-and the lightest 2f+1 must reach it. Otherwise the engine refuses to start.
+Each epoch uses the Aptos validator set and its positive voting powers.
+For total power W, a quorum Q is floor(2W/3) + 1. A relay needs W − Q + 1.
+Each authenticated sender contributes once per signal class, with matching
+digests for ECHO and READY. Safety assumes strictly less than one third
+faulty power across the epoch. A validator count alone cannot establish
+that condition. The counts below describe 40 equal-stake validators.
 Only a binary built with both `simple-it` and `failpoints` may enable
 `consensus.simple_it_checkpoint_blocks`. The default is off. The experiment is
 unsuitable for an existing chain.
@@ -14,7 +15,9 @@ unsuitable for an existing chain.
 
 The implementation follows the non-speculative protocol in figures 2 and 4 of
 [Simple-IT](https://arxiv.org/abs/2606.14404). It uses Aptos validator network
-peer authentication. No forwarded message carries a transferable vote.
+peer authentication. Pinned nodes also verify ML-DSA-65 signatures on
+each Simple-IT message. A forwarded proposal can supply a missing body
+but cannot cast a vote on behalf of its original sender.
 
 * The proposer rotates once per round. The leader sends the proposal body once.
   ECHO and READY carry its hash. A process sends READY on 27 matching ECHOs
@@ -45,22 +48,99 @@ Checkpoint collection is asynchronous and does not gate new proposals.
 | Validator configuration | Identity check | Required for a history import |
 | --- | --- | --- |
 | No `consensus.simple_it_key_dir` | A new SLH key generated on startup, bound to the validator address, epoch and genesis ID by BLS | Signed execution proof. Any attached SLH certificate must also verify. |
-| Pinned `consensus.simple_it_key_dir` | The same binding plus a match against a separately provisioned registry | Both the execution proof and SLH quorum over exactly the same LedgerInfo |
+| Pinned `consensus.simple_it_key_dir` | The same binding plus pinned checkpoint and message keys | Both the execution proof and SLH quorum over exactly the same LedgerInfo |
 
-For a pinned epoch E, provision `<dir>/E/validators.bcs` as a BCS-encoded
-`BTreeMap<AccountAddress, Vec<u8>>` containing one distinct SLH verification
-key per validator. Each node needs only its own raw 96-byte
-`<dir>/E/signing.key` with owner-only permissions on Unix. Startup checks
-membership, key format, local key agreement and a sign/verify self-test.
-Missing, duplicate or mismatched keys stop startup. Pinning assumes all
-operators receive the same authenticated registry. The local swarm helper
-generates disposable test keys. There is no production key distribution,
-custody, rotation or registry agreement mechanism here.
+### Pinned mode
+
+Provision an independent key pair per validator, signature scheme and epoch.
+For epoch E each node needs the following under `consensus.simple_it_key_dir`.
+
+| Path | Contents |
+| --- | --- |
+| `E/validators.bcs` | Canonical BCS of `BTreeMap<AccountAddress, Vec<u8>>` with distinct SLH verification keys |
+| `E/message-validators.bcs` | Canonical BCS of `BTreeMap<AccountAddress, MlDsa65PublicKey>` with distinct ML-DSA verification keys |
+| `E/signing.key` | Validator's own 96-byte SLH signing key, owner-only on Unix |
+| `E/message.seed` | Validator's own 32-byte ML-DSA seed, owner-only on Unix |
+| `safety/` | Existing writable directory outside the node data directory, backed by independent persistent storage |
+
+Startup checks membership, key format and agreement with the local keys.
+The message domain includes the epoch state, genesis block, checkpoint
+interval and both registries. Signatures cover the peer, epoch, round and
+complete body, including history and repair messages. Each signature adds
+3,309 bytes before encoding. The unpinned Forge suite omits these signatures.
+The local swarm helper generates disposable keys only.
+
+### Independent provisioning on Unix
+
+Build the offline tool once. Each validator performs generation independently
+in its own private root. Use a fresh epoch and substitute the operator's address.
+
+```sh
+cargo build --locked --release -p aptos-consensus --example simple_it_keys --features simple-it
+tool=target/release/examples/simple_it_keys
+mkdir -m 700 "$root"
+"$tool" generate --root "$root" --author "$address" --epoch 3
+```
+
+The generator refuses to replace an existing epoch. For later epochs reuse
+the same private root. Send only `3/registration.bcs` to the coordinator
+and authenticate the printed address and fingerprint independently. The
+coordinator checks membership against the expected validator set and
+collects those authenticated lines in `roster.txt`. Each file in
+`registrations/` should have its own name. Assembly requires a new output
+directory and rejects missing, duplicate, substituted and wrong-epoch records.
+
+```sh
+"$tool" assemble --epoch 3 --interval 32 --roster roster.txt \
+    --output public-3 registrations/*.bcs
+```
+
+The output contains only the two public maps. Verify the printed commitment
+independently, stage it through governance and distribute those maps to each
+validator's epoch directory. Mount the independent safety store separately.
+Keep partially generated private directories offline pending manual recovery.
+An untrusted roster defeats the fingerprint check. This utility provides
+local file provisioning only. It does not provide remote signing, hardware
+isolation or recovery from a compromised operator.
+
+### Registry handoff
+
+The optional `consensus.simple_it_registry_activation_epoch` requires pinned
+keys. From that epoch onward validators require an exact match against the
+on-chain `0x1::simple_it_registry::Registry` resource at epoch startup.
+Before activation the operator must authenticate both public registries.
+The standalone [Move package](registry) is exercised on a private genesis.
+Publishing it and staging a digest for every epoch require framework
+governance. It is absent from the standard framework bundle.
+
+To compute the commitment from the canonical **public** files, run the
+following with the epoch directory, epoch and checkpoint interval as arguments.
+
+```sh
+python3 - "$epoch_dir" "$epoch" "$interval" <<'PYTHON'
+import hashlib, pathlib, struct, sys
+directory = pathlib.Path(sys.argv[1])
+payload = b"APTOS::SimpleItRegistry::v1" + struct.pack("<QQ", *map(int, sys.argv[2:]))
+for name in ["validators.bcs", "message-validators.bcs"]:
+    payload += (directory / name).read_bytes()
+print(hashlib.sha3_256(payload).hexdigest())
+PYTHON
+```
+
+The framework signer calls `set_for_next_epoch` with the next epoch and
+the raw 32-byte digest. Staging a subsequent digest preserves the current
+entry for restarting validators. A missing or mismatched required digest
+stops startup. A commitment authenticates the manifest but does not distribute
+keys or coordinate the initial change of consensus protocol.
+
+### Checkpoint collection
 
 Three blocking workers share the immutable stateless key. Each sends its
-16,224-byte signature and key binding to f+1 rotating collectors (14 of 40).
+16,224-byte signature and key binding to rotating collectors
+whose combined stake reaches the relay threshold (14 of 40 equal voters).
 A collector checks peer identity, domain and signature. It saves a certificate
-when it has a matching local statement and 27 distinct valid shares. Imports
+when it has a matching local statement and a quorum of distinct
+valid shares by stake. Imports
 recheck the target, signer uniqueness, voting power and every signature.
 Collector counts include multiple observations of one height. Once every
 two seconds a collector can request missing shares for one incomplete round.
@@ -88,8 +168,27 @@ same-epoch restart can finish that batch when the committed tip matches
 exactly. A different tip does not release staged signatures. A pending row
 remains on disk while signing. Completion replaces it with the share in one
 batch. This requires a single writer and intact local storage. The databases
-do not share a transaction. The journal has no rollback protection, quota,
-compaction policy for old records or supported cross-version migration.
+do not share a transaction. Journal schema 6 rejects older experimental
+formats. There is no supported in-place migration.
+
+Pinned nodes link sends, ordered paths, outbox publication and pruning to
+an independent witness. Each update persists a previous and next position
+in the local batch, then advances the witness before broadcast or signing.
+Recovery accepts a matching position or a single linked, unpublished
+successor. The next epoch must be consecutive. A restored old data directory
+with an intact newer witness fails closed. Separate paths alone do not
+ensure separate failure domains. Rollback of both stores, arbitrary disk
+edits, copied signing keys and competing writers are outside this guarantee.
+
+Pinned replicas can opt into `consensus.simple_it_history_blocks`. Leave
+it unset on archival peers. A pruning pass retires 128 committed heights
+at a time while retaining at least 6,144 heights and the execution window
+plus one. An unresolved signing job in the prefix postpones the pass.
+The same journal batch advances a permanent height and round floor and
+removes expired records. The floor prevents revoting on discarded rounds.
+This bounds ordinary active history under sustained signing progress.
+It sets no hard disk quota for stalled rounds, pending jobs or old epochs.
+A lagging node beyond all available history cannot recover this way.
 
 ## Repair and limits
 
@@ -135,41 +234,26 @@ future-dated blocks until the local clock catches up.
 
 ## Production blockers
 
-Keep this experiment disabled on existing networks. Ordinary state sync,
-validator channel authentication, execution proofs, epoch transitions and
-Quorum Store still rely on classical cryptography. Pinning only strengthens
-the checkpoint and history path. A production migration needs an authenticated
-registry and network upgrade, support for the actual stake distribution,
-a trusted bootstrap and recovery protocol, and a qualified signer service.
-Independent rollback detection, bounded disk retention with archival
-availability, crash testing across both stores and live epoch transitions,
-and a proof connecting the actor to the model remain open. A warm restart
-can fail if ordinary sync moved the ledger beyond the local archive. The
-process tests do not exercise disk loss, competing instances, interrupted
-epoch handoff or every intermediate state of a transfer. See the
-[proof scope](formal/README.md).
+Keep this experiment disabled on existing networks. The feature gates and
+the normal consensus default remain in place. The following work remains before a live deployment.
 
-### Suggested rollout sequence
+1. Review the protocol, prove the actor refines the verified decisions
+   under realistic scheduling, and validate epoch handoff and catch-up
+   against the target network's stake distribution and churn.
+2. Qualify a signer service, protect the witness independently, rehearse
+   disk loss, interrupted epoch handoff, key compromise and stale replicas.
+   Provide authenticated bootstrap and durable archival availability.
+3. Audit and deploy registry governance and key distribution. Establish a
+   post-quantum trust path for the transport, execution, state sync, epoch
+   transitions and Quorum Store. These still use classical cryptography.
+4. Measure pinned-mode throughput, queue stability, checkpoint coverage
+   and total egress on a representative cluster. Rehearse coordinated
+   protocol activation and rollback at authenticated epoch boundaries.
+   Preserve durable locks across restarts. Never switch one voter between
+   protocols in the middle of an epoch.
 
-1. Exercise a separately provisioned registry on a multi-epoch private
-   test network. Compare checkpoint hashes and signer coverage against
-   independently read execution roots. Test key rotation, partial registry
-   rollout, state pruning, restart during transfer and total disk loss.
-2. Validate the target network's exact validator weights and churn before
-   activation. If the count and stake tests disagree, the current protocol
-   cannot run. A weighted replacement needs its own safety and liveness
-   proof and an implementation review.
-3. Run shadow checkpointing against ordinary consensus without granting
-   it ordering authority. Monitor per-height coverage, oldest pending job,
-   signing throughput, disk growth, catch-up time and total egress. Verify
-   that an independent client can bootstrap and follow epoch changes.
-4. Rehearse a coordinated activation and rollback at authenticated epoch
-   boundaries, including an unavailable validator and an out-of-date
-   binary. Preserve the durable send locks across restarts. Never switch
-   an individual voter between protocols in the middle of an epoch.
-
-These are proposed release gates. The experiment implements neither a live
-migration nor a rollback procedure.
+A warm restart can fail if ordinary sync moved the ledger beyond the local
+archive. The [proof scope](formal/README.md) lists additional assumptions.
 
 ## Reproduce
 
@@ -181,7 +265,8 @@ deadline and fault schedule unchanged across runs.
 
 ```sh
 cargo test -p aptos-consensus --lib --features simple-it,failpoints simple_it
-cargo test -p aptos-forge-cli simple_it_isolated_helm_config
+cargo test -p aptos-forge-cli
+cargo run --locked -p aptos --bin aptos -- move test --package-dir consensus/src/simple_it/registry --skip-fetch-latest-git-deps
 cargo --config 'profile.dev.package.aptos-consensus.opt-level=2' build --locked -p aptos-node --features failpoints,simple-it,smoke-test
 SMOKE_TEST_BIN_DIR="$PWD/target/debug" cargo test -p smoke-test --lib --features simple-it simple_it_ -- --ignored --nocapture --test-threads=1
 ```
@@ -191,6 +276,7 @@ full nodes, a 390-second duration and the matching runner image.
 
 | Forge suite | Checkpoint interval in blocks | Inbound faults |
 | --- | ---: | --- |
+| `simple_it_40_bls` | Ordinary BLS | 13 rotating every 53 seconds |
 | `simple_it_40` | 8 | 13 rotating every 53 seconds |
 | `simple_it_40_16` | 16 | 13 rotating every 53 seconds |
 | `simple_it_40_healthy` | 8 | None |
@@ -292,3 +378,98 @@ restored six jobs each with zero skipped, including the process restart
 after a failed sync attempt. The other tests covered a short outage, a loss
 of quorum followed by three rotations, and a restarted voter required for
 progress. Each compared ledger accumulator roots at a common version.
+
+## Weighted and pinned recovery checks
+
+All eight local scenarios passed on the validator built from `9645f27248`.
+The ordinary BLS engine committed user transactions using the proven V2
+batch path. A four-node Simple-IT swarm verified one pinned repair certificate
+at version 829. A second swarm verified three at version 823 after restart
+during a failed transfer. They recovered seven and six jobs respectively,
+with zero skipped. With a 135-second isolation and an injected transfer
+failure, the unpinned swarm synced 372 blocks, recovered 47 jobs, skipped
+zero and agreed at version 1,693 after rotation.
+
+A five-node private genesis included the registry package. Each validator
+had independent keys for each epoch. A testnet governance transaction
+staged the epoch 3 manifest during epoch 2. A validator with 100 of 260
+initial stake units went offline after activation. The other four stayed
+at version 82 during the observation interval. All five reached matching
+roots at 190 after the restart. A second restart with a deliberately stale
+journal and intact witness failed closed. Restoring the current journal
+allowed agreement at 222. This exercise uses local testnet authority and
+two directories on one machine. It does not establish physical independence
+or a production governance rollout.
+
+## Storage RPC comparison methodology
+
+Use `simple_it_40_bls` for the ordinary BLS engine. Both suites use
+`simple_it_proven_batches` in a dedicated Forge build. This requests the
+V2 payload format and excludes all authors from optimistic batch selection.
+The [first control](https://github.com/aptos-labs/aptos-core/actions/runs/51405201144)
+disabled optimistic batches without installing the matching V2 pull provider.
+The V1 fallback filtered out V2 batches, and the seed transactions expired.
+All 1,854 sampled block intervals contained only two system transactions.
+The 31,375,953 storage RPC bytes from that failed startup are excluded.
+
+The storage metric sums `aptos_network_app_outbound_traffic_sum` with
+`role="validator"`, `metric="size"` and `protocol_id="StorageServiceRpc"`.
+It includes requests, replies, polling and bootstrap. The consensus counter
+uses the consensus protocols separately. Adding these categories omits
+other traffic such as mempool. Neither metric counts provider billing or
+physical link overhead. The two reporters query at slightly different times.
+
+For a workload-adjusted estimate, divide each counter by the sampled
+number of block intervals times the mean ledger version delta. This includes
+system transactions. For an estimate of recovery pressure, at each window
+boundary measure each isolated node's gap to the maximum observed version.
+Sum the change in those gaps during their isolation windows. This counts
+the same version once per affected validator. This accumulated lag can be
+resolved through either consensus replay or state sync. The logs do not
+identify the number of downloaded versions.
+
+### Matched 40-validator results on December 23, 2026
+
+Both runs used `aptos-forge-3`, zero full nodes, maximum offered load,
+390 seconds, ordinary BLS Quorum Store proofs, and the same 13 isolated
+validators in each of six 53-second windows. The BLS control used the
+ordinary round manager with slim votes and slim timeouts disabled. The
+Simple-IT build selected the V2 proven-batch provider directly and the
+later control selected that same provider through the Forge option.
+Simple-IT checkpointed every eight ordered blocks. This run used BLS-bound
+SLH keys without the pinned registries, ML-DSA messages or witness.
+
+| Measurement | [BLS, 9645f27248](https://github.com/aptos-labs/aptos-core/actions/runs/51414470018) | [Simple-IT, 2e8b27f836](https://github.com/aptos-labs/aptos-core/actions/runs/51410229788) |
+| --- | ---: | ---: |
+| Forge checks passed | 4/5 | 5/5 |
+| Rounds in successive omission windows | 568, 159, 107, 67, 45, 120 | 170, 113, 95, 44, 44, 84 |
+| Ledger TPS during rotation | 4,977 | 2,686 |
+| Sampled ledger transactions, approximate | 2,290,675 | 1,578,082 |
+| Seconds between first and last sampled block | 478.786 | 566.307 |
+| Sampled block rate per second | 8.551 | 4.245 |
+| Cumulative isolated-validator lag growth in ledger versions | 20,546,096 | 11,103,291 |
+| Encoded storage RPC outbound, GB | 25.438 | 17.951 |
+| Encoded consensus outbound, GB | 24.096 | 15.957 |
+| Sum of the two, GB | 49.535 | 33.908 |
+| Storage RPC, kB per sampled ledger transaction | 11.105 | 11.375 |
+| Consensus, kB per sampled ledger transaction | 10.519 | 10.112 |
+| Sum of the two, kB per sampled ledger transaction | 21.625 | 21.487 |
+| Storage RPC bytes per unit of accumulated lag | 1,238 | 1,617 |
+| Final catch-up | Timed out after 30 s | 23 s |
+
+GB and kB use decimal units. The BLS traffic reporter confirmed ordinary
+votes and no Simple-IT messages. Its single failed check was final recovery.
+Validator 22 was at 1,961,075 against a fixed target of 1,961,085 at the
+deadline. The other 39 had reached the target. Those ten versions measure
+the deficit against the target, not the distance to the moving chain tip.
+The Simple-IT run recorded a 39.12-second stall, 48 state sync operations,
+5,106 block imports, 606 reconstructed signing jobs and 44 checkpoint
+boundaries skipped across validators. Its emitter reported 3,183 committed
+TPS and 54.1-second p99 latency. The BLS run lacked a final emitter summary.
+
+Simple-IT sent 29.4% fewer storage bytes while the sampled chain included
+31.1% fewer ledger transactions. Storage per sampled transaction rose 2.4%.
+The sum per transaction fell 0.6%. During the rotation itself ledger TPS
+fell 46.0%. Differences in elapsed time, work and repair pressure limit
+attribution. One pair of runs cannot establish a repeatable bandwidth
+saving or predict the cost of pinned operation.
