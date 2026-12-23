@@ -132,7 +132,8 @@ pub enum Protocol {
 /// 1. it is not an empty string
 /// 2. it is not larger than 255 bytes
 /// 3. it does not contain any forward slash '/' characters
-/// 4. it is valid ASCII (Unicode characters are not allowed to prevent phishing attacks)
+/// 4. it does not contain any ASCII control characters
+/// 5. it is valid ASCII (Unicode characters are not allowed to prevent phishing attacks)
 ///
 /// From the [DNS name syntax RFC](https://tools.ietf.org/html/rfc2181#page-13),
 /// the standard rules are:
@@ -141,9 +142,11 @@ pub enum Protocol {
 /// 2. each label <= 63 bytes
 /// 3. any binary string is valid
 ///
-/// So the restrictions we're adding are (1) no '/' characters and (2) the name
-/// is a valid ASCII string. We do this because '/' characters are already our
-/// protocol delimiter and Rust's [`std::net::ToSocketAddrs`] API requires a
+/// So the restrictions we're adding are (1) no '/' characters, (2) no ASCII
+/// control characters and (3) the name is a valid ASCII string. We do this
+/// because '/' characters are already our protocol delimiter, control
+/// characters let a name forge line breaks in the text protocols a dialer
+/// builds from it, and Rust's [`std::net::ToSocketAddrs`] API requires a
 /// `&str`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct DnsName(String);
@@ -175,7 +178,7 @@ pub enum ParseError {
     #[error("dns name cannot be empty")]
     EmptyDnsNameString,
 
-    #[error("dns name cannot contain '/' characters")]
+    #[error("dns name cannot contain '/' or ASCII control characters")]
     InvalidDnsNameCharacter,
 
     #[error("dns name contains non-ASCII characters: {0}")]
@@ -669,7 +672,7 @@ impl DnsName {
             Err(ParseError::EmptyDnsNameString)
         } else if s.len() > MAX_DNS_NAME_SIZE {
             Err(ParseError::DnsNameTooLong(s.len()))
-        } else if s.contains('/') {
+        } else if s.contains('/') || s.bytes().any(|byte| byte.is_ascii_control()) {
             Err(ParseError::InvalidDnsNameCharacter)
         } else if !s.is_ascii() {
             Err(ParseError::DnsNameNonASCII(s.into()))
@@ -1062,6 +1065,43 @@ mod test {
             NetworkAddress::from_str(bad_address),
             Err(ParseError::DnsNameNonASCII(_))
         );
+    }
+
+    #[test]
+    fn test_dns_name_rejects_control_characters() {
+        // `DnsName` values are interpolated into the `CONNECT <host>:<port> HTTP/1.0`
+        // request line that `aptos-netcore` writes to an HTTP proxy, so control bytes
+        // must never survive parsing.
+        let bad_names = [
+            "example.com\r\nX-Injected: yes",
+            "example.com\n",
+            "example.com\r",
+            "exa\tmple.com",
+            "exa\0mple.com",
+            "example.com\u{7f}",
+        ];
+        for name in bad_names {
+            assert_matches!(
+                DnsName::from_str(name),
+                Err(ParseError::InvalidDnsNameCharacter)
+            );
+            assert_matches!(
+                DnsName::try_from(name.to_owned()),
+                Err(ParseError::InvalidDnsNameCharacter)
+            );
+
+            // Validator network addresses are decoded from on-chain bytes, so the
+            // deserializer has to reject these names as well.
+            let bytes = bcs::to_bytes(&name.to_owned()).unwrap();
+            bcs::from_bytes::<DnsName>(&bytes).unwrap_err();
+        }
+
+        assert_matches!(
+            NetworkAddress::from_str("/dns/example.com\r\nX-Injected: yes/tcp/1024"),
+            Err(ParseError::InvalidDnsNameCharacter)
+        );
+
+        assert!(DnsName::from_str("example.com").is_ok());
     }
 
     #[test]
