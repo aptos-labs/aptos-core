@@ -64,6 +64,7 @@ pub(crate) struct Journal {
     db: DB,
     interval: u64,
     pub(super) keys: Arc<checkpoint::Keys>,
+    pub(super) auth: Option<auth::Auth>,
     pub(super) wake: tokio::sync::Notify,
     pub(super) genesis: Arc<QuorumCert>,
 }
@@ -77,6 +78,7 @@ impl Journal {
                 &LedgerInfo::mock_genesis(None),
                 HashValue::zero(),
             )),
+            auth: None,
             interval: 1,
             keys: Arc::new(
                 checkpoint::Keys::load(None, Author::ONE, &EpochState::empty()).unwrap(),
@@ -123,6 +125,18 @@ impl Journal {
             genesis_block.id(),
         );
         let keys = Arc::new(checkpoint::Keys::load(keys_dir, author, epoch)?);
+        let auth = match (keys_dir, keys.registry.as_ref()) {
+            (Some(dir), Some(registry)) => Some(auth::Auth::load(
+                dir,
+                author,
+                epoch,
+                genesis_block.id(),
+                interval,
+                registry,
+            )?),
+            (None, None) => None,
+            _ => anyhow::bail!("inconsistent Simple-IT key configuration"),
+        };
         let header = bcs::to_bytes(&(
             4u32,
             author,
@@ -130,6 +144,7 @@ impl Journal {
             genesis_block.id(),
             interval,
             &keys.registry,
+            auth.as_ref().map(|a| a.domain),
         ))?;
         let name = format!("simple-it-{}-{}", epoch.epoch, author);
         let db = Self::open_db(dir, &name, &header, fresh)?;
@@ -137,6 +152,7 @@ impl Journal {
             db,
             interval,
             keys,
+            auth,
             wake: tokio::sync::Notify::new(),
             genesis: Arc::new(genesis),
         });

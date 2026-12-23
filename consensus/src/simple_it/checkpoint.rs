@@ -332,7 +332,7 @@ pub(super) async fn run(
                     if journal.read::<LedgerInfo>(super::journal::LEDGER,round).is_ok_and(|li|li.is_some()) {
                         let missing=peers.iter().copied().filter(|p|*p!=author && !known.contains_key(p)).collect::<Vec<_>>();
                         if !missing.is_empty(){
-                            net.send(Message::wire(epoch_number,round,Body::RequestShare),missing).await;
+                            net.send(Message::wire(&journal,epoch_number,round,Body::RequestShare),missing).await;
                         }
                     }
                 }
@@ -350,7 +350,7 @@ pub(super) async fn run(
                 journal.complete(round,&share).expect("checkpoint outbox completion failed");
                 count("signed");
                 let recipients = collectors(&peers,&epoch.verifier,round);
-                net.send(Message::wire(epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
+                net.send(Message::wire(&journal,epoch_number,round,Body::Checkpoint(Box::new(share.clone()))),
                          recipients.iter().copied().filter(|p| *p!=author).collect()).await;
                 if recipients.contains(&author) && !certified.contains(&round) {
                     votes.entry(round).or_default().insert(author,share);
@@ -452,7 +452,7 @@ pub fn provision_swarm_epoch(nodes: &[(Author, std::path::PathBuf)], epoch: u64)
         fs::File::create_new(dir.join(epoch.to_string()).join("validators.bcs"))?
             .write_all(&bytes)?;
     }
-    Ok(())
+    super::auth::provision(nodes, epoch)
 }
 
 #[cfg(test)]

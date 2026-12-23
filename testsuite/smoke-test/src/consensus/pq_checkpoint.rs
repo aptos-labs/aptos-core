@@ -539,6 +539,12 @@ async fn pinned_checkpoint_repair(interrupt: bool) {
     if interrupt {
         assert!(pq_checkpoint_events(&swarm, peers[3], "restart").await > 0);
     }
+    for peer in &peers {
+        let signed = pq_checkpoint_events(&swarm, *peer, "message_signed").await;
+        let verified = pq_checkpoint_events(&swarm, *peer, "message_verified").await;
+        assert!(signed > 0 && verified > 0, "missing authenticated messages");
+        println!("Pinned messages {peer} signed={signed} verified={verified}");
+    }
     let anchored = pq_checkpoint_events(&swarm, peers[3], "checkpoint_verified_repair").await;
     let restored = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
     let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;

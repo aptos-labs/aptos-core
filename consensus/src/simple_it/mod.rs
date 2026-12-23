@@ -4,6 +4,7 @@
 //! Forge-only, non-speculative Simple-IT. The validator transport authenticates
 //! each peer. Only direct messages contribute to Bracha RBC and notification.
 //! Executed LedgerInfos retain Aptos BLS signatures for storage and repair.
+mod auth;
 mod checkpoint;
 #[cfg(all(unix, feature = "failpoints"))]
 pub use checkpoint::provision_swarm_epoch;
@@ -82,6 +83,7 @@ pub struct Message {
     pub(crate) epoch: u64,
     round: u64,
     body: Body,
+    signature: Option<aptos_types::ml_dsa::MlDsa65Signature>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -104,8 +106,20 @@ enum Body {
     Checkpoint(Box<checkpoint::Share>),
 }
 impl Message {
-    fn wire(epoch: u64, round: u64, body: Body) -> ConsensusMsg {
-        ConsensusMsg::SimpleIt(Box::new(Self { epoch, round, body }))
+    fn wire(journal: &Journal, epoch: u64, round: u64, body: Body) -> ConsensusMsg {
+        let signature = journal.auth.as_ref().map(|keys| {
+            keys.sign(epoch, round, &body)
+                .expect("Simple-IT message signing failed")
+        });
+        if signature.is_some() {
+            count("message_signed");
+        }
+        ConsensusMsg::SimpleIt(Box::new(Self {
+            epoch,
+            round,
+            body,
+            signature,
+        }))
     }
 
     pub fn name(&self) -> &'static str {
@@ -266,7 +280,7 @@ impl Engine {
     }
 
     fn wire(&self, r: u64, body: Body) -> ConsensusMsg {
-        Message::wire(self.epoch.epoch, r, body)
+        Message::wire(&self.journal, self.epoch.epoch, r, body)
     }
 
     fn descriptor(&self, b: &Block) -> QuorumCert {
@@ -582,12 +596,13 @@ impl Engine {
         let epoch = self.epoch.epoch;
         tokio::spawn(async move {
             let _permit = permit;
-            match tokio::task::spawn_blocking(move || journal.segment(after, round, budget)).await {
+            let reader = journal.clone();
+            match tokio::task::spawn_blocking(move || reader.segment(after, round, budget)).await {
                 Ok(Ok(Some(body @ Body::History(..)))) => {
                     let Body::History(_, ref proof, _) = body else {
                         unreachable!()
                     };
-                    let msg = Message::wire(epoch, proof.commit_info().round(), body);
+                    let msg = Message::wire(&journal, epoch, proof.commit_info().round(), body);
                     if bcs::serialized_size(&msg).is_ok_and(|n| n <= 32 * 1024 * 1024) {
                         count("archive_served");
                         net.send(msg, vec![peer]).await;
@@ -739,6 +754,12 @@ impl Engine {
         let root = self.store.ordered_root().round();
         if msg.epoch != self.epoch.epoch || r == 0 || !self.peers.contains(&peer) {
             return Ok(());
+        }
+        if let Some(auth) = &self.journal.auth {
+            auth.verify(peer, &msg)?;
+            count("message_verified");
+        } else {
+            ensure!(msg.signature.is_none(), "unexpected pinned message");
         }
         match msg.body {
             Body::Probe(after) => {
