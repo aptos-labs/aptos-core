@@ -515,17 +515,27 @@ async fn pinned_swarm(
     )]));
     let keys = tempfile::tempdir().unwrap();
     let root = keys.path().to_owned();
-    let mut script = None;
-    let framework = weighted.then(|| {
-        use aptos_framework::{new_release_package, BuildOptions, BuiltPackage};
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../consensus/src/simple_it/registry");
-        let package = BuiltPackage::build(path, BuildOptions::default()).unwrap();
-        script = Some(package.extract_script_code().pop().unwrap());
-        let mut bundle = aptos_cached_packages::head_release_bundle().clone();
-        bundle.packages.push(new_release_package(package).unwrap());
-        bundle
-    });
+    // Compiling the framework dependency in debug builds exceeds the
+    // default test thread stack. Only the package build needs more space.
+    let (framework, script) = weighted
+        .then(|| {
+            std::thread::Builder::new()
+                .stack_size(32 * 1024 * 1024)
+                .spawn(|| {
+                    use aptos_framework::{new_release_package, BuildOptions, BuiltPackage};
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../consensus/src/simple_it/registry");
+                    let package = BuiltPackage::build(path, BuildOptions::default()).unwrap();
+                    let code = package.extract_script_code().pop().unwrap();
+                    let mut bundle = aptos_cached_packages::head_release_bundle().clone();
+                    bundle.packages.push(new_release_package(package).unwrap());
+                    (bundle, code)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+        .unzip();
     let mut swarm = LocalSwarm::build(
         rand::rngs::OsRng,
         std::num::NonZeroUsize::new(if weighted { 5 } else { 4 }).unwrap(),
@@ -640,7 +650,20 @@ async fn simple_it_weighted_epoch_restart() {
         .await
         .unwrap();
     let heavy = peers[0];
-    swarm.validator_mut(heavy).unwrap().stop();
+    let node = swarm.validator_mut(heavy).unwrap();
+    node.stop();
+    // Save only the closed journal. The independent safety directory must
+    // stay at its newest position throughout the simulated stale restore.
+    let journal = node
+        .base_dir()
+        .join(format!("simple-it-{}-{heavy}.journal", next.epoch));
+    let old = node.base_dir().join("snapshot");
+    std::fs::create_dir(&old).unwrap();
+    for entry in std::fs::read_dir(&journal).unwrap() {
+        let file = entry.unwrap();
+        assert!(file.file_type().unwrap().is_file());
+        std::fs::copy(file.path(), old.join(file.file_name())).unwrap();
+    }
     tokio::time::sleep(Duration::from_secs(5)).await;
     let stopped = client
         .get_ledger_information()
@@ -691,6 +714,40 @@ async fn simple_it_weighted_epoch_restart() {
         .await
         .unwrap();
     assert_matching_roots(&swarm, &peers, state.version).await;
+
+    let node = swarm.validator_mut(heavy).unwrap();
+    node.stop();
+    let current = node.base_dir().join("current");
+    std::fs::rename(&journal, &current).unwrap();
+    std::fs::rename(&old, &journal).unwrap();
+    node.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let log = std::fs::read_to_string(node.log_path()).unwrap();
+            if log.contains("journal rollback or fork") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("restoring a stale journal did not trigger the witness");
+    node.stop();
+    std::fs::rename(&journal, &old).unwrap();
+    std::fs::rename(&current, &journal).unwrap();
+    node.start().unwrap();
+    node.wait_until_healthy(std::time::Instant::now() + Duration::from_secs(90))
+        .await
+        .unwrap();
+    swarm
+        .wait_for_all_nodes_to_catchup_to_version(state.version + 32, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert_matching_roots(&swarm, &peers, state.version + 32).await;
+    println!(
+        "SimpleIT rejected stale journal and recovered at version {}",
+        state.version + 32
+    );
     println!(
         "SimpleIT weighted epoch {} to {}, stopped at {stopped}, resumed to {}",
         before.epoch, next.epoch, state.version

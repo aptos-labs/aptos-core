@@ -558,6 +558,9 @@ fn simple_it_suite(interval: Option<u64>, down: usize) -> ForgeConfig {
         .with_validator_override_node_config_fn(Arc::new(move |config, base| {
             validator(config, base);
             config.consensus.simple_it_checkpoint_blocks = interval;
+            // Without pull parameters ProofManager downgrades to V1 and
+            // filters out all V2 batches. Both engines need the same provider.
+            config.consensus.simple_it_proven_batches = true;
             // Repair needs the original bytes even after proofs expire.
             config.consensus.quorum_store.batch_expiration_buffer_secs = 600;
             config.consensus.enable_optimistic_proposal_tx = false;
@@ -1921,6 +1924,11 @@ mod tests {
         let (mut test, test_genesis) = configs("simple_it_40");
         assert_eq!(genesis, test_genesis);
         let consensus = &mut test["validator"]["config"]["consensus"];
+        assert_eq!(consensus["simple_it_proven_batches"].as_bool(), Some(true));
+        assert_eq!(
+            consensus["quorum_store"]["enable_opt_quorum_store"].as_bool(),
+            Some(false)
+        );
         assert_eq!(
             consensus
                 .as_mapping_mut()

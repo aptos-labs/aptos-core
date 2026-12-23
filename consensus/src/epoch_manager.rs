@@ -265,6 +265,13 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 .is_none_or(|n| n > 0 && config.simple_it_key_dir.is_some()),
             "history pruning requires pinned Simple-IT keys and a positive horizon"
         );
+        assert!(
+            !config.simple_it_proven_batches
+                || (cfg!(all(feature = "simple-it", feature = "failpoints"))
+                    && !config.quorum_store.enable_opt_quorum_store
+                    && config.quorum_store.enable_opt_qs_v2_payload_rx),
+            "proven V2 batches require a dedicated Forge build with optimistic batches disabled"
+        );
         if let Some(interval) = config.simple_it_checkpoint_blocks {
             assert!(
                 cfg!(all(feature = "simple-it", feature = "failpoints"))
@@ -1116,7 +1123,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         #[cfg(feature = "simple-it")]
         let opt_qs_payload_param_provider: Arc<
             dyn crate::liveness::proposal_status_tracker::TOptQSPullParamsProvider,
-        > = if self.config.simple_it_checkpoint_blocks.is_some() {
+        > = if self.config.simple_it_checkpoint_blocks.is_some()
+            || self.config.simple_it_proven_batches
+        {
             Arc::new(crate::simple_it::ProvenBatches(
                 epoch_state.verifier.get_ordered_account_addresses(),
             ))

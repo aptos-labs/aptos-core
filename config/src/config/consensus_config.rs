@@ -124,6 +124,9 @@ pub struct ConsensusConfig {
     /// Forge-only Simple-IT ordering. None runs the normal round manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simple_it_checkpoint_blocks: Option<u64>,
+    /// Match the Simple-IT V2 proven-batch pull path in Forge controls.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub simple_it_proven_batches: bool,
     /// Pinned per-epoch checkpoint and message keys and independent safety volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub simple_it_key_dir: Option<PathBuf>,
@@ -434,6 +437,7 @@ impl Default for ConsensusConfig {
             slim_future_vote_rounds: None,
             pq_checkpoint_interval_ms: 0,
             simple_it_checkpoint_blocks: None,
+            simple_it_proven_batches: false,
             simple_it_key_dir: None,
             simple_it_registry_activation_epoch: None,
             simple_it_history_blocks: None,
