@@ -47,7 +47,7 @@ can prevent progress indefinitely.
 
 | Check | Coverage | Boundary |
 | --- | --- | --- |
-| Kani in `kani.rs` | Twelve harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the anchored state sync threshold and span, weighted thresholds and early proposal eligibility. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
+| Kani in `kani.rs` | Thirteen harnesses import the runtime `rules.rs` by path. They check send locks, lock restoration, quorum math, parent and order predicates, collector uniqueness, backoff, voting before order, execution repair guards, the anchored state sync threshold and span, weighted thresholds, early proposal eligibility and recovery ticket matching. | The backoff check uses a 500 ms base and distances 1 through 2519 with 40 validators. The collector check uses 40 validators. The threshold check covers positive totals below 2⁸⁰ and every subset power between zero and the total. Send, network and storage effects are outside Kani. |
 | Rust in `round_tests.rs` | Every four-peer ECHO and READY table over two hashes or absence, both READY lock states and every next message. Every four-peer COMMIT, TIMEOUT and ACCEPT sender set, both ACCEPT lock states and every next message. | 209,952 + 98,304 one-message transitions through the real receiver. The families are checked separately. Only the selected family's lock varies. |
 | Z3 in `check.py` | 80 non-vacuous obligations including inductive counter invariants for arbitrary positive total stake, witness positions, pruning, pairwise disagreement, prefix and repair lemmas, persisted sends, local commit publication, outbox accounting and conditional progress. Every premise is checked for satisfiability. | This abstracts away packet queues, peer identities after deduplication, time except for inequalities, and the implementation of signature and block validation. |
 | State search in `explore.py` | All reachable states of a one-round abstraction for three honest replicas and one faulty peer. Permuting honest nodes does not change the state. | Sender thresholds replace receive queues. A valid proposal has an eventually available body and parent proof. The faulty leader can send two different hashes, with a common validity setting. |
@@ -119,7 +119,12 @@ the committed range restored on restart (L, D] and the remaining suffix
 (D, T]. The model assumes a contiguous ordered chain, correct identification
 of existing jobs, and accurate block events and accumulator reads. Kani
 checks the anchored threshold and overflow handling for the combined span
-of locally ordered and incoming blocks.
+of locally ordered and incoming blocks. The recovery harness checks that
+a second request cannot replace the active one, a mismatched completion
+leaves voting closed, and neither a duplicate nor a stale ticket can
+release a later transfer to the same target. It assumes the actor calls
+finish only after all installation checks and durable lock restoration.
+It does not model Tokio scheduling, the bounded inbox or database I/O.
 
 These checks assume one pinned target, preserved voting locks, agreement
 on the authenticated chain, correct state sync and no rollback. They do

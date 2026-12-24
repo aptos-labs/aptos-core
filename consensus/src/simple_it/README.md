@@ -85,7 +85,10 @@ needs a proof of store or inline transactions to retrieve the payload.
 ## Checkpoints and keys
 
 Each SLH-DSA-SHA2-192s share signs a domain-separated digest of the epoch
-genesis ID and the executed LedgerInfo. Checkpoint heights count ordered
+genesis ID, executed LedgerInfo, ordered height and rolling prefix digest.
+The digest starts at the epoch genesis ID. Each step hashes a domain tag,
+the previous digest, new height, round, block ID and timestamp using SHA3-256
+over canonical BCS. Checkpoint heights count ordered
 ancestors, excluding disabled rounds. Epoch-ending blocks also qualify.
 Checkpoint collection is asynchronous and does not gate new proposals.
 
@@ -212,9 +215,11 @@ same-epoch restart can finish that batch when the committed tip matches
 exactly. A different tip does not release staged signatures. A pending row
 remains on disk while signing. Completion replaces it with the share in one
 batch. This requires a single writer and intact local storage. The databases
-do not share a transaction. Journal schema 7 binds the on-chain consensus
+do not share a transaction. Journal schema 8 binds the on-chain consensus
 configuration, including proposer election, and rejects older formats.
-There is no supported in-place migration.
+Run a fresh swarm with one build. The checkpoint statement, pinned message
+domain and repair messages changed together. There is no supported in-place
+migration or mixed-version rollout.
 
 Pinned nodes link sends, ordered paths, outbox publication and pruning to
 an independent witness. Each update persists a previous and next position
@@ -245,21 +250,20 @@ must match a locally ordered block ID and have a valid execution quorum.
 It cannot supply a new ordered block.
 
 A stalled validator probes up to three rotating peers per repair tick.
-It retains one advertised height per peer and coalesces replies into a
-single history request for its current ordered root. A new root allows
-another request immediately. At an unchanged root it waits 900 ms before
-retrying. Late replies can overlap a retry. The selector alternates the
-highest advertised tip with round-robin selection among remaining offers
-so a peer advertising an impossible height cannot monopolize a stalled
-root. Advertisements grant no authority to import a block.
+Each peer advertises its committed tip and a recent checkpoint that also
+has an execution proof. The selector alternates between preferring the
+highest such checkpoint above the ordered root and rotating through
+remaining sources. It coalesces requests for the same root for 900 ms.
+The advertised heights only affect scheduling.
 
-Pinned replicas may need direct votes for a suffix after the last available
-joint proof. When stalled, a replica can request replay of up to three
-additional rounds on the existing four-tick replay schedule. For each
-round it needs advertisements at or above that round from distinct peers
-with at least W − Q + 1 stake. It skips disabled or delivered rounds.
-A missing body still requires a delivered digest. Votes still count only
-from the original authenticated senders.
+If at least W − Q + 1 stake advertises progress beyond the current round,
+the node can request up to eight rounds of durable votes every 300 ms
+without waiting for its normal timeout. Each peer reads only its own
+indexed sends and rate limits each requester to one batch per 200 ms.
+Responses must be in increasing round order and fit the eight-round span.
+The receiver feeds each signal through ordinary per-peer deduplication
+and quorum checks. Periodic single-round replay remains available for
+lost proposals. A relayed payload still requires a delivered digest.
 
 A history reply starts at the requester's ordered ID. The receiver checks
 the full parent chain, proposer, payloads, timestamps and terminal proof.
@@ -272,19 +276,30 @@ certified boundary within those limits can stall repair.
 
 A same-epoch repair spanning at least 50,000 ledger versions or 128 blocks
 can use state sync only if both a BLS execution quorum and an SLH checkpoint
-certify the same non-ending LedgerInfo. The validator checks payloads in
-parallel and checks links in order before importing any block. Shorter
-segments, epoch-ending targets and paths missing the execution window use
-ordinary replay. Unpinned validators may also replay a BLS-only segment.
-For large gaps a source prefers the latest joint proof it can serve, then
-can send a separately proven replay suffix of up to 32 blocks. If no joint
-proof is available it prefers a short replay segment. Pinned receivers
-require both proofs even on replay.
+certify the same non-ending LedgerInfo. The direct path sends a 48-byte
+link per omitted body and full blocks for the execution window. The
+receiver extends its own durable prefix through every link and full block,
+checks the resulting height and digest against the signed checkpoint,
+and validates all supplied bodies and parent descriptors. State sync
+provides the committed ledger through the target. Missing bodies can
+never enter ordinary replay. The direct reply is bounded to 1,536 entries
+and 30 MiB before envelope overhead. If the source cannot construct it,
+the source tries ordinary history. Unpinned nodes may replay a separately
+proven BLS-only suffix. Pinned imports always require both proofs.
 
 Before aborting execution the actor saves the path, proof, certificate and
 sync intent. The intent covers the ordered but unexecuted prefix plus
 the incoming path, with a combined limit of 3,072 blocks. While running, the
-actor retries the same target with voting suspended. Missing or changed
+actor retries the same target with voting suspended. It polls the transfer
+and authenticated ingress concurrently. The FIFO holds at most 4,096
+messages, 256 per validator, 32 MiB of encoded data and 32 rounds ahead
+of the target. Overflow costs a replay. Buffered messages confer no vote
+or delivery credit. They undergo ordinary validation again on dequeue.
+The actor discards speculative work and reloads send locks above the
+installed root before releasing the matching epoch, round and generation.
+New checkpoint work pauses during transfer. Already committed signing
+jobs may finish. Stop drains an in-flight call and leaves voting closed.
+Missing or changed
 intent, inconsistent ancestry, uncovered checkpoints, and mismatches in
 the committed ledger or accumulator prevent a successful return. An
 operation that never returns can stall epoch shutdown.
@@ -295,8 +310,9 @@ block's final version. Existing statements must match. One batch publishes
 all newly recovered jobs and clears the intent. On restart with an intent,
 the node verifies both saved proofs and walks the saved path back to its
 committed tip. With no progress it clears the plan. At an intermediate
-tip it reconstructs only the committed prefix, leaving the rest to fresh
-repair. At the target it reconciles the whole range. An unrelated local
+tip with a complete execution window it reconstructs only the committed
+prefix. If that window includes a compact link without a body, startup
+must complete the saved authenticated target before building the tree. At the target it reconciles the whole range. An unrelated local
 tip stops startup. Physical rollback of both stores is outside this model.
 
 For completed repairs compare `state_sync_checkpoint_expected` with the
@@ -356,7 +372,8 @@ SMOKE_TEST_BIN_DIR="$PWD/target/debug" cargo test -p smoke-test --lib --features
 ```
 
 Build the Forge validator with `failpoints,simple-it`. Use 40 validators, zero
-full nodes, a 390-second duration and the matching runner image.
+full nodes, a 390-second duration and the matching runner image. For the
+long ceiling comparison set the duration to 900 seconds on both engines.
 
 | Forge suite | Checkpoint interval in blocks | Inbound faults |
 | --- | ---: | --- |
@@ -365,6 +382,9 @@ full nodes, a 390-second duration and the matching runner image.
 | `simple_it_40_no_opt` | 8, optimistic proposal transmission off | 13 rotating every 53 seconds |
 | `simple_it_40_16` | 16 | 13 rotating every 53 seconds |
 | `simple_it_40_healthy` | 8 | None |
+| `simple_it_40_bls_healthy` | Ordinary BLS | None |
+| `simple_it_40_ceiling` | 8, 2 GB Quorum Store disk quota per author | None |
+| `simple_it_40_bls_ceiling` | Ordinary BLS, same 2 GB quota | None |
 
 Report compressed consensus bytes separately from serialized per-message
 counts. The latter include Simple-IT repairs and checkpoint signatures.
@@ -760,3 +780,167 @@ when each returnee reaches the starting version, resumes voting and
 contributes to the next commit before attributing the delay to a particular
 phase. Require passing rotation and final catch-up checks under pinned
 authentication with the original thresholds before considering activation.
+
+## Compact recovery experiment
+
+[Runtime 83d6754db5](https://github.com/aptos-labs/aptos-core/commit/83d6754db50118b637660da30c0814d31660f7f9)
+uses a fresh 40-validator swarm per run, equal stake, no full nodes, a
+one-hour epoch, unpaced MaxLoad with 40,000 outstanding transactions and
+two submission validators. Both engines use proven-only BLS Quorum Store
+with 600 seconds of extra retention, proposal lookahead and BLS execution.
+Simple-IT checkpoints every eight ordered blocks. Remote runs use
+BLS-bound SLH keys without pinned message authentication or an independent
+witness. Pinned recovery was exercised separately on local swarms.
+
+The main comparison runs for 390 seconds with six 53-second windows.
+The longer 900-second runs have 15 windows. Ledger TPS divides the sum
+of maximum ledger version changes by the summed elapsed time of the
+windows. The post-warm-up measure excludes the initial window. Ledger versions
+include system transactions. Emitter committed TPS counts user traffic on
+its own measurement interval. Cadence and byte totals cover a broader
+sample. Per-transaction egress divides the sum of encoded consensus and
+storage RPC bytes by the sampled block count times the reported average
+transactions per block. These estimates exclude other protocols.
+
+### Rotating inbound consensus omissions
+
+Thirteen validators drop inbound consensus traffic, rotating four each
+window. The first column is a historical comparison. The two new runs
+used the same image and the original progress and catch-up checks.
+
+| Metric | [Earlier Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51471112972) | [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51498648613) | [Compact Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51501021910) |
+| --- | ---: | ---: | ---: |
+| Ledger TPS, all six | 3,392 | 5,010 | 4,066 |
+| Ledger TPS, last five | 2,065 | 4,041 | 2,821 |
+| Ledger TPS by window | 10,025 / 4,373 / 2,413 / 867 / 790 / 1,884 | 9,855 / 6,730 / 4,456 / 2,667 / 1,972 / 4,382 | 10,291 / 6,298 / 4,115 / 2,224 / 954 / 514 |
+| Rounds by window | 555 / 117 / 57 / 27 / 14 / 49 | 866 / 188 / 108 / 63 / 41 / 101 | 574 / 200 / 97 / 47 / 15 / 32 |
+| Sampled blocks/s | 5.319 | 9.453 | 6.341 |
+| Ledger transactions/block | 677 | 461 | 676 |
+| Consensus outbound GB | 18.791 | 28.293 | 20.343 |
+| Storage RPC outbound GB | 18.434 | 32.037 | 23.951 |
+| Combined kB/sampled transaction | 20.575 | 25.276 | 22.193 |
+| Final catch-up seconds | 24 | 30 | 20 |
+| Failed check | 14 of 26 rounds | 41.71 s stall exceeds 40 s | 15 of 26 rounds |
+
+BLS reported 5,427 emitter TPS. The failed Simple-IT progress checks
+prevented an equivalent emitter summary. The compact run gained 19.9%
+ledger TPS over the earlier run, with a 36.6% gain after rotation began.
+It fell 18.8% short of the new BLS control overall and 30.2% short after
+the first window. Its last window regressed. Single runs do not isolate
+how much each change contributed.
+
+SimpleITRepair fell from 1.538 GB to 0.059 GB. Total storage traffic
+grew 29.9% over the previous Simple-IT run and combined bytes per sampled
+transaction grew 7.9%. The new run used 12.2% fewer combined bytes per
+sampled transaction than BLS. Transferred blocks increased from 8,293 to
+10,251 across validators. Transfers fell from 58 to 25, all 25 installed
+compact prefixes. Average time in sync_to_target grew from 6.49 to
+19.56 seconds. It accounted for 488.95 seconds, 97.8% of summed repair
+phase time across peers. Overlapping work means these seconds cannot be
+interpreted as wall-clock stall time. The scrape reported 1,302 expected
+and restored checkpoint jobs, zero skipped, 842 enqueued messages, 821
+drained and no overflow. It reported zero range responses. The healthy
+run exercised replay. The rotation gives no independent estimate of the
+replay benefit.
+
+The next performance question is why large state transfers take so long
+when four returning validators are needed for quorum. Separate storage
+download, proof processing, execution and commit timings per returning
+validator. Keep the voting barrier and both target checks in place.
+
+All 12 local swarms passed, including pinned direct installation, a
+rotating partition, restart before transfer and restart between ledger
+commit and checkpoint publication. The forced retries checked an unchanged
+vote count across a retry. These results do not establish liveness for
+every fault schedule or production readiness.
+
+### Healthy throughput and Quorum Store capacity
+
+The first [BLS attempt](https://github.com/aptos-labs/aptos-core/actions/runs/51493842829)
+missed catch-up by 648,062 versions on validator 0. The first
+[Simple-IT attempt](https://github.com/aptos-labs/aptos-core/actions/runs/51496345333)
+passed but fell from 9,111 to 15 ledger TPS. Neither had configured
+omissions. These runs exposed a measurement issue. A passing progress
+check can coexist with almost no user commits.
+
+[Forge runner d73b9a882c](https://github.com/aptos-labs/aptos-core/commit/d73b9a882cc20f0d30c0c9726cb1cc63bf104cec)
+added quota counters and two ceiling suites. All runs kept the same
+validator image. The ceiling suites change only the per-author Quorum
+Store disk quota. The 120 MB memory quota, 600-second retention buffer
+and the two transaction submission destinations stay fixed.
+
+| 390-second run | [BLS 300 MB](https://github.com/aptos-labs/aptos-core/actions/runs/51503621391) | [Simple-IT 300 MB](https://github.com/aptos-labs/aptos-core/actions/runs/51510382955) | [BLS 2 GB](https://github.com/aptos-labs/aptos-core/actions/runs/51505931423) | [Simple-IT 2 GB](https://github.com/aptos-labs/aptos-core/actions/runs/51508123471) |
+| --- | ---: | ---: | ---: | ---: |
+| All-window ledger TPS | 5,134 | 5,195 | 8,674 | 8,036 |
+| Last five windows | 4,361 | 4,402 | 8,586 | 7,849 |
+| Last window | 15 | 15 | 8,286 | 5,988 |
+| Emitter committed TPS | unavailable | 5,008 | 8,596 | 7,997 |
+| Emitter p99, seconds | unavailable | 5.5 | 5.1 | 31.3 |
+| Quota rejections | 85,156 | 100,869 | none reported | none reported |
+| Consensus outbound GB | 50.060 | 39.352 | 75.382 | 53.251 |
+| Storage RPC outbound GB | 1.306 | 0.054 | 0.056 | 0.155 |
+| Combined kB/sampled transaction | 25.499 | 19.591 | 22.326 | 17.090 |
+| Forge checks passed | 4/5 | 5/5 | 5/5 | 5/5 |
+
+The BLS retry at 300 MB missed catch-up on validator 31. Both 300 MB
+runs recorded storage quota rejections and ended with near-zero emitter
+throughput. The count sums rejection events across validators, including
+retries. The quota counters are lazy. Both 2 GB runs reported batch
+creation and no rejection series. In Quorum Store a full disk quota
+prevents admitting new batches from the affected author, even when the
+ordering pipeline can keep advancing. The larger setting is experimental.
+It permits up to 80 GB across 40 authors per validator before overhead.
+It is not a production sizing recommendation.
+
+The short 2 GB pair put Simple-IT 8.6% behind BLS after warm-up, with
+23.5% lower combined bytes per sampled transaction. Simple-IT averaged
+6,177 ledger TPS over the final two windows compared with 8,473 for BLS.
+One submission validator trailed by 17,934 versions at the last sample.
+Simple-IT recorded 12 direct installs, 474 checkpoint jobs restored,
+3,063 buffered and drained messages, and 3,214 replay batches. No
+omissions were injected. The metrics do not identify the cause of that
+late lag. The short run alone cannot establish a stable ceiling.
+
+### Sustained load beyond the retention buffer
+
+The 900-second configuration provided 15 windows with no injected
+omissions. The post-warm-up sample spans about 742 seconds. All three
+completed measurements below used the 2 GB setting and reported batch
+creation with no quota rejection series.
+
+| Metric | [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51515989447) | [Simple-IT first attempt](https://github.com/aptos-labs/aptos-core/actions/runs/51512525055) | [Simple-IT successful repeat](https://github.com/aptos-labs/aptos-core/actions/runs/51521874507) |
+| --- | ---: | ---: | ---: |
+| Forge checks passed | 5/5 | 3/5 | 5/5 |
+| Ledger TPS, all windows | 8,500 | 8,348 | 8,640 |
+| Ledger TPS, last 14 | 8,470 | 8,286 | 8,581 |
+| Ledger TPS, last three | 8,396 | 8,513 | 8,286 |
+| Emitter committed TPS | 8,443 | unavailable | 8,598 |
+| Emitter p99, seconds | 5.6 | unavailable | 10.0 |
+| Sampled blocks/s | 32.032 | 21.326 | 21.300 |
+| Average ledger transactions/block | 239 | 350 | 373 |
+| Consensus outbound GB | 156.749 | 116.122 | 113.838 |
+| Storage RPC outbound GB | 0.103 | 0.636 | 0.337 |
+| Combined kB/sampled transaction | 20.128 | 15.189 | 14.409 |
+| Largest sampled version spread | 4,502 | 7,029,308 | 55,378 |
+| Maximum outstanding signing jobs per pod at scrape | — | 36 | 5 |
+
+The first Simple-IT attempt missed the 30-second catch-up target by
+7,029,318 versions on validator 2 and exceeded the signing backlog limit
+of 32. The log does not establish that both failures occurred on the same
+validator. Another [attempt](https://github.com/aptos-labs/aptos-core/actions/runs/51519443449)
+aborted after seven windows when the Forge event query unwrapped an
+AptosDB "ledger version too new" error. It is excluded from the table.
+The successful repeat installed six compact prefixes, restored 108
+checkpoint jobs with one already present, drained all 3,146 buffered
+messages and sent 8,439 replay batches.
+
+For this workload the observed sustained rate is about 8,500 ledger TPS.
+The passing Simple-IT run averaged 1.3% more post-warm-up ledger TPS and
+28.4% fewer combined bytes per sampled transaction than the BLS run.
+Simple-IT's storage RPC traffic was 3.27 times as large, its emitter p99
+was higher and its largest sampled lag was greater. The difference in
+throughput is small relative to run variability. A single passing pair at
+one offered backlog cannot establish a protocol maximum or a reliable
+advantage. In particular, the 2 GB comparison used no injected faults.
+The rotating tests retained the original 300 MB quota. Their results
+cannot predict progress under rotation with the larger quota.
