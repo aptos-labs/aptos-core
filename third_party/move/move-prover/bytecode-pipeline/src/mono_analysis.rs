@@ -219,6 +219,10 @@ pub struct StructFieldInfo {
     pub struct_id: QualifiedInstId<StructId>,
     /// The field name.
     pub field_sym: Symbol,
+    /// Set for an enum field whose name another variant declares with a different type:
+    /// the first variant declaring the field with this type. It keeps the Boogie names of
+    /// the fields apart.
+    pub variant: Option<Symbol>,
 }
 
 /// Get the information computed by this analysis.
@@ -2289,9 +2293,32 @@ impl Analyzer<'_> {
                 .iter()
                 .map(|t| t.clone().normalize_nested_funs())
                 .collect();
+            // Variants of an enum may declare same-named fields of different
+            // function types. Their constructors are in different datatypes,
+            // but Boogie needs distinct names, so such a field is also named
+            // after the first variant declaring it with this type. Variants
+            // agreeing on the type still share one constructor.
+            let mut first_with_type = None;
+            let mut other_type = false;
+            if field.get_variant().is_some() {
+                for v in struct_env.get_variants() {
+                    for other in struct_env.get_fields_of_variant(v) {
+                        let other_ty = other.get_type().instantiate(targs);
+                        if other.get_name() != field.get_name() || !other_ty.is_function() {
+                            continue;
+                        }
+                        if self.normalize_fun_ty(other_ty) == normalized {
+                            first_with_type.get_or_insert(v);
+                        } else {
+                            other_type = true;
+                        }
+                    }
+                }
+            }
             let info = StructFieldInfo {
                 struct_id: struct_env.get_qualified_id().instantiate(normalized_targs),
                 field_sym: field.get_name(),
+                variant: first_with_type.filter(|_| other_type),
             };
             self.info
                 .fun_struct_field_infos

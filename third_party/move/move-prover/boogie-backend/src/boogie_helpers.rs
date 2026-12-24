@@ -22,8 +22,9 @@ use move_model::{
     symbol::Symbol,
     ty::{PrimitiveType, ReferenceKind, Type},
 };
-use move_prover_bytecode_pipeline::number_operation::{
-    GlobalNumberOperationState, NumOperation, NumOperation::Bitwise,
+use move_prover_bytecode_pipeline::{
+    mono_analysis::StructFieldInfo,
+    number_operation::{GlobalNumberOperationState, NumOperation, NumOperation::Bitwise},
 };
 use move_stackless_bytecode::{function_target::FunctionTarget, stackless_bytecode::Constant};
 use num::BigUint;
@@ -1485,17 +1486,24 @@ pub fn boogie_behavioral_result_fun_name(
     )
 }
 
+/// Return the name of a function-typed struct field as it appears in the Boogie names
+/// derived from it. A field that carries a variant (see `StructFieldInfo::variant`) is
+/// joined with it by `.`, as in `boogie_field_sel`.
+fn boogie_struct_field_name_component(env: &GlobalEnv, info: &StructFieldInfo) -> String {
+    let field_name = info.field_sym.display(env.symbol_pool());
+    match info.variant {
+        Some(variant) => format!("{}.{}", field_name, variant.display(env.symbol_pool())),
+        None => field_name.to_string(),
+    }
+}
+
 /// Return name of the datatype constructor for a struct field variant.
 /// These variants represent storable function-typed fields in structs.
 /// Format: `$struct_field'StructName$field'`
-pub fn boogie_struct_field_name(
-    env: &GlobalEnv,
-    struct_id: &QualifiedInstId<StructId>,
-    field_sym: Symbol,
-) -> String {
-    let struct_env = env.get_struct_qid(struct_id.to_qualified_id());
-    let struct_name = boogie_struct_name(&struct_env, &struct_id.inst, false);
-    let field_name = field_sym.display(env.symbol_pool());
+pub fn boogie_struct_field_name(env: &GlobalEnv, info: &StructFieldInfo) -> String {
+    let struct_env = env.get_struct_qid(info.struct_id.to_qualified_id());
+    let struct_name = boogie_struct_name(&struct_env, &info.struct_id.inst, false);
+    let field_name = boogie_struct_field_name_component(env, info);
     format!("$struct_field'{}${}'", struct_name, field_name)
 }
 
@@ -1504,16 +1512,15 @@ pub fn boogie_struct_field_name(
 /// Format: `${module}.$sf_{kind}${struct}${field}${suffix}`
 pub fn boogie_struct_field_spec_fun_name(
     env: &GlobalEnv,
-    struct_id: &QualifiedInstId<StructId>,
-    field_sym: Symbol,
+    info: &StructFieldInfo,
     kind: BehaviorKind,
     inst: &[Type],
 ) -> String {
-    let struct_env = env.get_struct_qid(struct_id.to_qualified_id());
+    let struct_env = env.get_struct_qid(info.struct_id.to_qualified_id());
     let module_name = boogie_module_name(&struct_env.module_env);
     let struct_name_sym = struct_env.get_name();
     let struct_name = struct_name_sym.display(env.symbol_pool());
-    let field_name = field_sym.display(env.symbol_pool());
+    let field_name = boogie_struct_field_name_component(env, info);
     format!(
         "${}.$sf_{}${}${}{}",
         module_name,
@@ -1528,16 +1535,15 @@ pub fn boogie_struct_field_spec_fun_name(
 /// Format: `${module}.$sf_ensures_of_result(s?)${struct}${field}${suffix}`
 pub fn boogie_struct_field_result_fun_name(
     env: &GlobalEnv,
-    struct_id: &QualifiedInstId<StructId>,
-    field_sym: Symbol,
+    info: &StructFieldInfo,
     inst: &[Type],
     multi_result: bool,
 ) -> String {
-    let struct_env = env.get_struct_qid(struct_id.to_qualified_id());
+    let struct_env = env.get_struct_qid(info.struct_id.to_qualified_id());
     let module_name = boogie_module_name(&struct_env.module_env);
     let struct_name_sym = struct_env.get_name();
     let struct_name = struct_name_sym.display(env.symbol_pool());
-    let field_name = field_sym.display(env.symbol_pool());
+    let field_name = boogie_struct_field_name_component(env, info);
     let plural = if multi_result { "s" } else { "" };
     format!(
         "${}.$sf_ensures_of_result{}${}${}{}",
