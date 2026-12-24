@@ -120,7 +120,7 @@ The struct's alignment is the max of its fields' alignments. The owner is respon
 
 ### 5.4 Heap Structs
 
-Heap structs follow [§5.1](#51-heap-object-header)–[§5.2](#52-heap-object-body). Field offsets *within the body* are computed relative to `obj_ptr` (offset 0), using the same natural-alignment rule as inline structs. The compiler-provided `pointer_offsets` for the GC are body-relative offsets.
+Heap structs follow [§5.1](#51-heap-object-header)–[§5.2](#52-heap-object-body). Field offsets *within the body* are computed relative to `obj_ptr` (offset 0), using the same natural-alignment rule as inline structs. The struct descriptor's pointer map for the GC (see [Pointer Maps](heap_and_gc.md#pointer-maps)) is body-relative.
 
 ### 5.5 Inline Enums
 

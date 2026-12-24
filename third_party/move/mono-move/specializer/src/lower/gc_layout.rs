@@ -6,15 +6,14 @@
 use super::{context::LoweringContext, LoweringError};
 use crate::stackless_exec_ir::FunctionIR;
 use mono_move_core::{
-    types::{view_type, InternedType, Type},
-    FrameOffset, LayoutProvider, VMInternalError, VMResult,
+    types::InternedType, LayoutProvider, PointerMap, PointerMapBuilder, SizedSlot, VMResult,
 };
 
 /// GC-relevant frame metadata derived for a single function.
 pub struct DerivedFrameLayout {
-    /// Sorted, deduplicated frame byte-offsets of heap-pointer slots.
-    pub heap_ptr_offsets: Vec<FrameOffset>,
-    /// `true` iff at least one offset belongs to a non-parameter home slot.
+    /// Pointer slots in home slots, relative to the start of the frame.
+    pub pointers: PointerMap,
+    /// Whether any non-parameter home slot contains a traced pointer.
     pub zero_frame: bool,
     /// Byte size of the parameter region.
     pub param_region_size: u32,
@@ -27,19 +26,28 @@ pub fn derive_frame_layout(
     func_ir: &FunctionIR,
     home_slot_types: &[InternedType],
 ) -> VMResult<DerivedFrameLayout> {
-    let mut heap_ptr_offsets = vec![];
     // TODO(cleanup): consider whether `LoweringContext::home_slots` should carry
     // each slot's type directly, so we wouldn't need to zip with a
     // separate `home_slot_types` slice here.
-    for (slot, &ty) in ctx.home_slots.iter().zip(home_slot_types.iter()) {
-        for rel in type_pointer_offsets(ctx.layouts, ty)? {
-            heap_ptr_offsets.push(FrameOffset(slot.offset.0 + rel));
-        }
-    }
-    // TODO(cleanup): revisit whether sort and dedup is necessary here or if invariants
-    // established beforehand guarantee them already.
-    heap_ptr_offsets.sort_by_key(|o| o.0);
-    heap_ptr_offsets.dedup();
+    let typed_slots = ctx.home_slots.iter().zip(home_slot_types.iter().copied());
+    // The builder needs values in ascending offset order. Home slots come in
+    // that order unless `layout=<seed>` shuffled the locals' offsets, so sort
+    // only then. Size breaks ties: a zero-sized slot must precede a sized one
+    // at the same offset.
+    let key = |slot: &SizedSlot| (slot.offset.0, slot.size);
+    let pointers = if ctx.home_slots.is_sorted_by_key(key) {
+        pointer_map_of_types(
+            ctx.layouts,
+            typed_slots.map(|(slot, ty)| (slot.offset.0, ty)),
+        )?
+    } else {
+        let mut sorted: Vec<_> = typed_slots.collect();
+        sorted.sort_unstable_by_key(|&(slot, _)| key(slot));
+        pointer_map_of_types(
+            ctx.layouts,
+            sorted.into_iter().map(|(slot, ty)| (slot.offset.0, ty)),
+        )?
+    };
 
     // Byte size of the parameter region: past the last parameter.
     let param_region_size: u32 = ctx
@@ -49,93 +57,26 @@ pub fn derive_frame_layout(
         .next_back()
         .map(|s| s.offset.0 + s.size)
         .unwrap_or(0);
-    // Is any pointer slot beyond the parameter region?
-    let zero_frame = heap_ptr_offsets
-        .last()
-        .is_some_and(|off| off.0 >= param_region_size);
+    // Home slots lie wholly on one side of the parameter boundary. A map ending
+    // beyond it therefore contains a local that needs zeroing.
+    let zero_frame = pointers.end() > param_region_size;
 
     Ok(DerivedFrameLayout {
-        heap_ptr_offsets,
+        pointers,
         zero_frame,
         param_region_size,
     })
 }
 
-/// Byte offsets of the pointer slots inside a value of type `ty`,
-/// relative to the value's start.
-///
-/// With a consistent layout table, succeeds for every sized type (see
-/// `LayoutProvider::size_and_align`). Errors on a nominal with no published
-/// layout, a bare type parameter, or an inconsistent layout table.
-pub fn type_pointer_offsets(layouts: &dyn LayoutProvider, ty: InternedType) -> VMResult<Vec<u32>> {
-    let offsets = match view_type(ty) {
-        // Scalars: no pointer offsets.
-        Type::Bool
-        | Type::U8
-        | Type::U16
-        | Type::U32
-        | Type::U64
-        | Type::U128
-        | Type::U256
-        | Type::I8
-        | Type::I16
-        | Type::I32
-        | Type::I64
-        | Type::I128
-        | Type::I256
-        | Type::Address
-        | Type::Signer => vec![],
-
-        // 16-byte fat pointer: base half at offset 0, scalar offset
-        // half at +8. Only the base is a pointer slot.
-        Type::ImmutRef { .. } | Type::MutRef { .. } => vec![0],
-
-        // 8-byte heap pointers.
-        Type::Vector { .. } | Type::Function { .. } => vec![0],
-
-        // Structs/enums: walk the published value layout. A struct recurses
-        // through its fields' child layouts; an enum is an 8-byte heap pointer.
-        //
-        // TODO(metering): rewrite without recursion or add a depth/visited bound.
-        Type::Nominal { .. } => {
-            let id = layouts
-                .layout_id(ty)
-                .ok_or(LoweringError::LayoutNotPopulated)?;
-            layouts
-                .pointer_offsets(id)
-                .ok_or(LoweringError::LayoutIdUnresolved)?
-        },
-
-        Type::TypeParam { .. } => {
-            return Err(VMInternalError::new(
-                LoweringError::TypeParamReachedGcLayout,
-            ));
-        },
-    };
-    Ok(offsets)
-}
-
-/// Heap-pointer byte offsets for a sequence of `(field_offset, field_type)`
-/// pairs: each field's own pointer offsets shifted by the field's offset within
-/// the enclosing region.
-/// Errors when `type_pointer_offsets` does for a field type, or on a `u32`
-/// offset overflow.
-pub fn shifted_field_pointer_offsets(
-    layouts: &dyn LayoutProvider,
-    fields: impl IntoIterator<Item = (u32, InternedType)>,
-) -> VMResult<Vec<u32>> {
-    let mut out = vec![];
-    for (field_offset, field_ty) in fields {
-        for rel in type_pointer_offsets(layouts, field_ty)? {
-            let abs =
-                field_offset
-                    .checked_add(rel)
-                    .ok_or(LoweringError::GcFieldOffsetOverflow {
-                        field_offset,
-                        inner_offset: rel,
-                    })?;
-            out.push(abs);
-        }
+/// Builds a region's pointer map from non-overlapping values in ascending offset
+/// order.
+pub(super) fn pointer_map_of_types<L: LayoutProvider + ?Sized>(
+    layouts: &L,
+    values: impl IntoIterator<Item = (u32, InternedType)>,
+) -> VMResult<PointerMap> {
+    let mut builder = PointerMapBuilder::new(layouts);
+    for (offset, ty) in values {
+        builder.push_type(offset, ty).map_err(LoweringError::from)?;
     }
-    Ok(out)
+    Ok(builder.finish())
 }

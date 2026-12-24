@@ -166,8 +166,13 @@ mod tests {
         }
     }
 
-    fn struct_layout(size: u32, fields: Vec<FieldValueLayout>) -> ValueLayout {
+    fn struct_layout(
+        layouts: &ValueLayoutTable,
+        size: u32,
+        fields: Vec<FieldValueLayout>,
+    ) -> ValueLayout {
         ValueLayout::struct_layout(
+            layouts,
             None,
             size,
             8,
@@ -175,6 +180,7 @@ mod tests {
             LayoutFlags::empty(),
             fields.into_boxed_slice(),
         )
+        .unwrap()
     }
 
     #[test]
@@ -222,7 +228,7 @@ mod tests {
     #[test]
     fn convert_struct() {
         let mut layouts = ValueLayoutTable::new();
-        let id = layouts.push_anonymous(struct_layout(16, vec![
+        let id = layouts.push_anonymous(struct_layout(&layouts, 16, vec![
             field("a", 0, U64_LAYOUT_ID),
             field("b", 8, BOOL_LAYOUT_ID),
         ]));
@@ -236,8 +242,12 @@ mod tests {
     #[test]
     fn convert_enum() {
         let mut layouts = ValueLayoutTable::new();
-        let none = layouts.push_anonymous(struct_layout(0, vec![]));
-        let some = layouts.push_anonymous(struct_layout(8, vec![field("x", 0, U64_LAYOUT_ID)]));
+        let none = layouts.push_anonymous(struct_layout(&layouts, 0, vec![]));
+        let some = layouts.push_anonymous(struct_layout(&layouts, 8, vec![field(
+            "x",
+            0,
+            U64_LAYOUT_ID,
+        )]));
         let bcs_size = BcsSize::enum_of_variants(
             [none, some].map(|variant| layouts.layout(variant).unwrap().bcs_size),
         );
@@ -268,8 +278,12 @@ mod tests {
     #[test]
     fn convert_shares_repeated_struct() {
         let mut layouts = ValueLayoutTable::new();
-        let inner = layouts.push_anonymous(struct_layout(8, vec![field("x", 0, U64_LAYOUT_ID)]));
-        let outer = layouts.push_anonymous(struct_layout(16, vec![
+        let inner = layouts.push_anonymous(struct_layout(&layouts, 8, vec![field(
+            "x",
+            0,
+            U64_LAYOUT_ID,
+        )]));
+        let outer = layouts.push_anonymous(struct_layout(&layouts, 16, vec![
             field("a", 0, inner),
             field("b", 8, inner),
         ]));
