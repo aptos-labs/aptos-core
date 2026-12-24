@@ -106,16 +106,23 @@ impl<T: StorageReaderInterface> Handler<T> {
         );
 
         // If the request is for transaction v2 data, only process it
-        // if the server supports it. Otherwise, drop the request.
+        // if the server supports it. Otherwise, return an explicit error so
+        // that the client can penalize the peer and fail over.
         if request.data_request.is_transaction_data_v2_request()
             && !storage_service_config.enable_transaction_data_v2
         {
+            let error = Error::InvalidRequest(format!(
+                "Received a v2 data request ({}), which is not supported!",
+                request.get_label()
+            ));
             warn!(LogSchema::new(LogEntry::StorageServiceError)
-                .error(&Error::InvalidRequest(format!(
-                    "Received a v2 data request ({}), which is not supported!",
-                    request.get_label()
-                )))
+                .error(&error)
                 .peer_network_id(&peer_network_id));
+            self.send_response(
+                request,
+                Err(StorageServiceError::InvalidRequest(error.to_string())),
+                response_sender,
+            );
             return;
         }
 
