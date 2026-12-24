@@ -1,0 +1,18 @@
+Move prover returns: exiting with bytecode transformation errors
+error: `choose` is not supported in a proof `let` binding; move the choice into a `spec fun` instead
+   ┌─ tests/sources/functional/proof/choose_in_let.move:14:9
+   │
+14 │         let k = choose j: u64 where j == x;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `choose` is not supported in a proof `let` binding; move the choice into a `spec fun` instead
+   ┌─ tests/sources/functional/proof/choose_in_let.move:15:9
+   │
+15 │         let m = choose i: u64 where i == k;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `choose` is not supported in a proof `let` binding; move the choice into a `spec fun` instead
+   ┌─ tests/sources/functional/proof/choose_in_let.move:26:13
+   │
+26 │             let k = choose j: u64 where j < x;
+   │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
