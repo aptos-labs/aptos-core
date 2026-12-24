@@ -335,3 +335,66 @@ warning: [lint] this function uses deprecated constant `0xc0ffee::other::CROSS_D
     │
     = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
     = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::other::CrossDeprecatedStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:298:9
+    │
+298 │         generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::deprecated_module::DepModStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:303:9
+    │
+303 │         generic::phantom_fun<0xc0ffee::deprecated_module::DepModStruct>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::other::CrossDeprecatedStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:308:9
+    │
+308 │         generic::phantom_fun<vector<0xc0ffee::other::CrossDeprecatedStruct>>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::other::CrossDeprecatedStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:313:9
+    │
+313 │         generic::phantom_fun2<0xc0ffee::other::CrossDeprecatedStruct, 0xc0ffee::other::CrossDeprecatedStruct>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::deprecated_module::DepModStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:318:9
+    │
+318 │         generic::phantom_fun2<0xc0ffee::other::CrossDeprecatedStruct, 0xc0ffee::deprecated_module::DepModStruct>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::other::CrossDeprecatedStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:318:9
+    │
+318 │         generic::phantom_fun2<0xc0ffee::other::CrossDeprecatedStruct, 0xc0ffee::deprecated_module::DepModStruct>()
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.
+
+warning: [lint] use of deprecated struct `0xc0ffee::other::CrossDeprecatedStruct`
+    ┌─ tests/model_ast_lints/deprecated_usage.move:323:9
+    │
+323 │         generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    = To suppress this warning, annotate the function/module with the attribute `#[lint::skip(deprecated_usage)]`.
+    = For more information, see https://aptos.dev/en/build/smart-contracts/linter#deprecated_usage.

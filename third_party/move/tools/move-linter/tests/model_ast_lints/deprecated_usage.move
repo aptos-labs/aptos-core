@@ -281,3 +281,62 @@ module 0xc0ffee::m {
         0xc0ffee::other::CROSS_GOOD_CONST
     }
 }
+
+// --- ExpChecker: deprecated structs as type arguments ---
+// (e.g. marker types such as the algebraic structures used with `crypto_algebra`)
+
+module 0xc0ffee::generic {
+    public fun phantom_fun<T>(): u64 { 0 }
+    public fun phantom_fun2<T, U>(): u64 { 0 }
+}
+
+module 0xc0ffee::type_args {
+    use 0xc0ffee::generic;
+
+    // Deprecated struct as a type argument of a call -> warn
+    public fun test_type_arg_deprecated(): u64 {
+        generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>()
+    }
+
+    // Struct from a deprecated module as a type argument -> warn
+    public fun test_type_arg_from_deprecated_module(): u64 {
+        generic::phantom_fun<0xc0ffee::deprecated_module::DepModStruct>()
+    }
+
+    // Deprecated struct nested inside a type argument -> warn
+    public fun test_nested_type_arg_deprecated(): u64 {
+        generic::phantom_fun<vector<0xc0ffee::other::CrossDeprecatedStruct>>()
+    }
+
+    // Same deprecated struct in two type arguments -> single warn (not two)
+    public fun test_repeated_type_arg_deprecated(): u64 {
+        generic::phantom_fun2<0xc0ffee::other::CrossDeprecatedStruct, 0xc0ffee::other::CrossDeprecatedStruct>()
+    }
+
+    // Two different deprecated structs as type arguments -> two warns
+    public fun test_two_type_args_deprecated(): u64 {
+        generic::phantom_fun2<0xc0ffee::other::CrossDeprecatedStruct, 0xc0ffee::deprecated_module::DepModStruct>()
+    }
+
+    // Closure instantiated with a deprecated struct -> warn
+    public fun test_closure_type_arg_deprecated(): ||u64 {
+        generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>
+    }
+
+    // Non-deprecated type argument -> NO warn
+    public fun test_type_arg_good(): u64 {
+        generic::phantom_fun<u64>()
+    }
+
+    // Deprecated function using a deprecated type argument -> NO warn (suppressed)
+    #[deprecated]
+    public fun test_deprecated_fun_with_deprecated_type_arg(): u64 {
+        generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>()
+    }
+
+    // #[lint::skip(deprecated_usage)] suppresses type argument warnings -> NO warn
+    #[lint::skip(deprecated_usage)]
+    public fun test_skip_type_arg_deprecated(): u64 {
+        generic::phantom_fun<0xc0ffee::other::CrossDeprecatedStruct>()
+    }
+}
