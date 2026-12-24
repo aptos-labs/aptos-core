@@ -6,25 +6,28 @@
 //! One request compiles its source bundle once and serves the modules from
 //! an in-memory provider. Every call then runs in its own interpreter
 //! context — the same isolation shape as one transaction per session — with
-//! the request's gas budget re-armed per call, so outcomes depend only on
-//! the request. Calls are placed and run through the runtime's `CallBuilder`;
-//! this module contributes the compile step and the orchestration only.
+//! its own gas budget, over the global storage the calls before it committed,
+//! so outcomes depend only on the request. Calls are placed and run through
+//! the runtime's `CallBuilder`; this module contributes the compile step and
+//! the orchestration only.
 
 use crate::{
     marshal::{encode_bcs, parse_address, read_root_results},
     payload::{
-        Call, CompileSpec, ExhaustedResource, Identity, Limits, Outcome, Request, Response, Stage,
+        Call, CompileSpec, ExhaustedResource, Identity, Outcome, Request, Response, Stage, Value,
         PAYLOAD_VERSION,
     },
+    storage::Storage,
 };
 use bytes::Bytes;
 use codespan_reporting::term::termcolor::Buffer;
 use legacy_move_compiler::{compiled_unit::CompiledUnit, shared::known_attributes::KnownAttribute};
+use mono_move_aptos_state_view_providers::StateViewResourceProvider;
 use mono_move_aptos_transaction_executor::production_natives;
 use mono_move_core::{
     interner::{InternedIdentifier, InternedModuleId},
     types::EMPTY_TYPE_LIST,
-    ExecutionErrorKind, GasMeter, Interner, NoResourceProvider, VMInternalError, VMResult,
+    ExecutionErrorKind, GasMeter, Interner, VMInternalError, VMResult,
 };
 use mono_move_global_context::{ExecutionGuard, GlobalContext};
 use mono_move_loader::{Loader, LoadingPolicy, LoweringPolicy, ModuleProvider};
@@ -38,6 +41,9 @@ use move_compiler_v2::Options;
 use move_core_types::{account_address::AccountAddress, identifier::Identifier};
 use move_model::metadata::LanguageVersion;
 use std::{collections::HashMap, path::Path};
+
+/// Size of the arena one call's storage reads are materialized into.
+const RESOURCE_ARENA_BYTES: usize = 4 * 1024 * 1024;
 
 /// The adapter's build identity, stamped by `build.rs`.
 pub fn identity(abi: u32) -> Identity {
@@ -123,10 +129,21 @@ pub fn run_request(request: &Request, abi: u32) -> Response {
     };
     let natives = production_natives();
 
+    let mut storage = Storage::default();
     let outcomes = request
         .calls
         .iter()
-        .map(|call| run_call(&guard, natives, &provider, &request.limits, call))
+        .map(
+            |call| match run_call(&guard, natives, &provider, &storage, call) {
+                Ok((outcome, after)) => {
+                    if call.commit {
+                        storage = after;
+                    }
+                    outcome
+                },
+                Err(outcome) => outcome,
+            },
+        )
         .collect();
     Response {
         version: PAYLOAD_VERSION,
@@ -135,119 +152,142 @@ pub fn run_request(request: &Request, abi: u32) -> Response {
     }
 }
 
-/// Runs one call in a fresh interpreter context.
-fn run_call<'guard>(
-    guard: &'guard ExecutionGuard<'_>,
-    natives: &'guard ProductionNativeRegistry,
-    provider: &'guard InMemoryModuleProvider,
-    limits: &Limits,
+/// Runs one call in a fresh interpreter context over `storage`. A call that
+/// returned comes with the storage it leaves; every other outcome is an `Err`,
+/// and leaves the storage as it was.
+fn run_call(
+    guard: &ExecutionGuard<'_>,
+    natives: &ProductionNativeRegistry,
+    provider: &InMemoryModuleProvider,
+    storage: &Storage,
     call: &Call,
-) -> Outcome {
-    let Some((address, module_name, function_name)) = parse_function(&call.function) else {
-        return Outcome::Error {
-            stage: Stage::Abi,
-            message: format!(
+) -> Result<(Outcome, Storage), Outcome> {
+    let abi_error = |message| Outcome::Error {
+        stage: Stage::Abi,
+        message,
+    };
+    let run_error = |message| Outcome::Error {
+        stage: Stage::Run,
+        message,
+    };
+    let (address, module_name, function_name) =
+        parse_function(&call.function).ok_or_else(|| {
+            abi_error(format!(
                 "function reference {:?} is not `0x…::module::function`",
                 call.function
-            ),
-        };
-    };
-    let args = match call
+            ))
+        })?;
+    // The runtime points a `&signer` parameter at the caller's address, so the
+    // addresses outlive the call.
+    let signers = call
         .args
         .iter()
-        .map(encode_bcs)
+        .map(|arg| match arg {
+            Value::Signer { address } => parse_address(address).map(Some),
+            _ => Ok(None),
+        })
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(args) => args,
-        Err(message) => {
-            return Outcome::Error {
-                stage: Stage::Abi,
-                message,
-            }
-        },
-    };
-    let signers = match call
-        .signers
-        .iter()
-        .map(|signer| parse_address(signer))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(signers) => signers,
-        Err(message) => {
-            return Outcome::Error {
-                stage: Stage::Abi,
-                message,
-            }
-        },
-    };
+        .map_err(abi_error)?;
 
+    let resources =
+        StateViewResourceProvider::new_with_arena_size(guard, storage, RESOURCE_ARENA_BYTES);
     let loader = Loader::new_with_policy(
         guard,
         provider,
         LoadingPolicy::Lazy(LoweringPolicy::Lazy),
         natives,
     );
-    let gas_meter = GasMeter::new(limits.gas);
+    let gas_meter = GasMeter::new(call.limits.gas);
     let mut options = InterpreterOptions::default();
-    if let Some(heap_size) = limits.heap {
+    if let Some(heap_size) = call.limits.heap {
         options.heap_size = heap_size;
     }
-    let mut interp = InterpreterContext::new_with_options(
-        loader,
-        gas_meter,
-        &NoResourceProvider,
-        natives,
-        options,
-    );
+    let mut interp =
+        InterpreterContext::new_with_options(loader, gas_meter, &resources, natives, options);
 
     let module_id = guard.module_id_of(&address, module_name.as_ident_str());
     let function_id = guard.identifier_of(function_name.as_ident_str());
-    match place_and_run(&mut interp, module_id, function_id, &signers, &args) {
-        Ok(call) => match call.status().clone() {
-            RuntimeStatus::Success => match read_root_results(&call) {
-                Ok(values) => Outcome::Returned {
-                    values,
-                    gas_used: limits.gas.saturating_sub(call.interpreter().gas_balance()),
-                    gc_count: call.interpreter().gc_count(),
-                },
-                Err(message) => Outcome::Error {
-                    stage: Stage::Run,
-                    message,
-                },
-            },
+    let (values, gas_used, gc_count) = {
+        let completed = place_and_run(
+            &mut interp,
+            guard,
+            module_id,
+            function_id,
+            &signers,
+            &call.args,
+        )?;
+        match completed.status().clone() {
+            RuntimeStatus::Success => (
+                read_root_results(guard, &completed).map_err(run_error)?,
+                call.limits
+                    .gas
+                    .saturating_sub(completed.interpreter().gas_balance()),
+                completed.interpreter().gc_count(),
+            ),
             RuntimeStatus::Aborted {
                 code,
                 message,
                 location,
                 ..
-            } => Outcome::Aborted {
-                code,
-                location: Some(location.to_string()),
-                message,
+            } => {
+                return Err(Outcome::Aborted {
+                    code,
+                    location: Some(location.to_string()),
+                    message,
+                })
             },
-        },
-        Err(error) => run_error_outcome(&error),
-    }
+        }
+    };
+    let effects = interp.finish().map_err(|error| run_error_outcome(&error))?;
+    let after = storage.after(&effects, guard).map_err(run_error)?;
+    let outcome = Outcome::Returned {
+        values,
+        state: after.resources(),
+        gas_used,
+        gc_count,
+    };
+    Ok((outcome, after))
 }
 
-/// Loads `module_id::function_id`, places `signers` and the BCS `args`, and
-/// runs it.
+/// Loads `module_id::function_id`, places `args` on it, and runs it.
+/// `signers` holds the address of each argument that is a signer.
 fn place_and_run<'a, 'guard>(
     interp: &'a mut InterpreterContext<'guard>,
+    guard: &ExecutionGuard<'_>,
     module_id: InternedModuleId,
     function_id: InternedIdentifier,
-    signers: &'a [AccountAddress],
-    args: &[Vec<u8>],
-) -> VMResult<CompletedCall<'a, 'guard>> {
-    let func = interp.load_function(module_id, function_id, EMPTY_TYPE_LIST)?;
-    let mut call = interp.build_call(func)?;
-    for signer in signers {
-        call.signer(signer)?;
+    signers: &'a [Option<AccountAddress>],
+    args: &[Value],
+) -> Result<CompletedCall<'a, 'guard>, Outcome> {
+    let failed = |error: VMInternalError| run_error_outcome(&error);
+    let func = interp
+        .load_function(module_id, function_id, EMPTY_TYPE_LIST)
+        .map_err(failed)?;
+    let mut call = interp.build_call(func).map_err(failed)?;
+    let params = call.param_tys().to_vec();
+    if params.len() != args.len() {
+        return Err(Outcome::Error {
+            stage: Stage::Abi,
+            message: format!(
+                "the function takes {} arguments, not {}",
+                params.len(),
+                args.len()
+            ),
+        });
     }
-    for arg in args {
-        call.arg_bcs(arg)?;
+    for ((arg, signer), ty) in args.iter().zip(signers).zip(params) {
+        match signer {
+            Some(address) => call.signer(address).map_err(failed)?,
+            None => {
+                let bytes = encode_bcs(guard, arg, ty).map_err(|message| Outcome::Error {
+                    stage: Stage::Abi,
+                    message,
+                })?;
+                call.arg_bcs(&bytes).map_err(failed)?;
+            },
+        }
     }
-    Ok(call.run()?)
+    call.run().map_err(|error| failed(error.into()))
 }
 
 /// Classifies a failed MonoVM run by whether its error is a program outcome.
