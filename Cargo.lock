@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "aptos-node"
-version = "0.0.0-main"
+version = "1.51.0"
 dependencies = [
  "anyhow",
  "aptos-admin-service",
