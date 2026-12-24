@@ -85,6 +85,8 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
+        "simple_it_40_bls_ceiling" => Some(simple_it_ceiling(None)),
+        "simple_it_40_ceiling" => Some(simple_it_ceiling(Some(8))),
         "simple_it_40_bls_healthy" => Some(simple_it_suite(None, 0, true)),
         "simple_it_40_bls" => Some(simple_it_suite(None, 13, true)),
         "simple_it_40" => Some(simple_it_suite(Some(8), 13, true)),
@@ -547,6 +549,19 @@ fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
         .add_network_test(ReportConsensusTimeoutReasons)
 }
 
+// The emitter targets two validators. Leave retention, memory, load and
+// consensus unchanged while testing for a per-author disk bottleneck.
+const CEILING_DB_QUOTA: usize = 2_000_000_000;
+
+fn simple_it_ceiling(interval: Option<u64>) -> ForgeConfig {
+    let mut suite = simple_it_suite(interval, 0, true);
+    let validator = suite.validator_override_node_config_fn.take().unwrap();
+    suite.with_validator_override_node_config_fn(Arc::new(move |config, base| {
+        validator(config, base);
+        config.consensus.quorum_store.db_quota = CEILING_DB_QUOTA;
+    }))
+}
+
 fn simple_it_suite(interval: Option<u64>, down: usize, optimistic: bool) -> ForgeConfig {
     let mut suite = pq_slim_qs_vote_test(false, 0);
     let genesis = suite.genesis_helm_config_fn.take().unwrap();
@@ -628,6 +643,22 @@ impl NetworkTest for ReportRecovery {
             "Encoded validator storage RPC outbound bytes total={total:.0}"
         ))
         .await;
+        // Quota counters are initialized lazily. Include the creation
+        // counter so an empty query is distinguishable from no rejections.
+        let query = r#"sum by (__name__) ({__name__=~"quorum_store_(created_batch_count|exceeded_storage_quota_count|exceeded_batch_quota_count)",role="validator"})"#;
+        let report = match swarm.read().await.query_metrics(query, None, None).await {
+            Ok(samples) => {
+                let totals: std::collections::BTreeMap<_, _> = samples
+                    .as_instant()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|s| Some((s.metric().get("__name__")?.clone(), s.sample().value())))
+                    .collect();
+                format!("Quorum Store batch creation and quota counters {totals:?}")
+            },
+            Err(e) => format!("Quorum Store quota metrics unavailable ({e})"),
+        };
+        ctx.report_text(report).await;
         if !self.simple_it {
             let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator",type=~"VoteMsg|OptProposalMsg|SimpleIT.*"})"#;
             let metrics = swarm.read().await.query_metrics(query, None, None).await?;
@@ -1977,6 +2008,17 @@ mod tests {
             configs("simple_it_40_healthy"),
             (test.clone(), test_genesis.clone())
         );
+        for (suite, baseline) in [
+            ("simple_it_40_bls_ceiling", &control),
+            ("simple_it_40_ceiling", &test),
+        ] {
+            let (nodes, ceiling_genesis) = configs(suite);
+            let mut expected = baseline.clone();
+            expected["validator"]["config"]["consensus"]["quorum_store"]["db_quota"] =
+                (CEILING_DB_QUOTA as u64).into();
+            assert_eq!(nodes, expected);
+            assert_eq!(ceiling_genesis, genesis);
+        }
         let (mut disabled, _) = configs("simple_it_40_no_opt");
         let flag =
             &mut disabled["validator"]["config"]["consensus"]["enable_optimistic_proposal_tx"];
