@@ -18,7 +18,7 @@ use diesel::{
     r2d2::{ConnectionManager, Pool},
     PgConnection,
 };
-use google_cloud_storage::client::{Client as GCSClient, ClientConfig as GCSClientConfig};
+use gcloud_storage::client::{Client as GCSClient, ClientConfig as GCSClientConfig};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 use worker::Worker;
@@ -54,6 +54,7 @@ impl ParserContext {
         }
 
         // Establish GCS client
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let gcs_config = GCSClientConfig::default()
             .with_auth()
             .await
