@@ -39,10 +39,18 @@ impl BatchRequesterState {
 
     fn next_request_peers(&mut self, num_peers: usize) -> Option<Vec<PeerId>> {
         let signers = self.signers.lock();
+        let num_signers = signers.len();
+        if num_signers == 0 || num_peers == 0 {
+            return None;
+        }
+
+        // Never request from the same signer more than once per round, and
+        // keep counters in sync with the number of peers actually requested.
+        let num_peers = num_peers.min(num_signers);
         if self.num_retries == 0 {
             let mut rng = rand::thread_rng();
             // make sure nodes request from the different set of nodes
-            self.next_index = rng.r#gen::<usize>() % signers.len();
+            self.next_index = rng.r#gen::<usize>() % num_signers;
             counters::SENT_BATCH_REQUEST_COUNT.inc_by(num_peers as u64);
         } else {
             counters::SENT_BATCH_REQUEST_RETRY_COUNT.inc_by(num_peers as u64);
@@ -56,7 +64,7 @@ impl BatchRequesterState {
                 .take(num_peers)
                 .cloned()
                 .collect();
-            self.next_index = (self.next_index + num_peers) % signers.len();
+            self.next_index = (self.next_index + num_peers) % num_signers;
             Some(ret)
         } else {
             None
@@ -182,5 +190,49 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
             debug!("QS: batch request timed out, digest:{}", digest);
             Err(ExecutorError::CouldNotGetData)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn create_state(num_signers: usize, retry_limit: usize) -> BatchRequesterState {
+        let signers: BTreeSet<PeerId> = (0..num_signers).map(|_| PeerId::random()).collect();
+        BatchRequesterState::new(Arc::new(Mutex::new(signers)), retry_limit)
+    }
+
+    #[test]
+    fn test_next_request_peers_clamps_to_signer_count() {
+        let mut state = create_state(4, 2);
+        let peers = state.next_request_peers(100).unwrap();
+        assert_eq!(peers.len(), 4);
+        assert_eq!(peers.into_iter().collect::<BTreeSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn test_next_request_peers_respects_smaller_request() {
+        let mut state = create_state(4, 2);
+        let peers = state.next_request_peers(2).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers.into_iter().collect::<BTreeSet<_>>().len(), 2);
+    }
+
+    #[test]
+    fn test_next_request_peers_with_no_signers_returns_none() {
+        let mut state = create_state(0, 2);
+        assert!(state.next_request_peers(10).is_none());
+    }
+
+    #[test]
+    fn test_next_request_peers_with_zero_request_returns_none() {
+        let mut state = create_state(4, 2);
+
+        // A zero-peer request should return None without consuming a retry
+        assert!(state.next_request_peers(0).is_none());
+
+        let peers = state.next_request_peers(2).unwrap();
+        assert_eq!(peers.len(), 2);
     }
 }
