@@ -85,8 +85,12 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
-        "simple_it_40_bls_ceiling" => Some(simple_it_ceiling(None)),
-        "simple_it_40_ceiling" => Some(simple_it_ceiling(Some(8))),
+        "simple_it_40_bls_ceiling" => Some(simple_it_capacity(None, 0, false)),
+        "simple_it_40_ceiling" => Some(simple_it_capacity(Some(8), 0, false)),
+        "simple_it_40_bls_rotation" => Some(simple_it_capacity(None, 13, false)),
+        "simple_it_40_rotation" => Some(simple_it_capacity(Some(8), 13, false)),
+        "simple_it_40_bls_rotation_4k" => Some(simple_it_capacity(None, 13, true)),
+        "simple_it_40_rotation_4k" => Some(simple_it_capacity(Some(8), 13, true)),
         "simple_it_40_bls_healthy" => Some(simple_it_suite(None, 0, true)),
         "simple_it_40_bls" => Some(simple_it_suite(None, 13, true)),
         "simple_it_40" => Some(simple_it_suite(Some(8), 13, true)),
@@ -553,12 +557,24 @@ fn pq_slim_qs_vote_test(paced: bool, batch_vote_delay_ms: u64) -> ForgeConfig {
 // consensus unchanged while testing for a per-author disk bottleneck.
 const CEILING_DB_QUOTA: usize = 2_000_000_000;
 
-fn simple_it_ceiling(interval: Option<u64>) -> ForgeConfig {
-    let mut suite = simple_it_suite(interval, 0, true);
+fn simple_it_capacity(interval: Option<u64>, down: usize, larger_outputs: bool) -> ForgeConfig {
+    let mut suite = simple_it_suite(interval, down, true);
     let validator = suite.validator_override_node_config_fn.take().unwrap();
     suite.with_validator_override_node_config_fn(Arc::new(move |config, base| {
         validator(config, base);
         config.consensus.quorum_store.db_quota = CEILING_DB_QUOTA;
+        // Only transaction outputs are requested by these suites. Keep the
+        // byte limits, proof checks and request concurrency unchanged.
+        if larger_outputs {
+            config
+                .state_sync
+                .aptos_data_client
+                .max_transaction_output_chunk_size = 4000;
+            config
+                .state_sync
+                .storage_service
+                .max_transaction_output_chunk_size = 4000;
+        }
     }))
 }
 
@@ -659,6 +675,44 @@ impl NetworkTest for ReportRecovery {
             Err(e) => format!("Quorum Store quota metrics unavailable ({e})"),
         };
         ctx.report_text(report).await;
+        // Capture all validators, including a returning node that did not
+        // finish its last transfer. RPCs and pipeline stages overlap.
+        for (name, query) in [
+            (
+                "pipeline",
+                r#"sum by (__name__, label) ({__name__=~"aptos_state_sync_storage_synchronizer_(latencies|chunk_sizes)_(sum|count)",role="validator"})"#,
+            ),
+            (
+                "requests",
+                r#"sum by (__name__, request_type) ({__name__=~"aptos_data_client_request_latencies_(sum|count)",role="validator"})"#,
+            ),
+            (
+                "per validator",
+                r#"sum by (__name__, pod, label) ({__name__=~"aptos_state_sync_storage_synchronizer_(latencies|chunk_sizes)_sum",role="validator",label=~"apply_chunk|commit_chunk|update_ledger|applied_transaction_outputs"})"#,
+            ),
+        ] {
+            let report = match swarm.read().await.query_metrics(query, None, None).await {
+                Ok(samples) => {
+                    let totals: std::collections::BTreeMap<_, _> = samples
+                        .as_instant()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|s| {
+                            let labels = s.metric();
+                            let key = ["pod", "__name__", "label", "request_type"]
+                                .iter()
+                                .filter_map(|field| labels.get(*field).map(String::as_str))
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            (key, s.sample().value())
+                        })
+                        .collect();
+                    format!("Validator state sync {name} {totals:?}")
+                },
+                Err(e) => format!("Validator state sync {name} unavailable ({e})"),
+            };
+            ctx.report_text(report).await;
+        }
         if !self.simple_it {
             let query = r#"sum by (type) (aptos_consensus_sent_msg_bytes{role="validator",type=~"VoteMsg|OptProposalMsg|SimpleIT.*"})"#;
             let metrics = swarm.read().await.query_metrics(query, None, None).await?;
@@ -1989,7 +2043,7 @@ mod tests {
 
     #[test]
     fn simple_it_bls_control_differs_only_in_engine_selection() {
-        let configs = |name| {
+        let configs = |name: &str| {
             let suite = get_ungrouped_test(name, Duration::from_secs(390)).unwrap();
             let mut nodes = serde_yaml::Value::Mapping(Default::default());
             let mut genesis = nodes.clone();
@@ -2011,6 +2065,8 @@ mod tests {
         for (suite, baseline) in [
             ("simple_it_40_bls_ceiling", &control),
             ("simple_it_40_ceiling", &test),
+            ("simple_it_40_bls_rotation", &control),
+            ("simple_it_40_rotation", &test),
         ] {
             let (nodes, ceiling_genesis) = configs(suite);
             let mut expected = baseline.clone();
@@ -2018,6 +2074,17 @@ mod tests {
                 (CEILING_DB_QUOTA as u64).into();
             assert_eq!(nodes, expected);
             assert_eq!(ceiling_genesis, genesis);
+        }
+        for suite in ["simple_it_40_bls_rotation", "simple_it_40_rotation"] {
+            let (mut expected, expected_genesis) = configs(suite);
+            for component in ["aptos_data_client", "storage_service"] {
+                expected["validator"]["config"]["state_sync"][component]
+                    ["max_transaction_output_chunk_size"] = 4000u64.into();
+            }
+            assert_eq!(
+                configs(&format!("{suite}_4k")),
+                (expected, expected_genesis)
+            );
         }
         let (mut disabled, _) = configs("simple_it_40_no_opt");
         let flag =

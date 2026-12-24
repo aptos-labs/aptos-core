@@ -22,20 +22,41 @@ pub struct NodeState {
     pub round: u64,
 }
 
+async fn read_indexed_event<T, F, Fut>(mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    // The event index can briefly trail the REST ledger snapshot. Retry
+    // only that error, using a fresh response for both event and version.
+    for delay in [50, 100, 200] {
+        match read().await {
+            Err(e) if e.to_string().contains("ledger version too new") => {
+                aptos_logger::warn!("Retrying Forge block event read in {}ms after {}", delay, e);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            },
+            result => return result,
+        }
+    }
+    read().await
+}
+
 // TODO: check if we can fetch consensus round, not just committed round.
-async fn get_node_state(validator_client: &RestClient) -> NodeState {
-    let (events, state) = validator_client
-        .get_new_block_events_bcs(None, Some(1))
-        .await
-        .unwrap()
-        .into_parts();
-    let event = events.first().unwrap();
-    assert!(event.version <= state.version);
-    NodeState {
+async fn get_node_state(validator_client: &RestClient) -> Result<NodeState> {
+    let (events, state) =
+        read_indexed_event(|| validator_client.get_new_block_events_bcs(None, Some(1)))
+            .await?
+            .into_parts();
+    let event = events.first().context("missing new block event")?;
+    anyhow::ensure!(
+        event.version <= state.version,
+        "event newer than sampled ledger"
+    );
+    Ok(NodeState {
         version: state.version,
         epoch: event.event.epoch(),
         round: event.event.round(),
-    }
+    })
 }
 
 /// Run a test, where we spin up a set of validators, and then
@@ -70,84 +91,99 @@ pub async fn test_consensus_fault_tolerance(
     // Can allow us to better see if state would've gotten resolved by itself, etc.
     raise_check_error_at_the_end: bool,
 ) -> Result<()> {
-    async fn get_all_states(validator_clients: &[(String, RestClient)]) -> Vec<NodeState> {
-        join_all(
-            validator_clients
-                .iter()
-                .map(move |(_, v)| async move { get_node_state(v).await }),
-        )
+    async fn get_all_states(validator_clients: &[(String, RestClient)]) -> Result<Vec<NodeState>> {
+        join_all(validator_clients.iter().map(|(name, v)| async move {
+            get_node_state(v)
+                .await
+                .with_context(|| format!("Failed sampling {name}"))
+        }))
         .await
+        .into_iter()
+        .collect()
     }
 
     let mut errors = Vec::new();
 
-    for cycle in 0..cycles {
-        let previous = get_all_states(&validator_clients).await;
+    anyhow::ensure!(!validator_clients.is_empty(), "no validator clients");
+    let observations: Result<()> = async {
+        for cycle in 0..cycles {
+            let previous = get_all_states(&validator_clients).await?;
 
-        let now = Instant::now();
-        for part in 0..parts_in_cycle {
-            failure_injection
-                .inject(&validator_clients, cycle, part)
-                .await;
-            let elapsed = now.elapsed().as_secs_f32();
-            let wanted = (1 + part) as f32 * cycle_duration_s / (parts_in_cycle as f32);
-            if elapsed < wanted {
-                tokio::time::sleep(time::Duration::from_secs_f32(wanted - elapsed)).await;
+            let now = Instant::now();
+            for part in 0..parts_in_cycle {
+                failure_injection
+                    .inject(&validator_clients, cycle, part)
+                    .await;
+                let elapsed = now.elapsed().as_secs_f32();
+                let wanted = (1 + part) as f32 * cycle_duration_s / (parts_in_cycle as f32);
+                if elapsed < wanted {
+                    tokio::time::sleep(time::Duration::from_secs_f32(wanted - elapsed)).await;
+                }
+            }
+
+            let cur = get_all_states(&validator_clients).await?;
+
+            let (cur_epoch, cur_round) = cur.iter().map(|s| (s.epoch, s.round)).max().unwrap();
+            let (prev_epoch, prev_round) =
+                previous.iter().map(|s| (s.epoch, s.round)).max().unwrap();
+            let epochs = cur_epoch.saturating_sub(prev_epoch);
+            let rounds = cur_round.saturating_sub(prev_round);
+
+            let transactions = cur
+                .iter()
+                .map(|s| s.version)
+                .max()
+                .unwrap()
+                .checked_sub(previous.iter().map(|s| s.version).max().unwrap())
+                .context("ledger version regressed")?;
+
+            println!(
+                "cycle {} lasted {:.3} with {} epochs, {} rounds and {} transactions",
+                cycle,
+                now.elapsed().as_secs_f32(),
+                epochs,
+                rounds,
+                transactions,
+            );
+            println!(
+                "All at epochs: {:?}, from {:?}",
+                cur.iter().map(|s| s.epoch).collect::<Vec<_>>(),
+                previous.iter().map(|s| s.epoch).collect::<Vec<_>>(),
+            );
+            println!(
+                "All at rounds: {:?}, from {:?}",
+                cur.iter().map(|s| s.round).collect::<Vec<_>>(),
+                previous.iter().map(|s| s.round).collect::<Vec<_>>(),
+            );
+            println!(
+                "All at versions: {:?}, from {:?}",
+                cur.iter().map(|s| s.version).collect::<Vec<_>>(),
+                previous.iter().map(|s| s.version).collect::<Vec<_>>(),
+            );
+
+            let check_result =
+                check_cycle(cycle, epochs, rounds, transactions, cur.clone(), previous);
+            if raise_check_error_at_the_end {
+                if let Err(error) = check_result {
+                    println!("Failed check {}", error);
+                    errors.push((error, cycle, Utc::now()));
+                }
+            } else {
+                check_result?;
+            }
+
+            if new_epoch_on_cycle {
+                public_info.reconfig().await;
             }
         }
 
-        let cur = get_all_states(&validator_clients).await;
-
-        let (cur_epoch, cur_round) = cur.iter().map(|s| (s.epoch, s.round)).max().unwrap();
-        let (prev_epoch, prev_round) = previous.iter().map(|s| (s.epoch, s.round)).max().unwrap();
-        let epochs = cur_epoch.saturating_sub(prev_epoch);
-        let rounds = cur_round.saturating_sub(prev_round);
-
-        let transactions = cur.iter().map(|s| s.version).max().unwrap()
-            - previous.iter().map(|s| s.version).max().unwrap();
-
-        println!(
-            "cycle {} lasted {:.3} with {} epochs, {} rounds and {} transactions",
-            cycle,
-            now.elapsed().as_secs_f32(),
-            epochs,
-            rounds,
-            transactions,
-        );
-        println!(
-            "All at epochs: {:?}, from {:?}",
-            cur.iter().map(|s| s.epoch).collect::<Vec<_>>(),
-            previous.iter().map(|s| s.epoch).collect::<Vec<_>>(),
-        );
-        println!(
-            "All at rounds: {:?}, from {:?}",
-            cur.iter().map(|s| s.round).collect::<Vec<_>>(),
-            previous.iter().map(|s| s.round).collect::<Vec<_>>(),
-        );
-        println!(
-            "All at versions: {:?}, from {:?}",
-            cur.iter().map(|s| s.version).collect::<Vec<_>>(),
-            previous.iter().map(|s| s.version).collect::<Vec<_>>(),
-        );
-
-        let check_result = check_cycle(cycle, epochs, rounds, transactions, cur.clone(), previous);
-        if raise_check_error_at_the_end {
-            if let Err(error) = check_result {
-                println!("Failed check {}", error);
-                errors.push((error, cycle, Utc::now()));
-            }
-        } else {
-            check_result?;
-        }
-
-        if new_epoch_on_cycle {
-            public_info.reconfig().await;
-        }
+        Ok(())
     }
-
+    .await;
     failure_injection.clear(&validator_clients).await;
+    observations?;
 
-    let cur = get_all_states(&validator_clients).await;
+    let cur = get_all_states(&validator_clients).await?;
     println!(
         "All at versions: {:?}",
         cur.iter().map(|s| s.version).collect::<Vec<_>>()
@@ -314,6 +350,46 @@ impl FailureInjection for FailPointFailureInjection {
                 .await
                 .context(validator_clients[*validator_idx].0.clone())
                 .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod event_read_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retries_index_lag_and_returns_the_fresh_sample() {
+        let mut attempts = 0;
+        let sample = read_indexed_event(|| {
+            attempts += 1;
+            std::future::ready(
+                if attempts == 1 {
+                    Err(anyhow::anyhow!(
+                        "AptosDB Other Error: ledger version too new"
+                    ))
+                } else {
+                    Ok(42)
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((sample, attempts), (42, 2));
+    }
+
+    #[tokio::test]
+    async fn returns_persistent_lag_and_unrelated_errors() {
+        for (message, expected) in [("ledger version too new", 4), ("connection closed", 1)] {
+            let mut attempts = 0;
+            let failure = read_indexed_event(|| {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(anyhow::anyhow!(message)))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(failure.to_string(), message);
+            assert_eq!(attempts, expected);
         }
     }
 }
