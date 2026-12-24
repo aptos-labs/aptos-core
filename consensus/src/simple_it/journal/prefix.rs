@@ -173,13 +173,26 @@ impl Journal {
         through: u64,
         window: Option<u64>,
     ) -> Result<Option<Body>> {
-        let Some(r) = self.anchor(through)?.filter(|r| *r > after) else {
+        if after >= through {
+            return Ok(None);
+        }
+        // Bound the seek before selecting a joint proof. Rounds may be
+        // skipped, so counting round numbers can lose a usable checkpoint.
+        // If the height is not present the local tip may be closer. The
+        // span check below still applies if a concurrent prune removed it.
+        let base = self.point(after)?.height;
+        let last = base
+            .checked_add(HISTORY as u64)
+            .context("history height overflow")?;
+        let bound = self
+            .read::<u64>(HEIGHT, last)?
+            .map_or(through, |r| r.min(through));
+        let Some(r) = self.anchor(bound)?.filter(|r| *r > after) else {
             return Ok(None);
         };
         let proof = self
             .read::<LedgerInfoWithSignatures>(PROOF, r)?
             .context("missing checkpoint proof")?;
-        let base = self.point(after)?.height;
         let height = self.point(r)?.height;
         let Some(n) = height.checked_sub(base) else {
             return Ok(None);
@@ -227,6 +240,12 @@ impl Journal {
             .read::<checkpoint::Certificate>(CHECKPOINT, r)?
             .context("missing checkpoint")?;
         let body = Body::Direct(links, blocks, Box::new(proof), Box::new(cert));
-        Ok((bcs::serialized_size(&body)? <= 30 * 1024 * 1024).then_some(body))
+        if bcs::serialized_size(&body)? > 30 * 1024 * 1024 {
+            return Ok(None);
+        }
+        if bound < through {
+            count("direct_segment_served");
+        }
+        Ok(Some(body))
     }
 }

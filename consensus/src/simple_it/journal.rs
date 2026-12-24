@@ -1157,6 +1157,77 @@ mod tests {
     }
 
     #[test]
+    fn direct_segment_is_bounded_by_ordered_height_with_skipped_rounds() {
+        use aptos_consensus_types::common::Payload;
+        let dir = tempfile::tempdir().unwrap();
+        let source = Journal::test(dir.path());
+        let mut parent = (*source.genesis).clone();
+        let limit = HISTORY as u64;
+        let mut chain = vec![];
+        for h in 1..=limit + 128 {
+            let r = h * 3;
+            let block = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                r,
+                r,
+                parent,
+            ));
+            parent = super::super::descriptor(&block, 4);
+            chain.push(block);
+        }
+        source.save_path(0, chain.iter()).unwrap();
+        // A higher committed anchor must not force a full-history reply.
+        for h in [limit, limit + 128] {
+            let b = &chain[h as usize - 1];
+            let li = LedgerInfo::new(
+                b.gen_block_info(HashValue::random(), h * 100, None),
+                HashValue::zero(),
+            );
+            let mut cert = checkpoint::Certificate::test(li.clone());
+            cert.point = source.point(b.round()).unwrap();
+            source.put(CHECKPOINT, b.round(), &cert).unwrap();
+            source
+                .proof(&LedgerInfoWithSignatures::new(
+                    li,
+                    AggregateSignature::empty(),
+                ))
+                .unwrap();
+        }
+        let tip = 3 * (limit + 128);
+        let mut after = 0;
+        let mut point = source.point(0).unwrap();
+        for end in [limit, limit + 128] {
+            let Some(Body::Direct(links, blocks, proof, cert)) = source
+                .direct(after, point.height * 100, tip, Some(6))
+                .unwrap()
+            else {
+                panic!("missing bounded direct segment");
+            };
+            assert_eq!(proof.commit_info().round(), 3 * end);
+            assert_eq!(blocks.len(), 2);
+            assert!(links.len() + blocks.len() <= HISTORY);
+            for link in links {
+                point = point.extend(link).unwrap();
+            }
+            for data in blocks {
+                point = point
+                    .extend(Link::block(&Block::for_reliable_broadcast(data)))
+                    .unwrap();
+            }
+            assert_eq!(point, cert.point);
+            assert_eq!(point.height, end);
+            after = 3 * end;
+        }
+        assert!(source.direct(after, 0, tip, Some(6)).unwrap().is_none());
+        assert!(source
+            .direct(0, 0, 3 * limit - 1, Some(6))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn compact_prefix_preserves_order_window_and_checkpoint_work() {
         use aptos_consensus_types::common::Payload;
         let from = tempfile::tempdir().unwrap();
