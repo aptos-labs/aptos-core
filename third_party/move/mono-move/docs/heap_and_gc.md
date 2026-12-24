@@ -84,6 +84,28 @@ Each transaction gets its own memory manager for its subspace. The design has tw
 
 The runtime uses a bump allocator for fast allocation. When the heap is full, a copying garbage collector (Cheney's algorithm) runs: it walks the call stack using per-function `frame_layout` (and per-safe-point `safe_point_layouts`) to find roots, then does a breadth-first copy of all reachable objects into a fresh to-space, fixing all pointers in place. This combines the speed of bump allocation with the ability to reclaim memory mid-transaction.
 
+In builds with debug assertions, `gc` (`PerturbConfig::gc_before_alloc`) collects before every allocation that may collect, and overwrites the used part of the evacuated space with `0xA5`, so a read through a pointer the collection missed or failed to update returns poison until the next collection copies into that space. Under `gc` the heap keeps the evacuated space from its first collection on: it becomes the next collection's to-space instead of going back to the region pool.
+
+### What a New Object Holds
+
+The allocator (`heap_alloc`) defines only the object header: the descriptor id and the aligned size. Every other byte of a new object must be written before it is read, except for what these allocation entry points define on top:
+
+| Entry point | Defined on return | Who relies on it |
+|---|---|---|
+| `alloc_vec` | Length 0. | `VecPushBack`, which allocates the first buffer of an empty vector and then reads its length. |
+| `alloc_vec_no_gc` | Length `len`. | Deserialization and the writer of Rust values, which then write every element. |
+| `alloc_enum_no_gc` | Tag `tag`. | The same, which then write the variant's fields. |
+| `alloc_obj` for the closure descriptor | Null `captured_data_ptr`. | A closure that captures nothing keeps it null, and one that captures has it null until its captured data is allocated. The GC and deep copy follow the field. |
+| The natives' `new_vector` | Length `count`, every element byte zero. | Its contract: the vector is traceable at its full length before any element is written, since a zeroed pointer is null to the collector. Zero is not a valid value of every element type, so the elements must still be written before Move reads them as values. |
+
+The rest of every object is zeroed. The GC and deep copy copy whole object images, including inter-field padding, dead-variant bytes and unused vector capacity, and zeroing keeps those images deterministic. In builds with debug assertions, heap poisoning (`PerturbConfig::heap_seed`, spec item `heap`) fills the rest with the marked poison pattern of frame poisoning instead, so a read of a byte nothing wrote changes the result. An unwritten pointer field then holds a marked word, which is never a heap address: the collector skips it, as it skips null, while deep copy, equality, serialization and display would follow it as a pointer, which is undefined behaviour (a fault is likely, not guaranteed).
+
+Nothing may read the bytes of a vector past its length, which include an element just popped and the slots a moved range left behind, nor the elements of a buffer the vector grew out of. Only the header, the length and the heap pointers in the first `length` elements of such an old buffer stay meaningful: a dead frame-layout slot that was not cleared, such as a reference taken before the growth, can still point at it, and a collection then copies it and follows those pointers, which keeps their referents alive. Under `heap-dead` (`PerturbConfig::heap_dead`) every other one of these bytes is overwritten with the poison pattern as it dies, so the collector keeps exactly what it keeps without it.
+
+Under `heap-guard` (`PerturbConfig::heap_guard`), every object is followed by a guard: 8, 16 or 24 bytes of poison words, the same for every object of a run, drawn from the heap seed. The guard lies outside the object's recorded size, so nothing that computes a size or a vector capacity sees it, while the bump pointer and the collector's copy and scan step over it. Every collection first walks the heap, object by object, checking each object's size and guard before it moves anything, and so do the end of every top-level call, however the call ends, and the end of the session, before its effects are copied out; a changed guard means something wrote past the end of the object before it, and fails the run. Guards do not count against the heap's capacity: the buffer is made larger to hold them, and an allocation is checked against the capacity with the guards left out, so the heap is exhausted and collects at exactly the points of an unperturbed run.
+
+Every other allocation site writes every byte it later reads, and the test corpus gives the same results under heap poisoning: `EnumNew` (the tag, then every field of the active variant), boxing a resource for `move_to` (the whole value), `VecPack` (the length and every element), growing a vector (the length and the old elements), deep copy (the whole image), captured data, deserialization, and the natives' byte vectors, vectors of vectors, boxed values and enums. Skipping the zero fill at these sites would leave only padding, dead-variant bytes and unused capacity unwritten. No consumer reads those as data, but the GC and deep copy still copy them, and copying uninitialized bytes needs the care the note in `heap_alloc` describes.
+
 ### Handling Global Values
 
 Beyond temporary values, the transaction memory manager also handles operations on global resources (e.g., `move_from`, `move_to`, `borrow_global`).

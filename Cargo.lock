@@ -12816,6 +12816,7 @@ dependencies = [
  "clap 4.6.7",
  "either",
  "hex",
+ "mono-move-core",
  "move-asm",
  "move-binary-format",
  "move-bytecode-verifier",
@@ -12836,6 +12837,7 @@ dependencies = [
  "either",
  "libfuzzer-sys",
  "masm-smith",
+ "mono-move-core",
  "mono-move-testsuite",
  "move-asm",
  "move-binary-format",
@@ -13350,6 +13352,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
+ "mono-move-core",
  "mono-move-global-context",
  "move-binary-format",
  "specializer",

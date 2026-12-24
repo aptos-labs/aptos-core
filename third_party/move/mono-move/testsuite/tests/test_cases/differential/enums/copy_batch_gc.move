@@ -2,6 +2,8 @@
 // from `junk` on the heap, sizes 144 and 175 let the first field's copy fit and make the
 // second collect; at 176 nothing collects. The copy's fields are then overwritten and both
 // owners read, so a copy sharing either field with the original would change the result.
+// `churn` uses `--perturb none` on its 176-byte heap because skipping a pass can change
+// how much space its copies need.
 
 // RUN: publish
 module 0x42::copy_batch_gc {
@@ -61,6 +63,6 @@ module 0x42::copy_batch_gc {
 // CHECK: results: 123031
 // CHECK-GC-COUNT: 0
 
-// RUN: execute 0x42::copy_batch_gc::churn --args 20 --heap-size 176
+// RUN: execute 0x42::copy_batch_gc::churn --args 20 --heap-size 176 --perturb none
 // CHECK: results: 691
 // CHECK-GC-COUNT: 19

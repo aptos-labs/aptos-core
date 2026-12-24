@@ -12,6 +12,7 @@ use aptos_types::on_chain_config::{
     aptos_test_feature_flags_genesis, Features, TimedFeaturesBuilder,
 };
 use aptos_vm::natives;
+use mono_move_testsuite::perturb;
 use mono_move_unit_test_backend::MonoMoveBackendFactory;
 use move_model::model::GlobalEnv;
 use move_package::BuildConfig;
@@ -52,12 +53,19 @@ pub fn v1_backend() -> V1BackendFactory<UnitTestFactoryWithCostTable> {
     )
 }
 
+/// Builds the MonoMove backend with `gas_budget` per test, under the
+/// `MONO_PERTURB` perturbation configuration.
+pub fn mono_backend(gas_budget: u64) -> MonoMoveBackendFactory {
+    let perturb = perturb::resolve(None).unwrap_or_else(|err| panic!("{err:#}"));
+    MonoMoveBackendFactory::new(gas_budget).with_perturb(perturb)
+}
+
 /// Runs the package at `path` on V1 and MonoMove. Panics on runner errors,
 /// failed tests, or backend mismatches. Unsupported and incomparable tests are
 /// reported without failing the run.
 pub fn run_package_on_both(path: &Path, build_config: BuildConfig) {
     let v1 = v1_backend();
-    let mono = MonoMoveBackendFactory::new(u64::MAX);
+    let mono = mono_backend(u64::MAX);
     let result = run_move_unit_tests_with_backend(
         path,
         build_config,

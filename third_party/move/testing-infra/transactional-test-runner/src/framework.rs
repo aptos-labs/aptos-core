@@ -1328,14 +1328,21 @@ pub enum UpdatePolicy {
     ExistingOnly,
     /// Creates or updates the baseline.
     CreateOrUpdate,
+    /// Always writes the output to the baseline path, creating missing parent
+    /// directories. Callers use this mode to capture output without a comparison
+    /// or a baseline-update request.
+    AlwaysWrite,
 }
 
 impl UpdatePolicy {
-    fn may_write(self, exists: bool) -> bool {
+    /// Whether the output is written to the baseline instead of compared with
+    /// it, given whether an update is requested and the baseline exists.
+    fn writes(self, update_requested: bool, exists: bool) -> bool {
         match self {
             UpdatePolicy::Forbidden => false,
-            UpdatePolicy::ExistingOnly => exists,
-            UpdatePolicy::CreateOrUpdate => true,
+            UpdatePolicy::ExistingOnly => update_requested && exists,
+            UpdatePolicy::CreateOrUpdate => update_requested,
+            UpdatePolicy::AlwaysWrite => true,
         }
     }
 
@@ -1350,7 +1357,7 @@ impl UpdatePolicy {
                 "\nThis baseline overrides another suite's, so it must be declared in the \
                  exception manifest before it can be written."
             },
-            UpdatePolicy::CreateOrUpdate => "",
+            UpdatePolicy::CreateOrUpdate | UpdatePolicy::AlwaysWrite => "",
         }
     }
 }
@@ -1418,9 +1425,10 @@ fn write_creating_parent(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compares `output` with `target`, or updates the baseline when requested and
-/// permitted. Passing `update_requested` explicitly keeps policy behavior
-/// testable without changing the process environment.
+/// Compares `output` with `target`, or writes it to the baseline when an update
+/// is requested and permitted, or always under [`UpdatePolicy::AlwaysWrite`].
+/// Passing `update_requested` explicitly keeps policy behavior testable without
+/// changing the process environment.
 fn handle_expected_output(
     test_path: &Path,
     output: impl AsRef<str>,
@@ -1431,7 +1439,10 @@ fn handle_expected_output(
     assert!(!output.is_empty());
     let exp_path = target.path(test_path);
 
-    if update_requested && target.update_policy.may_write(exp_path.exists()) {
+    if target
+        .update_policy
+        .writes(update_requested, exp_path.exists())
+    {
         write_creating_parent(&exp_path, output)?;
         return Ok(());
     }
@@ -1445,6 +1456,7 @@ fn handle_expected_output(
                 test_path.display(),
                 target.update_policy.cannot_create_hint(),
             ),
+            UpdatePolicy::AlwaysWrite => unreachable!("an always-written baseline is not compared"),
         }
     }
     let expected_output = std::fs::read_to_string(&exp_path)?
@@ -1466,6 +1478,7 @@ fn handle_expected_output(
                  produce the recorded output, or record the divergence in this suite's own \
                  override baseline; the shared baseline cannot be updated from here."
             ),
+            UpdatePolicy::AlwaysWrite => unreachable!("an always-written baseline is not compared"),
         }
     } else {
         Ok(())
@@ -1599,6 +1612,31 @@ mod baseline_tests {
     }
 
     #[test]
+    fn an_always_written_baseline_records_the_output_without_comparing() {
+        let dir = TempDir::new().unwrap();
+        for update_requested in [false, true] {
+            // A missing baseline is created with the output, directory included.
+            let fresh = dir
+                .path()
+                .join(format!("fresh{update_requested}/nested/test.exp"));
+            check(
+                &fresh,
+                "output",
+                UpdatePolicy::AlwaysWrite,
+                update_requested,
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "output");
+
+            // A different baseline is replaced, not reported as a mismatch.
+            let exp = dir.path().join(format!("test{update_requested}.exp"));
+            std::fs::write(&exp, "old").unwrap();
+            check(&exp, "new", UpdatePolicy::AlwaysWrite, update_requested).unwrap();
+            assert_eq!(std::fs::read_to_string(&exp).unwrap(), "new");
+        }
+    }
+
+    #[test]
     fn a_created_baseline_gets_its_directory() {
         let dir = TempDir::new().unwrap();
         let exp = dir.path().join("corpus/nested/test.exp");
@@ -1613,6 +1651,7 @@ mod baseline_tests {
             UpdatePolicy::Forbidden,
             UpdatePolicy::ExistingOnly,
             UpdatePolicy::CreateOrUpdate,
+            UpdatePolicy::AlwaysWrite,
         ]
         .into_iter()
         .enumerate()
