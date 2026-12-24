@@ -31,6 +31,7 @@ struct SimpleItIdentity {
 
 #[derive(Clone, Debug, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 struct SimpleItCheckpoint {
+    point: super::journal::Point,
     genesis: HashValue,
     ledger: LedgerInfo,
 }
@@ -170,6 +171,7 @@ impl Keys {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Certificate {
+    pub(super) point: super::journal::Point,
     ledger: LedgerInfo,
     shares: Vec<Share>,
 }
@@ -178,6 +180,10 @@ impl Certificate {
     #[cfg(test)]
     pub(super) fn test(ledger: LedgerInfo) -> Self {
         Self {
+            point: super::journal::Point {
+                height: 1,
+                digest: HashValue::zero(),
+            },
             ledger,
             shares: vec![],
         }
@@ -195,6 +201,7 @@ impl Certificate {
             "wrong checkpoint target"
         );
         let expected = SimpleItCheckpoint {
+            point: self.point,
             genesis,
             ledger: target.clone(),
         }
@@ -303,14 +310,20 @@ pub(super) async fn run(
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cursor = 0u64;
     loop {
-        if scan && active.len() < 3 {
+        if scan && active.len() < 3 && !journal.paused.load(std::sync::atomic::Ordering::Acquire) {
             scan = false;
             for ledger in journal.pending(3).expect("checkpoint outbox read failed") {
                 let round = ledger.round();
                 if !active.insert(round) {
                     continue;
                 }
-                let digest = SimpleItCheckpoint { genesis, ledger }.hash();
+                let point = journal.point(round).expect("missing checkpoint prefix");
+                let digest = SimpleItCheckpoint {
+                    genesis,
+                    ledger,
+                    point,
+                }
+                .hash();
                 count("committed");
                 let secret = key.clone();
                 signing.spawn_blocking(move || {
@@ -381,7 +394,11 @@ pub(super) async fn run(
                     .is_ok()
             {
                 if let Ok(Some(ledger)) = journal.read::<LedgerInfo>(super::journal::LEDGER, r) {
+                    let Ok(point) = journal.point(r) else {
+                        continue;
+                    };
                     let d = SimpleItCheckpoint {
+                        point,
                         genesis,
                         ledger: ledger.clone(),
                     }
@@ -402,6 +419,7 @@ pub(super) async fn run(
                     }
                     if power >= epoch.verifier.quorum_voting_power() {
                         let cert = Certificate {
+                            point,
                             ledger,
                             shares: matching,
                         };
@@ -545,7 +563,12 @@ mod tests {
             ),
             HashValue::zero(),
         );
+        let point = super::super::journal::Point {
+            height: 31,
+            digest: HashValue::random(),
+        };
         let digest = SimpleItCheckpoint {
+            point,
             genesis,
             ledger: ledger.clone(),
         }
@@ -576,10 +599,14 @@ mod tests {
             signer: None,
         };
         let cert = Certificate {
+            point,
             ledger: ledger.clone(),
             shares,
         };
         cert.verify(&ledger, &epoch, genesis, &keys).unwrap();
+        let mut changed = cert.clone();
+        changed.point.height += 1;
+        assert!(changed.verify(&ledger, &epoch, genesis, &keys).is_err());
         let dir = tempfile::tempdir().unwrap();
         let journal = super::super::Journal::test(dir.path());
         journal.complete(33, &cert.shares[0]).unwrap();

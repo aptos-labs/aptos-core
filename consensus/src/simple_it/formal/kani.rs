@@ -220,3 +220,25 @@ fn sync_covers_unexecuted_ordered_prefix() {
         assert!(len >= incoming);
     }
 }
+
+#[kani::proof]
+fn only_matching_completion_releases_recovery() {
+    let mut b = rules::Barrier::default();
+    let (epoch, round): (u64, u64) = kani::any();
+    let (e, r): (u64, u64) = kani::any();
+    let old = b.begin(epoch, round).unwrap();
+    assert!(!b.active());
+    assert!(b.begin(e, r).is_none());
+    let ok = b.finish(old, e, r);
+    assert_eq!(ok, epoch == e && round == r);
+    assert_eq!(b.active(), ok);
+    if !ok {
+        assert!(b.finish(old, epoch, round));
+    }
+    assert!(!b.finish(old, epoch, round));
+    let new = b.begin(epoch, round).unwrap();
+    assert!(!b.finish(old, epoch, round));
+    assert!(!b.active());
+    assert!(b.finish(new, epoch, round));
+    assert!(b.active());
+}

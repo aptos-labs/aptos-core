@@ -168,3 +168,44 @@ mod recovery_tests {
         assert_eq!(sync_range(0, MAX_SYNC_BLOCKS, 1), None);
     }
 }
+
+/// One actor owns both transitions and the right to send. Retries retain
+/// their ticket. An old completion cannot release a new recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    epoch: u64,
+    round: u64,
+    generation: u64,
+}
+#[derive(Default)]
+pub struct Barrier {
+    generation: u64,
+    pending: Option<Ticket>,
+}
+impl Barrier {
+    pub fn active(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    pub fn begin(&mut self, epoch: u64, round: u64) -> Option<Ticket> {
+        if !self.active() {
+            return None;
+        }
+        self.generation = self.generation.checked_add(1)?;
+        let t = Ticket {
+            epoch,
+            round,
+            generation: self.generation,
+        };
+        self.pending = Some(t);
+        Some(t)
+    }
+
+    pub fn finish(&mut self, t: Ticket, epoch: u64, round: u64) -> bool {
+        if self.pending != Some(t) || t.epoch != epoch || t.round != round {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}

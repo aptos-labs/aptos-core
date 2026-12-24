@@ -13,14 +13,24 @@ const RETRY: Duration = Duration::from_millis(900);
 #[derive(Default)]
 pub(super) struct Repair {
     offers: BTreeMap<Author, u64>,
+    anchors: BTreeMap<Author, u64>,
+    progress: BTreeMap<Author, u64>,
     last_request: Option<(u64, Instant)>,
     cursor: Option<Author>,
     fair_turn: bool,
 }
 
 impl Repair {
-    pub(super) fn offer(&mut self, peer: Author, tip: u64) {
+    #[cfg(test)]
+    fn offer(&mut self, peer: Author, tip: u64) {
+        self.advertise(peer, tip, 0);
+    }
+
+    pub(super) fn advertise(&mut self, peer: Author, tip: u64, anchor: u64) {
         self.offers.insert(peer, tip);
+        self.progress.insert(peer, tip);
+        self.anchors
+            .insert(peer, if anchor <= tip { anchor } else { 0 });
     }
 
     // In pinned mode the final rounds after a certified boundary may
@@ -29,9 +39,9 @@ impl Repair {
     // This grants no voting credit and never advances a round.
     pub(super) fn replay_through(&self, current: u64, verifier: &ValidatorVerifier) -> u64 {
         let mut end = current;
-        for _ in 0..3 {
+        for _ in 0..super::recovery::BATCH {
             let ahead = self
-                .offers
+                .progress
                 .iter()
                 .filter_map(|(author, tip)| (*tip > end).then_some(author));
             if verifier.check_voting_power(ahead, false).is_err() {
@@ -62,7 +72,14 @@ impl Repair {
             self.cursor = Some(*next);
             *next
         } else {
-            *self.offers.iter().max_by_key(|(_, tip)| **tip)?.0
+            *self
+                .offers
+                .iter()
+                .max_by_key(|(p, tip)| {
+                    let anchor = self.anchors.get(*p).copied().unwrap_or_default();
+                    (anchor.saturating_sub(root), **tip)
+                })?
+                .0
         };
         self.fair_turn = !self.fair_turn;
         self.offers.remove(&peer);
@@ -107,6 +124,18 @@ mod tests {
     }
 
     #[test]
+    fn prefer_joint_checkpoint_then_rotate_even_if_tip_is_higher() {
+        let mut repair = Repair::default();
+        let now = Instant::now();
+        repair.advertise(peer(1), 100, 101);
+        repair.advertise(peer(2), 80, 60);
+        repair.advertise(peer(3), 70, 65);
+        assert_eq!(repair.request(10, 10, now), Some(peer(3)));
+        repair.advertise(peer(3), 70, 65);
+        assert_eq!(repair.request(10, 10, now + RETRY), Some(peer(1)));
+    }
+
+    #[test]
     fn lying_advertisements_cannot_starve_an_honest_source() {
         let mut repair = Repair::default();
         let now = Instant::now();
@@ -135,7 +164,7 @@ mod tests {
         assert_eq!(repair.replay_through(10, &verifier), 12);
         assert_eq!(repair.replay_through(12, &verifier), 12);
         repair.offer(signers[2].author(), u64::MAX);
-        assert_eq!(repair.replay_through(12, &verifier), 15);
+        assert_eq!(repair.replay_through(12, &verifier), 20);
         assert_eq!(repair.replay_through(u64::MAX - 1, &verifier), u64::MAX);
     }
 

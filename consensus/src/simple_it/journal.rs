@@ -4,6 +4,8 @@
 //! Local Simple-IT write-ahead records. SchemaDB uses synchronous WAL writes.
 //! A lock must reach storage before its packet reaches the network. The
 //! committed execution database, never a journal cursor, selects the root.
+mod prefix;
+pub(crate) use prefix::{Link, Point};
 pub(crate) mod witness;
 use super::{round::Signal, *};
 use crate::persistent_liveness_storage::{LedgerRecoveryData, RecoveryData, RootMetadata};
@@ -29,6 +31,10 @@ const STAGED: u8 = 9;
 // 10 is the independent witness cursor.
 const HEIGHT: u8 = 11;
 const FLOOR: u8 = 12;
+// Small, atomically maintained indexes let the actor answer probes and
+// range requests without decoding large certificates or echoed payloads.
+const CERTIFIED: u8 = 14;
+const SIGNALS: u8 = 15;
 const PRUNE_STEP: u64 = 128;
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +81,7 @@ pub(crate) struct Journal {
     pub(super) keys: Arc<checkpoint::Keys>,
     pub(super) auth: Option<auth::Auth>,
     pub(super) wake: tokio::sync::Notify,
+    pub(super) paused: std::sync::atomic::AtomicBool,
     pub(super) genesis: Arc<QuorumCert>,
 }
 
@@ -97,11 +104,12 @@ impl Journal {
                 checkpoint::Keys::load(None, Author::ONE, &EpochState::empty()).unwrap(),
             ),
             wake: tokio::sync::Notify::new(),
+            paused: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open(
+    pub(crate) async fn open(
         dir: &Path,
         config: &ConsensusConfig,
         witness: Option<&Arc<Witness>>,
@@ -111,10 +119,11 @@ impl Journal {
         interval: u64,
         ledger: &dyn DbReader,
         onchain: &OnChainConsensusConfig,
+        execution: &dyn crate::pipeline::execution_client::TExecutionClient,
     ) -> Result<(Arc<Self>, RecoveryData)> {
         let window = onchain.window_size();
         let keys_dir = config.simple_it_key_dir.as_deref();
-        let latest = ledger.get_latest_ledger_info()?;
+        let mut latest = ledger.get_latest_ledger_info()?;
         let fresh = latest.ledger_info().ends_epoch();
         let previous = if fresh {
             latest.clone()
@@ -166,7 +175,7 @@ impl Journal {
             );
         }
         let header = bcs::to_bytes(&(
-            7u32,
+            8u32,
             onchain,
             author,
             epoch,
@@ -197,8 +206,34 @@ impl Journal {
             keys,
             auth,
             wake: tokio::sync::Notify::new(),
+            paused: std::sync::atomic::AtomicBool::new(false),
             genesis: Arc::new(genesis),
         });
+        // A partial transfer can stop at a compact link with no executable
+        // body. Finish only the original, reauthenticated transfer before
+        // constructing a tree. An unrelated local tip must stop startup.
+        if !fresh {
+            if let Some((target, len)) = journal.read::<(LedgerInfo, u64)>(SYNC, 0)? {
+                let tip = latest.ledger_info();
+                if tip.round() < target.round() && !journal.has_window(tip.round(), window)? {
+                    let proof = journal.verified_plan(epoch, &target)?;
+                    let e = journal.entry(tip.round())?;
+                    ensure!(
+                        e.link.id == tip.consensus_block_id()
+                            && e.link.timestamp == tip.timestamp_usecs()
+                            && tip.version() < target.version()
+                            && ledger.get_accumulator_root_hash(tip.version())?
+                                == tip.transaction_accumulator_hash(),
+                        "inconsistent partial transfer"
+                    );
+                    journal.check_suffix(&target, len, tip.commit_info())?;
+                    execution.sync_to_target(proof).await?;
+                    latest = ledger.get_latest_ledger_info()?;
+                    ensure!(latest.ledger_info() == &target, "incomplete restart sync");
+                    latest.verify_signatures(&epoch.verifier)?;
+                }
+            }
+        }
         let mut blocks = vec![];
         let mut descriptors = vec![];
         if !fresh {
@@ -273,6 +308,20 @@ impl Journal {
         Ok((journal, recovery))
     }
 
+    // A partially installed tip can have a body while its own window
+    // still straddles the compact prefix of the saved target.
+    fn has_window(&self, tip: u64, window: Option<u64>) -> Result<bool> {
+        let start = window.map_or(tip, |w| crate::util::calculate_window_start_round(tip, w));
+        let mut r = tip;
+        while r > 0 && r >= start {
+            if self.db.get::<Records>(&Key(ORDER, r))?.is_none() {
+                return Ok(false);
+            }
+            r = self.entry(r)?.parent.0;
+        }
+        Ok(true)
+    }
+
     fn read_floor(db: &DB) -> Result<(u64, u64)> {
         let Some(value) = db.get::<Records>(&Key(FLOOR, 0))? else {
             return Ok((0, 0));
@@ -321,9 +370,14 @@ impl Journal {
         if matches!(kind, CHECKPOINT | PROOF) && round <= floor.1 {
             return Ok(());
         }
-        Ok(self
-            .db
-            .put::<Records>(&Key(kind, round), &bcs::to_bytes(value)?)?)
+        let bytes = bcs::to_bytes(value)?;
+        if kind == CHECKPOINT {
+            let mut batch = SchemaBatch::new();
+            batch.put::<Records>(&Key(CERTIFIED, round), &vec![])?;
+            batch.put::<Records>(&Key(kind, round), &bytes)?;
+            return Ok(self.db.write_schemas(batch)?);
+        }
+        Ok(self.db.put::<Records>(&Key(kind, round), &bytes)?)
     }
 
     fn publish<T: Serialize>(&self, batch: SchemaBatch, statement: &T) -> Result<()> {
@@ -360,7 +414,12 @@ impl Journal {
         let mut batch = SchemaBatch::new();
         let sends = Sends { sent, echoed };
         batch.put::<Records>(&Key(SEND, round), &bcs::to_bytes(&sends)?)?;
+        batch.put::<Records>(&Key(SIGNALS, round), &bcs::to_bytes(&sends.sent)?)?;
         self.publish(batch, &(SEND, round, &sends.sent))
+    }
+
+    pub(super) fn signals(&self, r: u64) -> Result<Option<Vec<Signal>>> {
+        self.read(SIGNALS, r)
     }
 
     pub(super) fn replay(&self, r: u64) -> Result<Option<(Vec<Signal>, Option<BlockData>)>> {
@@ -422,32 +481,7 @@ impl Journal {
         height: u64,
         path: impl Iterator<Item = &'a Block>,
     ) -> Result<()> {
-        let mut batch = SchemaBatch::new();
-        let floor = self.floor.lock();
-        ensure!(height >= floor.0, "order starts below the journal floor");
-        let mut tip = None;
-        for (offset, block) in path.enumerate() {
-            ensure!(block.round() > floor.1, "cannot reorder pruned round");
-            tip = Some((block.round(), block.id()));
-            let h = height
-                .checked_add(offset as u64 + 1)
-                .context("height overflow")?;
-            if let Some(r) = self.read::<u64>(HEIGHT, h)? {
-                ensure!(r == block.round(), "conflicting ordered height");
-            }
-            batch.put::<Records>(&Key(HEIGHT, h), &bcs::to_bytes(&block.round())?)?;
-            if let Some((prior, old)) = self.ordered(block.round())? {
-                ensure!(
-                    prior == h && old.id() == block.id(),
-                    "conflicting durable order"
-                );
-            }
-            batch.put::<Records>(
-                &Key(ORDER, block.round()),
-                &bcs::to_bytes(&(h, block.block_data()))?,
-            )?;
-        }
-        self.publish(batch, &(ORDER, height, tip.context("empty path")?))
+        self.save_compact(height, &[], path)
     }
 
     // A single serialized execution pipeline stages checkpoints until
@@ -549,9 +583,7 @@ impl Journal {
             .read::<u64>(HEIGHT, cut)?
             .context("missing pruning boundary")?;
         ensure!(
-            through > floor.1
-                && through < tip.round()
-                && self.ordered(through)?.is_some_and(|(h, _)| h == cut),
+            through > floor.1 && through < tip.round() && self.point(through)?.height == cut,
             "invalid pruning boundary"
         );
         if self
@@ -563,8 +595,25 @@ impl Journal {
             return Ok(());
         }
         let mut batch = SchemaBatch::new();
-        for kind in [SEND, ORDER, PROOF, CHECKPOINT, SHARE, LEDGER, HEIGHT] {
-            let end = if kind == HEIGHT { cut } else { through };
+        for kind in [
+            SEND,
+            ORDER,
+            PROOF,
+            CHECKPOINT,
+            SHARE,
+            LEDGER,
+            HEIGHT,
+            prefix::LINK,
+            CERTIFIED,
+            SIGNALS,
+        ] {
+            let end = if kind == HEIGHT {
+                cut
+            } else if kind == prefix::LINK {
+                through - 1
+            } else {
+                through
+            };
             let mut rows = self.db.iter::<Records>()?;
             rows.seek(&Key(kind, 0))?;
             for row in rows {
@@ -621,34 +670,47 @@ impl Journal {
         let Some((target, len)) = self.read::<(LedgerInfo, u64)>(SYNC, 0)? else {
             return Ok(());
         };
-        let proof = self
-            .read::<LedgerInfoWithSignatures>(PROOF, target.round())?
-            .context("missing saved sync proof")?;
-        ensure!(
-            proof.ledger_info() == &target && target.epoch() == epoch.epoch,
-            "wrong saved sync proof"
-        );
-        proof.verify_signatures(&epoch.verifier)?;
-        self.read::<checkpoint::Certificate>(CHECKPOINT, target.round())?
-            .context("missing saved sync certificate")?
-            .verify(
-                &target,
-                epoch,
-                self.genesis.certified_block().id(),
-                &self.keys,
-            )?;
+        self.verified_plan(epoch, &target)?;
         self.reconcile_sync(db, latest, &target, len)?;
         count("state_sync_intent_reconciled");
         Ok(())
     }
 
-    fn reconcile_sync(
+    fn verified_plan(
         &self,
-        db: &dyn DbReader,
-        latest: Option<&LedgerInfo>,
+        epoch: &EpochState,
+        target: &LedgerInfo,
+    ) -> Result<LedgerInfoWithSignatures> {
+        let proof = self
+            .read::<LedgerInfoWithSignatures>(PROOF, target.round())?
+            .context("missing saved sync proof")?;
+        ensure!(
+            proof.ledger_info() == target && target.epoch() == epoch.epoch,
+            "wrong saved sync proof"
+        );
+        proof.verify_signatures(&epoch.verifier)?;
+        let cert = self
+            .read::<checkpoint::Certificate>(CHECKPOINT, target.round())?
+            .context("missing saved sync certificate")?;
+        ensure!(
+            cert.point == self.point(target.round())?,
+            "wrong saved commitment"
+        );
+        cert.verify(
+            target,
+            epoch,
+            self.genesis.certified_block().id(),
+            &self.keys,
+        )?;
+        Ok(proof)
+    }
+
+    fn check_suffix(
+        &self,
         target: &LedgerInfo,
         len: u64,
-    ) -> Result<()> {
+        tip: &BlockInfo,
+    ) -> Result<(u64, u64, u64)> {
         ensure!(
             !target.ends_epoch() && (1..=rules::MAX_SYNC_BLOCKS).contains(&len),
             "invalid saved sync range"
@@ -659,7 +721,6 @@ impl Journal {
         let base = height
             .checked_sub(len)
             .context("invalid saved sync height")?;
-        let tip = latest.map_or(self.genesis.certified_block(), LedgerInfo::commit_info);
         let mut round = target.round();
         let mut id = target.consensus_block_id();
         let mut h = height;
@@ -667,22 +728,33 @@ impl Journal {
         // where no block transferred. Rounds may have gaps.
         while round > tip.round() {
             ensure!(h > base, "committed ledger behind sync base");
-            let (at, block) = self
-                .ordered(round)?
-                .context("missing saved sync ancestor")?;
-            let parent = block.quorum_cert().certified_block().round();
+            let e = self.entry(round)?;
             ensure!(
-                at == h && block.id() == id && block.epoch() == target.epoch() && parent < round,
+                e.point.height == h
+                    && e.link.id == id
+                    && self.point(e.parent.0)?.extend(e.link)? == e.point,
                 "broken saved sync chain"
             );
-            round = parent;
-            id = block.parent_id();
+            (round, id) = e.parent;
             h -= 1;
         }
         ensure!(
             round == tip.round() && id == tip.id(),
             "committed tip outside sync ancestry"
         );
+        Ok((base, h, height))
+    }
+
+    fn reconcile_sync(
+        &self,
+        db: &dyn DbReader,
+        latest: Option<&LedgerInfo>,
+        target: &LedgerInfo,
+        len: u64,
+    ) -> Result<()> {
+        let tip = latest.map_or(self.genesis.certified_block(), LedgerInfo::commit_info);
+        let (base, h, height) = self.check_suffix(target, len, tip)?;
+        let round = tip.round();
         if let Some(li) = latest {
             let (at, _) = self
                 .ordered(round)?
@@ -734,9 +806,11 @@ impl Journal {
         // accumulator at its final version. Validate every boundary before
         // atomically publishing any newly scheduled work.
         for distance in 0..len {
-            let (h, b) = self.ordered(r)?.context("missing sync ancestor")?;
+            let e = self.entry(r)?;
+            let h = e.point.height;
+            let b = e.link;
             ensure!(
-                b.id() == expected && b.epoch() == target.epoch() && h == height - distance,
+                b.id == expected && h == height - distance,
                 "sync ancestry changed"
             );
             if h.is_multiple_of(self.interval) {
@@ -748,14 +822,14 @@ impl Journal {
                 ensure!(
                     meta.height() == global
                         && meta.round() == r
-                        && meta.epoch() == b.epoch()
-                        && meta.hash()? == b.id()
-                        && meta.proposed_time() == b.timestamp_usecs()
+                        && meta.epoch() == target.epoch()
+                        && meta.hash()? == b.id
+                        && meta.proposed_time() == b.timestamp
                         && v <= target.version(),
                     "synced checkpoint metadata mismatch"
                 );
                 let li = LedgerInfo::new(
-                    b.gen_block_info(db.get_accumulator_root_hash(v)?, v, None),
+                    b.info(target.epoch(), db.get_accumulator_root_hash(v)?, v),
                     HashValue::zero(),
                 );
                 ensure!(
@@ -772,8 +846,7 @@ impl Journal {
                     scheduled += 1;
                 }
             }
-            expected = b.parent_id();
-            r = b.quorum_cert().certified_block().round();
+            (r, expected) = e.parent;
         }
         ensure!(
             existing + scheduled == boundaries,
@@ -1084,6 +1157,102 @@ mod tests {
     }
 
     #[test]
+    fn compact_prefix_preserves_order_window_and_checkpoint_work() {
+        use aptos_consensus_types::common::Payload;
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let source = Journal::test(from.path());
+        let mut receiver = Journal::test(to.path());
+        receiver.interval = 2;
+        let mut parent = (*source.genesis).clone();
+        let mut chain = vec![];
+        let mut db = SyncDb(vec![]);
+        for r in [2, 5, 7, 9, 10, 13] {
+            let b = Block::for_reliable_broadcast(BlockData::new_proposal(
+                Payload::empty(false),
+                Author::ONE,
+                vec![],
+                r,
+                r,
+                parent,
+            ));
+            parent = super::super::descriptor(&b, 4);
+            db.0.push(LedgerInfo::new(
+                b.gen_block_info(HashValue::random(), 10000 * r, None),
+                HashValue::zero(),
+            ));
+            chain.push(b);
+        }
+        source.save_path(0, chain.iter()).unwrap();
+        let target = &db.0[5];
+        let cert = checkpoint::Certificate::test(target.clone());
+        source.put(CHECKPOINT, 13, &cert).unwrap();
+        assert_eq!(source.anchor(13).unwrap(), None);
+        source
+            .proof(&LedgerInfoWithSignatures::new(
+                target.clone(),
+                AggregateSignature::empty(),
+            ))
+            .unwrap();
+        assert_eq!(source.anchor(12).unwrap(), None);
+        assert_eq!(source.anchor(13).unwrap(), Some(13));
+        assert!(source.direct(0, 129999, 13, Some(5)).unwrap().is_none());
+        let Some(Body::Direct(links, blocks, _, _)) = source.direct(0, 0, 13, Some(5)).unwrap()
+        else {
+            panic!("missing direct history");
+        };
+        assert_eq!((links.len(), blocks.len()), (3, 3));
+        let full = blocks
+            .into_iter()
+            .map(Block::for_reliable_broadcast)
+            .collect::<Vec<_>>();
+        assert!(receiver.save_compact(0, &links[..2], full.iter()).is_err());
+        assert!(receiver.point(2).is_err());
+        receiver.save_compact(0, &links, full.iter()).unwrap();
+        for r in [2, 5, 7, 9, 10, 13] {
+            assert_eq!(receiver.point(r).unwrap(), source.point(r).unwrap());
+        }
+        assert!(!receiver.has_window(7, Some(5)).unwrap());
+        assert!(!receiver.has_window(10, Some(5)).unwrap());
+        assert!(receiver.has_window(13, Some(5)).unwrap());
+        let first = links[0];
+        for altered in [
+            Link {
+                timestamp: first.timestamp + 1,
+                ..first
+            },
+            Link {
+                id: HashValue::random(),
+                ..first
+            },
+            Link {
+                round: first.round + 1,
+                ..first
+            },
+        ] {
+            let mut bad = links.clone();
+            bad[0] = altered;
+            assert_ne!(
+                receiver.point(0).unwrap().extend(altered).unwrap(),
+                source.point(2).unwrap()
+            );
+            assert!(receiver.save_compact(0, &bad, full.iter()).is_err());
+        }
+        receiver.prepare_sync(target, 6).unwrap();
+        receiver
+            .check_suffix(target, 6, db.0[2].commit_info())
+            .unwrap();
+        receiver.complete_sync(&db, target).unwrap();
+        assert_eq!(receiver.pending(6).unwrap(), vec![
+            db.0[1].clone(),
+            db.0[3].clone(),
+            db.0[5].clone()
+        ]);
+        source.db.delete::<Records>(&Key(prefix::LINK, 5)).unwrap();
+        assert!(source.direct(0, 0, 13, Some(5)).unwrap().is_none());
+    }
+
+    #[test]
     fn interrupted_sync_only_releases_committed_prefix() {
         use aptos_consensus_types::common::Payload;
         for committed in 0..=6 {
@@ -1228,6 +1397,8 @@ mod tests {
         assert!(j.ordered(7).unwrap().is_none());
         assert!(j.ordered(9).unwrap().is_some());
         assert!(j.replay(6).unwrap().is_none());
+        assert!(j.signals(6).unwrap().is_none());
+        assert_eq!(j.signals(8).unwrap(), Some(j.replay(8).unwrap().unwrap().0));
         assert!(j.replay(8).unwrap().is_some());
         assert!(j.replay(13).unwrap().is_some());
         assert!(j.save_send(6, &slot).is_err());

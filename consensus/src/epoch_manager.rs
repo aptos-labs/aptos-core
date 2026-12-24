@@ -1807,7 +1807,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 interval,
                 self.storage.aptos_db().as_ref(),
                 &consensus_config,
+                self.execution_client.as_ref(),
             )
+            .await
             .expect("cannot start Simple-IT without a consistent journal");
             (
                 LivenessStorageData::FullRecoveryData(recovery),

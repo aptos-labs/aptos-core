@@ -62,7 +62,7 @@ impl Auth {
             "wrong message signing key"
         );
         let domain = HashValue::sha3_256_of(&bcs::to_bytes(&(
-            b"APTOS::SimpleItMessageDomain::v1",
+            b"APTOS::SimpleItMessageDomain::v2",
             epoch,
             genesis,
             interval,

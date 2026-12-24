@@ -85,6 +85,7 @@ pub fn get_ungrouped_test(test_name: &str, duration: Duration) -> Option<ForgeCo
         "quorum_store_reconfig_enable_test" => Some(quorum_store_reconfig_enable_test()),
         "epoch_changer_performance" => Some(epoch_changer_performance()),
         "changing_working_quorum_test" => Some(changing_working_quorum_test()),
+        "simple_it_40_bls_healthy" => Some(simple_it_suite(None, 0, true)),
         "simple_it_40_bls" => Some(simple_it_suite(None, 13, true)),
         "simple_it_40" => Some(simple_it_suite(Some(8), 13, true)),
         "simple_it_40_no_opt" => Some(simple_it_suite(Some(8), 13, false)),
@@ -667,6 +668,10 @@ impl NetworkTest for ReportRecovery {
             );
         }
         let value = |key: &str| events.get(key).copied().unwrap_or_default();
+        ctx.report_text(format!(
+            "Simple-IT direct installs {:.0}, buffered {:.0}, drained {:.0}, dropped {:.0}, replay batches sent {:.0}",
+            value("direct_installed"),value("sync_buffered"),value("sync_buffer_drained"),value("sync_buffer_full"),value("replay_batch_sent")
+        )).await;
         anyhow::ensure!(
             value("state_sync_skipped_checkpoint") == 0.0
                 && value("state_sync_checkpoint_expected")
@@ -1964,6 +1969,14 @@ mod tests {
         let (control, genesis) = configs("simple_it_40_bls");
         let (mut test, test_genesis) = configs("simple_it_40");
         assert_eq!(genesis, test_genesis);
+        assert_eq!(
+            configs("simple_it_40_bls_healthy"),
+            (control.clone(), genesis.clone())
+        );
+        assert_eq!(
+            configs("simple_it_40_healthy"),
+            (test.clone(), test_genesis.clone())
+        );
         let (mut disabled, _) = configs("simple_it_40_no_opt");
         let flag =
             &mut disabled["validator"]["config"]["consensus"]["enable_optimistic_proposal_tx"];

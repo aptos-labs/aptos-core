@@ -660,6 +660,20 @@ async fn pinned_checkpoint_repair(interruption: Option<&str>) {
             pq_checkpoint_events(&swarm, peers[3], "state_synced").await,
             0
         );
+        let votes = pq_checkpoint_events(&swarm, peers[3], "vote_cast").await;
+        let retries = pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while pq_checkpoint_events(&swarm, peers[3], "state_sync_retry").await == retries {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("recovery did not retry");
+        assert_eq!(
+            votes,
+            pq_checkpoint_events(&swarm, peers[3], "vote_cast").await,
+            "voted during a failed transfer"
+        );
         // With the post-transfer failpoint the restarted REST API can
         // serve the old target from disk before consensus even starts.
         // Require a new commit beyond the actual pre-crash ledger too.
@@ -700,6 +714,12 @@ async fn pinned_checkpoint_repair(interruption: Option<&str>) {
     let restored = pq_checkpoint_events(&swarm, peers[3], "state_sync_checkpoint_restored").await;
     let skipped = pq_checkpoint_events(&swarm, peers[3], "state_sync_skipped_checkpoint").await;
     println!("SimpleIT pinned checkpoint recovery version={target}, verified={anchored}, restored={restored}, skipped={skipped}");
+    if interruption.is_none() {
+        assert!(
+            pq_checkpoint_events(&swarm, peers[3], "direct_installed").await > 0,
+            "long pinned repair never installed a compact prefix"
+        );
+    }
     // After the DB commit the original repair was verified before exit.
     // Require signing coverage from restart even if no further import ran.
     if interruption != Some("consensus::simple_it::before_outbox") {

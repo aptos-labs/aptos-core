@@ -12,6 +12,7 @@ mod journal;
 mod lookahead;
 #[cfg(unix)]
 pub mod provision;
+mod recovery;
 mod registry;
 mod repair;
 pub(crate) use journal::{witness::Witness, Journal};
@@ -108,8 +109,8 @@ enum Body {
     Fetch(HashValue),
     Data(Box<BlockData>),
     Probe(u64),
-    Ahead(u64),
-    Sync(u64),
+    Ahead(u64, u64),
+    Sync(u64, u64),
     Decision(Box<LedgerInfoWithSignatures>),
     History(
         Vec<BlockData>,
@@ -118,6 +119,14 @@ enum Body {
     ),
     RequestShare,
     Checkpoint(Box<checkpoint::Share>),
+    Direct(
+        Vec<journal::Link>,
+        Vec<BlockData>,
+        Box<LedgerInfoWithSignatures>,
+        Box<checkpoint::Certificate>,
+    ),
+    ReplayRange(u8),
+    ReplayVotes(Vec<(u64, Vec<Signal>)>),
 }
 impl Message {
     fn wire(journal: &Journal, epoch: u64, round: u64, body: Body) -> ConsensusMsg {
@@ -147,11 +156,16 @@ impl Message {
             Body::Checkpoint(_) => "SimpleITCheckpoint",
             Body::RequestShare
             | Body::Probe(_)
-            | Body::Ahead(_)
+            | Body::Ahead(..)
+            | Body::ReplayRange(_)
             | Body::Replay
             | Body::Fetch(_)
-            | Body::Sync(_) => "SimpleITRequest",
-            Body::Data(_) | Body::Decision(_) | Body::History(..) => "SimpleITRepair",
+            | Body::Sync(..) => "SimpleITRequest",
+            Body::Data(_)
+            | Body::Decision(_)
+            | Body::History(..)
+            | Body::Direct(..)
+            | Body::ReplayVotes(_) => "SimpleITRepair",
         }
     }
 }
@@ -182,13 +196,18 @@ struct SyncPlan {
     root: RootInfo,
     window: Vec<Block>,
     path: Vec<Block>,
+    compact: u64,
+    ticket: rules::Ticket,
 }
 
 // A parent descriptor for the existing block format. No signer bits and
 // no signature. Never accepted as evidence of agreement, or persisted as a QC.
 fn descriptor(b: &Block, n: usize) -> QuorumCert {
     let info = b.gen_block_info(*ACCUMULATOR_PLACEHOLDER_HASH, 0, None);
-    let vote = VoteData::new(info, b.quorum_cert().certified_block().clone());
+    descriptor_info(info, b.quorum_cert().certified_block().clone(), n)
+}
+fn descriptor_info(info: BlockInfo, parent: BlockInfo, n: usize) -> QuorumCert {
+    let vote = VoteData::new(info, parent);
     QuorumCert::new(
         vote,
         LedgerInfoWithSignatures::new(
@@ -211,6 +230,10 @@ pub(crate) struct ProposalPolicy {
 pub(crate) struct Engine {
     journal: Arc<Journal>,
     sync_plan: Option<SyncPlan>,
+    barrier: rules::Barrier,
+    window: Option<u64>,
+    last_range: HashMap<Author, Instant>,
+    last_tail: Option<Instant>,
     epoch: Arc<EpochState>,
     peers: Vec<Author>,
     leader: Arc<dyn ProposerElection + Send + Sync>,
@@ -301,6 +324,10 @@ impl Engine {
         );
         Ok(Self {
             sync_plan: None,
+            barrier: rules::Barrier::default(),
+            window: onchain.window_size(),
+            last_range: HashMap::new(),
+            last_tail: None,
             epoch,
             leader,
             reputation_lag: matches!(
@@ -484,6 +511,7 @@ impl Engine {
     }
 
     fn cast(&mut self, r: u64, signal: Signal) {
+        assert!(self.barrier.active(), "cannot send during recovery");
         let mut next = Some(signal);
         while let Some(s) = next {
             let slot = self.slots.entry(r).or_default();
@@ -493,6 +521,7 @@ impl Engine {
             self.journal
                 .save_send(r, slot)
                 .expect("cannot broadcast without durable send lock");
+            count("vote_cast");
             if let Signal::Echo(id) = s {
                 if slot.proposed {
                     let data = slot.data[&id].block_data().clone();
@@ -597,6 +626,7 @@ impl Engine {
     }
 
     async fn drive(&mut self) -> Result<()> {
+        ensure!(self.barrier.active(), "inactive actor");
         loop {
             let r = self.current;
             // A late RBC delivery can make a previously skipped ancestor safe.
@@ -679,7 +709,7 @@ impl Engine {
         }
     }
 
-    async fn serve(&mut self, peer: Author, after: u64) {
+    async fn serve(&mut self, peer: Author, after: u64, version: u64) {
         if self
             .last_reply
             .get(&peer)
@@ -717,18 +747,35 @@ impl Engine {
         let journal = self.journal.clone();
         let net = self.net.clone();
         let epoch = self.epoch.epoch;
+        let window = self.window;
         tokio::spawn(async move {
             let _permit = permit;
             let reader = journal.clone();
             match tokio::task::spawn_blocking(move || {
                 let _timer = repair_timer("archive_read");
+                if let Ok(Some(body)) = reader.direct(after, version, round, window) {
+                    let Body::Direct(_, _, proof, _) = &body else {
+                        unreachable!()
+                    };
+                    let r = proof.commit_info().round();
+                    let mut response = vec![body];
+                    if reader.keys.registry.is_none() && r < round && round - r <= WINDOW {
+                        if let Ok(tail) = reader.segments(r, round, 2_000_000) {
+                            response.extend(tail);
+                        }
+                    }
+                    count("direct_served");
+                    return Ok(response);
+                }
                 reader.segments(after, round, budget)
             })
             .await
             {
                 Ok(Ok(replies)) => {
                     for (i, body) in replies.into_iter().enumerate() {
-                        let Body::History(_, ref proof, _) = body else {
+                        let (Body::History(_, ref proof, _) | Body::Direct(_, _, ref proof, _)) =
+                            body
+                        else {
                             unreachable!()
                         };
                         let msg = Message::wire(&journal, epoch, proof.commit_info().round(), body);
@@ -750,6 +797,7 @@ impl Engine {
 
     async fn recover(
         &mut self,
+        prefix: Vec<journal::Link>,
         chain: Vec<BlockData>,
         proof: LedgerInfoWithSignatures,
         certificate: Option<Box<checkpoint::Certificate>>,
@@ -760,8 +808,10 @@ impl Engine {
             tip.epoch() == self.epoch.epoch
                 && tip.round() > root.round()
                 && !chain.is_empty()
-                && chain.len() <= HISTORY
-                && chain[0].parent_id() == root.id(),
+                && tip.round() < u64::MAX
+                && chain.len().saturating_add(prefix.len()) <= HISTORY
+                && (prefix.is_empty() || certificate.is_some())
+                && chain[0].parent_id() == prefix.last().map_or(root.id(), |l| l.id),
             "stale history"
         );
         let proof_timer = repair_timer("proof");
@@ -789,6 +839,23 @@ impl Engine {
         let mut expected = self
             .parent(root.round())
             .ok_or_else(|| anyhow::anyhow!("missing root"))?;
+        let mut point = self.journal.point(root.round())?;
+        ensure!(point.height == self.height, "wrong local prefix");
+        for link in &prefix {
+            let parent = expected.certified_block();
+            ensure!(
+                parent.round() < link.round
+                    && link.round < tip.round()
+                    && parent.timestamp_usecs() < link.timestamp,
+                "invalid compact history"
+            );
+            point = point.extend(*link)?;
+            expected = Arc::new(descriptor_info(
+                link.info(self.epoch.epoch, *ACCUMULATOR_PLACEHOLDER_HASH, 0),
+                parent.clone(),
+                self.peers.len(),
+            ));
+        }
         // Independent payload checks may run in parallel. Preserve input
         // order and check every parent link before publishing any result.
         let blocks = chain
@@ -802,6 +869,7 @@ impl Engine {
                 "history link mismatch"
             );
             ensure!(Self::due(block), "history timestamp ahead of local clock");
+            point = point.extend(journal::Link::block(block))?;
             expected = Arc::new(self.descriptor(block));
         }
         ensure!(
@@ -811,13 +879,18 @@ impl Engine {
         drop(validate_timer);
         let anchored = certificate.is_some();
         if let Some(cert) = certificate {
+            ensure!(
+                cert.point == point,
+                "checkpoint does not extend local prefix"
+            );
             self.journal.put(journal::CHECKPOINT, tip.round(), &cert)?;
             count("checkpoint_verified_repair");
         }
+        let incoming = prefix.len() + blocks.len();
         if rules::use_state_sync(
             self.store.highest_commit_cert().commit_info().version(),
             tip.version(),
-            blocks.len(),
+            incoming,
             proof.ledger_info().ends_epoch(),
             anchored,
         ) {
@@ -834,7 +907,7 @@ impl Engine {
                 ensure!(b.id() == committed.id(), "wrong committed prefix");
                 h
             };
-            let span = rules::sync_range(executed_height, self.height, blocks.len() as u64);
+            let span = rules::sync_range(executed_height, self.height, incoming as u64);
             // Missing window ancestry is still safe to replay before abort.
             if let (Some(span), Ok((root, window))) = (
                 span,
@@ -843,13 +916,19 @@ impl Engine {
             ) {
                 let _timer = repair_timer("persist_plan");
                 self.journal
-                    .save_path(self.height, blocks.iter())
+                    .save_compact(self.height, &prefix, blocks.iter())
                     .expect("cannot sync without durable path");
                 self.journal
                     .proof(&proof)
                     .expect("cannot sync without durable execution certificate");
                 self.journal.prepare_sync(proof.ledger_info(), span)?;
+                let ticket = self
+                    .barrier
+                    .begin(self.epoch.epoch, tip.round())
+                    .expect("single recovery owner");
                 self.sync_plan = Some(SyncPlan {
+                    ticket,
+                    compact: prefix.len() as u64,
                     root,
                     window,
                     path: blocks,
@@ -858,6 +937,7 @@ impl Engine {
             }
             count("sync_window_unavailable");
         }
+        ensure!(prefix.is_empty(), "cannot replay missing bodies");
         let _timer = repair_timer("replay_submit");
         for block in &blocks {
             self.insert(block).await?;
@@ -878,19 +958,33 @@ impl Engine {
     fn finish_sync(&mut self, plan: SyncPlan) {
         let proof = plan.root.commit_cert.ledger_info();
         let tip = proof.commit_info().round();
+        assert_eq!(self.store.ordered_root().id(), proof.commit_info().id());
+        assert_eq!(self.store.commit_root().id(), proof.commit_info().id());
+        if plan.compact > 0 {
+            self.history.clear();
+            self.height += plan.compact;
+            for _ in 0..plan.compact {
+                count("state_synced_blocks");
+            }
+            count("direct_installed");
+        }
         self.record_path(plan.path.into_iter(), tip, "state_synced_blocks");
-        // The rebuilt tree no longer contains speculative descendants.
-        // Revalidate and reinsert them in drive(). Keep all send locks.
-        for (_, slot) in self
-            .slots
-            .range_mut((std::ops::Bound::Excluded(tip), std::ops::Bound::Unbounded))
-        {
-            slot.state.safe = false;
-        }
         self.retain_proof(proof.clone());
-        if tip >= self.current {
-            self.advance(tip + 1);
-        }
+        // Discard speculative votes, safety flags, deferred ECHOs and
+        // election decisions. Restore only our durable sends, like restart.
+        self.slots = self
+            .journal
+            .restore(
+                tip + 1,
+                self.net.author(),
+                self.epoch.epoch,
+                &self.epoch.verifier,
+            )
+            .expect("cannot resume without durable locks");
+        self.current = tip + 1;
+        self.timer = Instant::now();
+        assert!(self.barrier.finish(plan.ticket, self.epoch.epoch, tip));
+        self.restore_relays();
         self.execution_progress = (tip, Instant::now());
         count("state_synced");
         count("recovered");
@@ -904,31 +998,33 @@ impl Engine {
     ) -> Result<()> {
         let r = msg.round;
         let root = self.store.ordered_root().round();
-        if msg.epoch != self.epoch.epoch || r == 0 || !self.peers.contains(&peer) {
-            return Ok(());
-        }
-        if let Some(auth) = &self.journal.auth {
-            auth.verify(peer, &msg)?;
+        ensure!(self.barrier.active(), "inactive receiver");
+        self.authenticate(peer, &msg)?;
+        if self.journal.auth.is_some() {
             count("message_verified");
-        } else {
-            ensure!(msg.signature.is_none(), "unexpected pinned message");
         }
         match msg.body {
             Body::Probe(after) => {
                 let tip = self.store.commit_root().round();
                 if rules::needs_sync(after, tip) {
                     self.net
-                        .send(self.wire(r, Body::Ahead(tip)), vec![peer])
+                        .send(
+                            self.wire(
+                                r,
+                                Body::Ahead(tip, self.journal.anchor(tip)?.unwrap_or_default()),
+                            ),
+                            vec![peer],
+                        )
                         .await;
                 }
             },
-            Body::Ahead(tip) => {
+            Body::Ahead(tip, anchor) => {
                 // Do not stream history to a node while its inbound link is down.
                 if rules::needs_sync(self.store.commit_root().round(), tip) && r <= self.current {
-                    self.repair.offer(peer, tip);
+                    self.repair.advertise(peer, tip, anchor);
                 }
             },
-            Body::Sync(after) => self.serve(peer, after).await,
+            Body::Sync(after, version) => self.serve(peer, after, version).await,
             Body::Decision(proof) => {
                 let tip = proof.commit_info();
                 if tip.round() == r
@@ -950,10 +1046,20 @@ impl Engine {
                     count("execution_repaired");
                 }
             },
+            Body::Direct(prefix, chain, proof, certificate) => {
+                ensure!(
+                    r == proof.commit_info().round() && !prefix.is_empty(),
+                    "wrong direct round"
+                );
+                if r > root {
+                    self.recover(prefix, chain, *proof, Some(certificate))
+                        .await?;
+                }
+            },
             Body::History(chain, proof, certificate) => {
                 ensure!(r == proof.commit_info().round(), "wrong history round");
                 if r > root {
-                    self.recover(chain, *proof, certificate).await?;
+                    self.recover(vec![], chain, *proof, certificate).await?;
                 }
             },
             Body::RequestShare => {
@@ -983,6 +1089,17 @@ impl Engine {
                         .is_err()
                     {
                         count("checkpoint_queue_full");
+                    }
+                }
+            },
+            Body::ReplayRange(n) => self.reply_range(peer, r, n).await?,
+            Body::ReplayVotes(rows) => {
+                ensure!(recovery::valid_batch(r, &rows), "invalid replay response");
+                for (k, sent) in rows {
+                    if k > root && k <= self.current.saturating_add(WINDOW) {
+                        for signal in sent {
+                            self.receive_vote(peer, k, signal);
+                        }
                     }
                 }
             },
@@ -1021,17 +1138,7 @@ impl Engine {
                 }
             },
             _ if r <= root || r > self.current.saturating_add(WINDOW) => {},
-            Body::Vote(s) => {
-                if let Some(reply) =
-                    self.slots
-                        .entry(r)
-                        .or_default()
-                        .state
-                        .receive(peer, s, &self.epoch.verifier)
-                {
-                    self.cast(r, reply);
-                }
-            },
+            Body::Vote(s) => self.receive_vote(peer, r, s),
             Body::Proposal(data) => self.proposal(peer, r, *data)?,
             Body::Data(data) => {
                 // A relayed payload can satisfy an already delivered digest.
@@ -1076,7 +1183,12 @@ impl Engine {
         let round_stalled = self.timer.elapsed() >= base;
         // A busy ordering pipeline can keep resetting the round timer even
         // though execution is stuck. Probe on either independent deadline.
-        if !round_stalled && (executed >= root || self.execution_progress.1.elapsed() < base) {
+        let through = self.repair.replay_through(r, &self.epoch.verifier);
+        let behind = through > r;
+        if !behind
+            && !round_stalled
+            && (executed >= root || self.execution_progress.1.elapsed() < base)
+        {
             return;
         }
         // Repair remains on the base timer even during timeout backoff.
@@ -1087,19 +1199,23 @@ impl Engine {
                 .send(self.wire(r, Body::Probe(executed)), targets)
                 .await;
         }
-        let through = if round_stalled && self.journal.auth.is_some() {
-            self.repair.replay_through(r, &self.epoch.verifier)
-        } else {
-            r
-        };
         if let Some(source) = self.repair.request(root, executed, Instant::now()) {
             count("repair_requested");
             self.net
-                .send(self.wire(r, Body::Sync(root)), vec![source])
+                .send(
+                    self.wire(
+                        r,
+                        Body::Sync(
+                            root,
+                            self.store.highest_commit_cert().commit_info().version(),
+                        ),
+                    ),
+                    vec![source],
+                )
                 .await;
         }
         let peer = self.peers[self.retry % self.peers.len()];
-        if !round_stalled {
+        if !behind && !round_stalled {
             return;
         }
         for (&k, slot) in self.slots.range(root + 1..=through) {
@@ -1111,19 +1227,21 @@ impl Engine {
                 }
             }
         }
-        if self.retry.is_multiple_of(4) {
+        // Ask each original signer for a bounded batch. Evidence of
+        // lag changes request timing only, never any voting predicate.
+        if behind
+            && self
+                .last_tail
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+        {
+            self.last_tail = Some(Instant::now());
+            let n = (through - r + 1).min(u64::from(recovery::BATCH)) as u8;
+            self.net
+                .broadcast_without_self(self.wire(r, Body::ReplayRange(n)));
+            count("tail_replay_requested");
+        }
+        if round_stalled && self.retry.is_multiple_of(4) {
             self.net.broadcast_without_self(self.wire(r, Body::Replay));
-            for k in (r..through).map(|round| round + 1) {
-                if self
-                    .slots
-                    .get(&k)
-                    .is_some_and(|s| s.state.disabled || s.state.delivered.is_some())
-                {
-                    continue;
-                }
-                self.net.broadcast_without_self(self.wire(k, Body::Replay));
-                count("tail_replay_requested");
-            }
             // A leader may extend a late safe parent that we skipped. A
             // current-round replay alone cannot restore that parent's READYs.
             if r > root + 1 {
@@ -1134,14 +1252,7 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn run(
-        mut self,
-        mut rx: mpsc::Receiver<(Author, Message)>,
-        mut stop: oneshot::Receiver<oneshot::Sender<()>>,
-
-        key: Arc<bls12381::PrivateKey>,
-        interval: u64,
-    ) {
+    fn restore_relays(&mut self) {
         // A large validator may have crashed after its own ECHO or
         // TIMEOUT reached disk but before it cast READY or ACCEPT.
         let root = self.store.ordered_root().round();
@@ -1157,6 +1268,18 @@ impl Engine {
         for (r, s) in pending {
             self.cast(r, s);
         }
+    }
+
+    pub(crate) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<(Author, Message)>,
+        mut stop: oneshot::Receiver<oneshot::Sender<()>>,
+
+        key: Arc<bls12381::PrivateKey>,
+        interval: u64,
+    ) {
+        self.restore_relays();
+        let mut buffer = recovery::Buffer::default();
         let (tx, events) = mpsc::channel(2048);
         tokio::spawn(checkpoint::run(
             self.epoch.clone(),
@@ -1175,23 +1298,17 @@ impl Engine {
             // Let an in-flight database operation finish before epoch shutdown.
             if let Some(plan) = self.sync_plan.take() {
                 self.lookahead.cancel();
-                if let Err(e) = self
-                    .store
-                    .sync_simple_it(&plan.root, &plan.window, self.journal.clone())
-                    .await
-                {
-                    count("state_sync_retry");
-                    warn!(error=?e, "[SimpleIT] retrying certified state sync");
-                    self.sync_plan = Some(plan);
-                    tokio::select! {
-                        close = &mut stop => {
-                            if let Ok(ack) = close { let _ = ack.send(()); }
-                            return;
-                        }
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                    }
+                self.journal
+                    .paused
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if !self.transfer(&plan, &mut rx, &mut stop, &mut buffer).await {
+                    return;
                 }
                 self.finish_sync(plan);
+                self.journal
+                    .paused
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.journal.wake.notify_one();
             }
             let deadline = self.timeout_deadline();
             tokio::select! {
@@ -1210,7 +1327,7 @@ impl Engine {
                     self.cast(self.current, Signal::Timeout);
                     count("timeout");
                 },
-                received=rx.recv()=>{
+                received=buffer.next(&mut rx)=>{
                     let Some((peer,msg))=received else{return;};
                     if let Err(e)=self.process(peer,msg,&tx).await {
                         count("rejected");
