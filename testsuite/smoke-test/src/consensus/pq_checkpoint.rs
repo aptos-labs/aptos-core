@@ -584,7 +584,16 @@ async fn simple_it_restart_restores_votes() {
 #[tokio::test]
 #[ignore = "requires Simple-IT validators and a multi-minute outage"]
 async fn simple_it_pinned_checkpoint_sync() {
-    pinned_checkpoint_repair(None).await;
+    pinned_checkpoint_repair(None, 7).await;
+}
+
+/// Keep a pinned validator offline beyond one archive reply. At a
+/// checkpoint every 32 blocks, 64 checkpoints cover 2,048 ordered blocks.
+#[cfg(all(unix, feature = "simple-it"))]
+#[tokio::test]
+#[ignore = "requires pinned Simple-IT validators and an extended outage"]
+async fn simple_it_pinned_multi_segment_sync() {
+    pinned_checkpoint_repair(None, 64).await;
 }
 
 /// Interrupt the returning node after it has verified a checkpoint and
@@ -593,18 +602,18 @@ async fn simple_it_pinned_checkpoint_sync() {
 #[tokio::test]
 #[ignore = "requires pinned Simple-IT validators and a process restart"]
 async fn simple_it_pinned_restart_during_repair() {
-    pinned_checkpoint_repair(Some("consensus::sync_to_target")).await;
+    pinned_checkpoint_repair(Some("consensus::sync_to_target"), 7).await;
 }
 
 #[cfg(all(unix, feature = "simple-it"))]
 #[tokio::test]
 #[ignore = "requires pinned validators and restart after durable state sync"]
 async fn simple_it_pinned_restart_before_outbox() {
-    pinned_checkpoint_repair(Some("consensus::simple_it::before_outbox")).await;
+    pinned_checkpoint_repair(Some("consensus::simple_it::before_outbox"), 7).await;
 }
 
 #[cfg(all(unix, feature = "simple-it"))]
-async fn pinned_checkpoint_repair(interruption: Option<&str>) {
+async fn pinned_checkpoint_repair(interruption: Option<&str>, checkpoints: i64) {
     let (mut swarm, peers, _keys) = pinned_swarm(false).await;
     let active = swarm.validator(peers[0]).unwrap().rest_client();
     let returning = swarm.validator(peers[3]).unwrap().rest_client();
@@ -619,13 +628,15 @@ async fn pinned_checkpoint_repair(interruption: Option<&str>) {
         .await
         .unwrap();
     generate_traffic_and_assert_committed(&mut swarm, &peers[..3], Duration::from_secs(12)).await;
-    tokio::time::timeout(Duration::from_secs(300), async {
+    let multi_segment = checkpoints > 48;
+    let history_deadline = if multi_segment { 900 } else { 300 };
+    tokio::time::timeout(Duration::from_secs(history_deadline), async {
         loop {
             let mut signed = i64::MAX;
             for peer in &peers[..3] {
                 signed = signed.min(pq_checkpoint_events(&swarm, *peer, "signed").await);
             }
-            if signed >= 7 {
+            if signed >= checkpoints {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -719,6 +730,16 @@ async fn pinned_checkpoint_repair(interruption: Option<&str>) {
             pq_checkpoint_events(&swarm, peers[3], "direct_installed").await > 0,
             "long pinned repair never installed a compact prefix"
         );
+    }
+    if multi_segment {
+        let mut served = 0;
+        for peer in &peers[..3] {
+            served += pq_checkpoint_events(&swarm, *peer, "direct_segment_served").await;
+        }
+        let installed = pq_checkpoint_events(&swarm, peers[3], "direct_installed").await;
+        let blocks = pq_checkpoint_events(&swarm, peers[3], "state_synced_blocks").await;
+        println!("SimpleIT pinned multi-segment recovery served={served} installed={installed} blocks={blocks}");
+        assert!(served > 0 && installed >= 2 && blocks > 1536);
     }
     // After the DB commit the original repair was verified before exit.
     // Require signing coverage from restart even if no further import ran.

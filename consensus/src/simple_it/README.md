@@ -283,7 +283,12 @@ checks the resulting height and digest against the signed checkpoint,
 and validates all supplied bodies and parent descriptors. State sync
 provides the committed ledger through the target. Missing bodies can
 never enter ordinary replay. The direct reply is bounded to 1,536 entries
-and 30 MiB before envelope overhead. If the source cannot construct it,
+and 30 MiB before envelope overhead. The archive first looks up the
+round at the requester's ordered height plus 1,536, then searches for
+a joint checkpoint at or below that round and the local commit tip.
+Skipped rounds do not consume the block budget. Each segment has its
+own signed endpoint. An endpoint more than 1,536 blocks ahead no longer
+forces a full-history response. If the source cannot construct a segment,
 the source tries ordinary history. Unpinned nodes may replay a separately
 proven BLS-only suffix. Pinned imports always require both proofs.
 
@@ -385,6 +390,16 @@ long ceiling comparison set the duration to 900 seconds on both engines.
 | `simple_it_40_bls_healthy` | Ordinary BLS | None |
 | `simple_it_40_ceiling` | 8, 2 GB Quorum Store disk quota per author | None |
 | `simple_it_40_bls_ceiling` | Ordinary BLS, same 2 GB quota | None |
+
+For the larger disk quota with rotating faults use `simple_it_40_rotation`
+and `simple_it_40_bls_rotation`. Append `_4k` for a 4,000-output chunk
+limit or `_4k_two_peers` for that chunk size with up to two concurrent
+sources per request. These suites keep the original six windows, round
+progress requirements, 30-second catch-up and 40-second stall limit.
+A failed event read caused by the REST event index trailing the ledger
+is retried after 50, 100 and 200 ms. Each attempt uses a fresh response.
+Persistent errors fail the measurement and the test clears its injected
+faults. No missing validator is excluded from the sample.
 
 Report compressed consensus bytes separately from serialized per-message
 counts. The latter include Simple-IT repairs and checkpoint signatures.
@@ -944,3 +959,96 @@ one offered backlog cannot establish a protocol maximum or a reliable
 advantage. In particular, the 2 GB comparison used no injected faults.
 The rotating tests retained the original 300 MB quota. Their results
 cannot predict progress under rotation with the larger quota.
+
+## Rotation with the larger Quorum Store quota
+
+The validator and first Forge runner used
+[9f2bc44c16](https://github.com/aptos-labs/aptos-core/commit/9f2bc44c16).
+The two-peer runs used the same validator with
+[runner 32f0437fb6](https://github.com/aptos-labs/aptos-core/commit/32f0437fb6).
+The 40-validator workloads use 2 GB per author, six 53-second windows
+and the same 13 rotating omissions. BLS and Simple-IT both apply
+transaction outputs. Chunk size is a limit, and the actual mean varies
+with the final partial request. The default client requests up to 1,000
+outputs from up to three peers. The 4,000-output experiments change
+both the client and server limits and preserve the network byte caps.
+The two-peer variant changes only the maximum peer count relative to the
+4,000-output setting. No production defaults changed.
+
+The new height-bounded lookup was exercised separately on a local pinned
+swarm. In `simple_it_pinned_multi_segment_sync` the returning validator
+installed two authenticated segments covering 2,031 blocks, reached a
+matching accumulator root and restored all 64 checkpoint jobs without a
+skip. A journal regression with 1,664 ordered blocks and gaps between
+rounds failed before the change and passed afterward. The lookup still
+requires a reachable joint certificate and the corresponding execution
+window. A source that lacks these records can still require fallback or
+a different archival peer.
+
+### Results under rotating omissions
+
+Each row is one completed run. TPS uses ledger version deltas over
+the six windows. The last five windows start with the first rotation.
+The byte columns use decimal units. The combined per-transaction rate
+uses the separate block sample, as in the compact recovery experiment.
+
+| Engine and run | Outputs / max peers | Ledger TPS | Last five TPS | Consensus GB | Storage GB | Combined kB/txn | Failed check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51620632404) | 1,000 / 3 | 4,997 | 3,925 | 23.999 | 26.218 | 21.549 | Validator 22 was 10 versions short at 30 s |
+| [Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51623324983) | 1,000 / 3 | 4,381 | 3,206 | 23.568 | 29.054 | 23.552 | 44.41 s stall |
+| [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51628238405) | 4,000 / 3 | 5,268 | 4,283 | 27.742 | 32.577 | 24.224 | 40.51 s stall |
+| [Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51625902103) | 4,000 / 3 | 5,047 | 4,040 | 21.981 | 27.230 | 21.050 | Validator 22 was 10 versions short at 30 s |
+| [BLS](https://github.com/aptos-labs/aptos-core/actions/runs/51637557330) | 4,000 / 2 | 5,393 | 4,500 | 25.222 | 20.316 | 18.466 | Validator 22 was 249,436 versions short at 30 s |
+| [Simple-IT](https://github.com/aptos-labs/aptos-core/actions/runs/51633576671) | 4,000 / 2 | 4,807 | 3,737 | 24.631 | 22.794 | 20.053 | 40.30 s stall |
+
+All six completed runs passed four of five Forge checks and advanced at
+least 26 rounds in each window. None reported quota rejections. A separate
+[BLS two-peer attempt](https://github.com/aptos-labs/aptos-core/actions/runs/51636038507)
+exhausted the three event-index retries on validator 13 before completing
+a window and is excluded. The retry returned a named error. The underlying
+index lag remains unresolved.
+
+Simple-IT accounted for 1,476, 1,532 and 1,511 expected checkpoint jobs
+respectively, including two already present in the last run. No skipped
+jobs were reported. These swarms used BLS-bound SLH keys, with pinned
+message authentication and the independent witness exercised only locally.
+The rotation results do not establish the contribution of the long-gap
+lookup. No segmented direct response was recorded in these three runs.
+
+### Where time and traffic went
+
+The table divides cluster-wide accumulated stage seconds by the total
+number of applied outputs. Timers include downstream handoff and may
+overlap. Storage bytes also include polling and bootstrap. Scrape times
+differ and some chunks are still in flight. These ratios describe the
+observed work and cannot be added to obtain a wall-clock latency.
+
+| Simple-IT outputs / max peers | Mean chunk | Output requests / applied chunk | Apply µs/output | Ledger update µs/output | Commit µs/output | Storage bytes/output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 / 3 | 998 | 2.95 | 27.1 | 28.5 | 33.7 | 1,619 |
+| 4,000 / 3 | 3,974 | 2.88 | 16.0 | 16.6 | 28.8 | 1,580 |
+| 4,000 / 2 | 3,964 | 2.00 | 15.2 | 15.5 | 29.1 | 1,098 |
+
+The larger chunks with default peer selection raised Simple-IT ledger
+TPS 15.2% overall and 26.0% after the first window. They left a 4.2%
+overall gap to matched BLS with 13.1% lower combined bytes per sampled
+transaction. Reducing the peer limit to two saved 16.3% of Simple-IT
+storage traffic relative to that setting and lost 4.8% of throughput.
+Single samples cannot separate scheduling variation from treatment effects.
+
+The first runner lacked a usable pod label. Only the two-peer runner
+resolved individual validators. In the fifth window of the Simple-IT
+two-peer run, validator 14 returned 1,312,095 versions behind. The other
+three returning validators were 773,496 versions behind. Across the run,
+validator 14 accumulated 36.02 seconds in commit, 27.34 seconds in ledger
+update and 24.41 seconds applying outputs. Its BLS counterpart accumulated
+38.01 seconds in commit. These totals identify a shared source of work
+without attributing an entire stall to one validator.
+
+Keep 4,000 outputs and default peer selection as a test candidate. Before
+rollout, measure the last committed version, target, pending output chunks
+and time to first new vote per returning node around each rotation.
+Prioritize the commit pipeline and the transition from a completed state
+transfer to live voting. Keep the existing voting barrier, proof checks,
+and progress deadlines. A passing repeat with pinned authentication,
+independent witnesses and rotating faults remains necessary.
