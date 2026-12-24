@@ -1,0 +1,668 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/loop_unroll_shapes.move:53:9
+   │
+53 │         ensures a && b ==> result == 3;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/loop_unroll_shapes.move:36: nested_if_incorrect
+   =         a = <redacted>
+   =         b = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:37: nested_if_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:38: nested_if_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:40: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:41: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:39: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:43: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:44: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:45: nested_if_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:48: nested_if_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:39: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:40: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:41: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:39: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:43: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:44: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:45: nested_if_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:48: nested_if_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:40: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:41: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:39: nested_if_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:36: nested_if_incorrect
+   =         result = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:53: nested_if_incorrect (spec)
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/loop_unroll_shapes.move:91:9
+   │
+91 │         ensures a && b ==> result == 3;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/loop_unroll_shapes.move:76: nested_if_pragma_incorrect
+   =         a = <redacted>
+   =         b = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:77: nested_if_pragma_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:78: nested_if_pragma_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:79: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:80: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:81: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:82: nested_if_pragma_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:85: nested_if_pragma_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:79: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:80: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:81: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:82: nested_if_pragma_incorrect
+   =         x = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:85: nested_if_pragma_incorrect
+   =         i = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:79: nested_if_pragma_incorrect
+   =     at tests/sources/functional/loop_unroll_shapes.move:76: nested_if_pragma_incorrect
+   =         result = <redacted>
+   =     at tests/sources/functional/loop_unroll_shapes.move:91: nested_if_pragma_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:133:9
+    │
+133 │         ensures a && b ==> result == 3;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:116: nested_if_call_incorrect
+    =         a = <redacted>
+    =         b = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:117: nested_if_call_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:118: nested_if_call_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:120: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:121: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:119: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:123: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:124: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:125: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:6: inc
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:7: inc
+    =         result = <redacted>
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:128: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:6: inc
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:7: inc
+    =         result = <redacted>
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:119: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:120: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:121: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:119: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:123: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:124: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:125: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:6: inc
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:7: inc
+    =         result = <redacted>
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:128: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:6: inc
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:7: inc
+    =         result = <redacted>
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:120: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:121: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:119: nested_if_call_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:116: nested_if_call_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:133: nested_if_call_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:171:9
+    │
+171 │         ensures a ==> result == 3;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:156: single_if_incorrect
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:157: single_if_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:158: single_if_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:160: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:161: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:159: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:163: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:164: single_if_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:166: single_if_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:159: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:160: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:161: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:159: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:163: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:164: single_if_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:166: single_if_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:160: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:161: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:159: single_if_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:156: single_if_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:171: single_if_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:205:9
+    │
+205 │         ensures !a ==> result == 3;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:192: if_else_incorrect
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:193: if_else_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:194: if_else_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:196: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:197: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:195: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:199: if_else_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:200: if_else_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:195: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:196: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:197: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:195: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:199: if_else_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:200: if_else_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:195: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:196: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:197: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:195: if_else_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:192: if_else_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:205: if_else_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:233:9
+    │
+233 │         ensures n == 3 ==> result == 4;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:223: break_loop_incorrect
+    =         n = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:224: break_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:226: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:227: break_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:228: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:226: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:227: break_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:228: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:226: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:227: break_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:228: break_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:223: break_loop_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:233: break_loop_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:269:9
+    │
+269 │         ensures !a ==> result == 4;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:255: continue_loop_incorrect
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:256: continue_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:257: continue_loop_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:259: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:260: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:258: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:262: continue_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:263: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:264: continue_loop_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:258: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:259: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:260: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:258: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:262: continue_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:263: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:264: continue_loop_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:259: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:260: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:258: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:262: continue_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:263: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:264: continue_loop_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:259: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:260: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:258: continue_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:255: continue_loop_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:269: continue_loop_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:318:9
+    │
+318 │         ensures result == 23;
+    │         ^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:298: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:299: two_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:301: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:302: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:300: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:304: two_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:305: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:300: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:301: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:302: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:300: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:304: two_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:305: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:301: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:302: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:300: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:307: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:309: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:310: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:308: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:312: two_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:313: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:308: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:309: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:310: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:308: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:312: two_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:313: two_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:309: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:310: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:308: two_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:297: two_loops_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:318: two_loops_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:365:9
+    │
+365 │         ensures result == 5;
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:346: nested_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:347: nested_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:349: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:350: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:348: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:352: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:357: nested_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:358: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:357: nested_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:358: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:360: nested_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:348: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:349: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:350: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:348: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:352: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:357: nested_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:358: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:357: nested_loops_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:358: nested_loops_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:354: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:355: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:353: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:360: nested_loops_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:348: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:349: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:350: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:348: nested_loops_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:345: nested_loops_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:365: nested_loops_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:393:9
+    │
+393 │         ensures n == 3 ==> result == 4;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:383: break_loop_pragma_incorrect
+    =         n = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:384: break_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:386: break_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:387: break_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:386: break_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:387: break_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:386: break_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:387: break_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:383: break_loop_pragma_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:393: break_loop_pragma_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:425:9
+    │
+425 │         ensures !a ==> result == 4;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:413: continue_loop_pragma_incorrect
+    =         a = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:414: continue_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:415: continue_loop_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:416: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:417: continue_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:418: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:419: continue_loop_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:416: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:417: continue_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:418: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:419: continue_loop_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:416: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:417: continue_loop_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:418: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:419: continue_loop_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:416: continue_loop_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:413: continue_loop_pragma_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:425: continue_loop_pragma_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:464:9
+    │
+464 │         ensures result == 23;
+    │         ^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:449: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:450: two_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:451: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:452: two_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:453: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:451: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:452: two_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:453: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:451: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:455: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:456: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:457: two_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:458: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:456: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:457: two_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:458: two_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:456: two_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:448: two_loops_pragma_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:464: two_loops_pragma_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:501:9
+    │
+501 │         ensures result == 5;
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:487: nested_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:488: nested_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:489: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:490: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:492: nested_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:493: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:492: nested_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:493: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:495: nested_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:489: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:490: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:492: nested_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:493: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:492: nested_loops_pragma_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:493: nested_loops_pragma_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:491: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:495: nested_loops_pragma_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:489: nested_loops_pragma_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:486: nested_loops_pragma_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:501: nested_loops_pragma_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:556:9
+    │
+556 │         ensures result == 23;
+    │         ^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:533: invariant_then_unroll_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:534: invariant_then_unroll_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:536: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:537: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:538: invariant_then_unroll_incorrect
+    =     enter loop, variable(s) i, x havocked and reassigned
+    =         i = <redacted>
+    =         x = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/loop_unroll_shapes.move:537: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:538: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:540: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:535: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:545: invariant_then_unroll_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:547: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:548: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:546: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:550: invariant_then_unroll_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:551: invariant_then_unroll_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:546: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:547: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:548: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:546: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:550: invariant_then_unroll_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:551: invariant_then_unroll_incorrect
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:547: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:548: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:546: invariant_then_unroll_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:532: invariant_then_unroll_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:556: invariant_then_unroll_incorrect (spec)
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:611:9
+    │
+611 │         ensures result == 23;
+    │         ^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:588: unroll_then_invariant_incorrect
+    =         j = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:589: unroll_then_invariant_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:591: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:592: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:590: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:594: unroll_then_invariant_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:595: unroll_then_invariant_incorrect
+    =         j = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:590: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:591: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:592: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:590: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:594: unroll_then_invariant_incorrect
+    =         x = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:595: unroll_then_invariant_incorrect
+    =         j = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:591: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:592: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:590: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:597: unroll_then_invariant_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:599: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:600: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:601: unroll_then_invariant_incorrect
+    =     enter loop, variable(s) x, i havocked and reassigned
+    =         x = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/loop_unroll_shapes.move:600: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:601: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:603: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:598: unroll_then_invariant_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:587: unroll_then_invariant_incorrect
+    =         result = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:611: unroll_then_invariant_incorrect (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/loop_unroll_shapes.move:642:5
+    │
+ 11 │           assert!(i < 2, 1);
+    │           ------ abort happened here with code 0x1
+    ·
+642 │ ╭     spec abort_in_loop_incorrect {
+643 │ │         aborts_if false;
+644 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/loop_unroll_shapes.move:631: abort_in_loop_incorrect
+    =         n = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:632: abort_in_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:634: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:635: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:633: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:637: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:10: below_two
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:11: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:10: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:12: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:638: abort_in_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:633: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:634: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:635: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:633: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:637: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:10: below_two
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:11: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:10: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:12: below_two
+    =     at tests/sources/functional/loop_unroll_shapes.move:638: abort_in_loop_incorrect
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:634: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:635: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:633: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:637: abort_in_loop_incorrect
+    =     at tests/sources/functional/loop_unroll_shapes.move:10: below_two
+    =         i = <redacted>
+    =     at tests/sources/functional/loop_unroll_shapes.move:11: below_two
+    =         ABORTED

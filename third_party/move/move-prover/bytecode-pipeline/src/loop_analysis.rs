@@ -15,7 +15,7 @@ use move_model::{
     ty::{PrimitiveType, Type},
 };
 use move_stackless_bytecode::{
-    fat_loop::{self, FatLoopFunctionInfo, LoopUnrollingMark},
+    fat_loop::{self, FatLoopFunctionInfo, LoopUnrollingFunctionInfo, LoopUnrollingMark},
     function_data_builder::{FunctionDataBuilder, FunctionDataBuilderOptions},
     function_target::{FunctionData, FunctionTarget},
     function_target_pipeline::{FunctionTargetProcessor, FunctionTargetsHolder},
@@ -162,10 +162,26 @@ impl FunctionTargetProcessor for LoopAnalysisProcessor {
                             depth,
                         )
                     });
-                let mut data = Self::transform(func_env, data, &loops_with_invariants);
-                for (header_label, unrolling_instruction) in loops_for_unrolling.fat_loops {
-                    data = Self::unroll(func_env, data, &header_label, &unrolling_instruction).0;
-                }
+                let data = Self::transform(func_env, data, &loops_with_invariants);
+                let mut data = if loops_for_unrolling.fat_loops.is_empty() {
+                    data
+                } else {
+                    match Self::unroll_all(func_env, data, None, |data| {
+                        fat_loop::build_loop_info_for_spec(
+                            &FunctionTarget::new(func_env, data),
+                            targets,
+                        )
+                    }) {
+                        Ok((data, _)) => data,
+                        Err((data, err)) => {
+                            func_env.module_env.env.error(
+                                &func_env.get_loc(),
+                                &format!("loop analysis failed: {}", err),
+                            );
+                            data
+                        },
+                    }
+                };
                 // we have unrolled the loop into a DAG, and there will be no loop unrolling marks left
                 data.loop_unrolling.clear();
                 if !invariant_locations.0.is_empty() {
@@ -373,33 +389,28 @@ impl LoopAnalysisProcessor {
             ));
         }
 
-        let mut shadow = Self::transform(func_env, data.clone(), &loops_for_transform);
-        // `LoopUnrollingMark::back_edges` holds code offsets, and `transform` has
-        // just rewritten the body of every summarized loop, so offsets taken
-        // against the original code no longer address the same bytecodes -- the
-        // bridging pass would then redirect whatever now sits at that offset.
-        // Recompute the marks against the function that is actually unrolled.
-        // This only arises once some loops are summarized instead of unrolled;
-        // when every loop was unrolled, `transform` had nothing to rewrite.
-        let Ok((_, loops_for_unrolling)) = fat_loop::build_loop_info_for_spec_with_forced_unroll_of(
-            &FunctionTarget::new(func_env, &shadow),
-            targets,
-            depth,
-            Some(loop_info.header),
-        ) else {
-            return unavailable(
-                "the bounded loop analysis could not be rebuilt after loop summarization"
-                    .to_string(),
-            );
-        };
-        let mut selected_heads = None;
-        for (header, mark) in loops_for_unrolling.fat_loops {
-            let (next, heads) = Self::unroll(func_env, shadow, &header, &mark);
-            shadow = next;
-            if header == loop_info.header {
-                selected_heads = Some(heads);
-            }
-        }
+        // `LoopUnrollingMark::back_edges` holds code offsets, and `transform`
+        // rewrites the body of every summarized loop, so the marks computed above
+        // no longer address the same bytecodes. `unroll_all` computes them against
+        // the function that is actually unrolled.
+        let shadow = Self::transform(func_env, data.clone(), &loops_for_transform);
+        let (mut shadow, selected_heads) =
+            match Self::unroll_all(func_env, shadow, Some(loop_info.header), |data| {
+                fat_loop::build_loop_info_for_spec_with_forced_unroll_of(
+                    &FunctionTarget::new(func_env, data),
+                    targets,
+                    depth,
+                    Some(loop_info.header),
+                )
+            }) {
+                Ok(unrolled) => unrolled,
+                Err((_, err)) => {
+                    return unavailable(format!(
+                        "the bounded loop analysis failed after loop summarization: {}",
+                        err
+                    ));
+                },
+            };
         shadow.loop_unrolling.clear();
         let Some(selected_heads) = selected_heads else {
             return unavailable("the missing loop was not present in the bounded DAG".to_string());
@@ -812,6 +823,95 @@ impl LoopAnalysisProcessor {
         builder.data
     }
 
+    /// Unrolls every loop which is marked for unrolling, and returns the head
+    /// labels of the loop at `watch` if it was one of them.
+    ///
+    /// The loops are unrolled one at a time, innermost first, and `loop_info` is
+    /// asked again after each. A mark describes the code it was computed on: its
+    /// back edges are code offsets and its body is a copy of the loop's blocks.
+    /// Unrolling one loop moves the offsets of every later loop when it removes
+    /// its marker, and changes the body of every enclosing loop, so no mark
+    /// outlives the unrolling of another loop.
+    ///
+    /// The loops to unroll are those marked before the first one is unrolled,
+    /// each once. Innermost first means the copies of a loop contain no loop
+    /// which is still to be unrolled. A loop which shows up later is left alone:
+    /// in interpretation mode an unrolled loop keeps a jump from its stop block
+    /// back to its header, and the copies of it in an enclosing loop are loops
+    /// with fresh headers, which a function-level `pragma unroll` would mark
+    /// again without end.
+    fn unroll_all(
+        func_env: &FunctionEnv<'_>,
+        mut data: FunctionData,
+        watch: Option<Label>,
+        loop_info: impl Fn(
+            &FunctionData,
+        ) -> anyhow::Result<(FatLoopFunctionInfo, LoopUnrollingFunctionInfo)>,
+    ) -> Result<(FunctionData, Option<BTreeMap<usize, Label>>), (FunctionData, anyhow::Error)> {
+        let mut watched_heads = None;
+        let mut pending: Option<BTreeSet<Label>> = None;
+        loop {
+            let mut marks = match loop_info(&data) {
+                Ok((_, for_unrolling)) => for_unrolling.fat_loops,
+                Err(err) => return Err((data, err)),
+            };
+            let pending = pending.get_or_insert_with(|| marks.keys().copied().collect());
+            marks.retain(|header, _| pending.contains(header));
+            let labels_of = |mark: &LoopUnrollingMark| -> BTreeSet<Label> {
+                mark.loop_body
+                    .iter()
+                    .flatten()
+                    .filter_map(|bc| match bc {
+                        Bytecode::Label(_, label) => Some(*label),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let innermost = marks.iter().find(|(header, mark)| {
+                let labels = labels_of(mark);
+                marks
+                    .keys()
+                    .all(|other| other == *header || !labels.contains(other))
+            });
+            let Some((header, mark)) = innermost else {
+                // Loops nest, so a non-empty set of loops has an innermost one.
+                assert!(marks.is_empty(), "loops to unroll do not nest");
+                break;
+            };
+            // Labels, attributes and code offsets are 16 bit, and the code length
+            // has to fit as well. The copies of nested loops multiply, so check
+            // before making them. Later passes add to all three and are not
+            // covered here.
+            let body_len: usize = mark.loop_body.iter().map(Vec::len).sum();
+            let fits = |used: usize, per_copy: usize| {
+                mark.iter_count
+                    .checked_mul(per_copy)
+                    .and_then(|n| n.checked_add(used + 2))
+                    .is_some_and(|n| n <= u16::MAX as usize)
+            };
+            if !(fits(data.code.len(), body_len)
+                && fits(data.next_free_attr_index(), body_len)
+                && fits(data.next_free_label_index(), labels_of(mark).len()))
+            {
+                return Err((
+                    data,
+                    anyhow::anyhow!(
+                        "unrolling a loop {} times makes the function larger than the prover \
+                         can represent; reduce the unroll count",
+                        mark.iter_count
+                    ),
+                ));
+            }
+            let (next, heads) = Self::unroll(func_env, data, header, mark);
+            data = next;
+            pending.remove(header);
+            if watch == Some(*header) {
+                watched_heads = Some(heads);
+            }
+        }
+        Ok((data, watched_heads))
+    }
+
     /// Perform unrolling on the loop (if explicitly requested).
     ///
     /// NOTE: this turns verification into *bounded* verification. All verification conditions post
@@ -907,7 +1007,7 @@ impl LoopAnalysisProcessor {
                             }
                         }
                         if in_loop_labels.contains(else_label) {
-                            if then_label == loop_header {
+                            if else_label == loop_header {
                                 *else_label = *label_remapping.get(&(*else_label, i + 1)).unwrap();
                             } else {
                                 *else_label = *label_remapping.get(&(*else_label, i)).unwrap();

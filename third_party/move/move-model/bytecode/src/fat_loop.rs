@@ -875,61 +875,38 @@ impl FatLoopBuilder<'_> {
     /// The input to this function should include all the sub loops that constitute a fat-loop.
     /// This function will return a vector of basic blocks, where each basic block is a vector
     /// of bytecode.
+    ///
+    /// The blocks are returned once each and in code order. A block which can continue in the
+    /// block after it, because it ends without a branch or in a call which may abort, has that
+    /// block in the loop as well: it is the only way from the first block back to the loop
+    /// header. Code order therefore keeps every such pair adjacent, and a copy of the body
+    /// continues where the original does. Block ids do not have this property. They are
+    /// assigned in the order blocks are first mentioned, so the target of a forward branch
+    /// can get a smaller id than the block which falls through into it.
     fn collect_loop_body_bytecode(
         &self,
         code: &[Bytecode],
         cfg: &StacklessControlFlowGraph,
         sub_loops: &[NaturalLoop<BlockId>],
     ) -> Vec<Vec<Bytecode>> {
-        let mut id_label_map = BTreeMap::new();
-        let blocks: Vec<(BlockId, Vec<Bytecode>)> = sub_loops
+        // Sub loops which share a header also share blocks, at least the header itself.
+        let block_ids: BTreeSet<BlockId> = sub_loops
             .iter()
-            .flat_map(|l| l.loop_body.iter())
-            .map(|block_id| match cfg.content(*block_id) {
+            .flat_map(|l| l.loop_body.iter().copied())
+            .collect();
+        let mut ranges: Vec<(CodeOffset, CodeOffset)> = block_ids
+            .into_iter()
+            .map(|block_id| match cfg.content(block_id) {
                 BlockContent::Dummy => {
                     panic!("A loop body should never contain a dummy block")
                 },
-                BlockContent::Basic { lower, upper } => {
-                    if let Some(lbl) = code[*lower as usize].get_label_inner_opt() {
-                        id_label_map.insert(*block_id, lbl);
-                    }
-                    let block: Vec<_> = (*lower..=*upper)
-                        .map(|i| code.get(i as usize).unwrap().clone())
-                        .collect();
-                    (*block_id, block)
-                },
+                BlockContent::Basic { lower, upper } => (*lower, *upper),
             })
             .collect();
-        let mut results = vec![];
-        for (i, (block_id, block)) in blocks.iter().enumerate() {
-            // if this block is a fallthough block, we need to remove it by inserting a jump to the correct block
-            // because the fatloop algorithm doesn't support fallthrough
-            if cfg.successors(*block_id).len() == 1 && !block[block.len() - 1].is_branching() {
-                let successor_id = cfg.successors(*block_id).first().unwrap();
-                let successor_label_opt = id_label_map.get(successor_id).copied();
-                if let Some(successor_label) = successor_label_opt
-                    && i != blocks.len() - 1
-                    && !blocks.get(i + 1).unwrap().1.is_empty()
-                {
-                    if let Some(lbl) = blocks.get(i + 1).unwrap().1[0].get_label_inner_opt() {
-                        if lbl != successor_label {
-                            let mut new_block = block.clone();
-                            // Inserted bc is used for jumping to its successor so
-                            // we just use the attr_id of its previous bc
-                            new_block.push(Bytecode::Jump(
-                                block[block.len() - 1].get_attr_id(),
-                                Label::new(successor_label as usize),
-                            ));
-                            results.push(new_block);
-                            continue;
-                        }
-                    }
-                }
-                results.push(block.clone());
-            } else {
-                results.push(block.clone());
-            }
-        }
-        results
+        ranges.sort();
+        ranges
+            .into_iter()
+            .map(|(lower, upper)| code[lower as usize..=upper as usize].to_vec())
+            .collect()
     }
 }
