@@ -621,3 +621,142 @@ The two pinned recovery cases skipped zero. The weighted epoch transition
 rejected a stale journal and recovered after restoring the current journal.
 These checks cover local schedules and cannot substitute for a pinned
 40-validator performance and recovery run.
+
+### Interrupted sync and pinned rotation on December 23, 2026
+
+Revision `a12b323504` passed 495 consensus library tests with nine ignored,
+157 config tests, ten Forge CLI tests, and all twelve local Simple-IT
+swarm tests. Kani verified twelve harnesses, Z3 checked 80 non-vacuous
+obligations, and the one-round search visited 27,833 states. The verification
+boundaries in [formal/README.md](formal/README.md) still apply.
+
+The journal test reopened a six-block chain at all seven committed prefix
+lengths with simulated database reads. The local tests used real validator
+processes and pinned credentials. An earlier run passed eleven of twelve
+tests. Its post-transfer restart test could finish the REST catch-up check
+before consensus started because the downloaded ledger already satisfied
+the target. The corrected test requires ten more versions beyond both the
+source sample and the pre-crash ledger, then compares roots at that higher
+version. It still requires a recorded restart and exactly one reconciled
+intent. Six repeated restart cases passed on two builds with the journal
+change. In the final full suite the post-transfer restart stopped at 1,009,
+passed 1,019 and restored nine jobs. The pre-transfer restart stopped at
+101, passed 835 and restored seven. Neither skipped a boundary.
+
+The unpinned expired-batch test transferred 733 blocks after one forced
+retry, restored 92 jobs and skipped zero. A second omission required the
+returning node to participate. All nodes agreed at version 2,529. A separate
+32-block gap used replay. The weighted swarm transitioned from epoch 2
+to 3, stopped at version 84 below quorum and advanced to 192 after return.
+
+The pinned rotation test first isolates two of four equal voters. It
+restores quorum and then twice switches the isolated voter before the
+previous one catches up. The following times measure when all three live
+REST endpoints first pass the pre-switch version. The local timeout is
+60 seconds per switch. The 30-second Forge check measures final catch-up
+to a fixed target after faults end, a different condition.
+
+| Local pinned run in execution order | First switch, s | Second switch, s | Extra replay requests across nodes |
+| --- | ---: | ---: | ---: |
+| Control A | 20.32 | 30.49 | 0 |
+| Three-round lookahead A | 4.68 | 39.58 | 128 |
+| Three-round lookahead B | 23.17 | 7.13 | 97 |
+| Control B | Timed out | Unreached | 0 |
+| Final full suite with lookahead | 3.86 | 45.61 | 146 |
+
+Both controls use the interrupted-sync changes before replay lookahead.
+The lookahead build also checks absolute height overflow. These are fresh
+local swarms with different election histories. Other tests ran concurrently.
+The samples do not establish a repeatable speedup. In the final suite
+one validator alone initiated 137 extra replay broadcasts. A broadcast can
+elicit multiple signed responses. Neither a latency bound nor a bandwidth
+improvement follows from this experiment.
+
+Three additional isolated runs sampled each validator's local REST ledger
+version and checkpoint events about once a second. Each completed both
+switches and agreed on a common root. The following rows are in run order.
+Times come from the test's 200 ms progress checks. The event samples follow
+a separate schedule and can straddle a commit.
+
+| Pinned build | First switch, s | Second switch, s |
+| --- | ---: | ---: |
+| Three-round lookahead | 10.81 | 5.31 |
+| Three-round lookahead | 5.10 | 9.18 |
+| Control | 3.67 | 13.08 |
+
+During the first switch of the first run, the returning replica reported
+two verified checkpoint repairs by the 1.8 s sample. Between the 2.8 s
+and 6.8 s samples its ordered counter grew from 137 to 153. Its ledger
+stayed at version 574 through 9.8 s, while the source stayed at 667. Both
+reported 673 at 10.9 s. No fast transfer occurred during this switch.
+This rules out a slow state transfer as the sole explanation for local
+delays. The counters cannot distinguish time waiting for a final ordering
+quorum from time waiting on execution or its proof. These pinned local
+observations do not explain the unpinned Forge timings.
+
+### Checkpoint-backed state sync in the 40-validator workload
+
+The runs use the same 390-second maximum-load configuration, 13 rotating
+inbound omissions, 53-second windows, 30-second final catch-up limit,
+proven V2 batches and zero full nodes on `aptos-forge-3`. Both Simple-IT
+images checkpoint every eight ordered blocks. They use BLS-bound SLH keys
+and omit pinned message authentication and the independent witness.
+The new pinned replay schedule and crash recovery therefore need their own
+qualification. The existing BLS reference predates these tests.
+
+The [first attempt on a12b323504](https://github.com/aptos-labs/aptos-core/actions/runs/51465816083)
+failed before the load test. Forge logged healthy versions for 39 validators.
+Validator 37 refused REST connections for over 20 minutes. The runner log
+does not establish why. This failed startup contributes no throughput or
+egress measurement.
+
+The [d37a691d6f run](https://github.com/aptos-labs/aptos-core/actions/runs/51449863984)
+passed the final catch-up check in 23 seconds and failed the changing-quorum
+test. The fourth window advanced 14 rounds against a minimum of 26. The
+fifth had zero transaction and round progress. Validator 14 started that
+window 933,008 ledger versions behind. All 27 reachable validators ended
+at the starting tip of 1,285,995. Endpoint snapshots cannot tell when the
+last returning validator caught up or when it could vote again.
+
+In that run, 60 state transfers covered 9,112 blocks. The outbox restored
+all 1,157 expected checkpoint jobs. Transfer calls averaged 6.107 seconds,
+proof checks 19 ms, path checks 151 ms and restoration plus tree rebuild
+362 ms. Transfer accounted for 77.8% of recorded phase seconds across
+validators. These durations include parallel work. They cannot attribute a
+particular stall to one phase.
+
+| Measurement | [BLS control](https://github.com/aptos-labs/aptos-core/actions/runs/51414470018) | [d37a691d6f](https://github.com/aptos-labs/aptos-core/actions/runs/51449863984) | [a12b323504 retry](https://github.com/aptos-labs/aptos-core/actions/runs/51471112972) |
+| --- | ---: | ---: | ---: |
+| Checks passed | 4/5 | 4/5 | 4/5 |
+| Rounds per omission window | 568, 159, 107, 67, 45, 120 | 626, 122, 54, 14, 0, 70 | 555, 117, 57, 27, 14, 49 |
+| First window ledger TPS | 10,104 | 10,322 | 10,025 |
+| Remaining five windows ledger TPS | 3,952 | 1,817 | 2,066 |
+| All six windows ledger TPS | 4,977 | 3,235 | 3,392 |
+| Sampled blocks per second | 8.551 | 6.469 | 5.319 |
+| Sampled ledger transactions, approximate | 2,290,675 | 1,655,218 | 1,809,202 |
+| Storage RPC outbound, GB | 25.438 | 17.225 | 18.434 |
+| Consensus outbound, GB | 24.096 | 19.675 | 18.791 |
+| Combined kB per sampled ledger transaction | 21.625 | 22.293 | 20.575 |
+| Final catch-up | Timed out at 30 s | 23 s | 24 s |
+
+The retry's only failure was window five, with 14 rounds in 53.008 seconds
+against a minimum of 26. The ledger advanced 41,878 versions. Validator 14
+started 937,138 versions behind. All 27 reachable validators ended at
+1,369,834. Across the run, 58 transfers covered 8,293 blocks. All 1,057
+expected jobs were restored and the largest sampled pending count was
+three per validator. Transfer averaged 6.489 seconds per call and accounted
+for 78.3% of recorded phase seconds. Proof verification averaged 16 ms.
+At sampling time the plan and abort histograms each counted 59 calls,
+one more than the completed transfer histogram. The snapshots cannot
+establish the fate of any in-flight job.
+
+Relative to BLS, the retry's rotation TPS was 31.8% lower. First-window
+TPS was within 1% of BLS. Combined storage and consensus egress per sampled
+ledger transaction was 4.9% lower. The previous build measured 3.1% higher.
+These samples do not establish a stable egress advantage. The strongest
+repeatable concern is progress when a returning voter has accumulated
+several windows of lag and there is no spare quorum power. Measure
+when each returnee reaches the starting version, resumes voting and
+contributes to the next commit before attributing the delay to a particular
+phase. Require passing rotation and final catch-up checks under pinned
+authentication with the original thresholds before considering activation.
