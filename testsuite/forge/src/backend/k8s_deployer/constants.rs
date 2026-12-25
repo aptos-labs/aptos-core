@@ -13,7 +13,7 @@ pub const INDEXER_GRPC_DOCKER_IMAGE_REPO: &str =
 
 /// The version of the forge deployer image to use.
 pub const DEFAULT_FORGE_DEPLOYER_IMAGE_TAG: &str =
-    "release_d8ce1f31cad2ebea2626560e9a1c2391bff536af"; // latest stable build (2026-12-14)
+    "release_7f4c139093af1646d8eb21ade027adaa8009ca85"; // latest stable build (2026-12-24)
 
 /// This is the service account name that the deployer will use to deploy the forge components. It may require extra permissions and additonal setup
 pub const FORGE_DEPLOYER_SERVICE_ACCOUNT_NAME: &str = "forge";
