@@ -1311,6 +1311,8 @@ async def run_multiple(
     forge_comment: Optional[str],
     forge_runner_mode: Optional[str],
     github_step_summary: Optional[str],
+    forge_blocking: str,
+    forge_continuous_test_mode: str,
 ) -> None:
     # Remove formatting environment variables
     os.environ["FORGE_OUTPUT"] = ""
@@ -1344,6 +1346,11 @@ async def run_multiple(
                         suite,
                         "--forge-namespace",
                         new_namespace,
+                        # Each child decides which failures produce a nonzero exit.
+                        "--forge-blocking",
+                        forge_blocking,
+                        "--forge-continuous-test-mode",
+                        forge_continuous_test_mode,
                     ],
                 )
             )
@@ -1366,7 +1373,7 @@ async def run_multiple(
             if result.succeeded():
                 final_forge_comment.append(f"{suite} succeeded")
             else:
-                failed = suite not in disabled_suites
+                failed = failed or suite not in disabled_suites
                 disabled = " (disabled)" if suite in disabled_suites else ""
                 final_forge_comment.append(f"{suite} failed{disabled}")
         final_forge_comment.append(f"Run {'failed' if failed else 'succeeded'}")
@@ -1379,6 +1386,8 @@ async def run_multiple(
             context.filesystem.write(
                 github_step_summary, "\n".join(final_forge_comment).encode()
             )
+        if failed:
+            raise SystemExit(1)
 
 
 def seeded_random_choice(namespace: str, cluster_names: Sequence[str]) -> str:
@@ -1473,7 +1482,7 @@ def test(
     verbose: Optional[str],
     github_actions: str,
     balance_clusters: bool,
-    forge_blocking: Optional[str],
+    forge_blocking: str,
     forge_continuous_test_mode: str,
     github_server_url: Optional[str],
     github_repository: Optional[str],
@@ -1557,6 +1566,8 @@ def test(
                 forge_comment,
                 forge_runner_mode,
                 github_step_summary,
+                forge_blocking,
+                forge_continuous_test_mode,
             )
         )
         return
