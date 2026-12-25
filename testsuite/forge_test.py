@@ -861,6 +861,80 @@ class ForgeMainTests(unittest.TestCase, AssertFixtureMixin):
             self.assertFixture(result.output, "testMain.fixture")
 
 
+@patch.dict(os.environ, clear=True)
+class ForgeMultiSuiteTests(unittest.TestCase):
+    def run_suites(self, exit_codes: Dict[str, int], *args: str) -> Result:
+        config = {
+            **forge.default_forge_config(),
+            "test_suites": {
+                "group": {
+                    "all_tests": {name: {} for name in exit_codes},
+                    "enabled_tests": {"required": {}},
+                }
+            },
+        }
+        self.filesystem = SpyFilesystem({}, {})
+        with (
+            patch.object(forge.S3ForgeConfigBackend, "read", return_value=config),
+            patch.object(forge, "LocalFilesystem", return_value=self.filesystem),
+            patch.object(
+                forge.LocalShell,
+                "gen_run",
+                side_effect=[RunResult(code, b"") for code in exit_codes.values()],
+            ) as run,
+        ):
+            result = CliRunner().invoke(
+                forge.test,
+                [
+                    "--forge-namespace",
+                    "forge-test",
+                    "--forge-comment",
+                    "comment",
+                    "--github-step-summary",
+                    "summary",
+                    *args,
+                    "group",
+                ],
+                catch_exceptions=False,
+            )
+        self.commands = [call.args[0] for call in run.await_args_list]
+        return result
+
+    def testEnabledFailureInEitherOrder(self) -> None:
+        for suites in [("required", "optional"), ("optional", "required")]:
+            with self.subTest(suites=suites):
+                result = self.run_suites(dict.fromkeys(suites, 1))
+                summary = self.filesystem.get_write("summary")
+                self.assertEqual(self.filesystem.get_write("comment"), summary)
+                self.assertIn(b"optional failed (disabled)", summary)
+                self.assertTrue(summary.endswith(b"Run failed"))
+                self.assertEqual(result.exit_code, 1)
+
+    def testDisabledFailureDoesNotFailRun(self) -> None:
+        result = self.run_suites({"required": 0, "optional": 1})
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(
+            self.filesystem.get_write("summary"),
+            b"required succeeded\noptional failed (disabled)\nRun succeeded",
+        )
+
+    def testChildExitPolicy(self) -> None:
+        result = self.run_suites(
+            {"required": 0, "optional": 0},
+            "--forge-blocking",
+            "false",
+            "--forge-continuous-test-mode",
+            "true",
+        )
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(len(self.commands), 2)
+        for command in self.commands:
+            self.assertEqual(command[command.index("--forge-blocking") + 1], "false")
+            self.assertEqual(
+                command[command.index("--forge-continuous-test-mode") + 1], "true"
+            )
+
+
 class TestListClusters(unittest.TestCase):
     def testListClusters(self) -> None:
         fake_clusters = json.dumps(
