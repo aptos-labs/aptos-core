@@ -1,0 +1,648 @@
+Move prover returns: exiting with verification errors
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:62: by_value_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:63: by_value_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:64: by_value_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:420: call_function_value_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:421: call_function_value_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:422: call_function_value_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:413: call_hands_on_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:414: call_hands_on_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:415: call_hands_on_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:381: call_opaque_generic_incorrect
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:382: call_opaque_generic_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:338: slot_mut
+  =         s = <redacted>
+  =         result = <redacted>
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:383: call_opaque_generic_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:431: call_rebuilds_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:432: call_rebuilds_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:433: call_rebuilds_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:479: call_returns_incorrect
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:480: call_returns_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:338: slot_mut
+  =         s = <redacted>
+  =         result = <redacted>
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:481: call_returns_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:338: slot_mut
+  =         s = <redacted>
+  =         result = <redacted>
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:482: call_returns_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:338: slot_mut
+  =         s = <redacted>
+  =         result = <redacted>
+  =         s = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:466: call_stores_incorrect
+  =         account = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:467: call_stores_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:468: call_stores_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:472: call_stores_via_borrow_incorrect
+  =         a = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:473: call_stores_via_borrow_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:474: call_stores_via_borrow_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:48: copy_field_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:49: copy_field_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:50: copy_field_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:51: copy_field_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:48: copy_field_incorrect
+  =         result = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:189: copy_pack_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:190: copy_pack_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:191: copy_pack_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:169: copy_store_incorrect
+  =         s = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:170: copy_store_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:171: copy_store_incorrect
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:172: copy_store_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:173: copy_store_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:145: copy_unpack_incorrect
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:146: copy_unpack_incorrect
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:147: copy_unpack_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:148: copy_unpack_incorrect
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:145: copy_unpack_incorrect
+  =         result = <redacted>
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:55: copy_whole_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:56: copy_whole_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:57: copy_whole_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:58: copy_whole_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:55: copy_whole_incorrect
+  =         result = <redacted>
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:162: copy_write_incorrect
+  =         p = <redacted>
+  =         q = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:163: copy_write_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:164: copy_write_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:165: copy_write_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:162: copy_write_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+  =     at tests/sources/functional/data_invariant_escape.move:162: copy_write_incorrect
+  =         q = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:120: element_copy_incorrect
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:121: element_copy_incorrect
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:122: element_copy_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:123: element_copy_incorrect
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:120: element_copy_incorrect
+  =         result = <redacted>
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:84: element_incorrect
+  =         h = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:85: element_incorrect
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:86: element_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:87: element_incorrect
+  =         h = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:88: element_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:69: frozen_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:70: frozen_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:71: frozen_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:76: global_incorrect
+  =         a = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:77: global_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:78: global_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:79: global_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:80: global_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+  =     at tests/sources/functional/data_invariant_escape.move:80: global_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:76: global_incorrect
+  =         result = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:222: hand_on_branch_incorrect
+  =         b = <redacted>
+  =         c = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:223: hand_on_branch_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:224: hand_on_branch_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:235: hand_on_closure_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:236: hand_on_closure_incorrect
+  =         f = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:237: hand_on_closure_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:215: hand_on_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:216: hand_on_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:269: hand_on_native_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:270: hand_on_native_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:271: hand_on_native_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:229: hand_on_pop_incorrect
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:230: hand_on_pop_incorrect
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:231: hand_on_pop_incorrect
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:232: hand_on_pop_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:229: hand_on_pop_incorrect
+  =         result = <redacted>
+  =         v = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:304: return_deep_ref_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:305: return_deep_ref_incorrect
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:306: return_deep_ref_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:304: return_deep_ref_incorrect
+  =         result = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:323: return_ref_caller_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:324: return_ref_caller_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:316: return_ref_correct
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:317: return_ref_correct
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:318: return_ref_correct
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:319: return_ref_correct
+  =     at tests/sources/functional/data_invariant_escape.move:316: return_ref_correct
+  =         result = <redacted>
+  =         b = <redacted>
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:325: return_ref_caller_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:326: return_ref_caller_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:299: return_ref_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:300: return_ref_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:301: return_ref_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:299: return_ref_incorrect
+  =         result = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:310: return_via_callee_incorrect
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:311: return_via_callee_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:43: inner_mut
+  =         b = <redacted>
+  =         result = <redacted>
+  =         b = <redacted>
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:312: return_via_callee_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:310: return_via_callee_incorrect
+  =         result = <redacted>
+  =         b = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:93: table_element_incorrect
+  =         h = <redacted>
+  =         k = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:94: table_element_incorrect
+  =         r = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:95: table_element_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:96: table_element_incorrect
+  =         h = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:97: table_element_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:499: unpacked_copy_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:500: unpacked_copy_incorrect
+  =     at tests/sources/functional/data_invariant_escape.move:501: unpacked_copy_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:499: unpacked_copy_incorrect
+  =         result = <redacted>
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+  ┌─ tests/sources/functional/data_invariant_escape.move:9:14
+  │
+9 │     spec P { invariant n <= 100; }
+  │              ^^^^^^^^^^^^^^^^^^^
+  │
+  =     at tests/sources/functional/data_invariant_escape.move:507: unpacked_exit_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:508: unpacked_exit_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:507: unpacked_exit_incorrect
+  =         p = <redacted>
+  =     at tests/sources/functional/data_invariant_escape.move:9
+
+error: data invariant does not hold
+   ┌─ tests/sources/functional/data_invariant_escape.move:17:18
+   │
+17 │     spec Outer { invariant pr.b <= k; }
+   │                  ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/data_invariant_escape.move:244: hand_on_outer_incorrect
+   =         o = <redacted>
+   =     at tests/sources/functional/data_invariant_escape.move:245: hand_on_outer_incorrect
+   =         o = <redacted>
+   =     at tests/sources/functional/data_invariant_escape.move:17
+
+error: data invariant does not hold
+   ┌─ tests/sources/functional/data_invariant_escape.move:29:19
+   │
+29 │     spec GOuter { invariant inner.g == 0; }
+   │                   ^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/data_invariant_escape.move:255: hand_on_ghost_incorrect
+   =         o = <redacted>
+   =     at tests/sources/functional/data_invariant_escape.move:256: hand_on_ghost_incorrect
+   =         r = <redacted>
+   =     at tests/sources/functional/data_invariant_escape.move:257: hand_on_ghost_incorrect
+   =         r = <redacted>
+   =         o = <redacted>
+   =     at tests/sources/functional/data_invariant_escape.move:29
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:391:19
+    │
+391 │     spec Single { invariant len(items) == 1; }
+    │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:405: call_opaque_own_invariant_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:406: call_opaque_own_invariant_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:9
+    =     at tests/sources/functional/data_invariant_escape.move:406: call_opaque_own_invariant_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:407: call_opaque_own_invariant_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:391
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:658: call_loop_incorrect
+    =         s = <redacted>
+    =         n = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:659: call_loop_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:581: call_opaque_writer_strict
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:582: call_opaque_writer_strict
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:583: call_opaque_writer_strict
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:675: call_pragma_other_param_incorrect
+    =         s = <redacted>
+    =         other = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:676: call_pragma_other_param_incorrect
+    =         other = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:677: call_pragma_other_param_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:645: call_updates_ghost_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:646: call_updates_ghost_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:647: call_updates_ghost_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:637
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:627: call_updates_spec_var_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:628: call_updates_spec_var_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:629: call_updates_spec_var_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:542: call_writes_global_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:543: call_writes_global_incorrect
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:544: call_writes_global_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:520:14
+    │
+520 │     spec S { invariant x > 0; }
+    │              ^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:553: call_writes_plain_strict
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:554: call_writes_plain_strict
+    =         s = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:555: call_writes_plain_strict
+    =     at tests/sources/functional/data_invariant_escape.move:520
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:591:15
+    │
+591 │     spec At { invariant a == @0x1; }
+    │               ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:598: call_modifies_incorrect
+    =         at = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:599: call_modifies_incorrect
+    =         at = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:600: call_modifies_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:591
+
+error: data invariant does not hold
+    ┌─ tests/sources/functional/data_invariant_escape.move:591:15
+    │
+591 │     spec At { invariant a == @0x1; }
+    │               ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/data_invariant_escape.move:610: call_native_modifies_incorrect
+    =         at = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:611: call_native_modifies_incorrect
+    =         at = <redacted>
+    =     at tests/sources/functional/data_invariant_escape.move:612: call_native_modifies_incorrect
+    =     at tests/sources/functional/data_invariant_escape.move:591
