@@ -35,6 +35,7 @@ fn open_db<P: AsRef<Path>>(
         max_bytes_per_shard,
         refresh_interval_versions: 1_000,
         delete_on_restart: false,
+        defer_cold_writes_to_eviction: false,
     };
     AptosDB::open(
         StorageDirPaths::from_path(path),

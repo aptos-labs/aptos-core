@@ -123,8 +123,11 @@ impl HotStateUpdates {
     }
 }
 
-/// A write to the cold state. There is one per value write, with no squashing: a key written
-/// several times in a block has several, and each later one supersedes the previous write.
+/// A write to the cold state.
+///
+/// Without deferral, each value write produces a separate cold write at its own version.
+/// Deferred writes to a key produce a single cold write on eviction, recording the latest
+/// value or deletion at the checkpoint version.
 #[derive(Clone, Debug)]
 pub struct ColdWrite {
     pub version: Version,
