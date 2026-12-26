@@ -593,6 +593,7 @@ impl StateKvDb {
         let key_hashes: Vec<_> = entries.iter().map(|(kh, _, _)| *kh).collect();
 
         let mut total_value_bytes = 0;
+        let mut item_delta = 0;
         for (i, (key_hash, _hot_since_version, kind)) in entries.into_iter().enumerate() {
             let prev = if i + 1 < num_items {
                 Some(key_hashes[i + 1])
@@ -603,6 +604,7 @@ impl StateKvDb {
             let slot =
                 StateSlot::new_without_state_key(kind.with_lru_info(LRUEntry { prev, next }));
             total_value_bytes += slot.size();
+            item_delta += slot.hot_state_item_delta();
             map.insert(key_hash, slot);
         }
 
@@ -615,6 +617,7 @@ impl StateKvDb {
             tail,
             num_items,
             total_value_bytes,
+            item_delta,
         };
         loaded.validate_lru_chain();
         loaded
@@ -647,6 +650,8 @@ pub(crate) struct LoadedHotStateShard {
     pub num_items: usize,
     /// Sum of `StateSlot::size()` across all entries in this shard.
     pub total_value_bytes: usize,
+    /// Sum of `StateSlot::hot_state_item_delta()` across all entries in this shard.
+    pub item_delta: isize,
 }
 
 impl LoadedHotStateShard {

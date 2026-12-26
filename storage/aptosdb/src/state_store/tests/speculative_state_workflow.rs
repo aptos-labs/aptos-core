@@ -76,6 +76,7 @@ const TEST_CONFIG: HotStateConfig = HotStateConfig {
     max_bytes_per_shard: HOT_STATE_MAX_BYTES_PER_SHARD,
     refresh_interval_versions: REFRESH_INTERVAL_VERSIONS,
     delete_on_restart: false,
+    defer_cold_writes_to_eviction: false,
 };
 
 #[derive(Clone, Debug)]

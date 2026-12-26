@@ -171,6 +171,7 @@ impl LoadedHotState {
                 loaded[i].tail,
                 loaded[i].num_items,
                 loaded[i].total_value_bytes,
+                loaded[i].item_delta,
             )
         });
         Self {
@@ -709,6 +710,7 @@ mod tests {
         max_bytes_per_shard: 10_000,
         refresh_interval_versions: 100,
         delete_on_restart: false,
+        defer_cold_writes_to_eviction: false,
     };
 
     fn make_hot_slot(key: &StateKey, version: Version, value: &[u8]) -> StateSlot {
@@ -784,7 +786,13 @@ mod tests {
         let key_hash = *key.crypto_hash_ref();
         let shard_id = key.get_shard_id();
         let mut metadata: [HotStateMetadata; NUM_STATE_SHARDS] = Default::default();
-        metadata[shard_id] = HotStateMetadata::new(Some(key_hash), Some(key_hash), 1, slot.size());
+        metadata[shard_id] = HotStateMetadata::new(
+            Some(key_hash),
+            Some(key_hash),
+            1,
+            slot.size(),
+            slot.hot_state_item_delta(),
+        );
         let shards = std::array::from_fn(|i| {
             let entries = if i == shard_id {
                 vec![(key_hash, slot.clone())]

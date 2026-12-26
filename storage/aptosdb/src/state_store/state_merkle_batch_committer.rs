@@ -119,8 +119,8 @@ fn check_usage_consistency(state_db: &StateDb, state: &State) -> Result<()> {
         .leaf_count();
 
     ensure!(
-        usage_from_ledger_db.items() == leaf_count_from_jmt,
-        "State item count inconsistent, {} from ledger db and {} from state tree.",
+        usage_from_ledger_db.items() == state.item_count_with_hot_state(leaf_count_from_jmt),
+        "State item count inconsistent, {} from ledger db and {} cold leaves.",
         usage_from_ledger_db.items(),
         leaf_count_from_jmt,
     );
