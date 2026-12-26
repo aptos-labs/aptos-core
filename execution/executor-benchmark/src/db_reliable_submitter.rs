@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use crate::{db_access::DbAccessUtil, transaction_generator::BenchmarkTimestamp};
-use anyhow::Result;
-use aptos_storage_interface::{
-    state_store::state_view::db_state_view::LatestDbStateCheckpointView, DbReaderWriter,
+use crate::{
+    db_access::DbAccessUtil, latest_state_view, transaction_generator::BenchmarkTimestamp,
 };
+use anyhow::Result;
+use aptos_storage_interface::DbReaderWriter;
 use aptos_transaction_generator_lib::{CounterState, ReliableTransactionSubmitter};
 use aptos_types::{
     account_address::AccountAddress,
@@ -29,13 +29,13 @@ pub struct DbReliableTransactionSubmitter {
 #[async_trait]
 impl ReliableTransactionSubmitter for DbReliableTransactionSubmitter {
     async fn get_account_balance(&self, account_address: AccountAddress) -> Result<u64> {
-        let db_state_view = self.db.reader.latest_state_checkpoint_view().unwrap();
+        let db_state_view = latest_state_view(&self.db.reader);
         DbAccessUtil::get_fungible_store(&account_address, &db_state_view)
             .map(|fungible_store| fungible_store.balance())
     }
 
     async fn query_sequence_number(&self, address: AccountAddress) -> Result<u64> {
-        let db_state_view = self.db.reader.latest_state_checkpoint_view().unwrap();
+        let db_state_view = latest_state_view(&self.db.reader);
         Ok(
             AccountResource::fetch_move_resource(&db_state_view, &address)
                 .unwrap()
@@ -51,7 +51,7 @@ impl ReliableTransactionSubmitter for DbReliableTransactionSubmitter {
         _state: &CounterState,
     ) -> Result<()> {
         let mut block = Vec::new();
-        block.push(self.ts.next_block_metadata_txn(&self.db));
+        block.push(self.ts.next_block_metadata_txn());
         block.extend(
             txns.iter()
                 .map(|t| Transaction::UserTransaction(t.clone()))
