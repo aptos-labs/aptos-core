@@ -270,6 +270,9 @@ pub struct HotStateConfig {
     pub refresh_interval_versions: u64,
     /// Whether to delete persisted data on disk on restart. Used during development.
     pub delete_on_restart: bool,
+    /// Executor benchmark only, until all readers can serve values from hot state.
+    #[serde(skip)]
+    pub defer_cold_writes_to_eviction: bool,
 }
 
 impl Default for HotStateConfig {
@@ -279,6 +282,7 @@ impl Default for HotStateConfig {
             max_bytes_per_shard: 512 << 20,
             refresh_interval_versions: 100_000,
             delete_on_restart: true,
+            defer_cold_writes_to_eviction: false,
         }
     }
 }

@@ -3,6 +3,7 @@
 
 use crate::{
     account_generator::{AccountCache, AccountGenerator},
+    latest_state_view,
     metrics::{NUM_TXNS, TIMER},
 };
 use aptos_crypto::{ed25519::Ed25519PrivateKey, HashValue, PrivateKey, Uniform};
@@ -12,9 +13,7 @@ use aptos_sdk::{
     transaction_builder::{aptos_stdlib, TransactionFactory},
     types::LocalAccount,
 };
-use aptos_storage_interface::{
-    state_store::state_view::db_state_view::LatestDbStateCheckpointView, DbReader, DbReaderWriter,
-};
+use aptos_storage_interface::{DbReader, DbReaderWriter};
 use aptos_transaction_generator_lib::TransactionFeedback;
 use aptos_types::{
     account_address::AccountAddress,
@@ -24,7 +23,7 @@ use aptos_types::{
     chain_id::ChainId,
     on_chain_config::ConfigurationResource,
     randomness::{RandMetadata, Randomness},
-    state_store::MoveResourceExt,
+    state_store::{MoveResourceExt, StateView},
     timestamp::TimestampResource,
     transaction::{
         authenticator::AuthenticationKey, EntryFunction, Transaction, TransactionPayload,
@@ -36,7 +35,10 @@ use itertools::Itertools;
 use move_core_types::{ident_str, language_storage::ModuleId};
 use rand::{rngs::StdRng, seq::SliceRandom, thread_rng, Rng, SeedableRng};
 use rayon::{
-    iter::{IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator},
+    iter::{
+        IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
+        ParallelIterator,
+    },
     ThreadPool, ThreadPoolBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -83,15 +85,10 @@ fn validator_address() -> AccountAddress {
     address
 }
 
-fn get_genesis_validator_address(db: &DbReaderWriter) -> AccountAddress {
+fn get_genesis_validator_address(state_view: &impl StateView) -> AccountAddress {
     // Read the actual validator address from the genesis validator set
     // This ensures we use the same validator that was registered during genesis
-    use aptos_types::{
-        on_chain_config::ValidatorSet,
-        state_store::{state_key::StateKey, TStateView},
-    };
-
-    let state_view = db.reader.latest_state_checkpoint_view().unwrap();
+    use aptos_types::{on_chain_config::ValidatorSet, state_store::state_key::StateKey};
 
     // Try to get the ValidatorSet resource from @aptos_framework
     if let Ok(Some(validator_set_bytes)) =
@@ -121,13 +118,15 @@ pub struct BenchmarkTimestamp {
     next_offset: AtomicU64,
     /// Current epoch from ConfigurationResource.
     epoch: u64,
+    /// The validator set is fixed for the epoch.
+    validator: AccountAddress,
 }
 
 impl BenchmarkTimestamp {
     /// Reads `TimestampResource` and `ConfigurationResource` from the DB
     /// to initialize timestamp state.
     pub fn from_db(db: &DbReaderWriter) -> Self {
-        let state_view = db.reader.latest_state_checkpoint_view().unwrap();
+        let state_view = latest_state_view(&db.reader);
 
         let ts = TimestampResource::fetch_move_resource(&state_view, &CORE_CODE_ADDRESS)
             .expect("failed to read TimestampResource")
@@ -147,6 +146,7 @@ impl BenchmarkTimestamp {
             base_usecs: ts.timestamp.microseconds,
             next_offset: AtomicU64::new(1),
             epoch: config.epoch(),
+            validator: get_genesis_validator_address(&state_view),
         }
     }
 
@@ -182,7 +182,7 @@ impl BenchmarkTimestamp {
 
     /// Creates a `BlockMetadataExt` transaction for the next block, using a
     /// strictly increasing timestamp derived from this `BenchmarkTimestamp`.
-    pub fn next_block_metadata_txn(&self, db: &DbReaderWriter) -> Transaction {
+    pub fn next_block_metadata_txn(&self) -> Transaction {
         let (round, timestamp_usecs) = self.next_round_and_timestamp();
 
         debug!(
@@ -224,7 +224,7 @@ impl BenchmarkTimestamp {
             block_id,
             self.epoch(),
             round,
-            get_genesis_validator_address(db),
+            self.validator,
             vec![],
             vec![],
             timestamp_usecs,
@@ -250,7 +250,7 @@ impl BenchmarkTimestamp {
     /// `BenchmarkTimestamp::from_db()` to get a fresh timestamp state
     /// that reflects the new epoch.
     pub fn epoch_change_block(db: &DbReaderWriter) -> Vec<Transaction> {
-        let state_view = db.reader.latest_state_checkpoint_view().unwrap();
+        let state_view = latest_state_view(&db.reader);
 
         let block_resource = BlockResource::fetch_move_resource(&state_view, &CORE_CODE_ADDRESS)
             .expect("failed to read BlockResource")
@@ -278,7 +278,7 @@ impl BenchmarkTimestamp {
             HashValue::random(),
             config.epoch(),
             0, // round 0 for epoch change block
-            get_genesis_validator_address(db),
+            get_genesis_validator_address(&state_view),
             vec![],
             vec![],
             epoch_change_timestamp,
@@ -298,10 +298,8 @@ pub(crate) fn get_progress_bar(num_accounts: usize) -> ProgressBar {
     bar
 }
 
-fn get_sequence_number(address: AccountAddress, reader: Arc<dyn DbReader>) -> u64 {
-    let db_state_view = reader.latest_state_checkpoint_view().unwrap();
-
-    match AccountResource::fetch_move_resource(&db_state_view, &address).unwrap() {
+fn get_sequence_number(address: AccountAddress, state_view: &impl StateView) -> u64 {
+    match AccountResource::fetch_move_resource(state_view, &address).unwrap() {
         Some(account_resource) => account_resource.sequence_number(),
         None => 0,
     }
@@ -354,9 +352,6 @@ pub struct TransactionGenerator {
     // rest parts of benchmark.
     worker_pool: ThreadPool,
 
-    /// Database reader-writer for accessing validator information
-    db: DbReaderWriter,
-
     /// Benchmark timestamp state derived from the DB
     ts: Arc<BenchmarkTimestamp>,
 }
@@ -386,13 +381,18 @@ impl TransactionGenerator {
             .accounts
             .make_contiguous()
             .par_iter_mut()
-            .for_each(|account| {
-                let seq_num = get_sequence_number(account.address(), Arc::clone(&reader));
-                if seq_num > 0 {
-                    updated.fetch_add(1, Ordering::Relaxed);
-                    account.set_sequence_number(seq_num);
-                }
-            });
+            // Bound the number of reads retained by each view.
+            .with_max_len(4096)
+            .for_each_init(
+                || latest_state_view(&reader),
+                |view, account| {
+                    let seq_num = get_sequence_number(account.address(), view);
+                    if seq_num > 0 {
+                        updated.fetch_add(1, Ordering::Relaxed);
+                        account.set_sequence_number(seq_num);
+                    }
+                },
+            );
         let updated = updated.load(Ordering::Relaxed);
         if updated > 0 {
             println!(
@@ -466,7 +466,6 @@ impl TransactionGenerator {
                 .num_threads(num_workers)
                 .build()
                 .unwrap(),
-            db,
             ts,
         }
     }
@@ -505,7 +504,7 @@ impl TransactionGenerator {
         LocalAccount::new(
             aptos_test_root_address(),
             genesis_key,
-            get_sequence_number(aptos_test_root_address(), db.reader.clone()),
+            get_sequence_number(aptos_test_root_address(), &latest_state_view(&db.reader)),
         )
     }
 
@@ -665,7 +664,7 @@ impl TransactionGenerator {
             bar.inc(transactions.len() as u64 - 1);
             if let Some(sender) = &self.block_sender {
                 // Add BlockMetadata transaction at the beginning of the block
-                let mut block_transactions = vec![self.ts.next_block_metadata_txn(&self.db)];
+                let mut block_transactions = vec![self.ts.next_block_metadata_txn()];
                 block_transactions.extend(transactions);
                 sender.send(block_transactions).unwrap();
             }
@@ -975,7 +974,7 @@ impl TransactionGenerator {
         }
 
         let mut transactions = Vec::new();
-        transactions.push(self.ts.next_block_metadata_txn(&self.db));
+        transactions.push(self.ts.next_block_metadata_txn());
 
         let init_size = transactions.len();
         for i in 0..block_size {
@@ -1073,18 +1072,17 @@ impl TransactionGenerator {
             .unwrap()
             .accounts()
             .par_iter()
-            .for_each(|account| {
-                let address = account.address();
-                let db_state_view = db.latest_state_checkpoint_view().unwrap();
-                assert_eq!(
-                    AccountResource::fetch_move_resource(&db_state_view, &address)
-                        .unwrap()
-                        .map(|acct| acct.sequence_number)
-                        .unwrap_or(0),
-                    account.sequence_number()
-                );
-                bar.inc(1);
-            });
+            .with_max_len(4096)
+            .for_each_init(
+                || latest_state_view(&db),
+                |view, account| {
+                    assert_eq!(
+                        get_sequence_number(account.address(), view),
+                        account.sequence_number()
+                    );
+                    bar.inc(1);
+                },
+            );
         bar.finish();
         println!("[{}] done.", now_fmt!());
     }
