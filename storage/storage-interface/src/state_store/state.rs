@@ -28,8 +28,11 @@ use aptos_logger::{info, warn};
 use aptos_metrics_core::TimerHelper;
 use aptos_types::{
     state_store::{
-        hot_state::HotStateValue, state_key::StateKey, state_slot::StateSlot,
-        state_storage_usage::StateStorageUsage, StateViewId, NUM_STATE_SHARDS,
+        hot_state::HotStateValue,
+        state_key::StateKey,
+        state_slot::{ColdCopy, StateSlot},
+        state_storage_usage::StateStorageUsage,
+        StateViewId, NUM_STATE_SHARDS,
     },
     transaction::Version,
 };
@@ -46,6 +49,7 @@ pub struct HotStateMetadata {
     pub(crate) oldest: Option<HashValue>,
     pub(crate) num_items: usize,
     pub(crate) total_value_bytes: usize,
+    pub(crate) item_delta: isize,
 }
 
 impl HotStateMetadata {
@@ -54,12 +58,14 @@ impl HotStateMetadata {
         oldest: Option<HashValue>,
         num_items: usize,
         total_value_bytes: usize,
+        item_delta: isize,
     ) -> Self {
         Self {
             latest,
             oldest,
             num_items,
             total_value_bytes,
+            item_delta,
         }
     }
 }
@@ -145,6 +151,18 @@ impl State {
 
     pub fn usage(&self) -> StateStorageUsage {
         self.usage
+    }
+
+    /// Overlay hot creations and deletions on the cold JMT leaf count.
+    pub fn item_count_with_hot_state(&self, cold_items: usize) -> usize {
+        let delta = self
+            .hot_state_metadata
+            .iter()
+            .map(|shard| shard.item_delta)
+            .sum();
+        cold_items
+            .checked_add_signed(delta)
+            .expect("Invalid state item count")
     }
 
     pub fn shards(&self) -> &[MapLayer<HashValue, StateSlot>; NUM_STATE_SHARDS] {
@@ -425,12 +443,12 @@ impl<'a> ShardUpdater<'a> {
             checkpoint_version,
             num_items_before_block,
             &mut hot_state_updates,
+            &mut cold_writes,
         );
         (hot_state_updates, cold_writes)
     }
 
-    /// Applies one update. A value write also appends its cold write to `cold_writes`. Returns
-    /// `None` if the op is `MakeHot` and refresh is not necessary.
+    /// Returns `None` if the op is `MakeHot` and refresh is unnecessary.
     fn apply_update(
         &mut self,
         key: &StateKey,
@@ -445,7 +463,7 @@ impl<'a> ShardUpdater<'a> {
         }
     }
 
-    /// Makes the key hot with what `update` writes, which goes to cold as well.
+    /// Makes the key hot with what `update` writes.
     fn write(
         &mut self,
         key: &StateKey,
@@ -454,21 +472,30 @@ impl<'a> ShardUpdater<'a> {
     ) -> HotInsertionOp {
         let key_hash = *key.crypto_hash_ref();
         let old_slot = self.lru.get_slot(&key_hash);
+        let superseded_version = match &old_slot {
+            Some(old_slot) => old_slot.cold_value_version_opt(),
+            // `get_slot` has covered the overlay, so only the read cache is left.
+            None => self.expect_cached_slot(key).cold_value_version_opt(),
+        };
+        let cold_copy = if self.config.current().defer_cold_writes_to_eviction() {
+            ColdCopy::Behind {
+                version: superseded_version,
+            }
+        } else {
+            ColdCopy::InSync
+        };
         let slot = update
-            .to_result_slot(key.clone())
+            .to_result_slot(key.clone(), cold_copy)
             .expect("Must be a value write.");
-        // TODO(HotState): skip when `defer_cold_writes_to_eviction` is on.
-        cold_writes.push(ColdWrite {
-            version: update.version,
-            key_hash,
-            state_key: Some(key.clone()),
-            value: slot.as_state_value_opt().cloned(),
-            superseded_version: match &old_slot {
-                Some(old_slot) => old_slot.cold_value_version_opt(),
-                // `get_slot` has covered the overlay, so only the read cache is left.
-                None => self.expect_cached_slot(key).cold_value_version_opt(),
-            },
-        });
+        if cold_copy == ColdCopy::InSync {
+            cold_writes.push(ColdWrite {
+                version: update.version,
+                key_hash,
+                state_key: Some(key.clone()),
+                value: slot.as_state_value_opt().cloned(),
+                superseded_version,
+            });
+        }
         self.insert(key, slot, old_slot)
     }
 
@@ -531,6 +558,7 @@ impl<'a> ShardUpdater<'a> {
         checkpoint_version: Version,
         num_items_before_block: usize,
         hot_state_updates: &mut HotStateShardUpdates,
+        cold_writes: &mut Vec<ColdWrite>,
     ) {
         const MAX_SHRINK_PER_SHARD_PER_BLOCK: usize = 128;
 
@@ -541,14 +569,28 @@ impl<'a> ShardUpdater<'a> {
             config.max_items(self.shard_id).max(min_capacity),
             config.max_bytes(self.shard_id),
         );
+        let num_writes = cold_writes.len();
         for (key_hash, slot) in self.lru.maybe_evict(checkpoint_version) {
-            assert!(slot.is_hot());
+            if let ColdCopy::Behind { version } = slot.expect_cold_copy() {
+                cold_writes.push(ColdWrite {
+                    version: checkpoint_version,
+                    key_hash,
+                    state_key: slot.state_key().cloned(),
+                    value: slot.as_state_value_opt().cloned(),
+                    superseded_version: version,
+                });
+            }
             hot_state_updates
                 .evict(key_hash, HotEvictionOp {
                     eviction_version: checkpoint_version,
                     superseded_version: Some(slot.expect_hot_since_version()),
                 })
                 .expect("LRU eviction must succeed.");
+        }
+        // Evictions arrive in LRU order. Keep all writes at the checkpoint in key hash order.
+        if cold_writes.len() > num_writes {
+            let start = cold_writes.partition_point(|write| write.version < checkpoint_version);
+            cold_writes[start..].sort_unstable_by_key(|write| write.key_hash);
         }
     }
 
@@ -690,6 +732,7 @@ mod tests {
         max_bytes_per_shard: 10_000,
         refresh_interval_versions: 100,
         delete_on_restart: false,
+        defer_cold_writes_to_eviction: false,
     };
 
     /// Refresh interval used by the `apply_update` tests. Small so versions stay readable.
@@ -1373,7 +1416,7 @@ mod tests {
         let mut md: [HotStateMetadata; NUM_STATE_SHARDS] = Default::default();
         let head = HashValue::new([1u8; HashValue::LENGTH]);
         let tail = HashValue::new([2u8; HashValue::LENGTH]);
-        md[3] = HotStateMetadata::new(Some(head), Some(tail), 5, 999);
+        md[3] = HotStateMetadata::new(Some(head), Some(tail), 5, 999, 0);
 
         let state = State::new_at_version_with_hot_state_metadata(
             Some(0),
@@ -1901,6 +1944,54 @@ mod tests {
                 assert!(blocks.iter().all(Vec::is_empty));
             }
         }
+    }
+
+    #[test]
+    fn test_defer_cold_writes_to_eviction() {
+        let [a, b] = (0..)
+            .map(|i| key(&format!("k{i}")))
+            .filter(|k| k.get_shard_id() == 0)
+            .take(2)
+            .collect_vec()
+            .try_into()
+            .unwrap();
+        let empty = LedgerState::new_empty(HotStateConfig {
+            max_items_per_shard: 1,
+            refresh_interval_versions: 1,
+            defer_cold_writes_to_eviction: true,
+            ..TEST_CONFIG
+        });
+        let write_sets = [
+            creations(std::slice::from_ref(&a)),
+            creations(std::slice::from_ref(&b)),
+            vec![(a.clone(), BaseStateOp::Modification(val(b"first")))],
+            vec![(a.clone(), BaseStateOp::Modification(val(b"last")))],
+            vec![(a.clone(), BaseStateOp::MakeHot)],
+            vec![(b.clone(), BaseStateOp::MakeHot)],
+        ];
+        let (state, hot, cold) = apply_write_sets(&empty, &empty, &write_sets, vec![1, 2, 3, 4, 5]);
+        let blocks = &cold.shards[0];
+        // A is inserted and evicted in the first block.
+        assert_eq!(cold_writes_summary(&blocks[0]), vec![(
+            1,
+            Some(val(b"v")),
+            None
+        )]);
+        assert_eq!(blocks[0][0].key_hash, khash(&a));
+        assert_eq!(blocks[1][0].key_hash, khash(&b));
+        assert!(blocks[2].is_empty() && blocks[3].is_empty());
+        // Rewrites and a refresh preserve the original cold row.
+        for block in &hot.shards[0][1..4] {
+            assert_eq!(block.insertions[&khash(&a)].cold_copy, ColdCopy::Behind {
+                version: Some(1)
+            });
+        }
+        assert_eq!(cold_writes_summary(&blocks[4]), vec![(
+            5,
+            Some(val(b"last")),
+            Some(1)
+        )]);
+        assert_eq!(state.item_count_with_hot_state(2), 2);
     }
 
     // ===== on top of earlier batches =====

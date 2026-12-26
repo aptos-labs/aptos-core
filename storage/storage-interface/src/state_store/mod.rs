@@ -123,8 +123,7 @@ impl HotStateUpdates {
     }
 }
 
-/// A write to the cold state. There is one per value write, with no squashing: a key written
-/// several times in a block has several, and each later one supersedes the previous write.
+/// A write to the cold state, emitted either at the value write or on eviction.
 #[derive(Clone, Debug)]
 pub struct ColdWrite {
     pub version: Version,

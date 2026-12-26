@@ -141,11 +141,9 @@ pub(crate) fn merklize_main_state(
     let usage = snapshot.state().usage();
     if !usage.is_untracked() {
         assert_eq!(
-            leaf_count,
+            snapshot.state().item_count_with_hot_state(leaf_count),
             usage.items(),
-            "Num of state items mismatch: jmt: {}, state: {}",
-            leaf_count,
-            usage.items(),
+            "State item count mismatch at version {version}, cold JMT has {leaf_count} leaves",
         );
     }
 

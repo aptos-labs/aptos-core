@@ -30,6 +30,8 @@ pub(crate) struct HotStateLRU<'a> {
     num_items: usize,
     /// Sum of `StateSlot::size()` across all hot entries in this shard.
     total_value_bytes: usize,
+    /// Difference between the logical and cold item counts.
+    item_delta: isize,
 }
 
 impl<'a> HotStateLRU<'a> {
@@ -50,6 +52,7 @@ impl<'a> HotStateLRU<'a> {
             tail: metadata.oldest,
             num_items: metadata.num_items,
             total_value_bytes: metadata.total_value_bytes,
+            item_delta: metadata.item_delta,
         }
     }
 
@@ -103,6 +106,7 @@ impl<'a> HotStateLRU<'a> {
             None => self.num_items += 1,
         }
         self.total_value_bytes += slot.size();
+        self.item_delta += slot.hot_state_item_delta();
         self.insert_as_head(key_hash, slot);
         old_slot.map(|s| s.expect_hot_since_version())
     }
@@ -163,6 +167,7 @@ impl<'a> HotStateLRU<'a> {
         // Note that `self.pending` and `self.overlay` may contain cold slots, like the ones
         // recently evicted, and we need to ignore them.
         let old_slot = old_slot.filter(StateSlot::is_hot)?;
+        self.item_delta -= old_slot.hot_state_item_delta();
 
         match old_slot.prev() {
             Some(prev_key_hash) => {
@@ -213,8 +218,13 @@ impl<'a> HotStateLRU<'a> {
 
     /// Returns the slots changed, and the metadata of the hot state with them applied.
     pub fn into_updates(self) -> (HashMap<HashValue, StateSlot>, HotStateMetadata) {
-        let metadata =
-            HotStateMetadata::new(self.head, self.tail, self.num_items, self.total_value_bytes);
+        let metadata = HotStateMetadata::new(
+            self.head,
+            self.tail,
+            self.num_items,
+            self.total_value_bytes,
+            self.item_delta,
+        );
         (self.pending, metadata)
     }
 
@@ -556,7 +566,7 @@ mod tests {
             usize::MAX,
             Arc::clone(&test_obj.hot_state) as Arc<dyn HotStateView>,
             &test_obj.overlay,
-            HotStateMetadata::new(Some(a), Some(c), 3, total_value_bytes),
+            HotStateMetadata::new(Some(a), Some(c), 3, total_value_bytes, 0),
         );
         // Writing d touches a as the old head.
         lru.insert(

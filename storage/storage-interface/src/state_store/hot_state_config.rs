@@ -94,6 +94,11 @@ impl EffectiveHotStateConfig {
     pub fn refresh_interval_versions(&self) -> Version {
         self.refresh_interval_versions
     }
+
+    pub fn defer_cold_writes_to_eviction(&self) -> bool {
+        // Keep the on-chain flag inactive until checkpoint reads support deferred writes.
+        self.local.defer_cold_writes_to_eviction
+    }
 }
 
 /// Walks through the config changes in a batch of updates, in version order. A change made at a
@@ -148,6 +153,7 @@ mod tests {
         max_bytes_per_shard: 10_000,
         refresh_interval_versions: 10,
         delete_on_restart: false,
+        defer_cold_writes_to_eviction: false,
     };
 
     fn on_chain_bytes(
@@ -160,7 +166,7 @@ mod tests {
             max_bytes_per_shard,
             refresh_interval_versions,
             max_promotion_bytes_per_block: 0,
-            defer_cold_writes_to_eviction: false,
+            defer_cold_writes_to_eviction: true,
         });
         bcs::to_bytes(&bcs::to_bytes(&config).unwrap()).unwrap()
     }
@@ -186,6 +192,7 @@ mod tests {
             assert_eq!(config.max_bytes(shard_id), shard_id * 1000);
         }
         assert_eq!(config.refresh_interval_versions(), 7);
+        assert!(!config.defer_cold_writes_to_eviction());
 
         // Deleting the on-chain config falls back to local.
         assert_eq!(
