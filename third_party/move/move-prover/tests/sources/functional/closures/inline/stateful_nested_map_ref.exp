@@ -1,5 +1,5 @@
-Move prover returns: exiting with compilation errors
-error: cannot resolve `result_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+Move prover returns: exiting with verification errors
+warning: cannot resolve `result_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:619:54
     │
 619 │             invariant forall j in 0..i: result[j] == result_of<f>(self[j]);
@@ -32,7 +32,7 @@ warning: cannot derive `aborts_of` exactly for this lambda argument: per-applica
     │ ╰─│──────────' from a call inlined at this callsite
     │   ╰─────────' lambda argument
 
-error: cannot resolve `aborts_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:620:42
     │
 620 │             invariant forall j in 0..i: !aborts_of<f>(self[j]);
@@ -48,9 +48,12 @@ error: cannot resolve `aborts_of` for this lambda argument: add a spec block to 
     │ ╰─│───────────' from a call inlined at this callsite
     │   ╰──────────' lambda argument
 
-error: cannot resolve `result_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+warning: cannot resolve `result_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`); the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:913:21
     │
+617 │             invariant result == spec_map_ref(f, self, i);
+    │                                 ------------------------ this loop invariant condition is dropped
+    ·
 913 │                 vec(result_of<f>(v[end - 1]))
     │                     ^^^^^^^^^^^^^^^^^^^^^^^^
     │
@@ -63,9 +66,12 @@ error: cannot resolve `result_of` for this lambda argument: add a spec block to 
  10 │ │         }))
     │ ╰──────────' lambda argument
 
-error: cannot resolve `aborts_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+warning: cannot resolve `aborts_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`); the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:923:24
     │
+618 │             invariant !spec_map_ref_aborts(f, self, i);
+    │                        ------------------------------- this loop invariant condition is dropped
+    ·
 923 │                     || aborts_of<f>(v[end - 1])
     │                        ^^^^^^^^^^^^^^^^^^^^^^^^
     │
@@ -77,3 +83,78 @@ error: cannot resolve `aborts_of` for this lambda argument: add a spec block to 
   9 │ │             *x + 1
  10 │ │         }))
     │ ╰──────────' lambda argument
+
+error: induction case of the loop invariant does not hold
+    ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:618:13
+    │
+618 │             invariant !spec_map_ref_aborts(f, self, i);
+    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/stateful_nested_map_ref.move:6: nested
+    =         v = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:608: map_ref
+    =         result = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:609: map_ref
+    =         i = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:610: map_ref
+    =         len = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:614: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+    =     enter loop, variable(s) result, i, result, i havocked and reassigned
+    =         result = <redacted>
+    =         i = <redacted>
+    =         result = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:611: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:612: map_ref
+    =         <redacted> = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:604: map_ref
+    =         self = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:608: map_ref
+    =         result = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:609: map_ref
+    =         i = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:610: map_ref
+    =         len = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:614: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+    =     enter loop, variable(s) result, i havocked and reassigned
+    =         result = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:611: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:612: map_ref
+    =     at tests/sources/functional/closures/inline/stateful_nested_map_ref.move:8: nested
+    =     at tests/sources/functional/closures/inline/stateful_nested_map_ref.move:9: nested
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:612: map_ref
+    =         result = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:613: map_ref
+    =         i = <redacted>
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:611: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+    =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref

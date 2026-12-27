@@ -1264,6 +1264,15 @@ impl GlobalEnv {
         });
     }
 
+    /// Removes and returns the diagnostics added after the first `start`, so
+    /// that the caller can decide later where, and with which severity, to
+    /// report them.
+    pub fn take_diags_since(&self, start: usize) -> Vec<Diagnostic<FileId>> {
+        let mut diags = self.diags.borrow_mut();
+        let start = start.min(diags.len());
+        diags.drain(start..).map(|(diag, _)| diag).collect()
+    }
+
     /// Returns the unknown location.
     pub fn unknown_loc(&self) -> Loc {
         self.unknown_loc.clone()

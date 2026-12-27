@@ -1,0 +1,364 @@
+Move prover returns: exiting with verification errors
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:11:49
+    │
+ 11 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+    ·
+ 23 │             invariant !any_abort(f, v, i);
+    │                        ------------------ this loop invariant condition is dropped
+    ·
+153 │         each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                      ----------------------------------------------- lambda argument
+
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:11:49
+    │
+ 11 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+    ·
+ 36 │             invariant any_abort(f, v, i) ==> i > n;
+    │                       ------------------ this loop invariant condition is dropped
+    ·
+153 │         each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                      ----------------------------------------------- lambda argument
+
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:11:49
+    │
+ 11 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+    ·
+ 49 │             invariant i > n || (forall j in 0..i + 1: !any_abort(f, v, j));
+    │                                                        ------------------ this loop invariant condition is dropped
+    ·
+153 │         each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                      ----------------------------------------------- lambda argument
+
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:11:49
+    │
+ 11 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+    ·
+ 50 │             invariant any_abort(f, v, i) || i <= n;
+    │                       ------------------ this loop invariant condition is dropped
+    ·
+153 │         each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                      ----------------------------------------------- lambda argument
+
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:11:49
+    │
+ 11 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+    │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+    ·
+ 62 │             invariant i <= n && !any_abort(f, v, i);
+    │                                  ------------------ this loop invariant condition is dropped
+    ·
+153 │         each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                      ----------------------------------------------- lambda argument
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:79:5
+   │
+77 │           each_neg(v, |x| assert!(*x != 3, 7));
+   │                           ------ abort happened here with code 0x7
+78 │       }
+79 │ ╭     spec resolved_false {
+80 │ │         aborts_if false; // error
+81 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:76: resolved_false
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:15: each_neg
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:16: each_neg
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:17: each_neg
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:21: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:18: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:19: each_neg
+   =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:77: resolved_false
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:99:5
+    │
+ 96 │           each_neg(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                             ------ abort happened here with code 0x7
+    ·
+ 99 │ ╭     spec neg_false {
+100 │ │         aborts_if false; // error
+101 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:94: neg_false
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:95: neg_false
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:16: each_neg
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:17: each_neg
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:21: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:18: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:19: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:96: neg_false
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:110:9
+    │
+110 │         ensures false; // error: the code behind the loop is reachable
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:103: neg_vacuous
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:104: neg_vacuous
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:16: each_neg
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:17: each_neg
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:21: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:22: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:23: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:18: each_neg
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:103: neg_vacuous
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:110: neg_vacuous (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:118:5
+    │
+115 │           each_impl(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                              ------ abort happened here with code 0x7
+    ·
+118 │ ╭     spec impl_false {
+119 │ │         aborts_if false; // error
+120 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:113: impl_false
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:114: impl_false
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:29: each_impl
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:30: each_impl
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:34: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:35: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:36: each_impl
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:35: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:36: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:31: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:32: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:115: impl_false
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:129:9
+    │
+129 │         ensures false; // error
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:122: impl_vacuous
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:123: impl_vacuous
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:29: each_impl
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:30: each_impl
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:34: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:35: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:36: each_impl
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:35: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:36: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:31: each_impl
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:122: impl_vacuous
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:129: impl_vacuous (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:137:5
+    │
+134 │           each_pos(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                             ------ abort happened here with code 0x7
+    ·
+137 │ ╭     spec pos_false {
+138 │ │         aborts_if false; // error
+139 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:132: pos_false
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:133: pos_false
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:42: each_pos
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:43: each_pos
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:47: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:48: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:49: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:50: each_pos
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:48: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:49: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:50: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:44: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:45: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:134: pos_false
+    =         ABORTED
+
+error: post-condition does not hold
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:148:9
+    │
+148 │         ensures false; // error
+    │         ^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:141: pos_vacuous
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:142: pos_vacuous
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:42: each_pos
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:43: each_pos
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:47: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:48: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:49: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:50: each_pos
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:48: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:49: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:50: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:44: each_pos
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:141: pos_vacuous
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:148: pos_vacuous (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:156:5
+    │
+153 │           each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                              ------ abort happened here with code 0x7
+    ·
+156 │ ╭     spec both_false {
+157 │ │         aborts_if false; // error
+158 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:151: both_false
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:152: both_false
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:56: each_both
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:57: each_both
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:61: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:62: each_both
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:58: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:59: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:153: both_false
+    =         ABORTED
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:166:9
+    │
+166 │         aborts_if exists j in 0..len(v): v[j] == 4; // error
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:160: both_wrong_list
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:161: both_wrong_list
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:56: each_both
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:57: each_both
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:61: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:62: each_both
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:58: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:160: both_wrong_list
+    =         result = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:166: both_wrong_list (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:165:5
+    │
+162 │           each_both(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+    │                              ------ abort happened here with code 0x7
+    ·
+165 │ ╭     spec both_wrong_list {
+166 │ │         aborts_if exists j in 0..len(v): v[j] == 4; // error
+167 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:160: both_wrong_list
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:161: both_wrong_list
+    =         count = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:56: each_both
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:57: each_both
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:61: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:62: each_both
+    =     enter loop, variable(s) count, i havocked and reassigned
+    =         count = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:58: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:59: each_both
+    =     at tests/sources/functional/closures/inline/spec_fun_predicate_weakened.move:162: both_wrong_list
+    =         ABORTED

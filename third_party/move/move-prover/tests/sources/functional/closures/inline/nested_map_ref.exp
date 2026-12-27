@@ -1,4 +1,4 @@
-Move prover returns: exiting with compilation errors
+Move prover returns: exiting with verification errors
 warning: cannot derive `result_of` exactly for this lambda argument: the lambda mutates captured state; weakening condition; see https://github.com/aptos-labs/aptos-core/issues/20371
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:619:54
     │
@@ -19,7 +19,7 @@ warning: cannot derive `result_of` exactly for this lambda argument: the lambda 
     │ ╰─│───────────' from a call inlined at this callsite
     │   ╰──────────' lambda argument
 
-error: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect
+warning: cannot derive `aborts_of` for this lambda argument: the lambda writes the captured variable(s) `count`, whose values at an application are not expressible; weakening the enclosing loop invariant; use `folds_of` in a loop invariant to constrain the cumulative effect
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:620:42
     │
 620 │             invariant forall j in 0..i: !aborts_of<f>(self[j]);
@@ -39,9 +39,12 @@ error: `aborts_of` cannot constrain a lambda which writes the captured variable(
     │ ╰─│───────────' from a call inlined at this callsite
     │   ╰──────────' lambda argument
 
-error: `result_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect
+warning: `result_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:913:21
     │
+617 │             invariant result == spec_map_ref(f, self, i);
+    │                                 ------------------------ this loop invariant condition is dropped
+    ·
 913 │                 vec(result_of<f>(v[end - 1]))
     │                     ^^^^^^^^^^^^^^^^^^^^^^^^
     │
@@ -57,9 +60,12 @@ error: `result_of` cannot constrain a lambda which writes the captured variable(
  21 │ │         }));
     │ ╰──────────' lambda argument
 
-error: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
     ┌─ ../../../aptos-move/framework/move-stdlib/sources/vector.move:923:24
     │
+618 │             invariant !spec_map_ref_aborts(f, self, i);
+    │                        ------------------------------- this loop invariant condition is dropped
+    ·
 923 │                     || aborts_of<f>(v[end - 1])
     │                        ^^^^^^^^^^^^^^^^^^^^^^^^
     │
@@ -74,3 +80,46 @@ error: `aborts_of` cannot constrain a lambda which writes the captured variable(
  20 │ │             ensures result == x;
  21 │ │         }));
     │ ╰──────────' lambda argument
+
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/nested_map_ref.move:27:9
+   │
+27 │         ensures result == 0; // error: the nested lambda increments count
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:13: captured_mutation
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:26: captured_mutation (spec)
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:13: captured_mutation
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:14: captured_mutation
+   =         count = <redacted>
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:608: map_ref
+   =         result = <redacted>
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:609: map_ref
+   =         i = <redacted>
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:610: map_ref
+   =         len = <redacted>
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:614: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+   =     enter loop, variable(s) count, result, i, result, i havocked and reassigned
+   =         count = <redacted>
+   =         result = <redacted>
+   =         i = <redacted>
+   =         result = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:615: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:616: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:617: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:618: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:619: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:620: map_ref
+   =     at ../../../aptos-move/framework/move-stdlib/sources/vector.move:611: map_ref
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:22: captured_mutation
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/inline/nested_map_ref.move:27: captured_mutation (spec)

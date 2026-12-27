@@ -1,0 +1,30 @@
+Move prover returns: exiting with verification errors
+error: post-condition does not hold
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_ordered_map_off.move:98:9
+   │
+98 │         ensures false;
+   │         ^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_ordered_map_off.move:94: set_all_false
+   =         m = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_ordered_map_off.move:94: set_all_false
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     enter loop, variable(s) m, iter havocked and reassigned
+   =         m = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:780: for_each_mut
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_ordered_map_off.move:94: set_all_false
+   =         m = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_ordered_map_off.move:98: set_all_false (spec)

@@ -408,7 +408,7 @@ spec aptos_framework::big_ordered_map {
         ensures !iter_is_end(result, self) ==> spec_contains_key(self, result.key);
         // result.key is the smallest key in the map.
         ensures !iter_is_end(result, self) ==>
-            (forall k: K where spec_contains_key(self, k) && k != result.key:
+            (forall k: K {spec_contains_key(self, k)} where spec_contains_key(self, k) && k != result.key:
                 std::cmp::compare(result.key, k) == std::cmp::Ordering::Less);
         // The first key has rank 0.
         ensures !iter_is_end(result, self) ==> spec_rank(self, result.key) == 0;
@@ -429,14 +429,14 @@ spec aptos_framework::big_ordered_map {
         ensures spec_iter_current(result, map);
         // End iff self.key has no strict successor in the map.
         ensures (result is IteratorPtr::End<K>) <==>
-            (forall k: K where spec_contains_key(map, k):
+            (forall k: K {spec_contains_key(map, k)} where spec_contains_key(map, k):
                 std::cmp::compare(k, self.key) != std::cmp::Ordering::Greater);
         // Otherwise result.key is the smallest in-map key strictly greater than self.key.
         ensures !(result is IteratorPtr::End<K>) ==> spec_contains_key(map, result.key);
         ensures !(result is IteratorPtr::End<K>) ==>
             std::cmp::compare(result.key, self.key) == std::cmp::Ordering::Greater;
         ensures !(result is IteratorPtr::End<K>) ==>
-            (forall k: K where spec_contains_key(map, k)
+            (forall k: K {spec_contains_key(map, k)} where spec_contains_key(map, k)
                 && std::cmp::compare(k, self.key) == std::cmp::Ordering::Greater:
                 std::cmp::compare(result.key, k) != std::cmp::Ordering::Greater);
         // Rank increments per step; End means self.key had the last rank.

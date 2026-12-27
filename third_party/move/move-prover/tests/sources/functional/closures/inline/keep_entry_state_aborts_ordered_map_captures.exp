@@ -1,0 +1,189 @@
+Move prover returns: exiting with verification errors
+warning: cannot derive `aborts_of` for this lambda argument: the lambda writes the captured variable(s) `c`, whose values at an application are not expressible; weakening the enclosing loop invariant; use `folds_of` in a loop invariant to constrain the cumulative effect
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:32:9
+    │
+ 32 │         m.for_each_mut(|_k, v| { *v = 0; c = c + 1; });
+    │         ----------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:42:9
+    │
+ 42 │         m.for_each_mut(|_k, v| { let i = 0; while (i < 3) { *v = *v / 2; i = i + 1; }; });
+    │         ---------------------------------------------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:53:9
+    │
+ 53 │ ╭           m.for_each_mut(|_k, v| {
+    │ │ ╭────────────────────────'
+ 54 │ │ │             let r: &mut Pos = v;
+ 55 │ │ │             match (r) {
+ 56 │ │ │                 Pos::V1 { size } => { *size = 0; },
+ 57 │ │ │                 Pos::V2 { size, lev: _ } => { *size = 1; },
+ 58 │ │ │             }
+ 59 │ │ │         });
+    │ ╰─│──────────' from a call inlined at this callsite
+    │   ╰─────────' lambda argument
+
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:70:9
+    │
+ 70 │         m.for_each_mut(|_k, v| { let r: &mut Pair = v; let Pair { size, lev: _ } = r; *size = 1; });
+    │         -------------------------------------------------------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the enclosing loop invariant; to keep it, add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:79:9
+    │
+ 79 │         m.for_each_mut(|_k, v| { if (v.is_some()) { let x = v.borrow_mut(); *x = 0; } });
+    │         --------------------------------------------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+warning: cannot derive `aborts_of` for this lambda argument: the lambda writes the captured variable(s) `c`, whose values at an application are not expressible; weakening the enclosing loop invariant; use `folds_of` in a loop invariant to constrain the cumulative effect
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:90:9
+    │
+ 90 │         m.for_each_mut(|_k, v| { assert!(c < 3, 9); *v = 0; c = c + 1; });
+    │         -----------------------------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+warning: cannot derive `aborts_of` for this lambda argument: the lambda writes the captured variable(s) `c`, whose values at an application are not expressible; weakening the enclosing loop invariant; use `folds_of` in a loop invariant to constrain the cumulative effect
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:100:9
+    │
+100 │         m.for_each_mut(|_k, v| { *v = 0; c = c + 1; });
+    │         ----------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:93:5
+   │
+90 │           m.for_each_mut(|_k, v| { assert!(c < 3, 9); *v = 0; c = c + 1; });
+   │                                    ------ abort happened here with code 0x9
+   ·
+93 │ ╭     spec count_to_three {
+94 │ │         aborts_if false;
+95 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:88: count_to_three
+   =         m = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:89: count_to_three
+   =         c = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:88: count_to_three
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     enter loop, variable(s) m, c, iter havocked and reassigned
+   =         m = <redacted>
+   =         c = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:800: for_each_mut
+   =         key = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.spec.move:250
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:801: for_each_mut
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:90: count_to_three
+   =         <redacted> = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:90: count_to_three
+   =         m = <redacted>
+   =         ABORTED
+
+error: unknown assertion failed
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:101:16
+    │
+101 │         spec { assert false; };
+    │                ^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:98: count_then_false
+    =         m = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:99: count_then_false
+    =         c = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+    =         self = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:98: count_then_false
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+    =         iter = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+    =     enter loop, variable(s) m, c, iter havocked and reassigned
+    =         m = <redacted>
+    =         c = <redacted>
+    =         iter = <redacted>
+    =     loop invariant holds at current state
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:780: for_each_mut
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map_captures.move:101: count_then_false

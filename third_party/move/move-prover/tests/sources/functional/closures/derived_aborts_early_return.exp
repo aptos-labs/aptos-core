@@ -1,0 +1,25 @@
+Move prover returns: exiting with verification errors
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/derived_aborts_early_return.move:11:25
+   │
+11 │     spec caller_false { aborts_if p.a == 0; }
+   │                         ^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:10: caller_false
+   =         p = <redacted>
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:10: caller_false
+   =         p = <redacted>
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:11: caller_false (spec)
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/derived_aborts_early_return.move:19:21
+   │
+19 │     spec c2_false { aborts_if a == 0; }
+   │                     ^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:18: c2_false
+   =         a = <redacted>
+   =         b = <redacted>
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:18: c2_false
+   =         result = <redacted>
+   =     at tests/sources/functional/closures/derived_aborts_early_return.move:19: c2_false (spec)
