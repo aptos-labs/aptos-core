@@ -111,6 +111,44 @@ pub const UNROLL_PRAGMA: &str = "unroll";
 /// Default (unset): infer both ensures and aborts_if.
 pub const INFERENCE_PRAGMA: &str = "inference";
 
+/// In the function carrying this pragma, a loop invariant of an
+/// expanded inline higher-order function keeps `aborts_of` over a lambda
+/// whose abort condition reads global state, with the state reads evaluated
+/// at function entry, instead of weakening the invariant. Only the reads are
+/// taken at entry; their arguments keep their current values. The kept
+/// invariant is a proof obligation like any other loop invariant.
+///
+/// Placement: the pragma must be on the function into which the loop is
+/// expanded, i.e. the function whose body contains the call of the inline
+/// function with the loop. If that call is in an intermediate inline
+/// function, the pragma belongs on the intermediate inline function; on the
+/// verified function which calls it, the pragma has no effect (and a warning
+/// is given). An inline function with a function-typed parameter cannot have
+/// a specification block; for it the pragma is given as a module pragma,
+/// which applies to every function of the module.
+///
+/// Precondition: the pragma is not applied, and the invariant weakened as
+/// without it, if code whose writes the prover does not know is reachable
+/// from the function whose entry state is read (see
+/// `spec_derivation::UnknownEffectScan`): a call through a function value
+/// with an unknown target, a native outside of
+/// `well_known::is_known_effect_free_native`, a callee which is encoded
+/// from a contract with a `modifies` clause, a function which is encoded from
+/// an intrinsic model (`pragma intrinsic`) and whose module is not one of
+/// `well_known::is_trusted_model_module`, a global-memory operation in the
+/// body of an intrinsic function of such a trusted module or in a function
+/// called from that body (the model has no such operation), or a function
+/// which is neither native nor has a body. For an inline function with the
+/// pragma this is decided for each function its body is expanded into, and
+/// `= false` on such a function (or its module) switches the rule off for the
+/// copy expanded into it. The pragma is read on the function in which the
+/// lambda's abort condition is substituted: for a lambda which a caller hands
+/// to an inline function that applies its own function parameter in the loop,
+/// that is the caller.
+///
+/// The value must be `true` or `false`.
+pub const INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA: &str = "inline_keep_entry_state_aborts";
+
 /// # Pragmas for intrinsic table declaration
 
 /// The intrinsic type for `Map<K, V>`
@@ -729,6 +767,7 @@ const MODULE_PRAGMAS: &[&str] = &[
     INTRINSIC_PRAGMA,
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
+    INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a function specification block.
@@ -759,6 +798,7 @@ const FUNCTION_PRAGMAS: &[&str] = &[
     BV_INTERNAL_PRAGMA,
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
+    INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a struct specification block, besides the associated

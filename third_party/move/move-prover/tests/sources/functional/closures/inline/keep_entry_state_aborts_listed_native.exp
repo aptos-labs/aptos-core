@@ -1,0 +1,46 @@
+Move prover returns: exiting with verification errors
+warning: cannot derive `aborts_of` exactly for this lambda argument: per-application global pre/post states are not expressible in a loop invariant; weakening the enclosing loop invariant; see https://github.com/aptos-labs/aptos-core/issues/20371
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:36:42
+   │
+36 │                 invariant forall j in 0..i: !aborts_of<f>(v[j]);
+   │                                              ^^^^^^^^^^^^^^^^^^
+   ·
+61 │ ╭           each(v, |x| {
+   │ │ ╭─────────────────'
+62 │ │ │             assert!(x <= Limit[@0x1].max, 7);
+63 │ │ │             aggregator_v2::try_add(&mut Sum[@0x1].total, x);
+64 │ │ │         } spec {
+65 │ │ │             aborts_if over(x);
+66 │ │ │             aborts_if !exists<Sum>(@0x1);
+67 │ │ │         });
+   │ ╰─│──────────' from a call inlined at this callsite
+   │   ╰─────────' lambda argument
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:71:9
+   │
+71 │         aborts_if exists j in 0..len(v): over(v[j]);
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:60: check_and_add_no_pragma
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:25: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:26: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:27: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:31: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:32: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:33: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:35: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:36: each
+   =     enter loop, variable(s) i havocked and reassigned
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:32: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:33: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:35: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:36: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:28: each
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_listed_native.move:71: check_and_add_no_pragma (spec)

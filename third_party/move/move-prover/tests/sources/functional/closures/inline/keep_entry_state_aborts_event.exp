@@ -1,0 +1,99 @@
+Move prover returns: exiting with verification errors
+warning: cannot derive `aborts_of` exactly for this lambda argument: per-application global pre/post states are not expressible in a loop invariant; weakening the enclosing loop invariant; see https://github.com/aptos-labs/aptos-core/issues/20371
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72:42
+    │
+ 72 │             invariant forall j in 0..i: !aborts_of<f>(v[j]);
+    │                                          ^^^^^^^^^^^^^^^^^^
+    ·
+132 │         each(v, |x| assert!(x <= Limit[@0x1].max, 7));
+    │         ---------------------------------------------
+    │         │       │
+    │         │       lambda argument
+    │         from a call inlined at this callsite
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:116:9
+    │
+116 │         aborts_if exists j in 0..len(v): (!exists<Limit>(@0x1) || v[j] >= global<Limit>(@0x1).max);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:110: check_all_handle_false
+    =         h = <redacted>
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:111: check_all_handle_false
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:63: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:64: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:65: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:69: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:66: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:110: check_all_handle_false
+    =         h = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:116: check_all_handle_false (spec)
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:126:9
+    │
+126 │         aborts_if exists j in 0..len(v): (!exists<Limit>(@0x1) || v[j] >= global<Limit>(@0x1).max);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:120: check_all_false
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:121: check_all_false
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:63: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:64: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:65: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:69: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:66: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:126: check_all_false (spec)
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:135:9
+    │
+135 │         aborts_if exists j in 0..len(v): (!exists<Limit>(@0x1) || v[j] > global<Limit>(@0x1).max);
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:130: check_all_no_pragma
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:131: check_all_no_pragma
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:63: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:64: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:65: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:69: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:70: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:71: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:72: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:66: each
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_event.move:135: check_all_no_pragma (spec)

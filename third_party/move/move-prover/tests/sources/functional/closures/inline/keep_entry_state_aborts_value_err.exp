@@ -1,0 +1,6 @@
+Move prover returns: exiting with compilation errors
+error: the value of `inline_keep_entry_state_aborts` must be `true` or `false`
+  ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_value_err.move:5:16
+  │
+5 │         pragma inline_keep_entry_state_aborts = 3;
+  │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
