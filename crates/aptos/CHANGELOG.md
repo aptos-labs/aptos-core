@@ -19,6 +19,7 @@ All notable changes to the Aptos CLI will be captured in this file. This project
 - `aptos init` no longer has the faucet fund an account that already holds APT.
 - `--named-addresses <NAME>=<PROFILE>` now resolves to the profile's `account`, as `--account <PROFILE>` does. Before, it used the address derived from the profile's key, which is not the account's address after a key rotation.
 - `aptos key generate` now sets the private key file's mode to 0600 on Unix also when it overwrites an existing file. Before, the file kept its old mode, such as 0644.
+- The CLI writes `.aptos/config.yaml` and its other user-only files to a temporary file and renames it over the old file, so a crash, a kill or a full disk no longer leaves the file empty or cut short.
 
 ## [9.7.0]
 - Deprecate macOS x86_64 (Intel) CLI builds. This release still publishes an Intel binary and prints a deprecation warning on startup. The next macOS CLI release will be Apple Silicon (arm64) only.

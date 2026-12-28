@@ -11,8 +11,6 @@ use itertools::Itertools;
 use move_core_types::account_address::AccountAddress;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeMap,
     env,
@@ -191,14 +189,6 @@ pub fn write_to_file_with_opts(
         .map_err(|e| CliError::IO(name.to_string(), e))?;
     file.write_all(bytes)
         .map_err(|e| CliError::IO(name.to_string(), e))
-}
-
-/// Write a User only read / write file
-pub fn write_to_user_only_file(path: &Path, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
-    opts.mode(0o600);
-    write_to_file_with_opts(path, name, bytes, &mut opts)
 }
 
 pub fn read_from_file(path: &Path) -> CliTypedResult<Vec<u8>> {
