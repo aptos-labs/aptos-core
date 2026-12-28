@@ -5,7 +5,7 @@ use super::types::FaucetOptions;
 use crate::{
     account::{
         key_rotation::{account_authentication_key, check_key_controls_account, lookup_address},
-        upgrade_to_post_quantum::upgraded_account_key,
+        pq_migrate::migrated_account_key,
     },
     common::{
         types::{
@@ -120,8 +120,8 @@ pub struct InitTool {
     /// rotated to the key without a rotation proof, as every `aptos account rotate-key` to or
     /// from an SLH-DSA-SHA2-128s or ML-DSA-44 key does.
     ///
-    /// An Ed25519 key also finds its account after `aptos account upgrade-to-post-quantum`,
-    /// and the profile then signs with both keys of the upgraded account.
+    /// An Ed25519 key also finds its account after `aptos account pq-migrate`, and the
+    /// profile then signs with both keys of the migrated account.
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub account: Option<AccountAddress>,
 
@@ -158,9 +158,13 @@ impl CliCommand<()> for InitTool {
 
         // Select profile we're using
         let mut profile_config = if let Some(profile_config) = config.remove_profile(profile_name) {
-            if profile_config.authentication.is_some() {
+            // `init` sets the profile up from one key, so it would drop the other keys of a
+            // profile with `authentication`, unless they follow from its legacy key.
+            if !profile_config.keys_follow_from_legacy_key()? {
                 return Err(CliError::CommandArgumentError(
-                    "aptos init cannot overwrite a profile with explicit authentication"
+                    "aptos init cannot overwrite a profile with explicit authentication, unless \
+                     all its keys follow from its legacy Ed25519 `private_key`, as in a profile \
+                     that `aptos account pq-migrate` set up"
                         .to_string(),
                 ));
             }
@@ -343,12 +347,12 @@ impl CliCommand<()> for InitTool {
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
         // A key generated just now controls no account yet.
-        let upgraded = match (&private_key, key_generated) {
-            (Some(key), false) => upgraded_account_key(&client, key, self.account).await?,
+        let migrated = match (&private_key, key_generated) {
+            (Some(key), false) => migrated_account_key(&client, key, self.account).await?,
             (Some(_), true) | (None, _) => None,
         };
-        // An upgraded account also signs with its SLH-DSA-SHA2-128s key.
-        let signing_key = match &upgraded {
+        // A migrated account also signs with its SLH-DSA-SHA2-128s key.
+        let signing_key = match &migrated {
             Some((key, _)) => AccountPublicKey::SlhDsaSha2_128s(key.public_key().slh_dsa().clone()),
             None => public_key.clone(),
         };
@@ -361,7 +365,7 @@ impl CliCommand<()> for InitTool {
         .await?;
 
         let auth_key = public_key.authentication_key();
-        let address = if let Some((_, address)) = &upgraded {
+        let address = if let Some((_, address)) = &migrated {
             *address
         } else if let Some(address) = self.account {
             check_key_controls_given_account(&client, address, &auth_key).await?;
@@ -391,13 +395,14 @@ impl CliCommand<()> for InitTool {
             address
         };
 
-        match upgraded {
-            Some((key, _)) => profile_config.set_hybrid_key(key, address),
-            None => {
-                profile_config.private_key = private_key;
-                profile_config.public_key = Some(public_key.clone());
-                profile_config.account = Some(address);
-            },
+        // The profile signs with the key alone, unless its account is a post-quantum account.
+        profile_config.authentication = None;
+        profile_config.signers.clear();
+        profile_config.private_key = private_key;
+        profile_config.public_key = Some(public_key.clone());
+        profile_config.account = Some(address);
+        if let Some((key, _)) = migrated {
+            profile_config.add_hybrid_key(key, address)?;
         }
 
         // Create account if it doesn't exist (and there's a faucet)

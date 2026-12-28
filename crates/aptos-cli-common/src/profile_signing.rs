@@ -3,7 +3,7 @@
 
 use crate::{
     AccountPrivateKey, AccountPublicKey, CliError, CliTypedResult, ProfileAuthentication,
-    ProfileConfig, ProfileSignerSource,
+    ProfileConfig,
 };
 use aptos_crypto::{
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
@@ -58,23 +58,8 @@ impl ProfileConfig {
         if raw.sender() != expected_sender {
             return Err(failure("transaction sender does not match profile account"));
         }
-        let mut keys: Vec<(u8, &AccountPrivateKey)> = if self.authentication.is_none() {
-            self.private_key
-                .as_ref()
-                .map(|key| vec![(0, key)])
-                .unwrap_or_default()
-        } else {
-            self.signers
-                .iter()
-                .filter_map(|signer| match &signer.source {
-                    ProfileSignerSource::LocalKey { private_key } => {
-                        Some((signer.public_key_index, private_key))
-                    },
-                    ProfileSignerSource::Ledger { .. } => None,
-                })
-                .collect()
-        };
-        keys.sort_by_key(|(index, _)| *index);
+        // The legacy `private_key` signs for its index, also next to explicit `authentication`.
+        let mut keys = self.local_signers()?;
         for (index, key) in &keys {
             if auth.public_keys().get(*index as usize) != Some(&key.public_key()) {
                 return Err(failure("signer key does not match the profile public key"));
@@ -199,6 +184,7 @@ mod tests {
             "single_key",
             "multi_ed25519",
             "multi_key",
+            "pq_migrated",
         ] {
             let profile = profiles.get(name).unwrap();
             let transaction = profile

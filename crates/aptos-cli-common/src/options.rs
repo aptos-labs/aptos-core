@@ -81,7 +81,7 @@ impl ProfileOptions {
 
     pub fn public_key(&self) -> CliTypedResult<Ed25519PublicKey> {
         let profile = self.profile()?;
-        if let Some(public_key) = profile.public_key {
+        if let Some(public_key) = profile.account_public_key()? {
             return public_key.try_into_ed25519("This command");
         }
 
@@ -293,11 +293,13 @@ impl ExtractEd25519PublicKey for PublicKeyInputOptions {
         } else if let Some(ref key) = self.public_key {
             let key = key.as_bytes().to_vec();
             Ok(encoding.decode_key("--public-key", key)?)
-        } else if let Some(Some(public_key)) = CliConfig::load_profile(
+        } else if let Some(public_key) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
         )?
-        .map(|p| p.public_key)
+        .map(|p| p.account_public_key())
+        .transpose()?
+        .flatten()
         {
             public_key.try_into_ed25519("This command")
         } else {
@@ -596,11 +598,13 @@ impl PrivateKeyInputOptions {
     ) -> CliTypedResult<AccountPrivateKey> {
         if let Some(key) = self.extract_private_key_cli(encoding)? {
             Ok(key)
-        } else if let Some(Some(private_key)) = CliConfig::load_profile(
+        } else if let Some(private_key) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
         )?
-        .map(|p| p.private_key)
+        .map(ProfileConfig::into_account_private_key)
+        .transpose()?
+        .flatten()
         {
             Ok(private_key)
         } else {
@@ -649,26 +653,27 @@ impl ExtractEd25519PublicKey for PrivateKeyInputOptions {
         // 1. Get the private key, and derive the public key
         let private_key = if let Some(key) = self.extract_private_key_cli(encoding)? {
             Some(key)
-        } else if let Some(Some(private_key)) = CliConfig::load_profile(
-            profile.profile_name(),
-            ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| p.private_key)
-        {
-            Some(private_key)
         } else {
-            None
+            CliConfig::load_profile(
+                profile.profile_name(),
+                ConfigSearchMode::CurrentDirAndParents,
+            )?
+            .map(ProfileConfig::into_account_private_key)
+            .transpose()?
+            .flatten()
         };
 
         // 2. Get the public key from the config profile
         // 3. Else error
         if let Some(key) = private_key {
             key.public_key().try_into_ed25519("This command")
-        } else if let Some(Some(public_key)) = CliConfig::load_profile(
+        } else if let Some(public_key) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
         )?
-        .map(|p| p.public_key)
+        .map(|p| p.account_public_key())
+        .transpose()?
+        .flatten()
         {
             public_key.try_into_ed25519("This command")
         } else {

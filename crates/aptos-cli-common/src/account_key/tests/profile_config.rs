@@ -98,7 +98,7 @@ fn documented_profile_examples_parse_validate_and_round_trip() {
     let yaml = include_str!("profile_examples.yaml");
     let config: crate::CliConfig = serde_yaml::from_str(yaml).unwrap();
     let profiles = config.profiles.as_ref().unwrap();
-    assert_eq!(profiles.len(), 6);
+    assert_eq!(profiles.len(), 7);
     for profile in profiles.values() {
         profile.validate().unwrap();
     }
@@ -179,6 +179,7 @@ fn explicit_profile_rejects_invalid_bindings_and_legacy_conflicts() {
     let mut generator = aptos_keygen::KeyGen::from_seed([10; 32]);
     let ed = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
     let other = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
+    let third = AccountPrivateKey::Ed25519(generator.generate_ed25519_private_key());
     let mut profile = ProfileConfig {
         account: Some(AccountAddress::ONE),
         authentication: Some(ProfileAuthentication::Ed25519 {
@@ -193,6 +194,11 @@ fn explicit_profile_rejects_invalid_bindings_and_legacy_conflicts() {
     assert!(profile.validate().is_err());
     profile.signers.clear();
     profile.validate().unwrap();
+    // A legacy key may stay next to the authentication only if it is one of its keys.
+    profile.private_key = Some(third);
+    assert!(profile.validate().is_err());
     profile.private_key = Some(ed);
+    profile.validate().unwrap();
+    profile.derivation_path = Some("m/44'/637'/0'/0'/0'".to_string());
     assert!(profile.validate().is_err());
 }

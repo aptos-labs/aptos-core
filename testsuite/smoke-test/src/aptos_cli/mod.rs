@@ -5,8 +5,8 @@
 
 mod account;
 mod governance_bundle;
-mod hybrid_account;
 #[cfg(feature = "cli-framework-test-move")]
 mod r#move;
+mod pq_migrate;
 mod single_key_account;
 pub mod validator;

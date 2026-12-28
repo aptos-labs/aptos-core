@@ -110,9 +110,8 @@ fn signers_with_the_lowest_indices_sign() {
 #[test]
 fn profile_without_enough_local_signers_is_refused() {
     let mut profile = hybrid_profile();
-    profile.signers[0].source = ProfileSignerSource::Ledger {
-        derivation_path: "m/44'/637'/0'/0'/0'".to_string(),
-    };
+    // The legacy public key stays, as a watch-only key.
+    profile.private_key = None;
     profile.validate().unwrap();
 
     for error in [
@@ -121,7 +120,7 @@ fn profile_without_enough_local_signers_is_refused() {
     ] {
         let error = error.to_string();
         assert!(
-            error.contains("needs 2 signatures, but the profile has 1 `local_key` signers"),
+            error.contains("needs 2 signatures, but the profile holds 1 of its private keys"),
             "{error}"
         );
     }

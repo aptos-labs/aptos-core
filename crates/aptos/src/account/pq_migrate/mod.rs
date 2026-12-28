@@ -6,7 +6,7 @@ mod profile;
 #[cfg(test)]
 mod tests;
 
-use self::profile::UpgradedProfile;
+use self::profile::MigratedProfile;
 use crate::{
     account::key_rotation::{
         account_authentication_key, check_network_accepts_new_key,
@@ -18,16 +18,16 @@ use crate::{
     },
 };
 use aptos_cli_common::{
-    AccountPublicKey, AccountType, HybridPrivateKey, HybridPublicKey, SenderPrivateKey,
+    AccountPrivateKey, AccountPublicKey, HybridPrivateKey, HybridPublicKey, ProfileConfig,
 };
 use aptos_crypto::{ed25519::Ed25519PrivateKey, PrivateKey};
 use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
 use async_trait::async_trait;
 use clap::Parser;
-pub(crate) use import::upgraded_account_key;
+pub(crate) use import::migrated_account_key;
 use serde::{Deserialize, Serialize};
 
-/// Upgrade an Ed25519 account to a post-quantum account
+/// Migrate an Ed25519 account to a post-quantum account
 ///
 /// Rotates the account's authentication key to a 2-of-2 MultiKey of its
 /// Ed25519 key and an SLH-DSA-SHA2-128s key. Every transaction of the
@@ -37,39 +37,40 @@ use serde::{Deserialize, Serialize};
 ///
 /// The SLH-DSA-SHA2-128s key is derived from the Ed25519 private key, as in
 /// Petra, and the account keeps its address. `aptos init` with the Ed25519
-/// private key sets up a profile that signs for the upgraded account.
+/// private key sets up a profile that signs for the migrated account.
 ///
-/// The profile that holds the Ed25519 key is updated to sign with both keys.
-/// For an account that was already upgraded, for example in Petra, the
-/// command only updates the profile.
+/// The profile that holds the Ed25519 key keeps it as it is, and gets the
+/// account's `multi_key` authentication and the SLH-DSA-SHA2-128s key added.
+/// For an account that was already migrated, for example in Petra, the
+/// command only adds what the profile lacks.
 #[derive(Debug, Parser)]
-pub struct UpgradeToPostQuantum {
+pub struct PqMigrate {
     #[clap(flatten)]
     pub(crate) txn_options: TransactionOptions,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct UpgradeSummary {
+pub struct MigrateSummary {
     message: String,
-    /// The rotation, unless the account was already upgraded.
+    /// The rotation, unless the account was already migrated.
     #[serde(skip_serializing_if = "Option::is_none")]
     transaction: Option<TransactionSummary>,
 }
 
 #[async_trait]
-impl CliCommand<UpgradeSummary> for UpgradeToPostQuantum {
+impl CliCommand<MigrateSummary> for PqMigrate {
     fn command_name(&self) -> &'static str {
-        "UpgradeToPostQuantum"
+        "PqMigrate"
     }
 
-    async fn execute(self) -> CliTypedResult<UpgradeSummary> {
+    async fn execute(self) -> CliTypedResult<MigrateSummary> {
         let (ed25519_key, address) = self.ed25519_key_and_address()?;
         let hybrid_key = HybridPrivateKey::derive(&ed25519_key)?;
         let hybrid_public_key = hybrid_key.public_key();
         // Before the rotation, so that it cannot leave a profile that the CLI fails to update.
-        let profile = UpgradedProfile::prepare(&self.txn_options, hybrid_key, address)?;
+        let profile = MigratedProfile::prepare(&self.txn_options, hybrid_key, address)?;
         let transaction = self
-            .rotate_unless_upgraded(&ed25519_key, &hybrid_public_key, address)
+            .rotate_unless_migrated(&ed25519_key, &hybrid_public_key, address)
             .await?;
         let how_to_sign = profile.save().map_err(|err| {
             CliError::UnexpectedError(format!(
@@ -81,47 +82,42 @@ impl CliCommand<UpgradeSummary> for UpgradeToPostQuantum {
         })?;
         let state = match transaction {
             Some(_) => "now needs an Ed25519 and an SLH-DSA-SHA2-128s signature",
-            None => "was already upgraded to a post-quantum account",
+            None => "was already migrated to a post-quantum account",
         };
-        Ok(UpgradeSummary {
+        Ok(MigrateSummary {
             message: format!("Account {} {}. {}", address, state, how_to_sign),
             transaction,
         })
     }
 }
 
-impl UpgradeToPostQuantum {
-    /// The Ed25519 private key and the address of the account.
+impl PqMigrate {
+    /// The Ed25519 private key and the address of the account, from `--private-key` or
+    /// `--private-key-file`, or else from the profile.
     fn ed25519_key_and_address(&self) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
-        match self.txn_options.get_transaction_account_type()? {
-            AccountType::Local => {},
-            AccountType::HardwareWallet => {
-                return Err(CliError::CommandArgumentError(
-                    "An account whose Ed25519 key is on a Ledger device cannot be upgraded: \
-                     the SLH-DSA-SHA2-128s key is derived from the Ed25519 private key, which \
-                     does not leave the device"
-                        .to_string(),
-                ));
+        let options = &self.txn_options;
+        let encoding = options.encoding_options.encoding;
+        let (key, address) = match options
+            .private_key_options
+            .extract_private_key_cli(encoding)?
+        {
+            Some(key) => {
+                let address = options
+                    .sender_account
+                    .unwrap_or_else(|| key.public_key().account_address());
+                (key, address)
             },
-        }
-        let (private_key, address) = match self.txn_options.get_sender_key_and_address()? {
-            (SenderPrivateKey::Single(key), address) => (key, address),
-            (SenderPrivateKey::MultiKey { .. }, address) => {
-                return Err(CliError::CommandArgumentError(format!(
-                    "The profile already signs for account {} with a MultiKey. To set up a \
-                     profile for an upgraded account, run `aptos init` with its Ed25519 \
-                     private key",
-                    address
-                )));
+            None => {
+                profile_ed25519_key(options.profile_options.profile()?, options.sender_account)?
             },
         };
-        let key = private_key.try_into_ed25519("Upgrading to a post-quantum account")?;
+        let key = key.try_into_ed25519("Migrating to a post-quantum account")?;
         Ok((key, address))
     }
 
     /// Rotates the account to `hybrid_key` and returns the rotation, or returns `None` if the
     /// account was already rotated to it.
-    async fn rotate_unless_upgraded(
+    async fn rotate_unless_migrated(
         &self,
         ed25519_key: &Ed25519PrivateKey,
         hybrid_key: &HybridPublicKey,
@@ -172,10 +168,38 @@ impl UpgradeToPostQuantum {
              this 2-of-2 MultiKey can no longer sign for the account."
         );
         prompt_yes_with_override(
-            &format!("Do you want to upgrade account {address} to a post-quantum account?"),
+            &format!("Do you want to migrate account {address} to a post-quantum account?"),
             self.txn_options.prompt_options,
         )?;
         let payload = rotation_to_multi_key(&hybrid_key.multi_key());
         submit_rotation(&self.txn_options, payload).await
     }
+}
+
+/// The key that signs for the first public key of `profile`, from which the
+/// SLH-DSA-SHA2-128s key is derived, and the account's address. That is the legacy
+/// `private_key` of a profile that was not migrated or was migrated by the CLI.
+fn profile_ed25519_key(
+    profile: ProfileConfig,
+    sender_account: Option<AccountAddress>,
+) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
+    let no_key = || {
+        CliError::CommandArgumentError(
+            "The profile holds no private key for the account's Ed25519 key, from which the \
+             SLH-DSA-SHA2-128s key is derived. An account whose Ed25519 key is on a Ledger \
+             device cannot be migrated, since the private key does not leave the device"
+                .to_string(),
+        )
+    };
+    if profile.derivation_path.is_some() {
+        return Err(no_key());
+    }
+    let account = sender_account.or(profile.account);
+    let (_, key) = profile
+        .into_local_signers()?
+        .into_iter()
+        .find(|(index, _)| *index == 0)
+        .ok_or_else(no_key)?;
+    let address = account.unwrap_or_else(|| key.public_key().account_address());
+    Ok((key, address))
 }

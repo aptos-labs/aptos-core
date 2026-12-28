@@ -14,13 +14,13 @@ use aptos_types::{account_address::AccountAddress, transaction::authenticator::A
 
 /// The keys of the post-quantum account of the Ed25519 key `key`, and the account's address,
 /// if `key` is the Ed25519 key of a post-quantum account: an account that `aptos account
-/// upgrade-to-post-quantum` or Petra upgraded, or one that Petra created. Only looks at
-/// `account` if it is given.
+/// pq-migrate` or Petra migrated, or one that Petra created. Only looks at `account` if it is
+/// given.
 ///
 /// Without `account`, looks at the account that a lookup by the Ed25519 key finds, and if that
 /// is not on chain, at the address of the post-quantum account's authentication key, where
 /// Petra creates post-quantum accounts.
-pub(crate) async fn upgraded_account_key(
+pub(crate) async fn migrated_account_key(
     client: &Client,
     key: &AccountPrivateKey,
     account: Option<AccountAddress>,
@@ -42,17 +42,18 @@ pub(crate) async fn upgraded_account_key(
     }
     let hybrid_key = HybridPrivateKey::derive(ed25519_key)?;
     let hybrid_auth_key = hybrid_key.public_key().authentication_key();
-    let upgraded_address = if auth_key == hybrid_auth_key {
+    let migrated_address = if auth_key == hybrid_auth_key {
         Some(address)
     } else if looks_further {
         created_account(client, hybrid_auth_key).await?
     } else {
         None
     };
-    Ok(upgraded_address.map(|address| {
+    Ok(migrated_address.map(|address| {
         eprintln!(
-            "Account {} is a post-quantum account of this Ed25519 key, so the profile signs \
-             with the Ed25519 key and the SLH-DSA-SHA2-128s key derived from it",
+            "Account {} is a post-quantum account of this Ed25519 key, so the profile also \
+             gets the account's `multi_key` authentication and the SLH-DSA-SHA2-128s key \
+             derived from the Ed25519 key",
             address
         );
         (hybrid_key, address)

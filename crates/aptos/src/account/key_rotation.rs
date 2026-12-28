@@ -13,6 +13,7 @@ use crate::common::{
 use aptos_cached_packages::aptos_stdlib;
 use aptos_cli_common::{
     parse_account_private_key, AccountPrivateKey, AccountPublicKey, ReplayProtectionType,
+    SenderPrivateKey,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature},
@@ -55,9 +56,13 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// accept yet.
 ///
 /// To protect an Ed25519 account against quantum computers, use `aptos
-/// account upgrade-to-post-quantum` instead. It makes the account need
-/// both an Ed25519 and an SLH-DSA-SHA2-128s signature, where rotating to
-/// an SLH-DSA-SHA2-128s or an ML-DSA-44 key makes it need only that one.
+/// account pq-migrate` instead. It makes the account need both an Ed25519
+/// and an SLH-DSA-SHA2-128s signature, where rotating to an
+/// SLH-DSA-SHA2-128s or an ML-DSA-44 key makes it need only that one.
+///
+/// A profile whose account signs with a MultiKey, such as one that `aptos
+/// account pq-migrate` set up, signs the rotation with its keys. The account
+/// can rotate to a single key only.
 #[derive(Debug, Parser)]
 pub struct RotateKey {
     #[clap(flatten)]
@@ -152,7 +157,10 @@ impl CliCommand<RotateSummary> for RotateKey {
         self.check_new_profile_name()?;
         let (current_key, current_address) = self.current_key()?;
         let new_key = self.new_key()?;
-        if new_key.public_key == current_key.public_key {
+        if current_key
+            .as_ref()
+            .is_some_and(|key| key.public_key == new_key.public_key)
+        {
             return Err(CliError::CommandArgumentError(
                 "New public key cannot be the same as the current public key".to_string(),
             ));
@@ -160,24 +168,17 @@ impl CliCommand<RotateSummary> for RotateKey {
         check_network_accepts_new_key(&self.txn_options, &new_key.public_key).await?;
         self.confirm_post_quantum_key_alone(&new_key.public_key, current_address)?;
 
-        let proven = chain_checks_rotation_proof(&current_key.public_key, &new_key.public_key);
-        let payload = if proven {
-            self.rotation_with_proof(&current_key, &new_key, current_address)
-                .await?
-        } else {
-            check_orderless_rotation_finds_account(&self.txn_options, current_address).await?;
-            rotation_from_public_key(&new_key.public_key)?
-        };
-        if current_key.derivation_path.is_some() {
+        let (payload, proven) = self
+            .rotation_payload(current_key.as_ref(), &new_key, current_address)
+            .await?;
+        if current_key.is_some_and(|key| key.derivation_path.is_some()) {
             eprintln!("Approve transaction on your Ledger device");
         };
         let txn_summary = submit_rotation(&self.txn_options, payload).await?;
 
-        let saved_profile = if self.new_profile_options.skip_saving_profile {
-            None
-        } else {
-            Some(self.save_new_profile(new_key, current_address)?)
-        };
+        let saved_profile = self
+            .save_new_profile_if_asked(new_key, current_address)
+            .await?;
         Ok(RotateSummary {
             transaction: txn_summary,
             message: summary_message(saved_profile, proven, current_address),
@@ -232,8 +233,9 @@ impl RotateKey {
         Ok(())
     }
 
-    /// The current key and address of the account.
-    fn current_key(&self) -> CliTypedResult<(RotationKey, AccountAddress)> {
+    /// The current key and address of the account. The key is `None` for an account that
+    /// signs with a MultiKey, whose keys sign the rotation transaction but no rotation proof.
+    fn current_key(&self) -> CliTypedResult<(Option<RotationKey>, AccountAddress)> {
         let profile_options = &self.txn_options.profile_options;
         let derivation_path = if profile_options.profile.is_some() {
             profile_options.derivation_path()?
@@ -246,13 +248,16 @@ impl RotateKey {
                 private_key: None,
                 derivation_path,
             };
-            return Ok((key, profile_options.account_address()?));
+            return Ok((Some(key), profile_options.account_address()?));
         }
-        let (private_key, address) = self.txn_options.get_key_and_address()?;
-        let key = RotationKey {
-            public_key: private_key.public_key(),
-            private_key: Some(private_key),
-            derivation_path: None,
+        let (sender_key, address) = self.txn_options.get_sender_key_and_address()?;
+        let key = match sender_key {
+            SenderPrivateKey::Single(private_key) => Some(RotationKey {
+                public_key: private_key.public_key(),
+                private_key: Some(private_key),
+                derivation_path: None,
+            }),
+            SenderPrivateKey::MultiKey { .. } => None,
         };
         Ok((key, address))
     }
@@ -297,13 +302,34 @@ impl RotateKey {
         eprintln!(
             "WARNING: You are rotating account {address} to a 1-out-of-1 post-quantum {key_type} \
              account. For the best security, we recommend a 2-out-of-2 Ed25519 + \
-             SLH-DSA-SHA2-128s account instead, which `aptos account upgrade-to-post-quantum` \
-             rotates an Ed25519 account to."
+             SLH-DSA-SHA2-128s account instead, which `aptos account pq-migrate` rotates an \
+             Ed25519 account to."
         );
         prompt_yes_with_override(
             &format!("Do you still want to rotate to the 1-out-of-1 {key_type} key?"),
             self.txn_options.prompt_options,
         )
+    }
+
+    /// The rotation payload, and whether it has a rotation proof: with a proof if the chain
+    /// checks one from `current_key` and `new_key`, and else without one, which any current
+    /// authentication can sign, a MultiKey's too.
+    async fn rotation_payload(
+        &self,
+        current_key: Option<&RotationKey>,
+        new_key: &RotationKey,
+        address: AccountAddress,
+    ) -> CliTypedResult<(TransactionPayload, bool)> {
+        let proof_key = current_key
+            .filter(|key| chain_checks_rotation_proof(&key.public_key, &new_key.public_key));
+        if let Some(current_key) = proof_key {
+            let payload = self
+                .rotation_with_proof(current_key, new_key, address)
+                .await?;
+            return Ok((payload, true));
+        }
+        check_orderless_rotation_finds_account(&self.txn_options, address).await?;
+        Ok((rotation_from_public_key(&new_key.public_key)?, false))
     }
 
     /// The `account::rotate_authentication_key` payload, with the rotation proof challenge
@@ -356,6 +382,29 @@ impl RotateKey {
         ))
     }
 
+    /// Unless `--skip-saving-profile` is given, checks that the account's authentication key
+    /// is now the one of `new_key`, saves the new key as the profile named by
+    /// `--save-to-profile`, and says so.
+    async fn save_new_profile_if_asked(
+        &self,
+        new_key: RotationKey,
+        address: AccountAddress,
+    ) -> CliTypedResult<Option<String>> {
+        if self.new_profile_options.skip_saving_profile {
+            return Ok(None);
+        }
+        let expected = new_key.public_key.authentication_key();
+        let actual = account_authentication_key(&self.txn_options.rest_client()?, address).await?;
+        if actual != expected {
+            return Err(CliError::UnexpectedError(format!(
+                "The rotation succeeded, but account {} has authentication key {} instead of \
+                 {}, so no profile was saved",
+                address, actual, expected
+            )));
+        }
+        self.save_new_profile(new_key, address).map(Some)
+    }
+
     /// Saves the new key as the profile named by `--save-to-profile`, and says so.
     fn save_new_profile(
         &self,
@@ -374,12 +423,15 @@ impl RotateKey {
             config.profiles = Some(BTreeMap::new());
         }
 
-        // Create new config.
+        // Create new config. The account now signs with the new key alone, so the explicit
+        // authentication and signers of the current profile, if any, do not carry over.
         let mut new_profile_config = ProfileConfig {
             public_key: Some(new_key.public_key),
             account: Some(current_address),
             private_key: new_key.private_key,
             derivation_path: new_key.derivation_path,
+            authentication: None,
+            signers: Vec::new(),
             ..self.txn_options.profile_options.profile()?
         };
 

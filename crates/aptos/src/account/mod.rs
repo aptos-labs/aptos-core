@@ -12,9 +12,9 @@ pub mod fund;
 pub mod key_rotation;
 pub mod list;
 pub mod multisig_account;
+pub mod pq_migrate;
 pub mod sign_transaction;
 pub mod transfer;
-pub mod upgrade_to_post_quantum;
 
 /// Tool for interacting with accounts
 ///
@@ -29,10 +29,10 @@ pub enum AccountTool {
     Balance(balance::Balance),
     List(list::ListAccount),
     LookupAddress(key_rotation::LookupAddress),
+    PqMigrate(pq_migrate::PqMigrate),
     RotateKey(key_rotation::RotateKey),
     SignTransaction(sign_transaction::SignTransaction),
     Transfer(transfer::TransferCoins),
-    UpgradeToPostQuantum(upgrade_to_post_quantum::UpgradeToPostQuantum),
 }
 
 impl AccountTool {
@@ -45,10 +45,10 @@ impl AccountTool {
             AccountTool::Balance(tool) => tool.execute_serialized().await,
             AccountTool::List(tool) => tool.execute_serialized().await,
             AccountTool::LookupAddress(tool) => tool.execute_serialized().await,
+            AccountTool::PqMigrate(tool) => tool.execute_serialized().await,
             AccountTool::RotateKey(tool) => tool.execute_serialized().await,
             AccountTool::SignTransaction(tool) => tool.execute_serialized().await,
             AccountTool::Transfer(tool) => tool.execute_serialized().await,
-            AccountTool::UpgradeToPostQuantum(tool) => tool.execute_serialized().await,
         }
     }
 }

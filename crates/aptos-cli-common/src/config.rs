@@ -229,90 +229,12 @@ impl ProfileConfig {
         if let Some(auth) = &self.authentication {
             return Ok(Some(auth.clone()));
         }
-        let key = self
-            .public_key
-            .clone()
-            .or_else(|| self.private_key.as_ref().map(AccountPrivateKey::public_key));
-        Ok(key.map(|public_key| match public_key {
+        Ok(self.legacy_public_key().map(|public_key| match public_key {
             AccountPublicKey::Ed25519(_) => ProfileAuthentication::Ed25519 { public_key },
             AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => {
                 ProfileAuthentication::SingleKey { public_key }
             },
         }))
-    }
-
-    /// Check the scheme and signer bindings, even for partial or watch-only profiles.
-    pub fn validate(&self) -> CliTypedResult<()> {
-        let fail = |message: &str| CliError::CommandArgumentError(message.to_owned());
-        let Some(auth) = &self.authentication else {
-            if !self.signers.is_empty() {
-                return Err(fail("signers require explicit authentication"));
-            }
-            return Ok(());
-        };
-        if self.private_key.is_some() || self.public_key.is_some() || self.derivation_path.is_some()
-        {
-            return Err(fail(
-                "explicit authentication conflicts with legacy key fields",
-            ));
-        }
-        if self.account.is_none() {
-            return Err(fail("explicit authentication requires an account address"));
-        }
-        let keys = auth.public_keys();
-        let threshold = match auth {
-            ProfileAuthentication::Ed25519 { public_key } => {
-                if !matches!(public_key, AccountPublicKey::Ed25519(_)) {
-                    return Err(fail(
-                        "Ed25519 authentication requires an Ed25519 public key",
-                    ));
-                }
-                1
-            },
-            ProfileAuthentication::SingleKey { .. } => 1,
-            ProfileAuthentication::MultiEd25519 { threshold, .. } => {
-                if keys
-                    .iter()
-                    .any(|k| !matches!(k, AccountPublicKey::Ed25519(_)))
-                {
-                    return Err(fail("MultiEd25519 requires Ed25519 public keys"));
-                }
-                *threshold
-            },
-            ProfileAuthentication::MultiKey { threshold, .. } => *threshold,
-        };
-        if keys.is_empty()
-            || keys.len() > 32
-            || threshold == 0
-            || usize::from(threshold) > keys.len()
-        {
-            return Err(fail("invalid public key count or threshold"));
-        }
-        let mut used = [false; 32];
-        for signer in &self.signers {
-            let index = usize::from(signer.public_key_index);
-            if index >= keys.len() || used[index] {
-                return Err(fail("invalid or duplicate signer index"));
-            }
-            used[index] = true;
-            match &signer.source {
-                ProfileSignerSource::LocalKey { private_key }
-                    if private_key.public_key() != keys[index] =>
-                {
-                    return Err(fail("signer private key does not match public key"))
-                },
-                ProfileSignerSource::Ledger { derivation_path }
-                    if derivation_path.is_empty()
-                        || !matches!(keys[index], AccountPublicKey::Ed25519(_)) =>
-                {
-                    return Err(fail(
-                        "Ledger signer requires an Ed25519 public key and derivation path",
-                    ))
-                },
-                _ => {},
-            }
-        }
-        Ok(())
     }
 }
 
@@ -326,6 +248,9 @@ pub struct ProfileSummary {
     pub has_private_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<AccountPublicKey>,
+    /// The account's explicit authentication, which takes precedence over `public_key`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProfileAuthentication>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_address_str"
@@ -347,6 +272,7 @@ impl From<&ProfileConfig> for ProfileSummary {
                     .iter()
                     .any(|signer| matches!(signer.source, ProfileSignerSource::LocalKey { .. })),
             public_key: config.public_key.clone(),
+            authentication: config.authentication.clone(),
             account: config.account,
             rest_url: config.rest_url.clone(),
             faucet_url: config.faucet_url.clone(),

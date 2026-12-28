@@ -1,10 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use super::{hybrid_of, HybridVector, VECTOR_1, VECTOR_2};
-use crate::{AccountPrivateKey, ProfileConfig, ProfileSignerSource};
+use super::{
+    hybrid_of, vector_1_address, HybridVector, VECTOR_1, VECTOR_1_LEGACY_PROFILE,
+    VECTOR_1_MIGRATED_PROFILE, VECTOR_2,
+};
+use crate::{AccountPublicKey, ProfileAuthentication, ProfileConfig};
 use aptos_types::transaction::authenticator::{AuthenticationKey, MultiKey};
-use indoc::indoc;
 use move_core_types::account_address::AccountAddress;
 
 /// The BCS of vector 1's `MultiKey`.
@@ -15,39 +17,12 @@ const VECTOR_1_MULTI_KEY: &str = "020020d75a980182b10ab7d54bfed3c964073a0ee172f3
 const VECTOR_1_OTHER_ORDER_AUTH_KEY: &str =
     "846e3cbfbbff5282c80da9bca15bace91237eb3362da6d69f29fec2be179007e";
 
-/// Vector 1 as a profile in `config.yaml`, for the account of its Ed25519 key, upgraded.
-const VECTOR_1_PROFILE: &str = indoc! {"
-    authentication:
-      type: multi_key
-      public_keys:
-        - ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
-        - slh-dsa-sha2-128s-pub-0xf9076ffdf1b3aec423bb06c0a5685f9a317ca0cf9cdf05f92936e1a5e856edfd
-      threshold: 2
-    signers:
-      - public_key_index: 0
-        source:
-          type: local_key
-          private_key: ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
-      - public_key_index: 1
-        source:
-          type: local_key
-          private_key: slh-dsa-sha2-128s-priv-0xa35c194aae6e93f525a3a7a13bff27273d58bfec7125e6d542f2023919e9883bf9076ffdf1b3aec423bb06c0a5685f9a
-    account: 63c5215e87770d17b9f4cd47c777e322f4eb152cfd2054c1080fd9d57c48913b
-"};
-
-/// The SLH-DSA-SHA2-128s private key of the profile that `hybrid` signs with.
 fn slh_dsa_private_key(vector: &HybridVector) -> String {
-    let signers = hybrid_of(vector).into_signers();
-    let ProfileSignerSource::LocalKey {
-        private_key: AccountPrivateKey::SlhDsaSha2_128s(key),
-    } = &signers[1].source
-    else {
-        panic!(
-            "expected a local SLH-DSA-SHA2-128s key, got {:?}",
-            signers[1]
-        );
-    };
-    hex::encode(key.to_bytes())
+    hex::encode(hybrid_of(vector).slh_dsa().to_bytes())
+}
+
+fn parse(yaml: &str) -> ProfileConfig {
+    serde_yaml::from_str(yaml).expect("The profile parses")
 }
 
 #[test]
@@ -91,46 +66,137 @@ fn multi_key_is_the_ed25519_key_then_the_slh_dsa_key_with_two_signatures_require
 }
 
 #[test]
-fn upgraded_profile_matches_golden_yaml() {
-    let address = AccountAddress::from_hex_literal(
-        "0x63c5215e87770d17b9f4cd47c777e322f4eb152cfd2054c1080fd9d57c48913b",
-    )
-    .unwrap();
-    let mut profile = ProfileConfig::default();
+fn migrating_a_legacy_profile_adds_fields_and_keeps_the_legacy_ones() {
+    let legacy = parse(VECTOR_1_LEGACY_PROFILE);
+    let legacy_key = legacy.public_key.clone().unwrap();
+    assert_eq!(legacy.account, Some(legacy_key.account_address()));
+    let mut profile = parse(VECTOR_1_LEGACY_PROFILE);
 
-    profile.set_hybrid_key(hybrid_of(&VECTOR_1), address);
+    profile
+        .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+        .unwrap();
 
-    let golden: serde_yaml::Value = serde_yaml::from_str(VECTOR_1_PROFILE).unwrap();
+    let golden: serde_yaml::Value = serde_yaml::from_str(VECTOR_1_MIGRATED_PROFILE).unwrap();
     assert_eq!(serde_yaml::to_value(&profile).unwrap(), golden);
-    let parsed: ProfileConfig = serde_yaml::from_str(VECTOR_1_PROFILE).unwrap();
-    parsed.validate().unwrap();
-    assert_eq!(
-        serde_yaml::to_value(&parsed).unwrap(),
-        serde_yaml::to_value(&profile).unwrap()
-    );
+    let legacy_yaml = serde_yaml::to_value(&legacy).unwrap();
+    for field in ["private_key", "public_key", "account"] {
+        assert_eq!(golden[field], legacy_yaml[field], "{field}");
+    }
+    parse(VECTOR_1_MIGRATED_PROFILE).validate().unwrap();
 }
 
 #[test]
-fn hybrid_key_replaces_the_legacy_key_fields_of_a_profile() {
-    let ed25519_key = hybrid_of(&VECTOR_1).into_signers().remove(0).source;
-    let ProfileSignerSource::LocalKey { private_key } = ed25519_key else {
-        panic!("expected a local Ed25519 key, got {:?}", ed25519_key);
-    };
+fn an_empty_profile_gets_the_legacy_fields_too() {
+    let mut profile = ProfileConfig::default();
+
+    profile
+        .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+        .unwrap();
+
+    let golden: serde_yaml::Value = serde_yaml::from_str(VECTOR_1_MIGRATED_PROFILE).unwrap();
+    assert_eq!(serde_yaml::to_value(&profile).unwrap(), golden);
+}
+
+#[test]
+fn migrating_a_migrated_profile_changes_nothing() {
+    let mut profile = parse(VECTOR_1_MIGRATED_PROFILE);
+
+    profile
+        .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+        .unwrap();
+
+    let golden: serde_yaml::Value = serde_yaml::from_str(VECTOR_1_MIGRATED_PROFILE).unwrap();
+    assert_eq!(serde_yaml::to_value(&profile).unwrap(), golden);
+}
+
+#[test]
+fn migrating_adds_a_missing_signer() {
+    let mut profile = parse(VECTOR_1_MIGRATED_PROFILE);
+    profile.signers.clear();
+
+    profile
+        .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+        .unwrap();
+
+    let golden: serde_yaml::Value = serde_yaml::from_str(VECTOR_1_MIGRATED_PROFILE).unwrap();
+    assert_eq!(serde_yaml::to_value(&profile).unwrap(), golden);
+}
+
+#[test]
+fn migrating_an_explicit_ed25519_profile_keeps_its_signer() {
+    let mut legacy = parse(VECTOR_1_LEGACY_PROFILE);
+    let private_key = legacy.private_key.take().unwrap();
     let mut profile = ProfileConfig {
-        public_key: Some(private_key.public_key()),
-        private_key: Some(private_key),
-        derivation_path: Some("m/44'/637'/0'/0'/0'".to_string()),
-        rest_url: Some("http://localhost:8080".to_string()),
+        authentication: Some(ProfileAuthentication::Ed25519 {
+            public_key: legacy.public_key.take().unwrap(),
+        }),
+        signers: vec![crate::ProfileSigner {
+            public_key_index: 0,
+            source: crate::ProfileSignerSource::LocalKey { private_key },
+        }],
+        ..legacy
+    };
+
+    profile
+        .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+        .unwrap();
+
+    assert!(profile.private_key.is_none() && profile.public_key.is_none());
+    let indices: Vec<_> = profile.signers.iter().map(|s| s.public_key_index).collect();
+    assert_eq!(indices, vec![0, 1]);
+    assert!(matches!(
+        profile.authentication,
+        Some(ProfileAuthentication::MultiKey { threshold: 2, .. })
+    ));
+}
+
+#[test]
+fn a_profile_with_other_keys_is_refused() {
+    let other = hybrid_of(&VECTOR_2).public_key();
+    let other_ed25519 = AccountPublicKey::Ed25519(other.ed25519().clone());
+    let with_other_legacy_key = ProfileConfig {
+        public_key: Some(other_ed25519.clone()),
         ..ProfileConfig::default()
     };
-    let address = AccountAddress::from_hex_literal("0x5").unwrap();
+    let with_other_authentication = ProfileConfig {
+        authentication: Some(other.authentication()),
+        account: Some(AccountAddress::ONE),
+        ..ProfileConfig::default()
+    };
+    let with_ledger = ProfileConfig {
+        derivation_path: Some("m/44'/637'/0'/0'/0'".to_string()),
+        ..ProfileConfig::default()
+    };
 
-    profile.set_hybrid_key(hybrid_of(&VECTOR_1), address);
+    for mut profile in [
+        with_other_legacy_key,
+        with_other_authentication,
+        with_ledger,
+    ] {
+        let error = profile
+            .add_hybrid_key(hybrid_of(&VECTOR_1), vector_1_address())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not the Ed25519 key"), "{error}");
+    }
+}
 
-    profile.validate().unwrap();
-    assert!(profile.private_key.is_none());
-    assert!(profile.public_key.is_none());
-    assert!(profile.derivation_path.is_none());
-    assert_eq!(profile.account, Some(address));
-    assert_eq!(profile.rest_url.as_deref(), Some("http://localhost:8080"));
+#[test]
+fn only_keys_that_follow_from_the_legacy_key_can_be_set_up_again() {
+    let migrated = parse(VECTOR_1_MIGRATED_PROFILE);
+    assert!(migrated.keys_follow_from_legacy_key().unwrap());
+    assert!(parse(VECTOR_1_LEGACY_PROFILE)
+        .keys_follow_from_legacy_key()
+        .unwrap());
+
+    let mut other_authentication = parse(VECTOR_1_MIGRATED_PROFILE);
+    other_authentication.signers.clear();
+    other_authentication.authentication = Some(hybrid_of(&VECTOR_2).public_key().authentication());
+    let mut other_signer = parse(VECTOR_1_MIGRATED_PROFILE);
+    other_signer.signers[0].public_key_index = 0;
+    let mut without_private_key = parse(VECTOR_1_MIGRATED_PROFILE);
+    without_private_key.private_key = None;
+    for profile in [other_authentication, other_signer, without_private_key] {
+        assert!(!profile.keys_follow_from_legacy_key().unwrap());
+    }
 }

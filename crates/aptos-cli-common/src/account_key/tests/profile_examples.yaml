@@ -1,7 +1,7 @@
 # EXAMPLE KEYS ARE PUBLIC TEST VECTORS. NEVER FUND OR USE THESE ACCOUNTS.
 # The addresses are placeholders, not accounts verified on a network.
 # Explicit profiles can sign offline raw transactions with enough local keys.
-# Regular transaction submission, migration, and old-CLI write-back remain unsupported.
+# An older CLI cannot load this file, since its explicit profiles have no `public_key`.
 profiles:
   # Existing format: continues to parse as legacy Ed25519.
   legacy_ed25519:
@@ -86,3 +86,22 @@ profiles:
         source:
           type: local_key
           private_key: "slh-dsa-sha2-128s-priv-0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+
+  # The Ed25519 account of legacy_ed25519 after `aptos account pq-migrate`: the legacy
+  # fields stay as they were and sign for public key index 0, and `authentication` and the
+  # derived SLH-DSA signer are added. An older CLI reads only the legacy fields.
+  pq_migrated:
+    account: "0x6"
+    private_key: "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    public_key: "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    authentication:
+      type: multi_key
+      threshold: 2
+      public_keys:
+        - "ed25519-pub-0xd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        - "slh-dsa-sha2-128s-pub-0xf9076ffdf1b3aec423bb06c0a5685f9a317ca0cf9cdf05f92936e1a5e856edfd"
+    signers:
+      - public_key_index: 1
+        source:
+          type: local_key
+          private_key: "slh-dsa-sha2-128s-priv-0xa35c194aae6e93f525a3a7a13bff27273d58bfec7125e6d542f2023919e9883bf9076ffdf1b3aec423bb06c0a5685f9a"
