@@ -171,7 +171,7 @@ where
     const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
     const DEFAULT_MAX_GAS: u64 = 2_000_000;
 
-    let (sender_key, sender_address) = options.get_key_and_address()?;
+    let (sender_key, sender_address) = options.get_sender_key_and_address()?;
     let gas_unit_price = options
         .gas_options
         .gas_unit_price
@@ -199,7 +199,7 @@ where
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
+    let sender_account = &mut local_account(sender_address, sender_key, sequence_number)?;
     let transaction =
         sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
     let hash = transaction.committed_hash();
@@ -255,7 +255,7 @@ async fn simulate_using_session(
     const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
     const DEFAULT_MAX_GAS: u64 = 2_000_000;
 
-    let (sender_key, sender_address) = options.get_key_and_address()?;
+    let (sender_key, sender_address) = options.get_sender_key_and_address()?;
 
     let account = state_store.get_resource::<AccountResource>(sender_address)?;
     let seq_num = account.map(|a| a.sequence_number).unwrap_or(0);
@@ -277,7 +277,7 @@ async fn simulate_using_session(
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, seq_num);
+    let sender_account = &mut local_account(sender_address, sender_key, seq_num)?;
     let transaction =
         sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
     let hash = transaction.committed_hash();
@@ -380,8 +380,7 @@ async fn submit_to_chain(
 
         let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let txns =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction).await?;
+        let txns = simulate_with_gas_estimation(&client, &signed_transaction).await?;
         let simulated_txn = txns.first().unwrap();
 
         // Check if the transaction will pass
@@ -414,8 +413,8 @@ async fn submit_to_chain(
     // Sign with the appropriate signer
     let transaction = match options.get_transaction_account_type() {
         Ok(AccountType::Local) => {
-            let (private_key, _) = options.get_key_and_address()?;
-            let sender_account = &mut local_account(sender_address, private_key, sequence_number);
+            let (private_key, _) = options.get_sender_key_and_address()?;
+            let sender_account = &mut local_account(sender_address, private_key, sequence_number)?;
             let mut txn_builder = transaction_factory.payload(payload);
             if options.replay_protection_type == ReplayProtectionType::Nonce {
                 let mut rng = rand::thread_rng();
@@ -479,7 +478,7 @@ async fn submit_to_chain(
         explorer_transaction_link(transaction_hash, network)
     );
 
-    let response = wait_for_signed_transaction(&client, &sender_public_key, &transaction).await?;
+    let response = wait_for_signed_transaction(&client, &transaction).await?;
 
     Ok(TransactionSummary::from(response))
 }

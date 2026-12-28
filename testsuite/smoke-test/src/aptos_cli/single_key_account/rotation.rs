@@ -68,6 +68,7 @@ async fn rotate_to_and_back(info: &mut AptosPublicInfo, key_type: &PqKeyType) {
     rotate(info, address, &ed25519_key, &mapped_key, "proven rotation").await;
 
     let new_key = generate_pq_key(&key_dir, key_type).await;
+    assert_rotation_to_pq_key_alone_asks_first(info, address, &mapped_key, &new_key).await;
     rotate(info, address, &mapped_key, &new_key, &to).await;
     transfer(info, &new_key.file, address, &to).await;
     assert_key_lost_account(info, &mapped_key.file, address).await;
@@ -106,6 +107,22 @@ async fn rotate(
     let success = &summary["transaction"]["success"];
     assert_eq!(success, true, "{rotation}: {summary}");
     assert_eq!(account(info, address).await.0, to.auth_key, "{rotation}");
+}
+
+/// Asserts that a rotation to the post-quantum key `to`, which would then control the account
+/// alone, asks for confirmation: answered with no, it leaves the account as it is.
+async fn assert_rotation_to_pq_key_alone_asks_first(
+    info: &AptosPublicInfo,
+    address: AccountAddress,
+    from: &AccountKey,
+    to: &AccountKey,
+) {
+    let before = account(info, address).await;
+    let args =
+        rotate_args(info, &from.file, address, &to.file).replace("--assume-yes", "--assume-no");
+    let error = try_run(&args).await.expect_err(&args);
+    assert!(error.contains("Aborted command"), "`aptos {args}`: {error}");
+    assert_eq!(account(info, address).await, before, "`aptos {args}`");
 }
 
 /// Asserts that `aptos account lookup-address` and `aptos init` refuse the Ed25519 key in

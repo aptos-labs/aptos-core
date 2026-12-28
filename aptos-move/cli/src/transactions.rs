@@ -7,14 +7,18 @@ use crate::{local_simulation, MoveDebugger, MoveEnv};
 // Re-export from aptos-cli-common to eliminate the duplicate definition.
 pub use aptos_cli_common::ReplayProtectionType;
 use aptos_cli_common::{
-    format_txn_status, get_account_with_state, simulate_with_gas_estimation, AccountPrivateKey,
-    CliError, CliTypedResult, EncodingOptions, GasOptions, PrivateKeyInputOptions, ProfileOptions,
-    PromptOptions, RestOptions, TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    format_txn_status, get_account_with_state, multi_key, simulate_with_gas_estimation,
+    AccountPrivateKey, CliError, CliTypedResult, EncodingOptions, GasOptions,
+    PrivateKeyInputOptions, ProfileOptions, PromptOptions, RestOptions, SenderPrivateKey,
+    TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
 };
 use aptos_crypto::hash::CryptoHash;
 use aptos_resource_viewer::AptosValueAnnotator;
 use aptos_rest_client::Client;
-use aptos_sdk::{transaction_builder::TransactionFactory, types::LocalAccount};
+use aptos_sdk::{
+    transaction_builder::TransactionFactory,
+    types::{LocalAccount, MultiKeyAccountKey, SingleKeyPrivateKey},
+};
 use aptos_types::{
     access_path::Path,
     account_address::AccountAddress,
@@ -186,17 +190,41 @@ fn local_materialize_output(vm_output: VMOutput) -> CliTypedResult<TransactionOu
 /// A local account at `address` that signs with `private_key`.
 pub fn local_account(
     address: AccountAddress,
-    private_key: AccountPrivateKey,
+    private_key: SenderPrivateKey,
     sequence_number: u64,
-) -> LocalAccount {
-    match private_key {
-        AccountPrivateKey::Ed25519(key) => LocalAccount::new(address, key, sequence_number),
-        AccountPrivateKey::SlhDsaSha2_128s(key) => {
+) -> CliTypedResult<LocalAccount> {
+    Ok(match private_key {
+        SenderPrivateKey::Single(AccountPrivateKey::Ed25519(key)) => {
+            LocalAccount::new(address, key, sequence_number)
+        },
+        SenderPrivateKey::Single(AccountPrivateKey::SlhDsaSha2_128s(key)) => {
             LocalAccount::new_single_key(address, key, sequence_number)
         },
-        AccountPrivateKey::MlDsa44(key) => {
+        SenderPrivateKey::Single(AccountPrivateKey::MlDsa44(key)) => {
             LocalAccount::new_single_key(address, key, sequence_number)
         },
+        SenderPrivateKey::MultiKey {
+            public_keys,
+            threshold,
+            private_keys,
+        } => {
+            let public_keys = multi_key(&public_keys, threshold)?;
+            let private_keys = private_keys
+                .into_iter()
+                .map(|(index, key)| (index, single_key_private_key(key)))
+                .collect();
+            let key = MultiKeyAccountKey::from_signers(public_keys, private_keys)?;
+            LocalAccount::new_multi_key(address, key, sequence_number)
+        },
+    })
+}
+
+/// `key` as a key of a `MultiKey`, which signs as in a `SingleKey` authenticator.
+fn single_key_private_key(key: AccountPrivateKey) -> SingleKeyPrivateKey {
+    match key {
+        AccountPrivateKey::Ed25519(key) => SingleKeyPrivateKey::Ed25519(key),
+        AccountPrivateKey::SlhDsaSha2_128s(key) => SingleKeyPrivateKey::SlhDsaSha2_128s(key),
+        AccountPrivateKey::MlDsa44(key) => SingleKeyPrivateKey::MlDsa44(key),
     }
 }
 
@@ -241,10 +269,10 @@ impl TxnOptions {
         self.rest_options.client(&self.profile_options)
     }
 
-    /// Retrieves the private key and the associated address
+    /// Retrieves the keys that sign as the sender, and the sender's address
     /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
-        self.private_key_options.extract_private_key_and_address(
+    pub fn get_key_and_address(&self) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
+        self.private_key_options.extract_sender_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
             self.sender_account,
@@ -311,16 +339,15 @@ impl TxnOptions {
 
         let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let simulated_txn =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    CliError::UnexpectedError(
-                        "Simulation returned an empty transaction list".to_string(),
-                    )
-                })?;
+        let simulated_txn = simulate_with_gas_estimation(&client, &signed_transaction)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                CliError::UnexpectedError(
+                    "Simulation returned an empty transaction list".to_string(),
+                )
+            })?;
 
         let replay_protector = simulated_txn.request.replay_protector();
         let sequence_number = match &replay_protector {
@@ -404,7 +431,7 @@ impl TxnOptions {
             .with_gas_unit_price(gas_unit_price)
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
-        let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
+        let sender_account = &mut local_account(sender_address, sender_key, sequence_number)?;
         let transaction =
             sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
         let hash = transaction.committed_hash();

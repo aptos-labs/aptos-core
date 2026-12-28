@@ -4,33 +4,37 @@
 //! Reading the REST API's JSON for a transaction the CLI simulated or submitted.
 //!
 //! The API's JSON for a `single_sender` signature does not decode in the Rust
-//! client, so for a `SingleKey` sender the CLI drops the `signature` field
-//! before decoding. Everything else in the JSON is read as for other senders.
+//! client, so for a `SingleKey` or `MultiKey` sender the CLI drops the
+//! `signature` field before decoding. Everything else in the JSON is read as for
+//! other senders.
 //!
 //! This module works around that API JSON decoding bug, and can go once
 //! aptos-labs/aptos-core#21285 is fixed.
 
-use crate::{AccountPublicKey, CliError, CliTypedResult};
+use crate::{CliError, CliTypedResult};
 use aptos_rest_client::{aptos_api_types::UserTransaction, Client, Transaction};
-use aptos_types::transaction::SignedTransaction;
+use aptos_types::transaction::{authenticator::TransactionAuthenticator, SignedTransaction};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Whether the JSON for transactions signed by `key` is decoded without its signature.
-fn decodes_without_signature(key: &AccountPublicKey) -> bool {
-    match key {
-        AccountPublicKey::Ed25519(_) => false,
-        AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => true,
+/// Whether the JSON for `txn` is decoded without its signature: the API's JSON for
+/// it has a `single_sender` signature.
+fn decodes_without_signature(txn: &SignedTransaction) -> bool {
+    match txn.authenticator_ref() {
+        TransactionAuthenticator::SingleSender { .. } => true,
+        TransactionAuthenticator::Ed25519 { .. }
+        | TransactionAuthenticator::MultiEd25519 { .. }
+        | TransactionAuthenticator::MultiAgent { .. }
+        | TransactionAuthenticator::FeePayer { .. } => false,
     }
 }
 
-/// Simulates `txn`, signed by `sender_key`, with an estimated max gas amount.
+/// Simulates `txn` with an estimated max gas amount.
 pub async fn simulate_with_gas_estimation(
     client: &Client,
-    sender_key: &AccountPublicKey,
     txn: &SignedTransaction,
 ) -> CliTypedResult<Vec<UserTransaction>> {
-    if !decodes_without_signature(sender_key) {
+    if !decodes_without_signature(txn) {
         let response = client.simulate_with_gas_estimation(txn, true, false);
         return Ok(response.await?.into_inner());
     }
@@ -38,13 +42,12 @@ pub async fn simulate_with_gas_estimation(
     decode_without_signature(response.await?.into_inner())
 }
 
-/// Waits for `txn`, signed by `sender_key`, to commit.
+/// Waits for `txn` to commit.
 pub async fn wait_for_signed_transaction(
     client: &Client,
-    sender_key: &AccountPublicKey,
     txn: &SignedTransaction,
 ) -> CliTypedResult<Transaction> {
-    if !decodes_without_signature(sender_key) {
+    if !decodes_without_signature(txn) {
         return Ok(client.wait_for_signed_transaction(txn).await?.into_inner());
     }
     let response = client.wait_for_signed_transaction_json(txn);

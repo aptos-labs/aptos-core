@@ -5,8 +5,8 @@
 //! shared by `aptos` and `aptos-move-cli` commands.
 
 use crate::{
-    AccountPrivateKey, AccountPublicKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
-    Network, ProfileConfig, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
+    AccountPrivateKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode, Network,
+    ProfileConfig, SenderPrivateKey, SenderPublicKey, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
@@ -454,37 +454,39 @@ impl PrivateKeyInputOptions {
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
-    ) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
+    ) -> CliTypedResult<(SenderPublicKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
         // 3. Derived
         if let Some(private_key) = self.extract_private_key_cli(encoding)? {
             // If we use the CLI inputs, then we should derive or use the address from the input
-            if let Some(address) = maybe_address {
-                Ok((private_key.public_key(), address))
-            } else {
-                let address = private_key.public_key().account_address();
-                Ok((private_key.public_key(), address))
-            }
-        } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
+            let public_key = private_key.public_key();
+            let address = maybe_address.unwrap_or_else(|| public_key.account_address());
+            return Ok((SenderPublicKey::Single(public_key), address));
+        }
+        let profile = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.public_key, p.account))
-        {
-            match (maybe_address, maybe_config_address) {
-                (Some(address), _) => Ok((public_key, address)),
-                (_, Some(address)) => Ok((public_key, address)),
-                (None, None) => {
-                    let address = public_key.account_address();
-                    Ok((public_key, address))
-                },
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
+        )?;
+        match profile {
+            Some(profile) if profile.authentication.is_some() => {
+                let public_key = profile.sender_public_key()?;
+                Ok((public_key, explicit_profile_address(&profile, maybe_address)?))
+            },
+            Some(ProfileConfig {
+                public_key: Some(public_key),
+                account,
+                ..
+            }) => {
+                let address = maybe_address
+                    .or(account)
+                    .unwrap_or_else(|| public_key.account_address());
+                Ok((SenderPublicKey::Single(public_key), address))
+            },
+            Some(_) | None => Err(CliError::CommandArgumentError(
                 "One of ['--private-key', '--private-key-file'], or ['public_key'] must present in profile".to_string(),
-            ))
+            )),
         }
     }
 
@@ -507,17 +509,16 @@ impl PrivateKeyInputOptions {
             // If we use the CLI inputs, then we should derive or use the address from the input
             let address = private_key.public_key().account_address();
             Ok(address)
-        } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
+        } else if let Some(profile) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.public_key, p.account))
-        {
-            if let Some(address) = maybe_config_address {
-                Ok(address)
-            } else {
-                let address = public_key.account_address();
-                Ok(address)
+        )? {
+            match (profile.account, profile.public_key) {
+                (Some(address), _) => Ok(address),
+                (None, Some(public_key)) => Ok(public_key.account_address()),
+                (None, None) => Err(CliError::CommandArgumentError(
+                    "One of ['--private-key', '--private-key-file'], or ['public_key'] must present in profile".to_string(),
+                )),
             }
         } else {
             Err(CliError::CommandArgumentError(
@@ -527,42 +528,63 @@ impl PrivateKeyInputOptions {
     }
 
     /// Extract private key from CLI args with fallback to config
+    ///
+    /// Returns an error for a profile whose account signs with a `MultiKey`, which
+    /// [`Self::extract_sender_key_and_address`] returns the keys of.
     pub fn extract_private_key_and_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
     ) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
+        match self.extract_sender_key_and_address(encoding, profile, maybe_address)? {
+            (SenderPrivateKey::Single(key), address) => Ok((key, address)),
+            (SenderPrivateKey::MultiKey { .. }, _) => Err(CliError::CommandArgumentError(
+                "The profile signs with a MultiKey, which this command does not support. Give \
+                 the key to use with '--private-key' or '--private-key-file'"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Extract the keys that sign as the sender from CLI args, with fallback to config
+    pub fn extract_sender_key_and_address(
+        &self,
+        encoding: EncodingType,
+        profile: &ProfileOptions,
+        maybe_address: Option<AccountAddress>,
+    ) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
         // 3. Derived
         if let Some(key) = self.extract_private_key_cli(encoding)? {
             // If we use the CLI inputs, then we should derive or use the address from the input
-            if let Some(address) = maybe_address {
-                Ok((key, address))
-            } else {
-                let address = key.public_key().account_address();
-                Ok((key, address))
-            }
-        } else if let Some((Some(key), maybe_config_address)) = CliConfig::load_profile(
+            let address = maybe_address.unwrap_or_else(|| key.public_key().account_address());
+            return Ok((key.into(), address));
+        }
+        let profile = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.private_key, p.account))
-        {
-            match (maybe_address, maybe_config_address) {
-                (Some(address), _) => Ok((key, address)),
-                (_, Some(address)) => Ok((key, address)),
-                (None, None) => {
-                    let address = key.public_key().account_address();
-                    Ok((key, address))
-                },
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
+        )?;
+        match profile {
+            Some(profile) if profile.authentication.is_some() => {
+                let address = explicit_profile_address(&profile, maybe_address)?;
+                Ok((profile.into_sender_private_key()?, address))
+            },
+            Some(ProfileConfig {
+                private_key: Some(key),
+                account,
+                ..
+            }) => {
+                let address = maybe_address
+                    .or(account)
+                    .unwrap_or_else(|| key.public_key().account_address());
+                Ok((key.into(), address))
+            },
+            Some(_) | None => Err(CliError::CommandArgumentError(
                 "One of ['--private-key', '--private-key-file'] must be used".to_string(),
-            ))
+            )),
         }
     }
 
@@ -655,6 +677,19 @@ impl ExtractEd25519PublicKey for PrivateKeyInputOptions {
             ))
         }
     }
+}
+
+/// The address of the account of `profile`, which has explicit `authentication`, unless
+/// `maybe_address` overrides it.
+fn explicit_profile_address(
+    profile: &ProfileConfig,
+    maybe_address: Option<AccountAddress>,
+) -> CliTypedResult<AccountAddress> {
+    maybe_address.or(profile.account).ok_or_else(|| {
+        CliError::CommandArgumentError(
+            "A profile with `authentication` needs an `account` address".to_string(),
+        )
+    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1095,7 +1130,8 @@ impl TransactionOptions {
             self.profile_options.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
         )? {
-            if profile.private_key.is_some() {
+            // A profile with `authentication` signs with its `local_key` signers.
+            if profile.private_key.is_some() || profile.authentication.is_some() {
                 Ok(AccountType::Local)
             } else {
                 Ok(AccountType::HardwareWallet)
@@ -1118,7 +1154,16 @@ impl TransactionOptions {
         )
     }
 
-    pub fn get_public_key_and_address(&self) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
+    /// Retrieves the keys that sign as the sender, and the sender's address
+    pub fn get_sender_key_and_address(&self) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
+        self.private_key_options.extract_sender_key_and_address(
+            self.encoding_options.encoding,
+            &self.profile_options,
+            self.sender_account,
+        )
+    }
+
+    pub fn get_public_key_and_address(&self) -> CliTypedResult<(SenderPublicKey, AccountAddress)> {
         self.private_key_options.extract_public_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
@@ -1127,7 +1172,7 @@ impl TransactionOptions {
     }
 
     pub fn sender_address(&self) -> CliTypedResult<AccountAddress> {
-        Ok(self.get_key_and_address()?.1)
+        Ok(self.get_sender_key_and_address()?.1)
     }
 
     pub fn get_public_key(&self) -> CliTypedResult<Ed25519PublicKey> {

@@ -938,6 +938,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml 0.8.26",
+ "sha2 0.9.9",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -19325,6 +19326,7 @@ dependencies = [
  "aptos-backup-cli",
  "aptos-bitvec",
  "aptos-cached-packages",
+ "aptos-cli-common",
  "aptos-config",
  "aptos-consensus",
  "aptos-crypto",
