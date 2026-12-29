@@ -540,7 +540,10 @@ impl SecretShareManager {
             tokio::select! {
                 Some(blocks) = incoming_blocks.next() => {
                     if let Err(e) = self.process_incoming_blocks(blocks) {
-                        error!("error processing incoming blocks: {:?}", e);
+                        // Expected race during state sync: the old block pipelines
+                        // are aborted, so this batch may no longer have its pipeline
+                        // futures. The reset that follows clears this state anyway.
+                        warn!("error processing incoming blocks: {:?}", e);
                     }
                 }
                 Some((round, result)) = self.pending_derives.next() => {
