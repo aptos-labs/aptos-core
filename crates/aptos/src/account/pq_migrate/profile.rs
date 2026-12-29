@@ -4,16 +4,13 @@
 //! The profile that `aptos account pq-migrate` updates.
 
 use crate::{
-    account::key_rotation::rotation_to_multi_key,
+    account::key_rotation::check_signs_for_account,
     common::types::{
         CliConfig, CliError, CliTypedResult, ConfigSearchMode, TransactionOptions, DEFAULT_PROFILE,
     },
 };
-use aptos_cli_common::{GlobalConfig, HybridPrivateKey, HybridPublicKey, ProfileConfig};
-use aptos_move_cli::local_account;
-use aptos_types::{
-    account_address::AccountAddress, chain_id::ChainId, transaction::RawTransaction,
-};
+use aptos_cli_common::{GlobalConfig, HybridPrivateKey, ProfileConfig};
+use aptos_types::account_address::AccountAddress;
 
 /// The profile that signs for the migrated account.
 pub(super) enum MigratedProfile {
@@ -41,7 +38,7 @@ impl MigratedProfile {
         if txn_options.private_key_options.has_key_or_file() {
             let mut profile = ProfileConfig::default();
             profile.add_hybrid_key(key, address)?;
-            check_signs_for_account(&profile, address, &public_key)?;
+            check_signs_for_account(&profile, address, &public_key.multi_key())?;
             return Ok(Self::None { address });
         }
         check_saved_where_read()?;
@@ -59,7 +56,7 @@ impl MigratedProfile {
         let before = yaml_value(profile)?;
         profile.add_hybrid_key(key, address)?;
         let changed = yaml_value(profile)? != before;
-        check_signs_for_account(profile, address, &public_key)?;
+        check_signs_for_account(profile, address, &public_key.multi_key())?;
         Ok(Self::Profile {
             name,
             config,
@@ -117,37 +114,5 @@ fn check_saved_where_read() -> CliTypedResult<()> {
         read_from.display(),
         saved_to.display(),
         read_from.display()
-    )))
-}
-
-/// Checks that `profile`, once saved and loaded again, signs with `public_key` for the
-/// account at `address`, by signing a transaction that no network accepts.
-/// `account::rotate_authentication_key_from_public_key` takes the new keys without a signature
-/// from them, so a profile that cannot sign would lose the account.
-pub(super) fn check_signs_for_account(
-    profile: &ProfileConfig,
-    address: AccountAddress,
-    public_key: &HybridPublicKey,
-) -> CliTypedResult<()> {
-    let yaml =
-        serde_yaml::to_string(profile).map_err(|err| CliError::UnexpectedError(err.to_string()))?;
-    let saved: ProfileConfig =
-        serde_yaml::from_str(&yaml).map_err(|err| CliError::UnexpectedError(err.to_string()))?;
-    let payload = rotation_to_multi_key(&public_key.multi_key());
-    let expired = RawTransaction::new(address, 0, payload, 0, 0, 0, ChainId::test());
-    let saved_address = saved.account;
-    let signed =
-        local_account(address, saved.into_sender_private_key()?, 0)?.sign_transaction(expired);
-    let signs_for = signed.authenticator_ref().sender().authentication_key();
-    if saved_address == Some(address)
-        && signed.verify_signature().is_ok()
-        && signs_for == Some(public_key.authentication_key())
-    {
-        return Ok(());
-    }
-    Err(CliError::UnexpectedError(format!(
-        "The profile would not sign for the post-quantum account {}, so the account was not \
-         rotated",
-        address
     )))
 }

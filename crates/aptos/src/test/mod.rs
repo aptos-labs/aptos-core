@@ -254,9 +254,11 @@ impl CliTestFramework {
             },
             new_auth_key_options: NewAuthKeyOptions {
                 new_private_key: Some(new_private_key),
-                new_private_key_file: None,
+                new_private_key_file: Vec::new(),
                 new_derivation_path: None,
                 new_derivation_index: None,
+                new_public_keys: Vec::new(),
+                new_threshold: None,
             },
             new_profile_options: NewProfileOptions {
                 skip_saving_profile: true,

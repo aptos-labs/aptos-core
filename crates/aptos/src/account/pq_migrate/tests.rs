@@ -1,7 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-use super::{profile::check_signs_for_account, profile_ed25519_key};
+use super::profile_ed25519_key;
+use crate::account::key_rotation::check_signs_for_account;
 use aptos_cli_common::{AccountPrivateKey, HybridPrivateKey, ProfileConfig};
 use aptos_crypto::{ed25519::Ed25519PrivateKey, Uniform};
 use aptos_types::account_address::AccountAddress;
@@ -20,16 +21,17 @@ fn migrated_profile_signs_only_for_its_own_keys_and_address() {
     let mut profile = ProfileConfig::default();
     profile.add_hybrid_key(key, address).unwrap();
 
-    check_signs_for_account(&profile, address, &public_key).unwrap();
+    check_signs_for_account(&profile, address, &public_key.multi_key()).unwrap();
 
     let other_public_key = new_hybrid_key().public_key();
-    let error = check_signs_for_account(&profile, address, &other_public_key)
+    let error = check_signs_for_account(&profile, address, &other_public_key.multi_key())
         .unwrap_err()
         .to_string();
     assert!(error.contains("the account was not rotated"), "{error}");
-    let error = check_signs_for_account(&profile, AccountAddress::random(), &public_key)
-        .unwrap_err()
-        .to_string();
+    let error =
+        check_signs_for_account(&profile, AccountAddress::random(), &public_key.multi_key())
+            .unwrap_err()
+            .to_string();
     assert!(error.contains("the account was not rotated"), "{error}");
 }
 

@@ -1,6 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+mod multi_key;
+
+pub(super) use self::multi_key::check_signs_for_account;
 use crate::common::{
     types::{
         account_address_from_auth_key, AuthenticationKeyInputOptions, CliCommand, CliConfig,
@@ -61,8 +64,15 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// SLH-DSA-SHA2-128s or an ML-DSA-44 key makes it need only that one.
 ///
 /// A profile whose account signs with a MultiKey, such as one that `aptos
-/// account pq-migrate` set up, signs the rotation with its keys. The account
-/// can rotate to a single key only.
+/// account pq-migrate` set up, signs the rotation with its keys.
+///
+/// To rotate to a MultiKey, give its public keys in order with
+/// `--new-public-key`, how many of them must sign each transaction with
+/// `--new-threshold`, and the private keys of it that you hold with
+/// `--new-private-key-file`. The keys can be Ed25519, SLH-DSA-SHA2-128s and
+/// ML-DSA-44 keys. The new keys do not sign the rotation, so the CLI first
+/// checks that the private keys it holds sign for the MultiKey. If it holds
+/// fewer than the threshold, it cannot check, and asks for confirmation.
 #[derive(Debug, Parser)]
 pub struct RotateKey {
     #[clap(flatten)]
@@ -75,35 +85,58 @@ pub struct RotateKey {
     pub(crate) new_profile_options: NewProfileOptions,
 }
 
+/// The new key: one key, or a MultiKey. Only `--new-public-key`, `--new-threshold` and
+/// `--new-private-key-file` go together.
 #[derive(Args, Debug)]
-#[group(required = true, multiple = false)]
+#[group(required = true, multiple = true)]
 pub(crate) struct NewAuthKeyOptions {
     /// File name that contains the new private key encoded in the type from `--encoding`
     ///
     /// An AIP-80 prefix such as `slh-dsa-sha2-128s-priv-` may precede the key.
-    /// Without a prefix, the key is Ed25519.
+    /// Without a prefix, the key is Ed25519. With `--new-public-key`, repeat it
+    /// for each private key of the MultiKey that you hold.
     #[clap(long, value_parser)]
-    pub(crate) new_private_key_file: Option<PathBuf>,
+    pub(crate) new_private_key_file: Vec<PathBuf>,
 
     /// New private key encoded in the type from `--encoding`
     ///
     /// An AIP-80 prefix such as `slh-dsa-sha2-128s-priv-` may precede the key.
     /// Without a prefix, the key is Ed25519.
-    #[clap(long)]
+    #[clap(long, conflicts_with_all = [
+        "new_private_key_file", "new_derivation_path", "new_derivation_index", "new_public_keys",
+    ])]
     pub(crate) new_private_key: Option<String>,
 
     /// BIP44 derivation path of hardware wallet account, e.g. `m/44'/637'/0'/0'/0'`
     ///
     /// Note you may need to escape single quotes in your shell, for example
     /// `m/44'/637'/0'/0'/0'` would be `m/44\'/637\'/0\'/0\'/0\'`
-    #[clap(long)]
+    #[clap(long, conflicts_with_all = [
+        "new_private_key_file", "new_derivation_index", "new_public_keys",
+    ])]
     pub(crate) new_derivation_path: Option<String>,
 
     /// BIP44 account index of hardware wallet account, e.g. `0`
     ///
     /// Given index `n` maps to BIP44 derivation path `m/44'/637'/n'/0'/0`
-    #[clap(long)]
+    #[clap(long, conflicts_with_all = ["new_private_key_file", "new_public_keys"])]
     pub(crate) new_derivation_index: Option<String>,
+
+    /// A public key of the MultiKey to rotate to, as an AIP-80 string such as
+    /// `slh-dsa-sha2-128s-pub-0x...`
+    ///
+    /// Repeat it for each key of the MultiKey, in order: the order is part of
+    /// the account's authentication key. A hex key without a prefix is Ed25519.
+    #[clap(
+        long = "new-public-key",
+        value_parser = AccountPublicKey::from_aip_80_str,
+        requires = "new_threshold"
+    )]
+    pub(crate) new_public_keys: Vec<AccountPublicKey>,
+
+    /// How many of the `--new-public-key` keys must sign each transaction
+    #[clap(long, requires = "new_public_keys")]
+    pub(crate) new_threshold: Option<u8>,
 }
 
 #[derive(Args, Debug)]
@@ -126,9 +159,22 @@ impl RotateKey {
     ) -> CliTypedResult<Option<AccountPrivateKey>> {
         parse_account_private_key(
             encoding,
-            self.new_auth_key_options.new_private_key_file.clone(),
+            self.new_private_key_file()?,
             self.new_auth_key_options.new_private_key.clone(),
         )
+    }
+
+    /// The file of `--new-private-key-file`, which only a rotation to a MultiKey repeats.
+    fn new_private_key_file(&self) -> CliTypedResult<Option<PathBuf>> {
+        match self.new_auth_key_options.new_private_key_file.as_slice() {
+            [] => Ok(None),
+            [file] => Ok(Some(file.clone())),
+            [_, _, ..] => Err(CliError::CommandArgumentError(
+                "Give `--new-private-key-file` more than once only to rotate to a MultiKey, with \
+                 `--new-public-key` and `--new-threshold`"
+                    .to_string(),
+            )),
+        }
     }
 }
 
@@ -155,6 +201,9 @@ impl CliCommand<RotateSummary> for RotateKey {
         // Verify profile name before executing rotation operation, to avoid erroring out in a
         // manner that results in corrupted config state.
         self.check_new_profile_name()?;
+        if !self.new_auth_key_options.new_public_keys.is_empty() {
+            return self.rotate_to_multi_key().await;
+        }
         let (current_key, current_address) = self.current_key()?;
         let new_key = self.new_key()?;
         if current_key
@@ -394,14 +443,7 @@ impl RotateKey {
             return Ok(None);
         }
         let expected = new_key.public_key.authentication_key();
-        let actual = account_authentication_key(&self.txn_options.rest_client()?, address).await?;
-        if actual != expected {
-            return Err(CliError::UnexpectedError(format!(
-                "The rotation succeeded, but account {} has authentication key {} instead of \
-                 {}, so no profile was saved",
-                address, actual, expected
-            )));
-        }
+        check_rotated_to(&self.txn_options, address, &expected).await?;
         self.save_new_profile(new_key, address).map(Some)
     }
 
@@ -411,18 +453,6 @@ impl RotateKey {
         new_key: RotationKey,
         current_address: AccountAddress,
     ) -> CliTypedResult<String> {
-        // Can safe unwrap here since NewProfileOptions arg group requires either that
-        // skip_saving_profile is set, or that a new profile name is specified. If a new profile is
-        // specified, then it will have already been error checked above.
-        let new_profile_name = self.new_profile_options.save_to_profile.clone().unwrap();
-
-        // If no config exists, then the error should've been caught earlier during the profile
-        // name verification step.
-        let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
-        if config.profiles.is_none() {
-            config.profiles = Some(BTreeMap::new());
-        }
-
         // Create new config. The account now signs with the new key alone, so the explicit
         // authentication and signers of the current profile, if any, do not carry over.
         let mut new_profile_config = ProfileConfig {
@@ -438,15 +468,44 @@ impl RotateKey {
         if let Some(url) = self.txn_options.rest_options.url.clone() {
             new_profile_config.rest_url = Some(url.into());
         }
+        self.insert_new_profile(new_profile_config)
+    }
 
+    /// Saves `profile` as the profile named by `--save-to-profile`, and says so.
+    fn insert_new_profile(&self, profile: ProfileConfig) -> CliTypedResult<String> {
+        // Can safe unwrap here since NewProfileOptions arg group requires either that
+        // skip_saving_profile is set, or that a new profile name is specified. If a new profile is
+        // specified, then it will have already been error checked above.
+        let new_profile_name = self.new_profile_options.save_to_profile.clone().unwrap();
+
+        // If no config exists, then the error should've been caught earlier during the profile
+        // name verification step.
+        let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
         config
             .profiles
-            .as_mut()
-            .unwrap()
-            .insert(new_profile_name.clone(), new_profile_config);
+            .get_or_insert_with(BTreeMap::new)
+            .insert(new_profile_name.clone(), profile);
         config.save()?;
         Ok(format!("Saved new profile {}", new_profile_name))
     }
+}
+
+/// Returns an error unless account `address` now has authentication key `expected`, so that
+/// the CLI saves a profile only for the account's actual authentication key.
+async fn check_rotated_to(
+    txn_options: &TransactionOptions,
+    address: AccountAddress,
+    expected: &AuthenticationKey,
+) -> CliTypedResult<()> {
+    let actual = account_authentication_key(&txn_options.rest_client()?, address).await?;
+    if actual != *expected {
+        return Err(CliError::UnexpectedError(format!(
+            "The rotation succeeded, but account {} has authentication key {} instead of {}, so \
+             no profile was saved",
+            address, actual, expected
+        )));
+    }
+    Ok(())
 }
 
 impl RotationKey {
