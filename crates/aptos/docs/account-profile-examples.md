@@ -19,13 +19,40 @@ MultiEd25519 and MultiKey. Public-key order and threshold are significant.
 Local private keys in these examples are stored as plaintext in the profile;
 this does not provide encrypted secret storage.
 
-The offline command `aptos account sign-transaction --profile multi_key
---raw-transaction raw.bcs --expected-chain-id 2 --output signed.bcs` reads a BCS `RawTransaction`
-and writes a BCS `SignedTransaction`. It verifies that the transaction sender
-matches the profile, checks the caller-supplied expected chain ID,
-and requires enough matching local keys. It does not check
-the on-chain authentication key or submit the transaction. To use the example,
-the raw transaction sender must match its placeholder account address.
+In `petra_hybrid`, `0x63c5…` is the original classic Ed25519 account
+address, while `0x5d34…` is the new 2-of-2 authentication key. See the
+[reproducible cross-SDK vector](../../aptos-cli-common/src/account_key/tests/petra_hybrid_reference.mjs)
+for the independently calculated addresses and derived public key. This tests
+derivation and encoding, not import/export by a released Petra wallet.
+
+## Inspect and sign a transaction offline
+
+Inspect the exact BCS transaction before signing. Independently choose the
+expected chain ID. Inspection requires no signing profile or network access:
+
+```sh
+aptos account sign-transaction --raw-transaction raw.bcs --expected-chain-id 2 --inspect-only
+```
+
+Review the sender, function and BCS arguments (no on-chain ABI is consulted),
+script bytecode digest if applicable, multisig account, sequence number or nonce,
+gas limit, gas price, and expiration. The displayed fee is a maximum, not a gas
+estimate. Check scripts against a trusted digest. If the contents are hidden
+(e.g. an encrypted executable or an on-chain multisig proposal without an
+embedded payload), inspection identifies that fact and offline signing refuses it.
+
+```sh
+aptos account sign-transaction --profile multi_key --raw-transaction raw.bcs \
+  --expected-chain-id 2 --output signed.bcs
+```
+
+Signing shows the same preview and asks for explicit confirmation in a terminal.
+For non-interactive signing, additionally pass `--approve-raw-hash HEX` using
+the full `raw_bcs_sha3_256` from an **independently reviewed** inspection. Do not
+automatically hash and approve unknown input. A changed file cannot be signed
+with the old approval. The transaction sender must match the profile's stored
+address and enough local signers must be available. The command does not check
+the on-chain authentication key, broadcast, or overwrite an existing output.
 
 ## Compatibility and command capabilities
 
@@ -35,12 +62,27 @@ no chain operation, no address change, and no key rotation. The original
 `.aptos/config.yaml` or `config.yml` is left unchanged. Once activated,
 `.aptos/profiles-v2.yaml` is authoritative. Older binaries can read their legacy
 snapshot but cannot operate explicit profiles; their edits are not synchronized.
-Do not use the legacy snapshot as a backup of newer keys. Legacy files with
-unknown hand-added fields are rejected rather than silently discarded; only
-the documented profile schema is supported. An explicit authentication profile
-must not also contain legacy key fields. Migration writers must emit the
-canonical explicit authentication and indexed signers rather than a mixed
-legacy/explicit profile.
+Do not use the legacy snapshot as a backup of newer keys. It can retain
+plaintext private keys, including keys of profiles deleted from the v2 store.
+When older CLI versions are no longer needed, explicitly run
+`aptos config cleanup-legacy-snapshot`. It checks the tracked original bytes
+and removes the entire unchanged snapshot after confirmation, not one key at a
+time. Older CLIs then lose access to those profiles. Backups and other copies
+are not erased; this is not secure erasure.
+
+Legacy files with unknown hand-added fields are readable, but a write or
+upgrade that would discard them is rejected. A malformed or unrecognized
+individual profile does not prevent reading an unrelated valid profile; the
+selected profile is validated before use. If a write would discard an invalid
+entry, repair it or explicitly delete the affected profile(s) first. An invalid
+whole YAML document, unsupported store version, or duplicate profile names
+are not treated as an empty store. `authentication` and `signers` are reserved
+prototype fields, even in an unversioned file; they are not ignored as generic
+legacy metadata. Valid explicit entries are saved in v2, never downgraded to
+classic signing. An explicit authentication profile must not
+also contain legacy key fields. Migration writers must emit the canonical
+explicit authentication and indexed signers rather than a mixed legacy/explicit
+profile.
 
 Address-only commands and Move named-address aliases use the stored address,
 including after a key rotation. The ordinary transaction and Move remote
@@ -62,8 +104,38 @@ Abstract and derivable-abstract authentication are reserved for later design.
 `rotate-key` and `show-private-key` remain legacy-specific, and
 `aptos init` must not overwrite an explicit profile. These boundaries avoid
 silently exporting one key of a multi-key account or losing authentication
-during a rotation. The separate migration, import/recovery, Petra integration,
-and explicit signer export are future work.
+during a rotation. Separate hybrid migration, import, Petra integration, and
+explicit signer export are future work.
+
+## Recover a saved single-key rotation
+
+If `rotate-key --save-to-profile` is interrupted or reports that the chain
+committed but local completion was not confirmed, do not submit another
+rotation. Keep the original account address, network, and the same new key
+source. Before broadcasting, the CLI stages a recoverable journal containing
+transaction hash, public authentication metadata, chain identity and target
+profile name, not private keys. It checks the candidate store before submission.
+
+```sh
+aptos account recover-rotation --sender-account <original-address> \
+  --url <same-network-fullnode-url> --new-private-key-file <same-new-key-file>
+```
+
+The recovery command only reads chain state and, for a verified committed
+rotation whose account still uses the new key, completes local saving. If the
+name is occupied by another profile, explicitly choose an unused
+`--save-to-profile <new-name>`; it will not overwrite that profile. Pending or
+uncertain outcomes retain the journal and must not be retried as rotations.
+Use the original network with retained transaction history. Confirmed failed or
+safely resolved expired rotations can be reconciled without supplying the new
+key; they leave the local profile unchanged. If a subsequent unrelated rotation
+changed the authentication key, normal recovery refuses to save. After verifying
+the original committed receipt, `recover-rotation --retire-confirmed` explicitly
+retires that superseded journal without modifying profiles or submitting a
+transaction. This option does not clear unresolved/pending outcomes.
+Directory flushes for power-loss durability are Unix-specific; Windows durability has not been validated.
+The journal is for rotations that requested profile saving; the existing
+`--skip-saving-profile` flow is stateless.
 
 For the offline real-binary regression, run
 `cargo test -p aptos --test profile_cli_compatibility`. The test creates a

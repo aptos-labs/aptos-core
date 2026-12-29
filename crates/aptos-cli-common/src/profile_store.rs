@@ -11,11 +11,11 @@ use crate::{
 };
 use aptos_crypto::HashValue;
 use serde::{
-    de::{self, MapAccess, Visitor},
+    de::{self, DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -25,10 +25,12 @@ use std::{
 const LEGACY_YAML: &str = "config.yaml";
 const LEGACY_YML: &str = "config.yml";
 const V2_FILE: &str = "profiles-v2.yaml";
+const PREPARED_FILE: &str = ".profiles-v2-prepared.yaml";
+const CLEANUP_FILE: &str = ".legacy-snapshot-cleanup";
 const LOCK_FILE: &str = ".profiles.lock";
 const VERSION: u32 = 2;
 const ACTIVE_MARKER_FILE: &str = ".profiles-v2-active";
-const IGNORE_RULES: &str = "\n# Aptos versioned profile credentials\n/profiles-v2.yaml\n/.profiles.lock\n/.profiles-v2-active\n/.tmp*\n/config.yaml\n/config.yml\n";
+const IGNORE_RULES: &str = "\n# Aptos versioned profile credentials\n/profiles-v2.yaml\n/.profiles.lock\n/.profiles-v2-active\n/.profiles-v2-prepared.yaml\n/.legacy-snapshot-cleanup\n/.rotation-*.json\n/.rotation-*.lock\n/.tmp*\n/config.yaml\n/config.yml\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,16 +69,32 @@ pub(crate) struct StorageSnapshot {
     pub(crate) folder: PathBuf,
     format: Format,
     digest: HashValue,
+    // Keep only names, never the raw contents or parser errors (both may include secrets).
+    invalid_entries: BTreeSet<String>,
+    unknown_root: bool,
+    unknown_profiles: BTreeSet<String>,
 }
+
+type RawProfiles = BTreeMap<String, IgnoredAny>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VersionedConfig {
     schema_version: u32,
-    #[serde(default, deserialize_with = "deserialize_profiles")]
-    profiles: Option<BTreeMap<String, ProfileConfig>>,
+    #[serde(default, deserialize_with = "unique_profiles")]
+    profiles: Option<RawProfiles>,
     #[serde(default)]
     legacy_snapshot: Option<LegacySnapshot>,
+}
+
+// Legacy tools ignore unknown metadata. Retain that read contract but never
+// reserialize a lossy typed projection back over the owner's file.
+#[derive(Deserialize)]
+struct LegacyConfig {
+    #[serde(default, deserialize_with = "unique_profiles")]
+    profiles: Option<RawProfiles>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, IgnoredAny>,
 }
 
 #[derive(Serialize)]
@@ -92,18 +110,31 @@ struct VersionedConfigRef<'a> {
 pub(crate) fn deserialize_profiles<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<String, ProfileConfig>>, D::Error> {
-    struct UniqueProfiles(BTreeMap<String, ProfileConfig>);
-    impl<'de> Deserialize<'de> for UniqueProfiles {
+    unique_profiles(deserializer)
+}
+
+fn unique_profiles<'de, D, T>(deserializer: D) -> Result<Option<BTreeMap<String, T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct UniqueProfiles<T>(BTreeMap<String, T>);
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueProfiles<T> {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct UniqueVisitor;
-            impl<'de> Visitor<'de> for UniqueVisitor {
-                type Value = UniqueProfiles;
+            struct UniqueVisitor<T>(std::marker::PhantomData<T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for UniqueVisitor<T> {
+                type Value = UniqueProfiles<T>;
+
                 fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("a mapping of uniquely named profiles")
                 }
+
                 fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                     let mut profiles = BTreeMap::new();
-                    while let Some((name, profile)) = map.next_entry::<String, ProfileConfig>()? {
+                    while let Some((name, profile)) = map.next_entry::<String, T>()? {
+                        if name.trim().is_empty() || name.chars().any(char::is_control) {
+                            return Err(de::Error::custom("invalid profile name"));
+                        }
                         if profiles.insert(name, profile).is_some() {
                             return Err(de::Error::custom("duplicate profile name"));
                         }
@@ -111,10 +142,154 @@ pub(crate) fn deserialize_profiles<'de, D: Deserializer<'de>>(
                     Ok(UniqueProfiles(profiles))
                 }
             }
-            deserializer.deserialize_map(UniqueVisitor)
+            deserializer.deserialize_map(UniqueVisitor(std::marker::PhantomData))
         }
     }
-    Ok(Option::<UniqueProfiles>::deserialize(deserializer)?.map(|profiles| profiles.0))
+    Ok(Option::<UniqueProfiles<T>>::deserialize(deserializer)?.map(|profiles| profiles.0))
+}
+
+// Decode known fields from the original YAML stream, not from serde_yaml::Value.
+// Value would turn a legal, unquoted address like 0x10 into the integer 16.
+// Unknown legacy fields are accepted for reads only. Keep the v2 decoder strict.
+struct ReadEntries<'a> {
+    select: Option<&'a str>,
+    legacy: bool,
+}
+type ReadResult = (BTreeMap<String, ProfileConfig>, BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for ReadEntries<'_> {
+    type Value = ReadResult;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct Envelope<'a>(ReadEntries<'a>);
+        impl<'de> Visitor<'de> for Envelope<'_> {
+            type Value = ReadResult;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a profile store")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
+                let mut out = Default::default();
+                while let Some(k) = m.next_key::<String>()? {
+                    if k == "profiles" {
+                        out = m.next_value_seed(Entries {
+                            select: self.0.select,
+                            legacy: self.0.legacy,
+                        })?;
+                    } else {
+                        m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(Envelope(self))
+    }
+}
+
+struct Entries<'a> {
+    select: Option<&'a str>,
+    legacy: bool,
+}
+impl<'de> DeserializeSeed<'de> for Entries<'_> {
+    type Value = ReadResult;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> Visitor<'de> for Entries<'_> {
+    type Value = ReadResult;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("named profiles")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
+        let mut entries = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        while let Some(name) = m.next_key::<String>()? {
+            if self.select.is_some_and(|key| key != name) {
+                m.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let entry = if self.legacy {
+                let (entry, extra) = m.next_value_seed(LegacyEntry)?;
+                if extra {
+                    unknown.insert(name.clone());
+                }
+                entry
+            } else {
+                m.next_value::<ProfileConfig>()?
+            };
+            entries.insert(name, entry);
+        }
+        Ok((entries, unknown))
+    }
+}
+
+struct LegacyEntry;
+impl<'de> DeserializeSeed<'de> for LegacyEntry {
+    type Value = (ProfileConfig, bool);
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> Visitor<'de> for LegacyEntry {
+    type Value = (ProfileConfig, bool);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a legacy profile")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, m: M) -> Result<Self::Value, M::Error> {
+        struct Known<'a, M> {
+            map: M,
+            extra: &'a mut bool,
+        }
+        impl<'de, M: MapAccess<'de>> MapAccess<'de> for Known<'_, M> {
+            type Error = M::Error;
+
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                while let Some(key) = self.map.next_key::<String>()? {
+                    match key.as_str() {
+                        // Preserve the prototype's explicit-profile read
+                        // contract in unversioned files. These two reserved
+                        // fields are parsed and validated, NEVER ignored as
+                        // extensions or downgraded to legacy authentication.
+                        // requires_v2() keeps explicit keys out of new legacy writes.
+                        "network" | "private_key" | "authentication" | "signers" | "public_key"
+                        | "account" | "rest_url" | "faucet_url" | "derivation_path" => {
+                            return seed.deserialize(key.into_deserializer()).map(Some)
+                        },
+                        _ => {
+                            *self.extra = true;
+                            self.map.next_value::<IgnoredAny>()?;
+                        },
+                    }
+                }
+                Ok(None)
+            }
+
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                self.map.next_value_seed(seed)
+            }
+        }
+        let mut extra = false;
+        let profile = ProfileConfig::deserialize(de::value::MapAccessDeserializer::new(Known {
+            map: m,
+            extra: &mut extra,
+        }))?;
+        Ok((profile, extra))
+    }
 }
 
 fn io_error(path: &Path, error: io::Error) -> CliError {
@@ -149,7 +324,10 @@ fn v2_activated(folder: &Path) -> CliTypedResult<bool> {
 }
 
 pub(crate) fn exists(folder: &Path) -> CliTypedResult<bool> {
-    Ok(present(&folder.join(V2_FILE))? || v2_activated(folder)? || legacy_file(folder)?.is_some())
+    Ok(present(&folder.join(V2_FILE))?
+        || v2_activated(folder)?
+        || present(&folder.join(PREPARED_FILE))?
+        || legacy_file(folder)?.is_some())
 }
 
 fn read(path: &Path, allow_symlink: bool) -> CliTypedResult<Vec<u8>> {
@@ -178,24 +356,84 @@ fn decode<T: for<'de> Deserialize<'de>>(path: &Path, bytes: &[u8]) -> CliTypedRe
     })
 }
 
-fn validate(config: &CliConfig, strict_legacy: bool) -> CliTypedResult<()> {
-    if let Some(profiles) = &config.profiles {
-        for profile in profiles.values() {
-            profile.validate()?;
-            if strict_legacy && profile.authentication.is_none() {
-                if let (Some(secret), Some(public)) = (&profile.private_key, &profile.public_key) {
-                    if secret.public_key() != *public {
-                        return Err(invalid(
-                            "legacy profile's private key does not match its public key",
-                        ));
-                    }
-                }
-                if profile.private_key.is_some() && profile.derivation_path.is_some() {
-                    return Err(invalid(
-                        "legacy profile has both a local key and Ledger derivation path",
-                    ));
-                }
+fn named_error(name: &str, problem: &str) -> CliError {
+    invalid(&format!("profile {name:?}: {problem}"))
+}
+
+fn validate_entry(name: &str, profile: &ProfileConfig, strict_pairs: bool) -> CliTypedResult<()> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "profile name must not be empty or contain control characters",
+        ));
+    }
+    profile
+        .validate()
+        .map_err(|e| named_error(name, &e.to_string()))?;
+    if strict_pairs && profile.authentication.is_none() {
+        if let (Some(secret), Some(public)) = (&profile.private_key, &profile.public_key) {
+            if secret.public_key() != *public {
+                return Err(named_error(
+                    name,
+                    "legacy private key does not match its public key",
+                ));
             }
+        }
+        if profile.private_key.is_some() && profile.derivation_path.is_some() {
+            return Err(named_error(
+                name,
+                "legacy profile has both a local key and Ledger derivation path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_selected(config: &CliConfig, name: &str) -> CliTypedResult<()> {
+    if config
+        .storage
+        .as_ref()
+        .is_some_and(|s| s.invalid_entries.contains(name))
+    {
+        return Err(named_error(
+            name,
+            "invalid or unsupported profile schema; repair or delete this entry",
+        ));
+    }
+    if let Some(profile) = config.profiles.as_ref().and_then(|p| p.get(name)) {
+        validate_entry(name, profile, true)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn contains(config: &CliConfig, name: &str) -> bool {
+    config
+        .profiles
+        .as_ref()
+        .is_some_and(|p| p.contains_key(name))
+        || config
+            .storage
+            .as_ref()
+            .is_some_and(|s| s.invalid_entries.contains(name))
+}
+
+fn validate(config: &CliConfig, strict_legacy: bool) -> CliTypedResult<()> {
+    if let Some(storage) = &config.storage {
+        if storage.unknown_root {
+            return Err(invalid("legacy config has unrecognized top-level fields; read is supported, but preserve or remove those fields explicitly before writing"));
+        }
+        if let Some(name) = storage.unknown_profiles.first() {
+            return Err(named_error(name, "unrecognized legacy fields; read is supported, but resolve those fields explicitly before writing"));
+        }
+        if let Some(name) = storage.invalid_entries.first() {
+            return Err(named_error(
+                name,
+                "invalid entry would be lost on write; repair it or use config delete-profile",
+            ));
+        }
+    }
+    if let Some(profiles) = &config.profiles {
+        for (name, profile) in profiles {
+            validate_entry(name, profile, strict_legacy)?;
         }
     }
     Ok(())
@@ -212,9 +450,19 @@ fn warn_if_legacy_changed(folder: &Path, origin: &LegacySnapshot) {
 }
 
 pub(crate) fn load(folder: &Path) -> CliTypedResult<CliConfig> {
-    let (mut config, format, digest) = if present(&folder.join(V2_FILE))? {
+    let mut unknown_root = false;
+    let (entries, format, bytes) = if present(&folder.join(V2_FILE))? {
         let path = folder.join(V2_FILE);
         let bytes = read(&path, false)?;
+        // After publication but before the final directory sync, only the
+        // exact envelope recorded by the pending marker can be selected.
+        let marker_path = folder.join(ACTIVE_MARKER_FILE);
+        if present(&marker_path)? {
+            let marker = read(&marker_path, false)?;
+            if marker != b"2\n" && marker != pending_marker(&bytes) {
+                return Err(invalid("v2 activation marker does not match the published store; restore the matching v2 file before using a profile"));
+            }
+        }
         let wire: VersionedConfig = decode(&path, &bytes)?;
         if wire.schema_version != VERSION {
             return Err(invalid(
@@ -227,34 +475,77 @@ pub(crate) fn load(folder: &Path) -> CliTypedResult<CliConfig> {
             eprintln!("Warning: legacy config appeared after profile upgrade. profiles-v2.yaml is authoritative; legacy edits have not been imported.");
         }
         (
-            CliConfig {
-                profiles: wire.profiles,
-                storage: None,
-            },
+            wire.profiles,
             Format::V2 {
                 legacy_snapshot: wire.legacy_snapshot,
             },
-            HashValue::sha3_256_of(&bytes),
+            bytes,
         )
+    } else if present(&folder.join(PREPARED_FILE))? {
+        return Err(invalid(
+            "interrupted v2 store publication; run aptos config upgrade-profiles to finish it",
+        ));
     } else if v2_activated(folder)? {
         return Err(invalid("profiles-v2.yaml is missing after upgrade; restore the v2 store, do not fall back to legacy"));
     } else if let Some(file) = legacy_file(folder)? {
         let path = folder.join(file.name());
         let bytes = read(&path, true)?;
-        let config = decode(&path, &bytes)?;
-        (config, Format::Legacy(file), HashValue::sha3_256_of(&bytes))
+        let wire: LegacyConfig = decode(&path, &bytes)?;
+        unknown_root = !wire.extra.is_empty();
+        (wire.profiles, Format::Legacy(file), bytes)
     } else {
         return Err(CliError::ConfigNotFoundError(
             folder.join(LEGACY_YAML).display().to_string(),
         ));
     };
-    validate(&config, matches!(format, Format::V2 { .. }))?;
-    config.storage = Some(StorageSnapshot {
-        folder: folder.to_path_buf(),
-        format,
-        digest,
+    let digest = HashValue::sha3_256_of(&bytes);
+    let mut invalid_entries = BTreeSet::new();
+    let mut unknown_profiles = BTreeSet::new();
+    let profiles = entries.map(|names| {
+        let read_entries = |select| {
+            ReadEntries {
+                select,
+                legacy: matches!(format, Format::Legacy(_)),
+            }
+            .deserialize(serde_yaml::Deserializer::from_slice(&bytes))
+        };
+        // The normal case parses all profiles in a single pass. An unknown
+        // signer or malformed key must not prevent recovery of healthy siblings.
+        if let Ok((entries, extra)) = read_entries(None) {
+            unknown_profiles = extra;
+            return entries;
+        }
+        let mut entries = BTreeMap::new();
+        for name in names.keys() {
+            match read_entries(Some(name)) {
+                Ok((mut one, mut extra)) => {
+                    entries.append(&mut one);
+                    unknown_profiles.append(&mut extra);
+                },
+                Err(_) => {
+                    eprintln!(
+                        "Warning: profile {name:?} could not be decoded; it remains on disk."
+                    );
+                    invalid_entries.insert(name.clone());
+                },
+            }
+        }
+        entries
     });
-    Ok(config)
+    if unknown_root || !unknown_profiles.is_empty() {
+        eprintln!("Warning: unrecognized fields in legacy configuration; reads are supported, normal writes and upgrades are blocked to prevent data loss.");
+    }
+    Ok(CliConfig {
+        profiles,
+        storage: Some(StorageSnapshot {
+            folder: folder.to_path_buf(),
+            format,
+            digest,
+            invalid_entries,
+            unknown_root,
+            unknown_profiles,
+        }),
+    })
 }
 
 fn encode_v2(config: &CliConfig, origin: &Option<LegacySnapshot>) -> CliTypedResult<Vec<u8>> {
@@ -357,10 +648,115 @@ fn ensure_ignored(folder: &Path) -> CliTypedResult<()> {
     atomic_write(&path, &bytes, false, false)
 }
 
+fn sync_dir(folder: &Path) -> CliTypedResult<()> {
+    #[cfg(unix)]
+    File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| io_error(folder, e))?;
+    Ok(())
+}
+
+// Stage a complete owner-only envelope, then durably prevent legacy fallback
+// BEFORE publishing it. On restart the staged file is never silently treated
+// as the active configuration. upgrade-profiles can finish the interrupted save.
+fn activate(folder: &Path, bytes: &[u8]) -> CliTypedResult<()> {
+    if present(&folder.join(V2_FILE))?
+        || v2_activated(folder)?
+        || present(&folder.join(PREPARED_FILE))?
+    {
+        return Err(invalid(
+            "profile activation state changed; reload before saving",
+        ));
+    }
+    atomic_write(&folder.join(PREPARED_FILE), bytes, true, false)?;
+    finish_activation(folder, |_| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivationStep {
+    MarkerSynced,
+    Published,
+}
+
+// Caller holds the store lock. A rename within this directory consumes the
+// staged credential file rather than leaving a second plaintext snapshot.
+fn finish_activation(
+    folder: &Path,
+    checkpoint: impl Fn(ActivationStep) -> CliTypedResult<()>,
+) -> CliTypedResult<()> {
+    let staged = folder.join(PREPARED_FILE);
+    let bytes = read(&staged, false)?;
+    let wire: VersionedConfig = decode(&staged, &bytes)?;
+    if wire.schema_version != VERSION || present(&folder.join(V2_FILE))? {
+        return Err(invalid(
+            "cannot reconcile staged v2 store with existing profile state",
+        ));
+    }
+    // A crash may leave the staged file but no digest-bound marker.
+    // Validate its full typed content before creating that marker, not
+    // merely the untyped envelope. Never activate a malformed candidate.
+    if wire.profiles.is_some() {
+        let (entries, _) = ReadEntries {
+            select: None,
+            legacy: false,
+        }
+        .deserialize(serde_yaml::Deserializer::from_slice(&bytes))
+        .map_err(|_| {
+            invalid("staged v2 store contains an invalid profile; no activation performed")
+        })?;
+        for (name, profile) in entries {
+            validate_entry(&name, &profile, true)?;
+        }
+    }
+    match (&wire.legacy_snapshot, legacy_file(folder)?) {
+        (Some(origin), Some(actual))
+            if origin.file == actual
+                && origin.sha3_256
+                    == HashValue::sha3_256_of(&read(&folder.join(actual.name()), true)?) => {},
+        (None, None) => {},
+        _ => {
+            return Err(invalid(
+                "legacy state changed during v2 publication; staged profile was not activated",
+            ))
+        },
+    }
+    let marker = folder.join(ACTIVE_MARKER_FILE);
+    let expected = pending_marker(&bytes);
+    if present(&marker)? {
+        if read(&marker, false)? != expected {
+            return Err(invalid(
+                "pending v2 store does not match activation marker; do not restore stale data",
+            ));
+        }
+    } else {
+        atomic_write(&marker, &expected, true, false)?;
+    }
+    sync_dir(folder)?;
+    checkpoint(ActivationStep::MarkerSynced)?;
+    fs::rename(&staged, folder.join(V2_FILE)).map_err(|e| io_error(&staged, e))?;
+    checkpoint(ActivationStep::Published)?;
+    sync_dir(folder)?;
+    mark_v2_active(folder)
+}
+
+fn pending_marker(bytes: &[u8]) -> Vec<u8> {
+    format!("pending-v2 {}\n", HashValue::sha3_256_of(bytes)).into_bytes()
+}
+
 fn mark_v2_active(folder: &Path) -> CliTypedResult<()> {
     let path = folder.join(ACTIVE_MARKER_FILE);
     if present(&path)? {
-        return Ok(());
+        let marker = read(&path, false)?;
+        if marker == b"2\n" {
+            return Ok(());
+        }
+        if marker != pending_marker(&read(&folder.join(V2_FILE), false)?) {
+            return Err(invalid(
+                "v2 activation marker does not match the published store",
+            ));
+        }
+        sync_dir(folder)?;
+        return atomic_write(&path, b"2\n", false, false);
     }
     atomic_write(&path, b"2\n", true, false)
 }
@@ -421,11 +817,7 @@ fn atomic_write_with(
             .persist(&target)
             .map_err(|e| io_error(&target, e.error))?;
     }
-    #[cfg(unix)]
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| io_error(parent, e))?;
-    Ok(())
+    sync_dir(parent)
 }
 
 fn check_snapshot(folder: &Path, snapshot: &StorageSnapshot) -> CliTypedResult<()> {
@@ -441,6 +833,83 @@ fn check_snapshot(folder: &Path, snapshot: &StorageSnapshot) -> CliTypedResult<(
         ));
     }
     Ok(())
+}
+
+/// Test the actual proposed format and destination without publishing the new
+/// account before a chain operation. Disk space/permissions can still change.
+pub(crate) fn preflight(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
+    let _lock = lock(folder)?;
+    let snapshot = config
+        .storage
+        .as_ref()
+        .ok_or_else(|| invalid("load the profile store before rotation"))?;
+    check_snapshot(folder, snapshot)?;
+    let (path, bytes, allow_symlink) = match &snapshot.format {
+        Format::Legacy(file) if !requires_v2(config) => {
+            validate(config, false)?;
+            (folder.join(file.name()), encode_legacy(config)?, true)
+        },
+        Format::Legacy(file) => {
+            validate(config, true)?;
+            if present(&folder.join(PREPARED_FILE))? || v2_activated(folder)? {
+                return Err(invalid(
+                    "incomplete profile store activation; resolve it before rotating",
+                ));
+            }
+            let origin = Some(LegacySnapshot {
+                file: *file,
+                sha3_256: snapshot.digest,
+            });
+            (folder.join(V2_FILE), encode_v2(config, &origin)?, false)
+        },
+        Format::V2 { legacy_snapshot } => {
+            validate(config, true)?;
+            mark_v2_active(folder)?;
+            (
+                folder.join(V2_FILE),
+                encode_v2(config, legacy_snapshot)?,
+                false,
+            )
+        },
+    };
+    let target = if allow_symlink {
+        fs::canonicalize(&path).map_err(|e| io_error(&path, e))?
+    } else {
+        path
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid("profile store must have a parent"))?;
+    let mut probe = tempfile::tempfile_in(parent).map_err(|e| io_error(parent, e))?;
+    probe
+        .write_all(&bytes)
+        .and_then(|()| probe.sync_all())
+        .map_err(|e| io_error(parent, e))?;
+    sync_dir(parent)
+}
+
+pub(crate) fn confirm_save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
+    let _lock = lock(folder)?;
+    let snapshot = config
+        .storage
+        .as_ref()
+        .ok_or_else(|| invalid("no saved profile to confirm"))?;
+    check_snapshot(folder, snapshot)?;
+    match &snapshot.format {
+        Format::V2 { .. } => mark_v2_active(folder)?,
+        Format::Legacy(file) => {
+            // A legacy symlink is written by renaming in the canonical
+            // target's directory. Its fsync (not only .aptos/) must be
+            // retried before a rotation recovery can discard its journal.
+            let path = folder.join(file.name());
+            let target = fs::canonicalize(&path).map_err(|e| io_error(&path, e))?;
+            let parent = target
+                .parent()
+                .ok_or_else(|| invalid("profile store must have a parent"))?;
+            sync_dir(parent)?;
+        },
+    }
+    sync_dir(folder)
 }
 
 pub(crate) fn save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
@@ -460,9 +929,8 @@ pub(crate) fn save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
                     });
                     let bytes = encode_v2(config, &origin)?;
                     check_snapshot(folder, snapshot)?;
-                    atomic_write(&folder.join(V2_FILE), &bytes, true, false)?;
-                    mark_v2_active(folder)?;
-                    eprintln!("Profile uses new authentication. Saved to profiles-v2.yaml; the legacy file is unchanged.");
+                    activate(folder, &bytes)?;
+                    eprintln!("Profile uses new authentication. Saved to profiles-v2.yaml. The unchanged legacy snapshot may still contain plaintext private keys; use aptos config cleanup-legacy-snapshot when older CLIs are no longer needed.");
                     Ok(())
                 },
                 Format::Legacy(file) => {
@@ -476,13 +944,13 @@ pub(crate) fn save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
                 },
                 Format::V2 { legacy_snapshot } => {
                     validate(config, true)?;
+                    mark_v2_active(folder)?;
                     atomic_write(
                         &folder.join(V2_FILE),
                         &encode_v2(config, legacy_snapshot)?,
                         false,
                         false,
-                    )?;
-                    mark_v2_active(folder)
+                    )
                 },
             }
         },
@@ -494,13 +962,7 @@ pub(crate) fn save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
             }
             if requires_v2(config) {
                 validate(config, true)?;
-                atomic_write(
-                    &folder.join(V2_FILE),
-                    &encode_v2(config, &None)?,
-                    true,
-                    false,
-                )?;
-                mark_v2_active(folder)?;
+                activate(folder, &encode_v2(config, &None)?)?;
                 eprintln!("Profile uses new authentication. Saved to profiles-v2.yaml.");
                 Ok(())
             } else {
@@ -516,11 +978,133 @@ pub(crate) fn save(config: &CliConfig, folder: &Path) -> CliTypedResult<()> {
     }
 }
 
+/// Remove only requested names. A structurally unrecognized entry is deletable
+/// without loading any credentials from it. Never discard a different bad entry:
+/// the caller may name more than one entry explicitly to repair such a store.
+pub(crate) fn delete_profiles(folder: &Path, names: &[String]) -> CliTypedResult<String> {
+    if names.is_empty() {
+        return Err(invalid("provide at least one profile name"));
+    }
+    let mut config = load(folder)?;
+    if let Some(name) = names.iter().find(|name| !contains(&config, name)) {
+        return Err(named_error(name, "no such profile"));
+    }
+    let storage = config
+        .storage
+        .as_mut()
+        .expect("loaded store has a snapshot");
+    let legacy = matches!(storage.format, Format::V2 { .. })
+        && (legacy_file(folder)?.is_some() || present(&folder.join(CLEANUP_FILE))?);
+    for name in names {
+        if let Some(profiles) = &mut config.profiles {
+            profiles.remove(name);
+        }
+        storage.invalid_entries.remove(name);
+        storage.unknown_profiles.remove(name);
+    }
+    save(&config, folder)?;
+    let mut message = format!("Deleted profile {}", names.join(", "));
+    if legacy {
+        message.push_str(" from profiles-v2.yaml only. The old CLI snapshot (including any interrupted cleanup copy) may still contain its plaintext private key. To retire the entire old snapshot or resume interrupted cleanup, use aptos config cleanup-legacy-snapshot.");
+    }
+    Ok(message)
+}
+
+/// Explicitly retire the entire historical snapshot. Under the cooperating
+/// writer lock, move it out of the old CLI's path, verify the moved bytes again
+/// before deletion, and never follow a symlink. A new/edited file is never
+/// unlinked; an interrupted cleanup can resume after verifying its digest.
+pub(crate) fn cleanup_legacy_snapshot(folder: &Path) -> CliTypedResult<String> {
+    let _lock = lock(folder)?;
+    let config = load(folder)?;
+    let snapshot = config
+        .storage
+        .as_ref()
+        .expect("loaded store has a snapshot");
+    let origin = match &snapshot.format {
+        Format::V2 {
+            legacy_snapshot: Some(origin),
+        } => origin,
+        Format::V2 {
+            legacy_snapshot: None,
+        } => return Err(invalid("no tracked legacy snapshot; no file removed")),
+        Format::Legacy(_) => {
+            return Err(invalid(
+                "upgrade and verify the v2 store before retiring the legacy snapshot",
+            ))
+        },
+    };
+    // Do not delete anyone's only usable copy when the new store is broken.
+    validate(&config, true)?;
+    mark_v2_active(folder)?;
+    sync_dir(folder)?;
+    let final_path = folder.join(origin.file.name());
+    let alternate = folder.join(match origin.file {
+        LegacyFile::ConfigYaml => LEGACY_YML,
+        LegacyFile::ConfigYml => LEGACY_YAML,
+    });
+    let held = folder.join(CLEANUP_FILE);
+    if present(&alternate)? {
+        return Err(invalid(
+            "another legacy config file is present; no file removed",
+        ));
+    }
+    if present(&held)? && present(&final_path)? {
+        return Err(invalid(
+            "both a legacy file and a cleanup copy exist; inspect them before continuing",
+        ));
+    }
+    let verify = |path: &Path| -> CliTypedResult<()> {
+        if HashValue::sha3_256_of(&read(path, false)?) != origin.sha3_256 {
+            return Err(invalid(
+                "legacy snapshot changed after upgrade; no data was deleted",
+            ));
+        }
+        Ok(())
+    };
+    if present(&final_path)? {
+        verify(&final_path)?;
+        fs::rename(&final_path, &held).map_err(|e| io_error(&final_path, e))?;
+        sync_dir(folder)?;
+    }
+    if present(&held)? {
+        if let Err(err) = verify(&held) {
+            // Do not clobber a concurrently recreated legacy path. If another
+            // writer raced the rename, its bytes remain in the cleanup copy.
+            return Err(invalid(&format!(
+                "{err}; inspect {} before continuing",
+                held.display()
+            )));
+        }
+        if present(&final_path)? {
+            return Err(invalid(
+                "legacy file was recreated during cleanup; no staged bytes removed",
+            ));
+        }
+        fs::remove_file(&held).map_err(|e| io_error(&held, e))?;
+        sync_dir(folder)?;
+    }
+    // If the process stopped after unlink but before updating the v2 envelope,
+    // both legacy paths are absent; it is safe to finish this step on retry.
+    check_snapshot(folder, snapshot)?;
+    atomic_write(
+        &folder.join(V2_FILE),
+        &encode_v2(&config, &None)?,
+        false,
+        false,
+    )?;
+    Ok("Retired the tracked legacy snapshot. Older CLI versions no longer have those profiles. Filesystem backups or other copies are not erased.".into())
+}
+
 /// Only one atomic new-file publication. No legacy file is rewritten, moved or
 /// deleted, and no transaction is signed or submitted. Legacy entries retain their
 /// fields so existing regular CLI commands keep working after storage conversion.
 pub(crate) fn upgrade(folder: &Path) -> CliTypedResult<bool> {
     let _lock = lock(folder)?;
+    if present(&folder.join(PREPARED_FILE))? {
+        finish_activation(folder, |_| Ok(()))?;
+        return Ok(true);
+    }
     let config = load(folder)?;
     let snapshot = config
         .storage
@@ -540,8 +1124,7 @@ pub(crate) fn upgrade(folder: &Path) -> CliTypedResult<bool> {
             let bytes = encode_v2(&config, &origin)?;
             // Re-read the legacy snapshot immediately before publication.
             check_snapshot(folder, snapshot)?;
-            atomic_write(&folder.join(V2_FILE), &bytes, true, false)?;
-            mark_v2_active(folder)?;
+            activate(folder, &bytes)?;
             Ok(true)
         },
     }
@@ -666,6 +1249,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_prototype_fields_are_never_silently_downgraded() {
+        let dir = setup(LEGACY_YAML);
+        let folder = dir.path();
+        let path = folder.join(LEGACY_YAML);
+        let mut config = load(folder).unwrap();
+        config
+            .profiles
+            .as_mut()
+            .unwrap()
+            .insert("prototype".into(), explicit_hybrid());
+        let original = serde_yaml::to_string(&config).unwrap();
+        fs::write(&path, &original).unwrap();
+        let mut loaded = load(folder).unwrap();
+        let explicit = loaded.take_profile("prototype").unwrap().unwrap();
+        assert!(explicit.authentication.is_some());
+        assert!(explicit.private_key.is_none());
+
+        // The old reader would ignore authentication, accepting an
+        // otherwise usable legacy-shaped entry. This reader must not.
+        let mut unsupported = original.clone();
+        let index = unsupported.find("profiles:").unwrap() + "profiles:".len();
+        unsupported.insert_str(
+            index,
+            "\n  unknown: {account: '0x10', authentication: {type: future_algorithm}}",
+        );
+        fs::write(&path, &unsupported).unwrap();
+        let mut loaded = load(folder).unwrap();
+        assert!(loaded.take_profile("default").unwrap().is_some());
+        assert!(loaded.take_profile("unknown").is_err());
+        assert!(upgrade(folder).is_err());
+        assert_eq!(fs::read(&path).unwrap(), unsupported.as_bytes());
+        assert!(!folder.join(V2_FILE).exists());
+
+        fs::write(&path, &original).unwrap();
+        assert!(upgrade(folder).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        assert!(load(folder)
+            .unwrap()
+            .take_profile("prototype")
+            .unwrap()
+            .unwrap()
+            .authentication
+            .is_some());
+    }
+
+    #[test]
     fn standalone_pq_keys_never_poison_legacy_even_on_fresh_init() {
         use crate::AccountPrivateKey;
         let mut generator = aptos_keygen::KeyGen::from_seed([37; 32]);
@@ -673,15 +1302,16 @@ mod tests {
             AccountPrivateKey::SlhDsaSha2_128s(generator.generate_slh_dsa_sha2_128s_private_key());
         let pk = pq.public_key();
         let mut config = CliConfig::default();
-        config.profiles.as_mut().unwrap().insert(
-            "pq".into(),
-            ProfileConfig {
+        config
+            .profiles
+            .as_mut()
+            .unwrap()
+            .insert("pq".into(), ProfileConfig {
                 account: Some(pk.account_address()),
                 public_key: Some(pk),
                 private_key: Some(pq),
                 ..ProfileConfig::default()
-            },
-        );
+            });
         let fresh = tempfile::tempdir().unwrap();
         save(&config, fresh.path()).unwrap();
         assert!(fresh.path().join(V2_FILE).is_file());
@@ -703,6 +1333,232 @@ mod tests {
             .profiles
             .unwrap()
             .contains_key("pq"));
+    }
+
+    #[test]
+    fn legacy_unknown_metadata_read_only_does_not_reinterpret_scalar_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEGACY_YAML);
+        // 0x10 is a string when decoding AccountAddress but a number for a
+        // generic YAML value. Never canonicalize through that numeric Value.
+        let original = "owner_extension: test-only\nprofiles:\n  good: {account: 0x10, public_key: null, future_field: sentinel}\n";
+        fs::write(&path, original).unwrap();
+        let mut config = load(dir.path()).unwrap();
+        let profile = config.take_profile("good").unwrap().unwrap();
+        assert_eq!(
+            profile.account.unwrap(),
+            aptos_types::account_address::AccountAddress::from_hex_literal("0x10").unwrap()
+        );
+        assert!(save(&config, dir.path()).is_err());
+        assert!(upgrade(dir.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn unreadable_entries_and_invalid_bindings_do_not_poison_siblings() {
+        let dir = setup(LEGACY_YAML);
+        let folder = dir.path();
+        upgrade(folder).unwrap();
+        let original = fs::read(folder.join(LEGACY_YAML)).unwrap();
+        let mut doc: String = fs::read_to_string(folder.join(V2_FILE)).unwrap();
+        let i = doc.find("profiles:").unwrap() + "profiles:".len();
+        doc.insert_str(i,"\n  bad_key: { private_key: BAD_TEST_SECRET_MUST_NOT_BE_LOGGED }\n  bad_scheme: { authentication: { type: future_algorithm } }\n  bad_binding: { signers: [{public_key_index: 0, source: {type: external_signer, reference: example}}] }");
+        fs::write(folder.join(V2_FILE), &doc).unwrap();
+        let mut config = load(folder).unwrap();
+        assert!(config.take_profile("default").unwrap().is_some());
+        for name in ["bad_key", "bad_scheme", "bad_binding"] {
+            assert!(config.contains_profile(name));
+            let err = config.take_profile(name).unwrap_err().to_string();
+            assert!(err.contains(name));
+            assert!(!err.contains("BAD_TEST_SECRET"));
+        }
+        assert!(save(&config, folder).is_err());
+        assert!(delete_profiles(folder, &["bad_key".into()]).is_err());
+        assert_eq!(fs::read(folder.join(V2_FILE)).unwrap(), doc.as_bytes());
+        assert!(delete_profiles(folder, &[
+            "bad_key".into(),
+            "bad_scheme".into(),
+            "bad_binding".into()
+        ])
+        .unwrap()
+        .contains("snapshot"));
+        let mut recovered = load(folder).unwrap();
+        assert!(recovered.take_profile("default").unwrap().is_some());
+        assert!(!recovered.contains_profile("bad_key"));
+        assert_eq!(fs::read(folder.join(LEGACY_YAML)).unwrap(), original);
+    }
+
+    #[test]
+    fn preflight_checks_entire_upgrade_before_a_rotation_can_be_submitted() {
+        let dir = setup(LEGACY_YAML);
+        let folder = dir.path();
+        let mismatched = LEGACY.replace(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        );
+        fs::write(folder.join(LEGACY_YAML), &mismatched).unwrap();
+        let mut config = load(folder).unwrap();
+        config
+            .profiles
+            .as_mut()
+            .unwrap()
+            .insert("new".into(), explicit_hybrid());
+        assert!(config
+            .preflight_save()
+            .unwrap_err()
+            .to_string()
+            .contains("default"));
+        assert!(!folder.join(V2_FILE).exists());
+        assert!(!folder.join(PREPARED_FILE).exists());
+        fs::write(folder.join(LEGACY_YAML), LEGACY).unwrap();
+        let mut candidate = load(folder).unwrap();
+        candidate
+            .profiles
+            .as_mut()
+            .unwrap()
+            .insert("new".into(), explicit_hybrid());
+        candidate.preflight_save().unwrap();
+        assert!(!folder.join(V2_FILE).exists());
+        assert_eq!(
+            fs::read(folder.join(LEGACY_YAML)).unwrap(),
+            LEGACY.as_bytes()
+        );
+        // The proof of preflight is not a lease. A concurrent new name, even
+        // after a successful preflight, must not be overwritten at commit.
+        let mut competing = load(folder).unwrap();
+        rename(&mut competing, "watch", "new");
+        save(&competing, folder).unwrap();
+        assert!(candidate.save().is_err());
+        assert!(load(folder)
+            .unwrap()
+            .take_profile("new")
+            .unwrap()
+            .unwrap()
+            .authentication
+            .is_none());
+    }
+
+    #[test]
+    fn malformed_stage_without_marker_is_not_activated() {
+        for malformed in [
+            "{authentication: {type: future_algorithm}}",
+            "{signers: [{public_key_index: 0, source: {type: external_signer, reference: example}}]}",
+        ] {
+            let dir = setup(LEGACY_YML);
+            let folder = dir.path();
+            let config = load(folder).unwrap();
+            let bytes = encode_v2(
+                &config,
+                &Some(LegacySnapshot {
+                    file: LegacyFile::ConfigYml,
+                    sha3_256: config.storage.as_ref().unwrap().digest,
+                }),
+            ).unwrap();
+            let mut staged = String::from_utf8(bytes).unwrap();
+            let index = staged.find("profiles:").unwrap() + "profiles:".len();
+            staged.insert_str(index, &format!("\n  invalid: {malformed}"));
+            atomic_write(&folder.join(PREPARED_FILE), staged.as_bytes(), true, false).unwrap();
+            assert!(upgrade(folder).is_err());
+            assert!(!folder.join(ACTIVE_MARKER_FILE).exists());
+            assert!(!folder.join(V2_FILE).exists());
+            assert!(load(folder).is_err());
+            assert_eq!(fs::read(folder.join(PREPARED_FILE)).unwrap(), staged.as_bytes());
+            assert_eq!(fs::read(folder.join(LEGACY_YML)).unwrap(), LEGACY.as_bytes());
+        }
+    }
+
+    #[test]
+    fn interrupted_activation_fails_closed_and_can_resume_without_changing_keys() {
+        for failure in [ActivationStep::MarkerSynced, ActivationStep::Published] {
+            let dir = setup(LEGACY_YML);
+            let folder = dir.path();
+            let config = load(folder).unwrap();
+            let snap = config.storage.as_ref().unwrap();
+            let bytes = encode_v2(
+                &config,
+                &Some(LegacySnapshot {
+                    file: LegacyFile::ConfigYml,
+                    sha3_256: snap.digest,
+                }),
+            )
+            .unwrap();
+            atomic_write(&folder.join(PREPARED_FILE), &bytes, true, false).unwrap();
+            assert!(finish_activation(folder, |step| if step == failure {
+                Err(invalid("injected storage failure"))
+            } else {
+                Ok(())
+            })
+            .is_err());
+            assert!(folder.join(ACTIVE_MARKER_FILE).is_file());
+            if failure == ActivationStep::MarkerSynced {
+                assert!(load(folder).is_err()); // never use the old snapshot
+                assert!(upgrade(folder).unwrap());
+            } else {
+                // An independently changed but still valid envelope cannot be
+                // selected, nor can the legacy profile silently replace it.
+                let path = folder.join(V2_FILE);
+                let mut other = bytes.clone();
+                other.extend_from_slice(b"\n# different store\n");
+                fs::write(&path, &other).unwrap();
+                assert!(load(folder).is_err());
+                assert!(upgrade(folder).is_err());
+                assert_eq!(fs::read(&path).unwrap(), other);
+                fs::write(&path, &bytes).unwrap();
+                // A save error after publication does NOT imply absence.
+                load(folder).unwrap().confirm_save().unwrap();
+            }
+            assert_eq!(fs::read(folder.join(ACTIVE_MARKER_FILE)).unwrap(), b"2\n");
+            assert_eq!(
+                fs::read(folder.join(LEGACY_YML)).unwrap(),
+                LEGACY.as_bytes()
+            );
+            assert_eq!(fs::read(folder.join(V2_FILE)).unwrap(), bytes);
+            assert!(!folder.join(PREPARED_FILE).exists());
+            fs::remove_file(folder.join(V2_FILE)).unwrap();
+            assert!(load(folder).is_err());
+        }
+    }
+
+    #[test]
+    fn cleanup_is_explicit_and_never_deletes_changed_or_untracked_legacy_data() {
+        let dir = setup(LEGACY_YAML);
+        let folder = dir.path();
+        upgrade(folder).unwrap();
+        let msg = delete_profiles(folder, &["default".into()]).unwrap();
+        assert!(msg.contains("plaintext private key"));
+        assert_eq!(
+            fs::read(folder.join(LEGACY_YAML)).unwrap(),
+            LEGACY.as_bytes()
+        );
+        fs::write(folder.join(LEGACY_YAML), "# independently updated").unwrap();
+        assert!(cleanup_legacy_snapshot(folder).is_err());
+        assert_eq!(
+            fs::read(folder.join(LEGACY_YAML)).unwrap(),
+            b"# independently updated"
+        );
+        fs::write(folder.join(LEGACY_YAML), LEGACY).unwrap();
+        fs::write(folder.join(LEGACY_YML), "independent alternate").unwrap();
+        assert!(cleanup_legacy_snapshot(folder).is_err());
+        fs::remove_file(folder.join(LEGACY_YML)).unwrap();
+        // Simulate interruption just after moving the snapshot out of the path.
+        fs::rename(folder.join(LEGACY_YAML), folder.join(CLEANUP_FILE)).unwrap();
+        let message = delete_profiles(folder, &["ledger".into()]).unwrap();
+        assert!(message.contains("plaintext private key"));
+        assert!(message.contains("resume interrupted cleanup"));
+        assert_eq!(
+            fs::read(folder.join(CLEANUP_FILE)).unwrap(),
+            LEGACY.as_bytes(),
+        );
+        assert!(!folder.join(LEGACY_YAML).exists());
+        cleanup_legacy_snapshot(folder).unwrap();
+        assert!(!folder.join(CLEANUP_FILE).exists());
+        assert!(!folder.join(LEGACY_YAML).exists());
+        let mut saved = load(folder).unwrap();
+        assert!(!saved.contains_profile("default"));
+        assert!(saved.take_profile("watch").unwrap().is_some());
+        assert!(cleanup_legacy_snapshot(folder).is_err());
+        fs::remove_file(folder.join(V2_FILE)).unwrap();
+        assert!(load(folder).is_err());
     }
 
     #[test]
@@ -822,14 +1678,17 @@ mod tests {
     fn credentials_owner_only_symlink_preserved_and_custom_gitignore_safe() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path();
-        let target = folder.join("linked-config");
+        let store = dir.path().join("active");
+        let folder = store.as_path();
+        fs::create_dir(folder).unwrap();
+        let target = dir.path().join("linked-config");
         fs::write(&target, LEGACY).unwrap();
         symlink(&target, folder.join(LEGACY_YAML)).unwrap();
         fs::write(folder.join(GIT_IGNORE), "!*\nother-file\n").unwrap();
         let mut config = load(folder).unwrap();
         rename(&mut config, "default", "renamed");
         save(&config, folder).unwrap();
+        load(folder).unwrap().confirm_save().unwrap();
         assert!(fs::symlink_metadata(folder.join(LEGACY_YAML))
             .unwrap()
             .file_type()
@@ -1005,7 +1864,10 @@ mod tests {
             .unwrap()
             .contains("already"));
         let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents).unwrap();
-        assert_eq!(config.storage.as_ref().unwrap().folder, folder);
+        assert_eq!(
+            fs::canonicalize(&config.storage.as_ref().unwrap().folder).unwrap(),
+            fs::canonicalize(folder).unwrap()
+        );
         rename(&mut config, "default", "renamed_from_child");
         config.save().unwrap();
     }

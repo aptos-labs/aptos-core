@@ -37,14 +37,10 @@ pub enum ReplayProtectionType {
 
 impl Display for ReplayProtectionType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                ReplayProtectionType::Nonce => "nonce",
-                ReplayProtectionType::Seqnum => "seqnum",
-            }
-        )
+        write!(f, "{}", match self {
+            ReplayProtectionType::Nonce => "nonce",
+            ReplayProtectionType::Seqnum => "seqnum",
+        })
     }
 }
 
@@ -420,9 +416,11 @@ impl ResolvedAccount {
     pub fn address(&self) -> AccountAddress {
         self.address
     }
+
     pub fn signing_plan(&self) -> CliTypedResult<SigningPlan<'_>> {
         self.profile.signing_plan(self.address)
     }
+
     pub fn rest_client(&self, options: &RestOptions) -> CliTypedResult<Client> {
         let url = options.url.clone().map(Ok).unwrap_or_else(|| {
             let url = self.profile.rest_url.as_deref().ok_or_else(|| {
@@ -435,6 +433,7 @@ impl ResolvedAccount {
         })?;
         options.client_from_url(url)
     }
+
     pub fn network(&self, options: &RestOptions) -> Option<Network> {
         if options.url.is_none() {
             if let Some(network) = self.profile.network {
@@ -508,10 +507,15 @@ impl PrivateKeyInputOptions {
         // Explicit raw key plus explicit endpoint or session is self-contained.
         // Historically these flags worked without an initialized profile.
         let independent = cli_key.is_some() && allow_missing_profile;
+        if independent && profile_options.profile_name().is_none() {
+            // The caller supplied the identity and execution endpoint (or
+            // session). Do not depend on an unrelated implicit default.
+            return Self::resolve_loaded_account(cli_key, None, false, sender);
+        }
         let profile = match CliConfig::load(ConfigSearchMode::CurrentDirAndParents) {
             Ok(mut config) => {
                 let name = profile_options.profile_name().unwrap_or(DEFAULT_PROFILE);
-                let selected = config.remove_profile(name);
+                let selected = config.take_profile(name)?;
                 if selected.is_none() && profile_options.profile_name().is_some() && !independent {
                     return Err(CliError::CommandArgumentError(format!(
                         "Profile {name} not found"
@@ -880,6 +884,7 @@ impl RestOptions {
     pub fn client(&self, profile: &ProfileOptions) -> CliTypedResult<Client> {
         self.client_from_url(self.url(profile)?)
     }
+
     fn client_from_url(&self, url: reqwest::Url) -> CliTypedResult<Client> {
         let mut client = Client::builder(AptosBaseUrl::Custom(url))
             .timeout(Duration::from_secs(self.connection_timeout_secs))
@@ -1436,15 +1441,17 @@ mod resolved_account_tests {
     #[test]
     #[ignore = "subprocess helper; run by direct_key_and_url_without_config"]
     fn direct_key_child() {
-        for extra in [vec![], vec!["--profile", "missing"]] {
+        const KEY: &str =
+            "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let check = |extra: &[&str]| {
             let mut args = vec![
                 "txn",
                 "--private-key",
-                "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                KEY,
                 "--url",
                 "https://example.invalid/v1",
             ];
-            args.extend(extra);
+            args.extend_from_slice(extra);
             let options = TransactionOptions::try_parse_from(args).unwrap();
             let account = options.resolve_account().unwrap();
             let signer = account.signing_plan().unwrap();
@@ -1466,7 +1473,60 @@ mod resolved_account_tests {
                     .host_str(),
                 Some("example.invalid")
             );
+        };
+        check(&[]);
+        check(&["--profile", "missing"]);
+
+        fs::create_dir_all(".aptos").unwrap();
+        // Use two independently valid public test keys in a mismatched pair,
+        // so this exercises semantic validation, not just a malformed YAML.
+        fs::write(
+            ".aptos/config.yaml",
+            format!(
+                r#"profiles:
+  default:
+    private_key: "{KEY}"
+    public_key: "ed25519-pub-0x3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    account: "0x88"
+    rest_url: "https://unrelated.example.invalid/v1"
+"#
+            ),
+        )
+        .unwrap();
+        let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents).unwrap();
+        assert!(config.contains_profile("default"));
+        assert!(config.take_profile("default").is_err());
+        check(&[]);
+        // Explicitly selecting the bad profile still fails, even when
+        // the command gives both overrides. Without an endpoint the
+        // unnamed command also still depends on the stored default.
+        for args in [
+            vec![
+                "txn",
+                "--private-key",
+                KEY,
+                "--profile",
+                "default",
+                "--url",
+                "https://example.invalid/v1",
+            ],
+            vec!["txn", "--private-key", KEY],
+        ] {
+            let options = TransactionOptions::try_parse_from(args).unwrap();
+            assert!(options
+                .resolve_account()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("default"));
         }
+
+        fs::write(
+            ".aptos/config.yaml",
+            "profiles:\n  default: {private_key: invalid_test_key}\n",
+        )
+        .unwrap();
+        check(&[]);
     }
 
     #[test]

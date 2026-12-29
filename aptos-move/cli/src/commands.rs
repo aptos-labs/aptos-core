@@ -246,30 +246,24 @@ impl FrameworkPackageArgs {
         // Add the framework dependency if it's provided
         let mut dependencies = BTreeMap::new();
         if let Some(ref path) = self.framework_local_dir {
-            dependencies.insert(
-                APTOS_FRAMEWORK.to_string(),
-                Dependency {
-                    local: Some(path.display().to_string()),
-                    git: None,
-                    rev: None,
-                    subdir: None,
-                    aptos: None,
-                    address: None,
-                },
-            );
+            dependencies.insert(APTOS_FRAMEWORK.to_string(), Dependency {
+                local: Some(path.display().to_string()),
+                git: None,
+                rev: None,
+                subdir: None,
+                aptos: None,
+                address: None,
+            });
         } else {
             let git_rev = self.framework_git_rev.as_deref().unwrap_or(DEFAULT_BRANCH);
-            dependencies.insert(
-                APTOS_FRAMEWORK.to_string(),
-                Dependency {
-                    local: None,
-                    git: Some(APTOS_GIT_PATH.to_string()),
-                    rev: Some(git_rev.to_string()),
-                    subdir: Some(SUBDIR_PATH.to_string()),
-                    aptos: None,
-                    address: None,
-                },
-            );
+            dependencies.insert(APTOS_FRAMEWORK.to_string(), Dependency {
+                local: None,
+                git: Some(APTOS_GIT_PATH.to_string()),
+                rev: Some(git_rev.to_string()),
+                subdir: Some(SUBDIR_PATH.to_string()),
+                aptos: None,
+                address: None,
+            });
         }
 
         let manifest = MovePackageManifest {
@@ -3040,15 +3034,12 @@ impl CliCommand<TransactionSummary> for Replay {
                 .collect();
 
             for pkg_path in &self.use_local_package {
-                let built = BuiltPackage::build(
-                    pkg_path.clone(),
-                    BuildOptions {
-                        with_srcs: true,
-                        with_source_maps: true,
-                        forced_named_addresses: named_addresses.clone(),
-                        ..BuildOptions::default()
-                    },
-                )
+                let built = BuiltPackage::build(pkg_path.clone(), BuildOptions {
+                    with_srcs: true,
+                    with_source_maps: true,
+                    forced_named_addresses: named_addresses.clone(),
+                    ..BuildOptions::default()
+                })
                 .map_err(|e| {
                     CliError::UnexpectedError(format!(
                         "Failed to build local package at {}: {}",

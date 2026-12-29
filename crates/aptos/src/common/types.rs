@@ -69,7 +69,7 @@ use aptos_cli_common::{
     prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction,
 };
 use aptos_global_constants::adjust_gas_headroom;
-use aptos_rest_client::{aptos_api_types::ViewFunction, Transaction};
+use aptos_rest_client::{aptos_api_types::ViewFunction, Client, Transaction};
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
     types::{HardwareWalletAccount, HardwareWalletType, TransactionSigner},
@@ -79,7 +79,7 @@ use aptos_transaction_simulation_session::Session;
 use aptos_types::{
     account_config::AccountResource,
     chain_id::ChainId,
-    transaction::{authenticator::AuthenticationKey, TransactionPayload},
+    transaction::{authenticator::AuthenticationKey, SignedTransaction, TransactionPayload},
 };
 use async_trait::async_trait;
 use move_core_types::account_address::AccountAddress;
@@ -98,10 +98,37 @@ pub const USER_AGENT: &str = concat!("aptos-cli/", env!("CARGO_PKG_VERSION"));
 // does not pull in. The methods provide chain submission, local simulation, and
 // view-function support.
 
+pub struct PreparedTransaction {
+    pub(crate) transaction: SignedTransaction,
+    pub(crate) client: Client,
+    pub(crate) ledger_version: u64,
+    explorer_link: String,
+}
+
+impl PreparedTransaction {
+    pub(crate) async fn submit(&self) -> CliTypedResult<Transaction> {
+        self.client
+            .submit_bcs(&self.transaction)
+            .await
+            .map_err(|err| CliError::ApiError(err.to_string()))?;
+        eprintln!("Transaction submitted: {}", self.explorer_link);
+        wait_for_signed_transaction(&self.client, &self.transaction).await
+    }
+}
+
 #[async_trait]
 pub trait TransactionOptionsExt {
     /// Submit a transaction to the chain, returning the confirmed `Transaction`.
-    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction>;
+    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction> {
+        self.prepare_transaction(payload).await?.submit().await
+    }
+
+    /// Simulate, obtain consent and sign without broadcasting. Rotation persists its
+    /// local recovery record between this operation and the only submit call.
+    async fn prepare_transaction(
+        &self,
+        payload: TransactionPayload,
+    ) -> CliTypedResult<PreparedTransaction>;
 
     /// Fetch the authentication key for an account from the REST API.
     async fn auth_key(&self, sender_address: AccountAddress) -> CliTypedResult<AuthenticationKey>;
@@ -115,7 +142,10 @@ pub trait TransactionOptionsExt {
 
 #[async_trait]
 impl TransactionOptionsExt for TransactionOptions {
-    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction> {
+    async fn prepare_transaction(
+        &self,
+        payload: TransactionPayload,
+    ) -> CliTypedResult<PreparedTransaction> {
         if self.local || self.benchmark || self.profile_gas || self.session.is_some() {
             return Err(CliError::CommandArgumentError(
                 "this command does not support local simulation, benchmarking, gas profiling, or sessions; no transaction was submitted".into(),
@@ -251,18 +281,16 @@ impl TransactionOptionsExt for TransactionOptions {
             signer.sign_raw_transaction(raw)?
         };
 
-        // Submit the transaction, printing out a useful transaction link
-        client
-            .submit_bcs(&transaction)
-            .await
-            .map_err(|err| CliError::ApiError(err.to_string()))?;
-        let transaction_hash = transaction.clone().committed_hash();
-        let network = resolved.network(&self.rest_options);
-        eprintln!(
-            "Transaction submitted: {}",
-            explorer_transaction_link(transaction_hash, network)
+        let explorer_link = explorer_transaction_link(
+            transaction.committed_hash(),
+            resolved.network(&self.rest_options),
         );
-        wait_for_signed_transaction(&client, &transaction).await
+        Ok(PreparedTransaction {
+            transaction,
+            client,
+            ledger_version: state.version,
+            explorer_link,
+        })
     }
 
     /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an

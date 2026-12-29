@@ -45,17 +45,13 @@ pub enum Network {
 
 impl Display for Network {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Network::Mainnet => "mainnet",
-                Network::Testnet => "testnet",
-                Network::Devnet => "devnet",
-                Network::Local => "local",
-                Network::Custom => "custom",
-            }
-        )
+        write!(f, "{}", match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+            Network::Devnet => "devnet",
+            Network::Local => "local",
+            Network::Custom => "custom",
+        })
     }
 }
 
@@ -356,17 +352,17 @@ impl ProfileConfig {
             }
             used[index] = true;
             match &signer.source {
-                ProfileSignerSource::LocalKey { private_key }
-                    if private_key.public_key() != keys[index] =>
-                {
-                    return Err(fail("signer private key does not match public key"))
+                ProfileSignerSource::LocalKey { private_key } => {
+                    if private_key.public_key() != keys[index] {
+                        return Err(fail("signer private key does not match public key"));
+                    }
                 },
-                ProfileSignerSource::Ledger { derivation_path }
-                    if derivation_path.is_empty() || !keys[index].is_ed25519() =>
-                {
-                    return Err(fail(
-                        "Ledger signer requires an Ed25519 public key and derivation path",
-                    ))
+                ProfileSignerSource::Ledger { derivation_path } => {
+                    if derivation_path.is_empty() || !keys[index].is_ed25519() {
+                        return Err(fail(
+                            "Ledger signer requires an Ed25519 public key and derivation path",
+                        ));
+                    }
                 },
                 ProfileSignerSource::DerivedKey {
                     derivation,
@@ -380,12 +376,11 @@ impl ProfileConfig {
                         return Err(fail("derived signing key does not match public key"));
                     }
                 },
-                ProfileSignerSource::ExternalSigner { reference }
-                    if reference.trim().is_empty() =>
-                {
-                    return Err(fail("external signer reference must not be empty"));
+                ProfileSignerSource::ExternalSigner { reference } => {
+                    if reference.trim().is_empty() {
+                        return Err(fail("external signer reference must not be empty"));
+                    }
                 },
-                _ => {},
             }
         }
         Ok(())
@@ -490,12 +485,46 @@ impl CliConfig {
     ) -> CliTypedResult<Option<ProfileConfig>> {
         let mut config = Self::load(mode)?;
         if let Some(profile) = profile {
-            config.remove_profile(profile).map(Some).ok_or_else(|| {
+            config.take_profile(profile)?.map(Some).ok_or_else(|| {
                 CliError::CommandArgumentError(format!("Profile {profile} not found"))
             })
         } else {
-            Ok(config.remove_profile(DEFAULT_PROFILE))
+            config.take_profile(DEFAULT_PROFILE)
         }
+    }
+
+    /// Check only the requested entry. Unknown fields in a different legacy
+    /// profile or an unavailable signer type there must not disable this one.
+    pub fn take_profile(&mut self, name: &str) -> CliTypedResult<Option<ProfileConfig>> {
+        profile_store::check_selected(self, name)?;
+        Ok(self.remove_profile(name))
+    }
+
+    pub fn contains_profile(&self, name: &str) -> bool {
+        profile_store::contains(self, name)
+    }
+
+    pub fn storage_folder(&self) -> CliTypedResult<PathBuf> {
+        match &self.storage {
+            Some(storage) => Ok(storage.folder.clone()),
+            None => Self::aptos_folder(ConfigSearchMode::CurrentDir),
+        }
+    }
+
+    pub fn preflight_save(&self) -> CliTypedResult<()> {
+        profile_store::preflight(self, &self.storage_folder()?)
+    }
+
+    pub fn confirm_save(&self) -> CliTypedResult<()> {
+        profile_store::confirm_save(self, &self.storage_folder()?)
+    }
+
+    pub fn delete_profiles(mode: ConfigSearchMode, names: &[String]) -> CliTypedResult<String> {
+        profile_store::delete_profiles(&Self::aptos_folder(mode)?, names)
+    }
+
+    pub fn cleanup_legacy_snapshot(mode: ConfigSearchMode) -> CliTypedResult<String> {
+        profile_store::cleanup_legacy_snapshot(&Self::aptos_folder(mode)?)
     }
 
     pub fn remove_profile(&mut self, profile: &str) -> Option<ProfileConfig> {
@@ -507,11 +536,7 @@ impl CliConfig {
     /// Persist to the store that was loaded, not to a child working directory.
     /// Concurrent edits cause an error instead of overwriting a newer snapshot.
     pub fn save(&self) -> CliTypedResult<()> {
-        let folder = match &self.storage {
-            Some(storage) => storage.folder.clone(),
-            None => Self::aptos_folder(ConfigSearchMode::CurrentDir)?,
-        };
-        profile_store::save(self, &folder)
+        profile_store::save(self, &self.storage_folder()?)
     }
 
     /// Explicitly upgrade storage, without changing account address, authentication
@@ -535,7 +560,7 @@ impl UpgradeProfiles {
     pub fn run(self) -> CliTypedResult<String> {
         let upgraded = CliConfig::upgrade_profiles(ConfigSearchMode::CurrentDirAndParents)?;
         Ok(if upgraded {
-            "Profiles upgraded to profiles-v2.yaml. The legacy file is an unchanged snapshot. No account keys or addresses changed.".to_string()
+            "Profiles upgraded to profiles-v2.yaml. The legacy snapshot may retain plaintext private keys. When older CLIs are no longer needed, use aptos config cleanup-legacy-snapshot. No account keys or addresses changed.".to_string()
         } else {
             "Profiles already use profiles-v2.yaml. No changes made.".to_string()
         })
@@ -547,6 +572,7 @@ impl crate::CliCommand<String> for UpgradeProfiles {
     fn command_name(&self) -> &'static str {
         "UpgradeProfiles"
     }
+
     async fn execute(self) -> CliTypedResult<String> {
         self.run()
     }

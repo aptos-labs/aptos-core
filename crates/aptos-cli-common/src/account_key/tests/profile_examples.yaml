@@ -87,7 +87,8 @@ profiles:
           type: local_key
           private_key: "slh-dsa-sha2-128s-priv-0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
 
-  # Petra-compatible hybrid: only the Ed25519 seed is stored.
+  # Original Ed25519 account address is retained after rotation (0x63c5…).
+  # The registered hybrid authentication key is 0x5d34…; only the Ed25519 seed is stored.
   petra_hybrid:
     account: "0x63c5215e87770d17b9f4cd47c777e322f4eb152cfd2054c1080fd9d57c48913b"
     authentication:

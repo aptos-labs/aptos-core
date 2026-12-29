@@ -49,7 +49,10 @@ fn main() {
 
     // Register the telemetry callback so `aptos-cli-common`'s `to_common_result`
     // reports CLI metrics through the full telemetry subsystem.
-    aptos_cli_common::register_telemetry(Box::new(CliTelemetry));
+    let tool = Tool::parse();
+    if !tool.requires_offline_mode() {
+        aptos_cli_common::register_telemetry(Box::new(CliTelemetry));
+    }
 
     // Create a runtime.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -58,7 +61,6 @@ fn main() {
         .unwrap();
 
     // Run the corresponding tool.
-    let tool = Tool::parse();
     let update_check = tool
         .shows_update_notice()
         .then(UpdateCheck::start)

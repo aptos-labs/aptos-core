@@ -111,6 +111,9 @@ impl Fixture {
     }
 
     fn sign(&self, profile: &str, expected_chain: &str, output: &str, success: bool) {
+        let approved =
+            aptos_crypto::HashValue::sha3_256_of(&fs::read(self.root.join("raw.bcs")).unwrap())
+                .to_hex();
         self.cli(
             &[
                 "account",
@@ -123,6 +126,8 @@ impl Fixture {
                 expected_chain,
                 "--output",
                 output,
+                "--approve-raw-hash",
+                &approved,
             ],
             success,
         );
@@ -341,6 +346,133 @@ fn legacy_and_explicit_profiles_work_through_real_cli() {
         assert!(!fixture.root.join("refused.bcs").exists());
     }
     assert_eq!(fs::read(legacy_file).unwrap(), legacy_bytes);
+}
+
+#[test]
+fn offline_preview_and_approval_are_bound_to_the_reviewed_input() {
+    use aptos_types::transaction::{
+        EntryFunction, Multisig, TransactionExecutable, TransactionExtraConfig, TransactionPayload,
+        TransactionPayloadInner,
+    };
+    use move_core_types::{identifier::Identifier, language_storage::ModuleId};
+
+    let fixture = Fixture::new(); // no config exists: inspect/reject must not need any key
+    let base = [
+        "account",
+        "sign-transaction",
+        "--raw-transaction",
+        "raw.bcs",
+        "--expected-chain-id",
+        "2",
+    ];
+    let inspect = [base.as_slice(), &["--inspect-only"]].concat();
+    let entry = EntryFunction::new(
+        ModuleId::new(AccountAddress::ONE, Identifier::new("example").unwrap()),
+        Identifier::new("set").unwrap(),
+        vec![],
+        vec![vec![0xAB, 0xCD]],
+    );
+    let txn = |payload| {
+        RawTransaction::new(
+            AccountAddress::ONE,
+            7,
+            payload,
+            2000,
+            10,
+            12345,
+            ChainId::new(2),
+        )
+    };
+    let write = |raw: &RawTransaction| {
+        fs::write(fixture.root.join("raw.bcs"), bcs::to_bytes(raw).unwrap()).unwrap()
+    };
+    let normal = txn(TransactionPayload::EntryFunction(entry.clone()));
+    write(&normal);
+    let preview = fixture.result(&inspect);
+    assert_eq!(preview["chain_id"], 2);
+    assert_eq!(preview["replay_protector"]["SequenceNumber"], 7);
+    assert_eq!(preview["max_gas_amount"], 2000);
+    assert_eq!(preview["gas_unit_price_octas"], 10);
+    assert_eq!(preview["max_gas_fee_octas"], "20000");
+    assert_eq!(preview["expiration_timestamp_secs"], 12345);
+    assert!(preview["payload"]["function"]
+        .as_str()
+        .unwrap()
+        .ends_with("::example::set"));
+    assert_eq!(preview["payload"]["arguments_bcs_hex"][0], "abcd");
+    let approved = preview["raw_bcs_sha3_256"].as_str().unwrap();
+    assert_eq!(
+        approved,
+        aptos_crypto::HashValue::sha3_256_of(&bcs::to_bytes(&normal).unwrap()).to_hex()
+    );
+    let sign = [base.as_slice(), &["--output", "signed.bcs"]].concat();
+    let declined = fixture.cli(&sign, false);
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("--approve-raw-hash"));
+    assert!(!fixture.root.join("signed.bcs").exists());
+
+    let multisig = AccountAddress::from_hex_literal("0x123").unwrap();
+    write(&txn(TransactionPayload::Payload(
+        TransactionPayloadInner::V1 {
+            executable: TransactionExecutable::EntryFunction(entry),
+            extra_config: TransactionExtraConfig::V1 {
+                multisig_address: Some(multisig),
+                replay_protection_nonce: Some(42),
+            },
+        },
+    )));
+    let updated = fixture.result(&inspect);
+    assert_ne!(updated["raw_bcs_sha3_256"], approved);
+    assert_eq!(updated["replay_protector"]["Nonce"], 42);
+    assert_eq!(updated["multisig_account"], multisig.to_standard_string());
+    let rejected = fixture.cli(
+        &[sign.as_slice(), &["--approve-raw-hash", approved]].concat(),
+        false,
+    );
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("digest differs"));
+    assert!(!fixture.root.join("signed.bcs").exists());
+
+    for (payload, reason) in [
+        (
+            TransactionPayload::Multisig(Multisig {
+                multisig_address: multisig,
+                transaction_payload: None,
+            }),
+            "Stored multisig proposal",
+        ),
+        (
+            TransactionPayload::Payload(TransactionPayloadInner::V1 {
+                executable: TransactionExecutable::Encrypted,
+                extra_config: TransactionExtraConfig::V1 {
+                    multisig_address: None,
+                    replay_protection_nonce: Some(11),
+                },
+            }),
+            "Encrypted executable",
+        ),
+    ] {
+        write(&txn(payload));
+        let opaque = fixture.result(&inspect);
+        assert_eq!(opaque["payload"]["kind"], "opaque");
+        assert!(opaque["payload"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(reason));
+        if reason.starts_with("Stored") {
+            assert_eq!(opaque["multisig_account"], multisig.to_standard_string());
+        } else {
+            assert_eq!(opaque["replay_protector"]["Nonce"], 11);
+        }
+        let rejected = fixture.cli(
+            &[sign.as_slice(), &[
+                "--approve-raw-hash",
+                opaque["raw_bcs_sha3_256"].as_str().unwrap(),
+            ]]
+            .concat(),
+            false,
+        );
+        assert!(String::from_utf8_lossy(&rejected.stdout).contains("Refusing offline signature"));
+        assert!(!fixture.root.join("signed.bcs").exists());
+    }
 }
 
 #[test]

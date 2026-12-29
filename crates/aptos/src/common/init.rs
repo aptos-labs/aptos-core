@@ -156,7 +156,7 @@ impl CliCommand<()> for InitTool {
             .unwrap_or(DEFAULT_PROFILE);
 
         // Select profile we're using
-        let mut profile_config = if let Some(profile_config) = config.remove_profile(profile_name) {
+        let mut profile_config = if let Some(profile_config) = config.take_profile(profile_name)? {
             if profile_config.authentication.is_some() {
                 return Err(CliError::CommandArgumentError(
                     "aptos init cannot overwrite a profile with explicit authentication"

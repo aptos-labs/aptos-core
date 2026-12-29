@@ -11,15 +11,16 @@ use aptos_crypto::{
     multi_ed25519::{MultiEd25519PublicKey, MultiEd25519Signature},
     secp256k1_ecdsa, slh_dsa_sha2_128s,
 };
-use aptos_types::transaction::{
-    authenticator::{
-        AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, MultiKey,
-        MultiKeyAuthenticator, SingleKeyAuthenticator,
+use aptos_types::{
+    account_address::AccountAddress,
+    transaction::{
+        authenticator::{
+            AccountAuthenticator, AnyPublicKey, AnySignature, AuthenticationKey, MultiKey,
+            MultiKeyAuthenticator, SingleKeyAuthenticator,
+        },
+        RawTransaction, SignedTransaction,
     },
-    RawTransaction, SignedTransaction,
 };
-
-use aptos_types::account_address::AccountAddress;
 
 fn failure(message: impl ToString) -> CliError {
     CliError::CommandArgumentError(message.to_string())
@@ -104,7 +105,8 @@ impl ProfileConfig {
                         self.derive_signer(*derivation, *parent_public_key_index)?,
                     ),
                     // Merely representable sources must not get a fabricated signature.
-                    _ => continue,
+                    ProfileSignerSource::Ledger { .. }
+                    | ProfileSignerSource::ExternalSigner { .. } => continue,
                 };
                 keys.push((signer.public_key_index, key));
             }
@@ -132,20 +134,28 @@ impl ProfileConfig {
             },
             _ => None,
         };
+        // Keep the first available index for each distinct key; never reorder or
+        // deduplicate the registered public-key list (it defines the account auth key).
+        let registered = auth.public_keys();
+        let mut selected_indices = Vec::with_capacity(required);
+        keys.retain(|(index, _)| {
+            let key = &registered[usize::from(*index)];
+            if selected_indices.len() == required
+                || selected_indices
+                    .iter()
+                    .any(|&i: &u8| &registered[usize::from(i)] == key)
+            {
+                false
+            } else {
+                selected_indices.push(*index);
+                true
+            }
+        });
         if legacy_ledger.is_none() && keys.len() < required {
             return Err(failure(format!(
-                "not enough supported local signing keys: need {required}, have {}. Explicit Ledger, external, Keyless and WebAuthn signing are not supported",
+                "not enough distinct supported local signing keys: need {required}, have {}. Explicit Ledger, external, Keyless and WebAuthn signing are not supported",
                 keys.len()
             )));
-        }
-        keys.truncate(required);
-        // Do not count one actual private key twice towards a threshold.
-        for (i, (index, _)) in keys.iter().enumerate() {
-            if keys[..i].iter().any(|(other, _)| {
-                auth.public_keys()[*other as usize] == auth.public_keys()[*index as usize]
-            }) {
-                return Err(failure("selected signers contain duplicate public keys"));
-            }
         }
         Ok(SigningPlan {
             address,
@@ -168,9 +178,11 @@ impl SigningPlan<'_> {
     pub fn address(&self) -> AccountAddress {
         self.address
     }
+
     pub fn authentication_key(&self) -> AuthenticationKey {
         self.authentication_key
     }
+
     pub fn signer_indices(&self) -> Vec<u8> {
         if self.legacy_ledger.is_some() {
             vec![0]
@@ -178,11 +190,13 @@ impl SigningPlan<'_> {
             self.keys.iter().map(|(index, _)| *index).collect()
         }
     }
+
     pub fn legacy_ledger(&self) -> Option<(&Ed25519PublicKey, &str)> {
         self.legacy_ledger
             .as_ref()
             .map(|(key, path)| (key, path.as_str()))
     }
+
     pub fn require_local_signers(&self) -> CliTypedResult<()> {
         if self.legacy_ledger.is_some() {
             return Err(failure(
@@ -191,6 +205,7 @@ impl SigningPlan<'_> {
         }
         Ok(())
     }
+
     /// Check an explicit profile against the chain before attempting a real transaction.
     /// Preserve historical raw-key/legacy behavior, including stateless accounts.
     pub fn check_on_chain_authentication_key(
@@ -204,12 +219,14 @@ impl SigningPlan<'_> {
         }
         Ok(())
     }
+
     fn check_sender(&self, raw: &RawTransaction) -> CliTypedResult<()> {
         if raw.sender() != self.address {
             return Err(failure("transaction sender does not match profile account"));
         }
         Ok(())
     }
+
     pub fn sign_raw_transaction(&self, raw: RawTransaction) -> CliTypedResult<SignedTransaction> {
         self.check_sender(&raw)?;
         self.require_local_signers()?;
@@ -220,6 +237,7 @@ impl SigningPlan<'_> {
             .collect::<CliTypedResult<Vec<_>>>()?;
         self.with_signatures(raw, signatures)
     }
+
     /// Scheme-specific placeholder signatures are for remote simulation only.
     pub fn simulation_transaction(&self, raw: RawTransaction) -> CliTypedResult<SignedTransaction> {
         self.check_sender(&raw)?;
@@ -235,6 +253,7 @@ impl SigningPlan<'_> {
             .collect::<CliTypedResult<Vec<_>>>()?;
         self.with_signatures(raw, signatures)
     }
+
     /// Both simulation and real signing use precisely the same authenticator constructors.
     fn with_signatures(
         &self,
@@ -323,7 +342,11 @@ fn zero_signature(key: &ProfilePublicKey) -> CliTypedResult<AnySignature> {
         AnyPublicKey::MlDsa44 { .. } => AnySignature::ml_dsa_44(ml_dsa_44::Signature::try_from(
             [0; ml_dsa_44::SIGNATURE_LENGTH].as_slice(),
         )?),
-        _ => return Err(failure("unsupported simulation signature type")),
+        AnyPublicKey::Secp256r1Ecdsa { .. }
+        | AnyPublicKey::Keyless { .. }
+        | AnyPublicKey::FederatedKeyless { .. } => {
+            return Err(failure("unsupported simulation signature type"))
+        },
     })
 }
 
@@ -487,12 +510,48 @@ mod tests {
         )
         .unwrap();
         let duplicate_public_key = duplicate_key.public_key();
-        let duplicate = ProfileConfig { account: Some(AccountAddress::ONE), authentication: Some(ProfileAuthentication::MultiKey {
+        let mut duplicate = ProfileConfig { account: Some(AccountAddress::ONE), authentication: Some(ProfileAuthentication::MultiKey {
             public_keys: vec![duplicate_public_key.clone(),duplicate_public_key], threshold: 2
         }), signers: (0..2).map(|i| crate::ProfileSigner { public_key_index: i, source: ProfileSignerSource::LocalKey {
             private_key: serde_yaml::from_str("ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap()
         }}).collect(), ..ProfileConfig::default() };
         assert!(duplicate.signing_plan(AccountAddress::ONE).is_err());
+        // [A, A, B] with a quorum of two can sign using the original indices 0 and 2.
+        let independent = profile.signers.pop().unwrap();
+        let ProfileSignerSource::LocalKey { private_key } = &independent.source else {
+            panic!()
+        };
+        let ProfileAuthentication::MultiKey { public_keys, .. } =
+            duplicate.authentication.as_mut().unwrap()
+        else {
+            panic!()
+        };
+        public_keys.push(private_key.public_key());
+        duplicate.signers.push(crate::ProfileSigner {
+            public_key_index: 2,
+            ..independent
+        });
+        let plan = duplicate.signing_plan(AccountAddress::ONE).unwrap();
+        assert_eq!(plan.signer_indices(), vec![0, 2]);
+        let signed = plan.sign_raw_transaction(raw(AccountAddress::ONE)).unwrap();
+        signed.verify_signature().unwrap();
+        let simulated = plan
+            .simulation_transaction(raw(AccountAddress::ONE))
+            .unwrap();
+        for tx in [signed, simulated] {
+            let AccountAuthenticator::MultiKey { authenticator } = tx.authenticator_ref().sender()
+            else {
+                panic!()
+            };
+            assert_eq!(
+                authenticator
+                    .signatures()
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .collect::<Vec<_>>(),
+                vec![0, 2]
+            );
+        }
     }
 
     #[test]
@@ -551,6 +610,15 @@ mod tests {
             .unwrap()
             .get_mut("petra_hybrid")
             .unwrap();
+        let ProfilePublicKey(AnyPublicKey::Ed25519 { public_key }) =
+            &profile.authentication.as_ref().unwrap().public_keys()[0]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            profile.account,
+            Some(AuthenticationKey::ed25519(public_key).account_address())
+        );
         let auth_key = profile
             .authentication
             .as_ref()

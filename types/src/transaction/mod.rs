@@ -709,6 +709,18 @@ impl RawTransaction {
         self.sender
     }
 
+    pub fn max_gas_amount(&self) -> u64 {
+        self.max_gas_amount
+    }
+
+    pub fn gas_unit_price(&self) -> u64 {
+        self.gas_unit_price
+    }
+
+    pub fn expiration_timestamp_secs(&self) -> u64 {
+        self.expiration_timestamp_secs
+    }
+
     /// Return the chain ID encoded in this raw transaction.
     pub fn chain_id(&self) -> ChainId {
         self.chain_id

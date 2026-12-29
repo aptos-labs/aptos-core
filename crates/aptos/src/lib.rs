@@ -112,8 +112,19 @@ impl Tool {
         }
     }
 
+    /// Offline signing and inspection must not start update or telemetry network requests.
+    pub fn requires_offline_mode(&self) -> bool {
+        matches!(
+            self,
+            Tool::Account(account::AccountTool::SignTransaction(_))
+        )
+    }
+
     /// Returns whether this command allows an update notice after its output.
     pub fn shows_update_notice(&self) -> bool {
+        if self.requires_offline_mode() {
+            return false;
+        }
         use Tool::*;
         match self {
             // `update` reports versions itself; `workspace` uses stdio for its control protocol.
@@ -164,6 +175,16 @@ fn update_notice_is_skipped_for_update_commands() {
     };
     assert!(!shows_update_notice(&[
         "aptos", "update", "aptos", "--check"
+    ]));
+    assert!(!shows_update_notice(&[
+        "aptos",
+        "account",
+        "sign-transaction",
+        "--raw-transaction",
+        "raw.bcs",
+        "--expected-chain-id",
+        "2",
+        "--inspect-only"
     ]));
     assert!(shows_update_notice(&["aptos", "info"]));
     assert!(shows_update_notice(&["aptos", "move", "compile"]));
