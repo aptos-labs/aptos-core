@@ -33,12 +33,12 @@ use crate::{
     exp_simplifier::ExpSimplifier,
     memory_labels::{self, MemoryLabelInfo},
     model::{
-        FunId, FunctionEnv, GlobalEnv, ModuleId, NodeId, Parameter, QualifiedId, QualifiedInstId,
-        SpecFunId, StructId,
+        FunId, FunctionEnv, GlobalEnv, Loc, ModuleId, NodeId, Parameter, QualifiedId,
+        QualifiedInstId, SpecFunId, StructId,
     },
     pragmas::{
         ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_ABSTRACT_PROP, CONDITION_CONCRETE_PROP,
-        CONDITION_EXPORT_PROP, CONDITION_INJECTED_PROP,
+        CONDITION_EXPORT_PROP, CONDITION_INJECTED_PROP, VERIFY_PRAGMA,
     },
     pureness_checker::{FunctionPurenessChecker, FunctionPurenessCheckerMode},
     symbol::Symbol,
@@ -546,13 +546,14 @@ pub fn fun_has_no_memory_effects(env: &GlobalEnv, fun_id: QualifiedId<FunId>) ->
                     if is_exact_frame_conjunct(&conjunct) {
                         continue;
                     }
-                    if !exp_is_memory_free(
+                    if !exp_passes_scan(
                         env,
                         &conjunct,
                         &[],
                         false,
                         &mut BTreeSet::new(),
                         &mut spec_fun_visited,
+                        &mut BodyScan::memory_effects(),
                     ) {
                         return false;
                     }
@@ -562,18 +563,218 @@ pub fn fun_has_no_memory_effects(env: &GlobalEnv, fun_id: QualifiedId<FunId>) ->
     }
     // An omitted opaque frame is conservatively implemented from the body's
     // memory effects, so opacity alone cannot establish memory freedom.
-    fun_body_is_memory_free(env, fun_id, &mut BTreeSet::new(), &mut BTreeSet::new())
+    fun_body_passes_scan(
+        env,
+        fun_id,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut BodyScan::memory_effects(),
+    )
+}
+
+/// What the transitive body scan ([`fun_body_passes_scan`]) disqualifies.
+struct BodyScan {
+    /// If set, the scan looks for effects the prover cannot see instead of
+    /// memory operations: applications of function values with an unknown
+    /// target, natives outside of [`well_known::is_known_effect_free_native`],
+    /// callees encoded from a contract which declares `modifies`, and
+    /// functions encoded from an intrinsic model of a module outside of
+    /// [`well_known::is_trusted_model_module`]. Memory operations are looked
+    /// at only under a function with an intrinsic model (see `model_depth`),
+    /// specification constructs not at all.
+    unknown_effects_only: bool,
+    /// What disqualified, in the `unknown_effects_only` mode.
+    kind: Option<UnknownEffectKind>,
+    /// In the `unknown_effects_only` mode, the disqualifying node followed
+    /// by the calls which lead to it, innermost first, each with the callee
+    /// if the node is a call of a function which did not pass.
+    trail: Vec<(NodeId, Option<QualifiedId<FunId>>)>,
+    /// In the `unknown_effects_only` mode, the nesting depth of bodies of
+    /// functions which the prover encodes from an intrinsic model. The model
+    /// says that such a function touches its arguments only, so in its body,
+    /// and in everything called from there, every global-memory operation
+    /// disqualifies as well.
+    model_depth: usize,
+    /// The functions visited at a `model_depth` above zero. They are kept
+    /// apart from the other visited functions, which were not held to the
+    /// stricter rule.
+    model_visited: BTreeSet<QualifiedId<FunId>>,
+}
+
+impl BodyScan {
+    fn memory_effects() -> Self {
+        BodyScan {
+            unknown_effects_only: false,
+            kind: None,
+            trail: vec![],
+            model_depth: 0,
+            model_visited: BTreeSet::new(),
+        }
+    }
+
+    fn unknown_effects() -> Self {
+        BodyScan {
+            unknown_effects_only: true,
+            kind: None,
+            trail: vec![],
+            model_depth: 0,
+            model_visited: BTreeSet::new(),
+        }
+    }
+
+    fn blame(&mut self, kind: UnknownEffectKind, id: NodeId) {
+        if self.unknown_effects_only && self.trail.is_empty() {
+            self.kind.get_or_insert(kind);
+            self.trail.push((id, None));
+        }
+    }
+
+    /// Records the call of a function which did not pass the scan.
+    fn blame_call(&mut self, id: NodeId, callee: QualifiedId<FunId>) {
+        if self.unknown_effects_only {
+            self.trail.push((id, Some(callee)));
+        }
+    }
+}
+
+/// Why the prover does not know what a piece of code writes; see
+/// [`UnknownEffectScan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownEffectKind {
+    /// An application of a function value with an unknown target.
+    FunValueCall,
+    /// A call of a native function which is not known to apply no function
+    /// value and to write no global memory.
+    UnlistedNative,
+    /// A call of a function which is encoded from its contract (a native, an
+    /// intrinsic, or an opaque function which is not verified) and whose
+    /// contract declares `modifies`. The memory a loop is taken to write is
+    /// computed from function bodies and does not include such a frame.
+    ContractModifies,
+    /// A call of a function which the prover does not encode from its body
+    /// (`pragma intrinsic`, on the function or through the declaration of an
+    /// intrinsic struct) and whose module is not one of
+    /// [`well_known::is_trusted_model_module`]. Nothing relates what the
+    /// prover takes the call to do to what the body does.
+    UntrustedModel,
+    /// A global-memory operation in the body of such a function of a trusted
+    /// module, or in a function called from that body. The model has no such
+    /// operation.
+    ModelBodyMemory,
+    /// A function without a body which is not native.
+    Undetermined,
+}
+
+/// An effect found by [`UnknownEffectScan`].
+#[derive(Clone, Debug)]
+pub struct UnknownEffect {
+    pub kind: UnknownEffectKind,
+    /// The offending application or call.
+    pub loc: Loc,
+    /// If the offender is not in the body of the scanned function: the call
+    /// in that body which leads to it.
+    pub entry_call: Option<Loc>,
+    /// The functions called on the way from the scanned function to the
+    /// offender, outermost first. For an offending native or contract this
+    /// ends in the offender itself.
+    pub via: Vec<QualifiedId<FunId>>,
+    /// For an offending native or model-encoded function: every native and
+    /// every model-encoded function referenced from the scanned function
+    /// which is not known either, so that all of them can be looked at
+    /// together.
+    pub unlisted: BTreeSet<QualifiedId<FunId>>,
+}
+
+/// Finds code whose writes to global memory the prover does not know, with
+/// the results kept between queries.
+///
+/// A function is searched together with every function it calls,
+/// transitively, whether or not the callee is opaque: the bodies are what
+/// runs. Function values are accounted for as in
+/// [`fun_has_no_memory_effects`]: the application of an inline function's
+/// own function-typed parameter is known if every scanned call binds the
+/// parameter to a lambda literal, a closure, or a forwarded parameter of an
+/// inline function; every other application is unknown. Code inside of
+/// specification blocks runs nothing and is skipped.
+#[derive(Default)]
+pub struct UnknownEffectScan {
+    /// Functions from which no unknown effect is reachable.
+    clean: BTreeSet<QualifiedId<FunId>>,
+    /// Functions which also pass the stricter rule for code reached from a
+    /// function with an intrinsic model.
+    clean_under_model: BTreeSet<QualifiedId<FunId>>,
+    /// Scanned functions from which one is reachable.
+    blocked: BTreeMap<QualifiedId<FunId>, UnknownEffect>,
+}
+
+impl UnknownEffectScan {
+    /// An unknown effect reachable from the given function, if there is one.
+    pub fn reachable_from(
+        &mut self,
+        env: &GlobalEnv,
+        fun_id: QualifiedId<FunId>,
+    ) -> Option<UnknownEffect> {
+        if self.clean.contains(&fun_id) {
+            return None;
+        }
+        if let Some(found) = self.blocked.get(&fun_id) {
+            return Some(found.clone());
+        }
+        let mut scan = BodyScan::unknown_effects();
+        // Functions known to be clean need no second visit. The functions
+        // added by this query are clean only if all of it passes: a callee
+        // on a recursion cycle passes on the assumption that the cycle does.
+        let mut visited = self.clean.clone();
+        scan.model_visited = self.clean_under_model.clone();
+        if fun_body_passes_scan(env, fun_id, &mut visited, &mut BTreeSet::new(), &mut scan) {
+            self.clean = visited;
+            self.clean_under_model = scan.model_visited;
+            return None;
+        }
+        let fun = env.get_function(fun_id);
+        let kind = scan.kind.unwrap_or(UnknownEffectKind::Undetermined);
+        let found = UnknownEffect {
+            kind,
+            unlisted: if matches!(
+                kind,
+                UnknownEffectKind::UnlistedNative | UnknownEffectKind::UntrustedModel
+            ) {
+                reachable_unlisted(env, fun_id)
+            } else {
+                BTreeSet::new()
+            },
+            loc: scan
+                .trail
+                .first()
+                .map(|(id, _)| env.get_node_loc(*id))
+                .unwrap_or_else(|| fun.get_id_loc()),
+            entry_call: scan
+                .trail
+                .last()
+                .filter(|_| scan.trail.len() > 1)
+                .map(|(id, _)| env.get_node_loc(*id)),
+            via: scan
+                .trail
+                .iter()
+                .rev()
+                .filter_map(|(_, callee)| *callee)
+                .collect(),
+        };
+        self.blocked.insert(fun_id, found.clone());
+        Some(found)
+    }
 }
 
 /// Whether an expression and its callees are free of global-memory effects.
 pub fn exp_has_no_memory_effects(env: &GlobalEnv, exp: &Exp) -> bool {
-    exp_is_memory_free(
+    exp_passes_scan(
         env,
         exp,
         &[],
         false,
         &mut BTreeSet::new(),
         &mut BTreeSet::new(),
+        &mut BodyScan::memory_effects(),
     )
 }
 
@@ -619,50 +820,153 @@ fn is_exact_frame_conjunct(exp: &Exp) -> bool {
     }
 }
 
-/// The transitive body part of [`fun_has_no_memory_effects`]. Functions in
-/// `visited` (including the in-progress ones, making recursion cycles
+/// Whether a call of the given native has no effect unknown to the prover:
+/// the native is listed, and it is not handed a function value, which a
+/// listed native could still apply.
+fn is_known_effect_free_native_call(fun: &FunctionEnv) -> bool {
+    let mut takes_fun_value = false;
+    for Parameter(_, ty, _) in fun.get_parameters() {
+        ty.visit(&mut |t| takes_fun_value |= matches!(t, Type::Fun(..)));
+    }
+    !takes_fun_value && well_known::is_known_effect_free_native(fun)
+}
+
+/// Whether the prover does not encode a call of the given function from its
+/// body, while nothing vouches for what it encodes instead.
+fn is_untrusted_model_call(fun: &FunctionEnv) -> bool {
+    !fun.is_native() && fun.is_intrinsic() && !well_known::is_trusted_model_module(&fun.module_env)
+}
+
+/// Every native referenced from the given function, transitively, whose call
+/// does not pass [`is_known_effect_free_native_call`], and every function for
+/// which [`is_untrusted_model_call`] holds. For diagnostics: this follows
+/// every reference to a function, also from specification code.
+fn reachable_unlisted(env: &GlobalEnv, fun_id: QualifiedId<FunId>) -> BTreeSet<QualifiedId<FunId>> {
+    let mut result = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut todo = vec![fun_id];
+    while let Some(id) = todo.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let fun = env.get_function(id);
+        if fun.is_native() {
+            if !is_known_effect_free_native_call(&fun) {
+                result.insert(id);
+            }
+        } else if is_untrusted_model_call(&fun) {
+            result.insert(id);
+        } else if let Some(def) = fun.get_def() {
+            todo.extend(def.used_funs());
+        }
+    }
+    result
+}
+
+/// The transitive body part of [`fun_has_no_memory_effects`] and of
+/// [`UnknownEffectScan`], which differ in what `scan` disqualifies. Functions
+/// in `visited` (including the in-progress ones, making recursion cycles
 /// harmless) are not scanned again.
-fn fun_body_is_memory_free(
+fn fun_body_passes_scan(
     env: &GlobalEnv,
     fun_id: QualifiedId<FunId>,
     visited: &mut BTreeSet<QualifiedId<FunId>>,
     spec_fun_visited: &mut BTreeSet<QualifiedId<SpecFunId>>,
+    scan: &mut BodyScan,
 ) -> bool {
-    if !visited.insert(fun_id) {
+    // A function can be in `visited` and fail the stricter rule for code
+    // under a model-encoded function, which also excludes every global-memory
+    // operation; `model_visited` holds the functions which passed that rule.
+    let first_visit = if scan.model_depth > 0 {
+        scan.model_visited.insert(fun_id)
+    } else {
+        visited.insert(fun_id)
+    };
+    if !first_visit {
         return true;
     }
     let fun = env.get_function(fun_id);
+    if scan.unknown_effects_only {
+        // A call of such a function havocs the declared frame, but the
+        // memory a loop around the call is taken to write comes from
+        // function bodies (#20798).
+        let encoded_from_contract = fun.is_native()
+            || fun.is_intrinsic()
+            || (fun.is_opaque() && fun.is_pragma_false(VERIFY_PRAGMA));
+        if encoded_from_contract
+            && fun
+                .get_spec()
+                .frame_spec
+                .as_ref()
+                .is_some_and(|fs| fs.modifies_all || !fs.modifies_targets.is_empty())
+        {
+            scan.kind.get_or_insert(UnknownEffectKind::ContractModifies);
+            return false;
+        }
+    }
     if fun.is_native() {
-        return well_known::is_memory_free_native(&fun);
+        if !scan.unknown_effects_only {
+            return well_known::is_memory_free_native(&fun);
+        }
+        // A native is unknown unless listed. A listed one which is handed a
+        // function value could still apply it.
+        if !is_known_effect_free_native_call(&fun) {
+            scan.kind.get_or_insert(UnknownEffectKind::UnlistedNative);
+            return false;
+        }
+        return true;
+    }
+    // A function which is not encoded from its body is unknown, like a
+    // native, unless its module is trusted.
+    if scan.unknown_effects_only && is_untrusted_model_call(&fun) {
+        scan.kind.get_or_insert(UnknownEffectKind::UntrustedModel);
+        return false;
     }
     let Some(def) = fun.get_def() else {
+        scan.kind.get_or_insert(UnknownEffectKind::Undetermined);
         return false;
     };
     let params = fun.get_parameters();
-    exp_is_memory_free(
+    // A call of an intrinsic function (of a trusted module, see above) is
+    // encoded from the intrinsic model, not from this body. As an additional
+    // check on the body, which is what runs: no global-memory operation in
+    // it, since the model has none. Whether the body changes its arguments as
+    // the model says is not checked; that is what trusting the module means.
+    let model_encoded = scan.unknown_effects_only && fun.is_intrinsic();
+    if model_encoded {
+        scan.model_depth += 1;
+    }
+    let ok = exp_passes_scan(
         env,
         def,
         &params,
         fun.is_inline(),
         visited,
         spec_fun_visited,
-    )
+        scan,
+    );
+    if model_encoded {
+        scan.model_depth -= 1;
+    }
+    ok
 }
 
 /// Whether `exp` — a function body or a specification condition — is free
-/// of global-memory operations, scanning callees transitively. See
+/// of what `scan` disqualifies (global-memory operations, or effects unknown
+/// to the prover), scanning callees transitively. See
 /// [`fun_has_no_memory_effects`] for the treatment of function values;
 /// `enclosing_params`/`enclosing_is_inline` describe the function owning
 /// the expression. An inline function's body references its parameters as
 /// `LocalVar` by symbol, so the own-function-parameter checks track
 /// shadowing binders.
-fn exp_is_memory_free(
+fn exp_passes_scan(
     env: &GlobalEnv,
     exp: &Exp,
     enclosing_params: &[Parameter],
     enclosing_is_inline: bool,
     visited: &mut BTreeSet<QualifiedId<FunId>>,
     spec_fun_visited: &mut BTreeSet<QualifiedId<SpecFunId>>,
+    scan: &mut BodyScan,
 ) -> bool {
     // Shadowing depth per symbol of the enclosing function's
     // function-typed parameters.
@@ -694,8 +998,17 @@ fn exp_is_memory_free(
         }
     }
     let mut ok = true;
+    // Nesting depth of specification blocks. Their code runs nothing, so the
+    // search for unknown effects skips it: a lambda applied there is a
+    // specification lambda.
+    let mut spec_depth = 0usize;
     let mut visitor = |pos: VisitorPosition, e: &ExpData| {
         use VisitorPosition::*;
+        match (e, &pos) {
+            (ExpData::SpecBlock(..), Pre) => spec_depth += 1,
+            (ExpData::SpecBlock(..), Post) => spec_depth = spec_depth.saturating_sub(1),
+            _ => {},
+        }
         // Maintain the shadowing state for binders.
         match (e, &pos) {
             (ExpData::Lambda(_, pat, ..), Pre) | (ExpData::Block(_, pat, _, _), BeforeBody) => {
@@ -725,6 +1038,9 @@ fn exp_is_memory_free(
         if !matches!(pos, Pre) {
             return ok;
         }
+        if scan.unknown_effects_only && spec_depth > 0 {
+            return ok;
+        }
         // Whether the expression denotes the enclosing inline function's
         // own (unshadowed) function-typed parameter.
         let is_own_fun_param = |target: &ExpData| -> bool {
@@ -750,7 +1066,14 @@ fn exp_is_memory_free(
                 | Operation::MoveFrom
                 | Operation::SpecPublish(_)
                 | Operation::SpecRemove(_)
-                | Operation::SpecUpdate(_) => ok = false,
+                | Operation::SpecUpdate(_) => {
+                    if !scan.unknown_effects_only {
+                        ok = false
+                    } else if scan.model_depth > 0 {
+                        ok = false;
+                        scan.blame(UnknownEffectKind::ModelBodyMemory, e.node_id());
+                    }
+                },
                 Operation::MoveFunction(mid, fid) => {
                     // Function-typed arguments must originate in scanned
                     // material (see `fun_has_no_memory_effects`).
@@ -772,25 +1095,34 @@ fn exp_is_memory_free(
                         };
                         if !arg_ok {
                             ok = false;
+                            scan.blame(UnknownEffectKind::FunValueCall, arg.node_id());
                         }
                     }
                     if ok
-                        && !fun_body_is_memory_free(
+                        && !fun_body_passes_scan(
                             env,
                             mid.qualified(*fid),
                             visited,
                             spec_fun_visited,
+                            scan,
                         )
                     {
                         ok = false;
+                        scan.blame_call(e.node_id(), mid.qualified(*fid));
                     }
                 },
                 Operation::Closure(mid, fid, _) => {
                     // A closure created here may be applied anywhere
                     // downstream; account for its target as if called.
-                    if !fun_body_is_memory_free(env, mid.qualified(*fid), visited, spec_fun_visited)
-                    {
+                    if !fun_body_passes_scan(
+                        env,
+                        mid.qualified(*fid),
+                        visited,
+                        spec_fun_visited,
+                        scan,
+                    ) {
                         ok = false;
+                        scan.blame_call(e.node_id(), mid.qualified(*fid));
                     }
                 },
                 Operation::SpecFunction(mid, fid, range) => {
@@ -802,19 +1134,22 @@ fn exp_is_memory_free(
                     // state-independent (consistent with the treatment in
                     // `exps_are_pure_single_state`); with used memory it is
                     // state-dependent.
-                    if !range.is_default() {
+                    if scan.unknown_effects_only {
+                        // Specification code runs nothing.
+                    } else if !range.is_default() {
                         ok = false;
                     } else if spec_fun_visited.insert(mid.qualified(*fid)) {
                         let decl = env.get_spec_fun(mid.qualified(*fid));
                         match decl.body.clone() {
                             Some(body) => {
-                                if !exp_is_memory_free(
+                                if !exp_passes_scan(
                                     env,
                                     &body,
                                     &[],
                                     false,
                                     visited,
                                     spec_fun_visited,
+                                    scan,
                                 ) {
                                     ok = false;
                                 }
@@ -830,7 +1165,7 @@ fn exp_is_memory_free(
                     }
                 },
                 Operation::Behavior(_, range) => {
-                    if !range.is_default() {
+                    if !range.is_default() && !scan.unknown_effects_only {
                         ok = false;
                     }
                 },
@@ -841,6 +1176,7 @@ fn exp_is_memory_free(
                 // function-typed parameter is accounted for.
                 if !is_own_fun_param(target.as_ref()) {
                     ok = false;
+                    scan.blame(UnknownEffectKind::FunValueCall, e.node_id());
                 }
             },
             ExpData::Assign(_, pat, _) => {
@@ -850,6 +1186,7 @@ fn exp_is_memory_free(
                     fun_param_syms.contains(sym) && shadow.get(sym).copied().unwrap_or(0) == 0
                 }) {
                     ok = false;
+                    scan.blame(UnknownEffectKind::FunValueCall, e.node_id());
                 }
             },
             _ => {},

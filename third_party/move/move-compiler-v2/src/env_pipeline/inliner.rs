@@ -63,9 +63,12 @@ use move_model::{
         FunId, FunctionEnv, GlobalEnv, Loc, NodeId, Parameter, QualifiedId, SpecFunId,
         TypeParameter, TypeParameterKind,
     },
-    pragmas::{ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP, WEIGHT_PROP},
+    pragmas::{
+        ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP,
+        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, WEIGHT_PROP,
+    },
     pureness_checker::{FunctionPurenessChecker, FunctionPurenessCheckerMode},
-    spec_derivation::{self, DerivedSpec},
+    spec_derivation::{self, DerivedSpec, UnknownEffect, UnknownEffectKind, UnknownEffectScan},
     symbol::Symbol,
     ty::{PrimitiveType, ReferenceKind, Type},
     well_known,
@@ -85,6 +88,9 @@ use std::{
 const INLINE_HOF_WEAKENING_ISSUE: &str = "https://github.com/aptos-labs/aptos-core/issues/20371";
 const FORWARDED_FOLD_WEAKENING_ISSUE: &str =
     "https://github.com/aptos-labs/aptos-core/issues/20383";
+// The memory a loop is taken to write does not include the `modifies` frame
+// of a callee which is encoded from its contract.
+const LOOP_CONTRACT_FRAME_ISSUE: &str = "https://github.com/aptos-labs/aptos-core/issues/20798";
 const FOLDS_OF_INVARIANT_MARKER: &str = "$inliner_folds_of_invariant";
 
 type QualifiedFunId = QualifiedId<FunId>;
@@ -137,6 +143,322 @@ fn weaken_or_mark_unresolved(env: &GlobalEnv, exp: Exp) -> Exp {
     }
     mark_unresolved_behavior(env, id);
     exp
+}
+
+/// State of `pragma inline_keep_entry_state_aborts` during one run of the
+/// inliner.
+#[derive(Default)]
+struct KeepEntryStatePragmaUse {
+    /// The functions for which the pragma was consulted, i.e. which contain
+    /// an expanded loop invariant the pragma is about, whether or not the
+    /// invariant could be kept.
+    consulted: RefCell<BTreeSet<QualifiedFunId>>,
+    reported: Cell<bool>,
+    /// The search for effects unknown to the prover, with its results.
+    scan: RefCell<UnknownEffectScan>,
+    /// The `old(..)` nodes of the predicates kept in the body of an inline
+    /// function. The state they read is the entry state of the function the
+    /// body ends up in, so the precondition of the pragma is checked again
+    /// for each function the body is expanded into (see
+    /// `InlinedRewriter::recheck_kept_entry_state`).
+    kept_in_inline: RefCell<BTreeMap<NodeId, KeptEntryStatePredicate>>,
+    /// For each inline function, the kept predicates in its rewritten body.
+    kept_in_fun: RefCell<BTreeMap<QualifiedFunId, BTreeSet<usize>>>,
+    /// The kept predicates met in the expansion under way, and those of
+    /// them for which a warning was given.
+    met: RefCell<BTreeSet<usize>>,
+    warned: RefCell<BTreeSet<usize>>,
+    next_predicate: Cell<usize>,
+    /// For each function, the inline functions expanded into it which had
+    /// an expansion in their own body, with whether they have a
+    /// function-typed parameter.
+    intermediate_inline_callees: RefCell<BTreeMap<QualifiedFunId, BTreeMap<QualifiedFunId, bool>>>,
+    /// The inline function whose body is being expanded.
+    expanding: Cell<Option<QualifiedFunId>>,
+    /// For each inline function, the predicates which the pragma asked to
+    /// keep and which were weakened in its body. The warning given then has
+    /// no location in a target module if the function is in a dependency, so
+    /// it is given again where the body is expanded into a target module.
+    weakened_in_inline: RefCell<BTreeMap<QualifiedFunId, Vec<WeakenedEntryStatePredicate>>>,
+}
+
+/// A predicate which `pragma inline_keep_entry_state_aborts` asked to keep
+/// and which was weakened.
+#[derive(Clone)]
+struct WeakenedEntryStatePredicate {
+    loc: Loc,
+    lambda_loc: Loc,
+    /// The labels which say why.
+    labels: Vec<(Loc, String)>,
+}
+
+/// Records a weakened predicate for the inline function `fun_id`; see
+/// `KeepEntryStatePragmaUse::weakened_in_inline`.
+fn record_weakened_entry_state_predicate(
+    env: &GlobalEnv,
+    fun_id: QualifiedFunId,
+    loc: &Loc,
+    lambda_loc: &Loc,
+    labels: &[(Loc, String)],
+) {
+    if env.get_function(fun_id).is_inline() {
+        keep_entry_state_pragma_use(env)
+            .weakened_in_inline
+            .borrow_mut()
+            .entry(fun_id)
+            .or_default()
+            .push(WeakenedEntryStatePredicate {
+                loc: loc.clone(),
+                lambda_loc: lambda_loc.clone(),
+                labels: labels.to_vec(),
+            });
+    }
+}
+
+/// When the body of the inline function `callee` of a dependency is expanded
+/// into `caller`: repeats, with a location in the caller, the warnings about
+/// the predicates weakened in that body if the caller is in a target module,
+/// and passes them on if the caller is an inline function of a dependency.
+fn report_weakened_in_dependency(
+    env: &GlobalEnv,
+    callee: QualifiedFunId,
+    caller: QualifiedFunId,
+    call_loc: &Loc,
+) {
+    let Some(usage) = env.get_extension::<KeepEntryStatePragmaUse>() else {
+        return;
+    };
+    let Some(weakened) = usage.weakened_in_inline.borrow().get(&callee).cloned() else {
+        return;
+    };
+    let callee_env = env.get_function(callee);
+    if callee_env.module_env.is_primary_target() {
+        return;
+    }
+    let caller_env = env.get_function(caller);
+    if caller_env.module_env.is_primary_target() {
+        for predicate in weakened {
+            let mut labels = vec![
+                (predicate.lambda_loc.clone(), "lambda argument".to_string()),
+                (
+                    call_loc.clone(),
+                    format!(
+                        "the loop is expanded here, weakened in `{}`",
+                        callee_env.get_full_name_str()
+                    ),
+                ),
+            ];
+            labels.extend(predicate.labels);
+            warn_state_dependent_bp_weakened(env, &predicate.loc, BehaviorKind::AbortsOf, labels);
+        }
+    } else if caller_env.is_inline() {
+        usage
+            .weakened_in_inline
+            .borrow_mut()
+            .entry(caller)
+            .or_default()
+            .extend(weakened);
+    }
+}
+
+/// A predicate kept under `pragma inline_keep_entry_state_aborts`.
+#[derive(Clone)]
+struct KeptEntryStatePredicate {
+    /// Identifies the predicate across its `old(..)` nodes and expansions.
+    predicate: usize,
+    loc: Loc,
+    lambda_loc: Loc,
+}
+
+/// The labels which say why `pragma inline_keep_entry_state_aborts` is not
+/// applied in `root`.
+fn keep_entry_state_blocker_labels(
+    env: &GlobalEnv,
+    root: QualifiedFunId,
+    found: &UnknownEffect,
+) -> Vec<(Loc, String)> {
+    let name = |qid: &QualifiedFunId| env.get_function(*qid).get_full_name_str();
+    let offender = found.via.last().map(name).unwrap_or_default();
+    let unlisted = found
+        .unlisted
+        .iter()
+        .map(|qid| format!("`{}`", name(qid)))
+        .join(", ");
+    let what = match found.kind {
+        UnknownEffectKind::FunValueCall => "this call through a function value is reachable \
+         from the function, and the memory it writes is not known"
+            .to_string(),
+        UnknownEffectKind::UnlistedNative => format!(
+            "this call of the native function `{}` is reachable from the function, and the \
+             native is not known to call no function value and to write no global memory; \
+             all natives and functions with unknown effects referenced from the function, \
+             also from its specifications: {}",
+            offender, unlisted
+        ),
+        UnknownEffectKind::UntrustedModel => format!(
+            "this call of `{}` is reachable from the function; the prover does not encode \
+             the call from the body of `{}` (`pragma intrinsic`), and the module is not one \
+             whose intrinsic model is trusted; all natives and functions with unknown \
+             effects referenced from the function, also from its specifications: {}",
+            offender, offender, unlisted
+        ),
+        UnknownEffectKind::ContractModifies => format!(
+            "this call of `{}` is reachable from the function; it is encoded from a \
+             specification which declares `modifies`, and a loop does not account for such a \
+             frame; see {}",
+            offender, LOOP_CONTRACT_FRAME_ISSUE
+        ),
+        UnknownEffectKind::ModelBodyMemory => "this global memory operation is reachable from \
+             the function through the body of a function which the prover encodes from an \
+             intrinsic model instead of that body, and the model has no such operation"
+            .to_string(),
+        UnknownEffectKind::Undetermined => {
+            "the code which is reachable from the function here cannot be determined".to_string()
+        },
+    };
+    let mut labels = vec![(
+        found.loc.clone(),
+        format!(
+            "`pragma {}` not applied in `{}`: {}",
+            INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+            name(&root),
+            what
+        ),
+    )];
+    if let Some(entry_call) = &found.entry_call {
+        labels.push((
+            entry_call.clone(),
+            format!(
+                "reached from `{}` through this call ({})",
+                name(&root),
+                found.via.iter().map(name).join(" -> ")
+            ),
+        ));
+    }
+    labels
+}
+
+/// Warns that a behavioral predicate over a lambda with global state effects
+/// is weakened in a loop invariant.
+fn warn_state_dependent_bp_weakened(
+    env: &GlobalEnv,
+    loc: &Loc,
+    kind: BehaviorKind,
+    labels: Vec<(Loc, String)>,
+) {
+    env.diag_with_labels(
+        Severity::Warning,
+        loc,
+        &format!(
+            "cannot derive `{}` exactly for this lambda argument: \
+             per-application global pre/post states are not \
+             expressible in a loop invariant; weakening the \
+             enclosing loop invariant; see {}",
+            kind, INLINE_HOF_WEAKENING_ISSUE
+        ),
+        labels,
+    );
+}
+
+fn keep_entry_state_pragma_use(env: &GlobalEnv) -> Rc<KeepEntryStatePragmaUse> {
+    match env.get_extension::<KeepEntryStatePragmaUse>() {
+        Some(usage) => usage,
+        None => {
+            env.set_extension(KeepEntryStatePragmaUse::default());
+            env.get_extension::<KeepEntryStatePragmaUse>()
+                .expect("extension just set")
+        },
+    }
+}
+
+/// Warns about each function of a primary target module which sets
+/// `pragma inline_keep_entry_state_aborts` in its own specification block
+/// without the pragma having been consulted for it: typically the pragma was
+/// put on the verified function while the loop is expanded into an inline
+/// function it calls.
+fn warn_unused_keep_entry_state_pragma(env: &GlobalEnv) {
+    let usage = keep_entry_state_pragma_use(env);
+    if usage.reported.replace(true) {
+        return;
+    }
+    let consulted = usage.consulted.borrow();
+    for module in env.get_modules() {
+        if !module.is_primary_target() {
+            continue;
+        }
+        for fun in module.get_functions() {
+            if env.is_property_true(
+                &fun.get_spec().properties,
+                INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+            ) == Some(true)
+                && !consulted.contains(&fun.get_qualified_id())
+            {
+                // An inline function with a function-typed parameter cannot
+                // carry the pragma itself.
+                let with_fun_param = usage
+                    .intermediate_inline_callees
+                    .borrow()
+                    .get(&fun.get_qualified_id())
+                    .map(|callees| {
+                        callees
+                            .iter()
+                            .filter(|(_, has_fun_param)| **has_fun_param)
+                            .map(|(qid, _)| {
+                                format!("`{}`", env.get_function(*qid).get_full_name_str())
+                            })
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let module_advice = if with_fun_param.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; an inline function with a function-typed parameter \
+                         ({}) cannot have a specification block, for it the \
+                         pragma is set in its module: \
+                         `spec module {{ pragma {} = true; }}`",
+                        with_fun_param, INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA
+                    )
+                };
+                env.diag(
+                    Severity::Warning,
+                    &fun.get_spec_loc(),
+                    &format!(
+                        "`pragma {}` has no effect here: no loop invariant \
+                         with `aborts_of` over a lambda whose abort condition \
+                         reads global state is expanded directly into this \
+                         function; if the loop is expanded into an inline \
+                         function called from here, the pragma belongs on that \
+                         inline function{}",
+                        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, module_advice
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Records which predicates kept under `pragma inline_keep_entry_state_aborts`
+/// the rewritten body of an inline function contains, so that an expansion
+/// of the body can tell whether it met all of them.
+fn record_kept_entry_state_predicates(env: &GlobalEnv, fun_id: QualifiedFunId, def: &Exp) {
+    let Some(usage) = env.get_extension::<KeepEntryStatePragmaUse>() else {
+        return;
+    };
+    let kept = usage.kept_in_inline.borrow();
+    if kept.is_empty() || !env.get_function(fun_id).is_inline() {
+        return;
+    }
+    let mut predicates = BTreeSet::new();
+    def.visit_pre_order(&mut |e| {
+        if let Some(info) = kept.get(&e.node_id()) {
+            predicates.insert(info.predicate);
+        }
+        true
+    });
+    if !predicates.is_empty() {
+        usage.kept_in_fun.borrow_mut().insert(fun_id, predicates);
+    }
 }
 
 const DEBUG: bool = false;
@@ -215,6 +537,9 @@ pub fn run_inlining(
             // Now that all inlining finished, actually update definitions in env.
             inliner.inline_targets.write_to_env(env);
         }
+    }
+    if env.is_verify_mode() && !env.has_errors() {
+        warn_unused_keep_entry_state_pragma(env);
     }
 
     // Delete all inline functions with bodies from the program rep, even if none were inlined,
@@ -582,6 +907,7 @@ impl<'env> Inliner<'env> {
                 let def_opt = func_env.get_def();
                 if let Some(def) = def_opt {
                     if let Some(new_def) = self.do_rewrite_exp(def.clone(), Some(*func_id)) {
+                        record_kept_entry_state_predicates(self.env, *func_id, &new_def);
                         *self.inline_targets.state_mut(&target) = Def(new_def)
                     }
                 }
@@ -709,6 +1035,16 @@ impl ExpRewriterFunctions for OuterInlinerRewriter<'_, '_> {
                     .state(&RewriteTarget::MoveFun(qfid))
                 {
                     // `qfid` was previously inlined into, use the post-inlining copy of body.
+                    if self.inliner.env.is_verify_mode()
+                        && let Some(caller) = self.current_fun_target_opt
+                    {
+                        keep_entry_state_pragma_use(self.inliner.env)
+                            .intermediate_inline_callees
+                            .borrow_mut()
+                            .entry(caller)
+                            .or_default()
+                            .insert(qfid, func_env.has_function_parameters());
+                    }
                     Some(expr.clone())
                 } else {
                     // `qfid` was not previously inlined into, look for the original body expr.
@@ -757,6 +1093,31 @@ impl ExpRewriterFunctions for OuterInlinerRewriter<'_, '_> {
                         None
                     };
                     let inliner = &mut *self.inliner;
+                    // The predicates kept in the callee's body under
+                    // `pragma inline_keep_entry_state_aborts` are checked
+                    // again for this caller while the body is rewritten.
+                    let kept_usage = inliner.env.get_extension::<KeepEntryStatePragmaUse>();
+                    let kept_expected = kept_usage
+                        .as_ref()
+                        .and_then(|usage| usage.kept_in_fun.borrow().get(&qfid).cloned())
+                        .unwrap_or_default();
+                    if let Some(usage) = &kept_usage {
+                        usage.met.borrow_mut().clear();
+                        usage.warned.borrow_mut().clear();
+                    }
+                    if inliner.env.is_verify_mode() {
+                        keep_entry_state_pragma_use(inliner.env)
+                            .expanding
+                            .set(Some(qfid));
+                        if let Some(caller) = self.current_fun_target_opt {
+                            report_weakened_in_dependency(
+                                inliner.env,
+                                qfid,
+                                caller,
+                                &inliner.env.get_node_loc(call_id),
+                            );
+                        }
+                    }
                     let rewritten = InlinedRewriter::inline_call(
                         inliner.env,
                         call_id,
@@ -771,6 +1132,24 @@ impl ExpRewriterFunctions for OuterInlinerRewriter<'_, '_> {
                         &mut inliner.folds_of_unifier,
                         inline_call_summary,
                     );
+                    if let Some(usage) = inliner.env.get_extension::<KeepEntryStatePragmaUse>() {
+                        usage.expanding.set(None);
+                    }
+                    if let Some(usage) = &kept_usage
+                        && !kept_expected.is_subset(&usage.met.borrow())
+                    {
+                        // A kept predicate which was not met was not checked
+                        // for this caller and cannot be weakened any more.
+                        inliner.env.diag(
+                            Severity::Bug,
+                            &inliner.env.get_node_loc(call_id),
+                            &format!(
+                                "a loop invariant kept under `pragma {}` was lost \
+                                 in this expansion",
+                                INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA
+                            ),
+                        );
+                    }
 
                     if DEBUG {
                         trace!(
@@ -1893,6 +2272,88 @@ impl<'env, 'rewriter> InlinedRewriter<'env, 'rewriter> {
         weaken_or_mark_unresolved(self.env, exp)
     }
 
+    /// If node `id` of the inline function body being expanded belongs to a
+    /// predicate kept under `pragma inline_keep_entry_state_aborts`, checks
+    /// the precondition of the pragma for the function the body is expanded
+    /// into, whose entry state the predicate reads from now on, and whether
+    /// that function switches the pragma off. If either fails,
+    /// the copy `new_id` is marked unresolved, which drops the enclosing
+    /// conjunct of the loop invariant as without the pragma. Otherwise, if
+    /// that function is inline as well, the copy is tracked for the next
+    /// expansion.
+    fn recheck_kept_entry_state(&mut self, id: NodeId, new_id: NodeId) {
+        let Some(usage) = self.env.get_extension::<KeepEntryStatePragmaUse>() else {
+            return;
+        };
+        let Some(info) = usage.kept_in_inline.borrow().get(&id).cloned() else {
+            return;
+        };
+        usage.met.borrow_mut().insert(info.predicate);
+        let blocker_labels = match self.target_fun {
+            // The function the body is expanded into opts out.
+            Some(qid)
+                if self
+                    .env
+                    .get_function(qid)
+                    .is_pragma_false(INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA) =>
+            {
+                let fun = self.env.get_function(qid);
+                Some(vec![(
+                    fun.get_id_loc(),
+                    format!(
+                        "`pragma {} = false` holds for `{}`",
+                        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+                        fun.get_full_name_str()
+                    ),
+                )])
+            },
+            Some(qid) => {
+                let found = usage.scan.borrow_mut().reachable_from(self.env, qid);
+                found.map(|found| keep_entry_state_blocker_labels(self.env, qid, &found))
+            },
+            // Not expanded into a function: nothing to check against.
+            None => Some(vec![]),
+        };
+        match blocker_labels {
+            Some(blocker_labels) => {
+                mark_unresolved_behavior(self.env, new_id);
+                if usage.warned.borrow_mut().insert(info.predicate) {
+                    if let Some(qid) = self.target_fun {
+                        record_weakened_entry_state_predicate(
+                            self.env,
+                            qid,
+                            &info.loc,
+                            &info.lambda_loc,
+                            &blocker_labels,
+                        );
+                    }
+                    let mut labels = vec![
+                        (info.lambda_loc.clone(), "lambda argument".to_string()),
+                        (
+                            self.call_site_loc.clone(),
+                            "the loop is expanded here".to_string(),
+                        ),
+                    ];
+                    labels.extend(blocker_labels);
+                    warn_state_dependent_bp_weakened(
+                        self.env,
+                        &info.loc,
+                        BehaviorKind::AbortsOf,
+                        labels,
+                    );
+                }
+            },
+            None => {
+                if self
+                    .target_fun
+                    .is_some_and(|qid| self.env.get_function(qid).is_inline())
+                {
+                    usage.kept_in_inline.borrow_mut().insert(new_id, info);
+                }
+            },
+        }
+    }
+
     /// Instantiates the given types with the type arguments of this expansion.
     fn instantiate_types(&self, tys: Vec<Type>) -> Vec<Type> {
         if self.type_args.is_empty() {
@@ -2278,6 +2739,9 @@ fn substitute_bp_by_lambda_spec(
     };
     let substitute = |exp: &Exp| substitute_with(exp, allow_state_old);
     let param_set: BTreeSet<Symbol> = param_syms.iter().copied().collect();
+    // Set when `pragma inline_keep_entry_state_aborts` asks to keep the
+    // predicate but its precondition fails: the labels which say why.
+    let keep_entry_state_blocker: RefCell<Vec<(Loc, String)>> = RefCell::new(vec![]);
     // Resolves a substituted condition whose source (lambda spec or derived
     // conditions) references two states, or whose loop use depends on each
     // application's state. A generic loop invariant cannot name each prior
@@ -2290,18 +2754,9 @@ fn substitute_bp_by_lambda_spec(
         }
         match context {
             BpContext::LoopInvariant => {
-                env.diag_with_labels(
-                    Severity::Warning,
-                    &loc,
-                    &format!(
-                        "cannot derive `{}` exactly for this lambda argument: \
-                         per-application global pre/post states are not \
-                         expressible in a loop invariant; weakening the \
-                         enclosing loop invariant; see {}",
-                        kind, INLINE_HOF_WEAKENING_ISSUE
-                    ),
-                    vec![(lambda_loc.clone(), "lambda argument".to_string())],
-                );
+                let mut labels = vec![(lambda_loc.clone(), "lambda argument".to_string())];
+                labels.extend(keep_entry_state_blocker.borrow().iter().cloned());
+                warn_state_dependent_bp_weakened(env, &loc, kind, labels);
                 // The occurrence cannot simply become `true`: under a
                 // negation (`!aborts_of<f>(..)`) that strengthens the
                 // invariant to `false` instead of weakening it. Mark the
@@ -2357,23 +2812,126 @@ fn substitute_bp_by_lambda_spec(
             && ((anchor.is_some() && context == BpContext::Plain)
                 || context == BpContext::LoopInvariant)
             && reads_state;
+        let two_state = source
+            .iter()
+            .any(|c| condition_needs_anchor(env, c, &param_set));
         let needs_anchor = (reads_state
             && !matches!(context, BpContext::SpecFunBody | BpContext::FoldTransformer))
-            || source
-                .iter()
-                .any(|c| condition_needs_anchor(env, c, &param_set));
+            || two_state;
+        // Opt-in by pragma on the function being rewritten: a single-state
+        // abort condition which needs the anchor only because it reads global
+        // state is kept in a loop invariant, with its state reads at function
+        // entry (the `old(..)` wrapping below). The kept invariant is a proof
+        // obligation, checked against the writes the prover knows of. It can
+        // make a proof fail which passes with the weakened invariant.
+        let keep_requested = env.is_verify_mode()
+            && context == BpContext::LoopInvariant
+            && kind == BehaviorKind::AbortsOf
+            && reads_state
+            && target_fun.is_some_and(|qid| {
+                env.get_function(qid)
+                    .is_pragma_true(INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, || false)
+            });
+        if !keep_requested
+            && env.is_verify_mode()
+            && context == BpContext::LoopInvariant
+            && kind == BehaviorKind::AbortsOf
+            && reads_state
+            && let Some(usage) = env.get_extension::<KeepEntryStatePragmaUse>()
+            && let Some(callee) = usage.expanding.get()
+            && let Some(qid) = target_fun
+            && env
+                .get_function(callee)
+                .is_pragma_true(INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, || false)
+            && !env
+                .get_function(qid)
+                .is_pragma_false(INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA)
+        {
+            // The pragma is read on the function in which the lambda's abort
+            // condition is substituted. Here that is a caller without the
+            // pragma, of an inline function with it: say so.
+            keep_entry_state_blocker.borrow_mut().push((
+                lambda_loc.clone(),
+                format!(
+                    "`pragma {}` of `{}` does not apply to this lambda: its abort \
+                     condition is substituted in `{}`, which does not carry the pragma",
+                    INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+                    env.get_function(callee).get_full_name_str(),
+                    env.get_function(qid).get_full_name_str()
+                ),
+            ));
+        }
+        let mut keep_entry_state = keep_requested && mutated_captures.is_empty() && !two_state;
+        if let Some(qid) = target_fun.filter(|_| keep_requested) {
+            keep_entry_state_pragma_use(env)
+                .consulted
+                .borrow_mut()
+                .insert(qid);
+        }
+        if keep_entry_state {
+            // Precondition: the prover must know every write between the
+            // function entry and each iteration. It does not for a call
+            // through a function value with an unknown target (#20797), for
+            // a native which is not known to be harmless, and for the
+            // declared frame of a callee encoded from its contract (#20798).
+            // With one of them reachable from the function the predicate is
+            // weakened as without the pragma.
+            let usage = keep_entry_state_pragma_use(env);
+            let found = target_fun.and_then(|qid| {
+                let found = usage.scan.borrow_mut().reachable_from(env, qid);
+                found.map(|found| keep_entry_state_blocker_labels(env, qid, &found))
+            });
+            if let Some(labels) = found {
+                keep_entry_state = false;
+                if let Some(qid) = target_fun {
+                    record_weakened_entry_state_predicate(env, qid, &loc, &lambda_loc, &labels);
+                }
+                *keep_entry_state_blocker.borrow_mut() = labels;
+            }
+        }
         let conds = source
             .into_iter()
             .map(&substitute)
             .map(|c| {
-                if wrap_old {
-                    wrap_state_reads_in_old(env, c)
+                if keep_entry_state {
+                    wrap_state_reads_in_old(env, c, true)
+                } else if wrap_old {
+                    wrap_state_reads_in_old(env, c, false)
                 } else {
                     c
                 }
             })
             .collect();
         let joined = env.new_bool_join(&loc, join, conds, empty);
+        if keep_entry_state {
+            let mut old_nodes = vec![];
+            joined.visit_pre_order(&mut |e| {
+                if let ExpData::Call(id, Operation::Old, _) = e {
+                    old_nodes.push(*id);
+                }
+                true
+            });
+            // Without an `old(..)` the reads would be taken in the state of
+            // the loop head: weaken.
+            if !old_nodes.is_empty() {
+                if target_fun.is_some_and(|qid| env.get_function(qid).is_inline()) {
+                    // The entry state is that of the function this inline
+                    // function is expanded into, which is checked then.
+                    let usage = keep_entry_state_pragma_use(env);
+                    let predicate = usage.next_predicate.get();
+                    usage.next_predicate.set(predicate + 1);
+                    let mut kept = usage.kept_in_inline.borrow_mut();
+                    for id in old_nodes {
+                        kept.insert(id, KeptEntryStatePredicate {
+                            predicate,
+                            loc: loc.clone(),
+                            lambda_loc: lambda_loc.clone(),
+                        });
+                    }
+                }
+                return joined;
+            }
+        }
         finalize(env, needs_anchor, joined)
     };
     // A two-state spec function — one whose body (transitively) uses
@@ -3555,10 +4113,70 @@ fn reads_global_state(env: &GlobalEnv, exp: &Exp) -> bool {
 /// Wrapping happens top-down without descending into wrapped reads or
 /// pre-existing `old(..)` wrappers: everything below them already resolves
 /// at the pre-state.
-fn wrap_state_reads_in_old(env: &GlobalEnv, exp: Exp) -> Exp {
+///
+/// With `args_outside`, only the read itself is evaluated in the old state:
+/// an argument of the read which mentions a variable is bound by a `let`
+/// outside of the wrapper, `{ let a = arg; old(read(a)) }`, after wrapping
+/// its own state reads in the same way. This is the form for a loop
+/// invariant whose `old(..)` denotes the function entry: there the wrapper
+/// would otherwise take every variable of the function at its entry value
+/// as well, which differs from the current one for the target of a `&mut`
+/// parameter and is undefined for a local. A behavioral evaluator is still
+/// wrapped as a whole.
+fn wrap_state_reads_in_old(env: &GlobalEnv, exp: Exp, args_outside: bool) -> Exp {
     struct Wrapper<'a> {
         env: &'a GlobalEnv,
         memo: SpecFunStateUsageMemo,
+        args_outside: bool,
+    }
+    impl Wrapper<'_> {
+        /// Builds `{ let a = arg; ..; old(read(a, ..)) }` for a state read.
+        fn wrap_read_with_args_outside(
+            &mut self,
+            id: NodeId,
+            oper: &Operation,
+            args: &[Exp],
+        ) -> Exp {
+            let env = self.env;
+            let mut bindings = vec![];
+            let new_args = args
+                .iter()
+                .map(|arg| {
+                    if !arg
+                        .any(&mut |e| matches!(e, ExpData::Temporary(..) | ExpData::LocalVar(..)))
+                    {
+                        return arg.clone();
+                    }
+                    let arg = self.rewrite_exp(arg.clone());
+                    let loc = env.get_node_loc(arg.node_id());
+                    let ty = env.get_node_type(arg.node_id()).skip_reference().clone();
+                    let var_id = env.new_node(loc.clone(), ty.clone());
+                    let sym = env
+                        .symbol_pool()
+                        .make(&format!("$entry_arg_{}", var_id.as_usize()));
+                    bindings.push((Pattern::Var(env.new_node(loc, ty), sym), arg));
+                    ExpData::LocalVar(var_id, sym).into_exp()
+                })
+                .collect();
+            let loc = env.get_node_loc(id);
+            let ty = env.get_node_type(id);
+            let read = ExpData::Call(id, oper.clone(), new_args).into_exp();
+            let mut result =
+                ExpData::Call(env.new_node(loc.clone(), ty.clone()), Operation::Old, vec![
+                    read,
+                ])
+                .into_exp();
+            for (pat, binding) in bindings.into_iter().rev() {
+                result = ExpData::Block(
+                    env.new_node(loc.clone(), ty.clone()),
+                    pat,
+                    Some(binding),
+                    result,
+                )
+                .into_exp();
+            }
+            result
+        }
     }
     impl ExpRewriterFunctions for Wrapper<'_> {
         fn rewrite_exp(&mut self, exp: Exp) -> Exp {
@@ -3574,6 +4192,11 @@ fn wrap_state_reads_in_old(env: &GlobalEnv, exp: Exp) -> Exp {
                     _ => false,
                 };
                 if wrap {
+                    if self.args_outside && !matches!(oper, Operation::Behavior(..)) {
+                        if let ExpData::Call(id, oper, args) = exp.as_ref() {
+                            return self.wrap_read_with_args_outside(*id, oper, args);
+                        }
+                    }
                     let old_id = self
                         .env
                         .new_node(self.env.get_node_loc(*id), self.env.get_node_type(*id));
@@ -3586,6 +4209,7 @@ fn wrap_state_reads_in_old(env: &GlobalEnv, exp: Exp) -> Exp {
     Wrapper {
         env,
         memo: BTreeMap::new(),
+        args_outside,
     }
     .rewrite_exp(exp)
 }
@@ -7634,6 +8258,7 @@ impl ExpRewriterFunctions for InlinedRewriter<'_, '_> {
         {
             mark_unresolved_behavior(self.env, new_id);
         }
+        self.recheck_kept_entry_state(id, result.unwrap_or(id));
         result
     }
 

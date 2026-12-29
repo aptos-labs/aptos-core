@@ -229,6 +229,172 @@ pub fn is_memory_free_native(fun_env: &FunctionEnv) -> bool {
         .any(|name| fun_env.module_env.is_module_in_std(name))
 }
 
+/// Whether the given *native* function is known to apply no function value
+/// and to write no global memory. Used by
+/// `spec_derivation::UnknownEffectScan`, for which every native outside of
+/// this list has unknown effects (for example the dispatch hooks of the
+/// framework, which run a Move function selected at run time).
+///
+/// The criterion for an entry: the native (a) writes no Move global memory
+/// other than through its reference arguments, and (b) neither calls back
+/// into Move code, nor invokes a function value, nor dispatches on a type to
+/// user code. Every entry is a native of a module at the standard address,
+/// named one by one, and was checked against its implementation for (a) and
+/// (b). A native is added here only after reading its implementation; a
+/// native which a listed module gains later is not on the list. The criterion
+/// is about writes and calls only: an entry may read global memory or the
+/// state of the transaction. [`is_memory_free_native`] is the list of natives
+/// which read no global state either.
+///
+/// - `vector`: `empty`, `length`, `borrow`, `borrow_mut`, `push_back`,
+///   `pop_back`, `destroy_empty`, `swap` are vector instructions of the VM,
+///   and `move_range` moves elements between its two vector arguments.
+/// - `signer::borrow_address`, `mem::swap`, `cmp::compare`, the `bcs`, `hash`
+///   and `string` natives, and the `aptos_hash` natives read (for
+///   `mem::swap`: exchange) the values they are given. `cmp::compare` and the
+///   `bcs` natives accept values which contain function values: they compare,
+///   or serialize, the name and the captured values of one and never invoke
+///   it.
+/// - `from_bcs::from_bytes` and `util::from_bytes` deserialize the bytes they
+///   are given into a new value; a function value in it is not invoked.
+/// - `string_utils::native_format` / `native_format_list` and
+///   `debug::native_print` / `native_stack_trace` render the value they are
+///   given, the name and the captured values of a function value, or the call
+///   stack; `native_print` writes to the output of the node only.
+/// - `type_info::type_of` / `type_name` read the type argument;
+///   `type_info::chain_id_internal` and the `transaction_context` natives read
+///   the transaction. `generate_unique_address` and
+///   `monotonically_increasing_counter_internal` are not listed: they advance
+///   a counter of the transaction context.
+/// - `create_signer::create_signer` makes a signer value for the address it
+///   is given. `object::exists_at` reads whether a resource exists, and
+///   `object::create_user_derived_object_address_impl` computes an address.
+/// - `event::write_module_event_to_store` (behind `event::emit`) and
+///   `event::write_to_event_store` (behind `event::emit_event`) serialize the
+///   message, as the `bcs` natives do, and append it to the event store of
+///   the transaction. The event store is not Move global memory; in a
+///   specification only the `emits` condition of a function refers to it.
+/// - The natives behind `table` access the table storage of the handle they
+///   are given and nothing else.
+/// - `aggregator_v2::try_add` / `try_sub` change the value of the aggregator
+///   they are given (its field, or the delayed field its field names) and
+///   nothing else. `is_at_least_impl`, `read`, `read_snapshot` and
+///   `read_derived_string` read the value they are given. `create_aggregator`,
+///   `create_unbounded_aggregator`, `snapshot`, `create_snapshot`,
+///   `create_derived_string` and `derive_string_concat` make a new value,
+///   which may name a new delayed field.
+pub fn is_known_effect_free_native(fun_env: &FunctionEnv) -> bool {
+    const CHECKED_NATIVES: &[(&str, &str)] = &[
+        ("vector", "empty"),
+        ("vector", "length"),
+        ("vector", "borrow"),
+        ("vector", "borrow_mut"),
+        ("vector", "push_back"),
+        ("vector", "pop_back"),
+        ("vector", "destroy_empty"),
+        ("vector", "swap"),
+        ("vector", "move_range"),
+        ("signer", "borrow_address"),
+        ("mem", "swap"),
+        ("cmp", "compare"),
+        ("bcs", "to_bytes"),
+        ("bcs", "serialized_size"),
+        ("bcs", "constant_serialized_size"),
+        ("hash", "sha2_256"),
+        ("hash", "sha3_256"),
+        ("string", "internal_check_utf8"),
+        ("string", "internal_is_char_boundary"),
+        ("string", "internal_sub_string"),
+        ("string", "internal_index_of"),
+        ("aptos_hash", "sip_hash"),
+        ("aptos_hash", "keccak256"),
+        ("aptos_hash", "sha2_512_internal"),
+        ("aptos_hash", "sha3_512_internal"),
+        ("aptos_hash", "ripemd160_internal"),
+        ("aptos_hash", "blake2b_256_internal"),
+        ("from_bcs", "from_bytes"),
+        ("util", "from_bytes"),
+        ("string_utils", "native_format"),
+        ("string_utils", "native_format_list"),
+        ("debug", "native_print"),
+        ("debug", "native_stack_trace"),
+        ("type_info", "type_of"),
+        ("type_info", "type_name"),
+        ("type_info", "chain_id_internal"),
+        ("transaction_context", "get_txn_hash"),
+        ("transaction_context", "get_script_hash"),
+        ("transaction_context", "sender_internal"),
+        ("transaction_context", "secondary_signers_internal"),
+        ("transaction_context", "gas_payer_internal"),
+        ("transaction_context", "max_gas_amount_internal"),
+        ("transaction_context", "gas_unit_price_internal"),
+        ("transaction_context", "chain_id_internal"),
+        ("transaction_context", "entry_function_payload_internal"),
+        ("transaction_context", "multisig_payload_internal"),
+        ("transaction_context", "is_encrypted_txn_internal"),
+        ("transaction_context", "is_orderless_txn_internal"),
+        ("transaction_context", "is_multisig_payload_txn_internal"),
+        ("create_signer", "create_signer"),
+        ("object", "exists_at"),
+        ("object", "create_user_derived_object_address_impl"),
+        ("event", "write_module_event_to_store"),
+        ("event", "write_to_event_store"),
+        ("table", "new_table_handle"),
+        ("table", "add_box"),
+        ("table", "borrow_box"),
+        ("table", "borrow_box_mut"),
+        ("table", "contains_box"),
+        ("table", "remove_box"),
+        ("table", "destroy_empty_box"),
+        ("table", "drop_unchecked_box"),
+        ("aggregator_v2", "try_add"),
+        ("aggregator_v2", "try_sub"),
+        ("aggregator_v2", "is_at_least_impl"),
+        ("aggregator_v2", "read"),
+        ("aggregator_v2", "read_snapshot"),
+        ("aggregator_v2", "read_derived_string"),
+        ("aggregator_v2", "create_aggregator"),
+        ("aggregator_v2", "create_unbounded_aggregator"),
+        ("aggregator_v2", "snapshot"),
+        ("aggregator_v2", "create_snapshot"),
+        ("aggregator_v2", "create_derived_string"),
+        ("aggregator_v2", "derive_string_concat"),
+    ];
+    if !fun_env.is_native() {
+        return false;
+    }
+    let name = fun_env.get_name_str();
+    CHECKED_NATIVES
+        .iter()
+        .any(|(module, fun)| fun_env.module_env.is_module_in_std(module) && name == *fun)
+}
+
+/// Whether the functions of the given module which the prover encodes from
+/// an intrinsic model instead of their bodies are taken to do what the model
+/// says. Used by `spec_derivation::UnknownEffectScan`, for which a
+/// model-encoded function of any other module has unknown effects, whatever
+/// its body is: nothing relates the body to the model.
+///
+/// Listed are the intrinsic data structures of the standard libraries at
+/// the standard address. Their models are trusted by the prover in general:
+/// every proof about code which uses them rests on them, with or without
+/// this scan. A user-declared intrinsic is not listed.
+pub fn is_trusted_model_module(module_env: &ModuleEnv) -> bool {
+    const TRUSTED_MODEL_MODULES: &[&str] = &[
+        "vector",
+        "table",
+        "table_with_length",
+        "simple_map",
+        "smart_table",
+        "ordered_map",
+        "big_ordered_map",
+        "aggregator_v2",
+    ];
+    TRUSTED_MODEL_MODULES
+        .iter()
+        .any(|name| module_env.is_module_in_std(name))
+}
+
 /// Whether the Boogie prelude defines a concrete `$` spec function for this
 /// native Move function. Bodyless native companions are safe as direct spec
 /// calls only for this closed set; all other native companions must remain
