@@ -1,6 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 use crate::{
+    constants,
     counters::{self, FAILED_LABEL, SUCCEEDED_LABEL},
     logging::*,
     peer_manager::{PeerManagerError, TransportNotification},
@@ -21,7 +22,7 @@ use futures::{
     sink::SinkExt,
     stream::{Fuse, FuturesUnordered, StreamExt},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum TransportRequest {
@@ -104,7 +105,10 @@ where
                     }
                 },
                 inbound_connection = self.listener.select_next_some() => {
-                    if let Some(fut) = self.upgrade_inbound_connection(inbound_connection) {
+                    if let Some(fut) = self.upgrade_inbound_connection(
+                        inbound_connection,
+                        pending_inbound_connections.len(),
+                    ) {
                         pending_inbound_connections.push(fut);
                     }
                 },
@@ -128,6 +132,7 @@ where
     fn upgrade_inbound_connection(
         &self,
         incoming_connection: Result<(TTransport::Inbound, NetworkAddress), TTransport::Error>,
+        pending_inbound_connections: usize,
     ) -> Option<
         BoxFuture<
             'static,
@@ -140,6 +145,31 @@ where
     > {
         match incoming_connection {
             Ok((upgrade, addr)) => {
+                // Bound concurrent inbound upgrades: drop excess accepted
+                // sockets before starting the (Noise) handshake so a dial
+                // flood cannot create unbounded pending upgrade futures.
+                if pending_inbound_at_capacity(pending_inbound_connections) {
+                    // Sampled: this can trigger at flood rate.
+                    sample!(
+                        SampleRate::Duration(Duration::from_secs(15)),
+                        warn!(
+                            NetworkSchema::new(&self.network_context).network_address(&addr),
+                            "{} Dropping inbound connection from {}: {} pending inbound upgrades at capacity",
+                            self.network_context,
+                            addr,
+                            pending_inbound_connections
+                        )
+                    );
+                    counters::connections_rejected(
+                        &self.network_context,
+                        ConnectionOrigin::Inbound,
+                    )
+                    .inc();
+                    // Dropping `upgrade` closes the accepted socket.
+                    drop(upgrade);
+                    return None;
+                }
+
                 debug!(
                     NetworkSchema::new(&self.network_context).network_address(&addr),
                     "{} Incoming connection from {}", self.network_context, addr
@@ -367,5 +397,29 @@ where
                 "Failed to notify PeerManager of new connection"
             );
         }
+    }
+}
+
+/// Returns `true` when no further pending inbound connection upgrades should
+/// be started.
+fn pending_inbound_at_capacity(pending_inbound_connections: usize) -> bool {
+    pending_inbound_connections >= constants::MAX_PENDING_INBOUND_CONNECTIONS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_inbound_at_capacity;
+    use crate::constants::MAX_PENDING_INBOUND_CONNECTIONS;
+
+    #[test]
+    fn test_pending_inbound_capacity_boundary() {
+        assert!(!pending_inbound_at_capacity(0));
+        assert!(!pending_inbound_at_capacity(
+            MAX_PENDING_INBOUND_CONNECTIONS - 1
+        ));
+        assert!(pending_inbound_at_capacity(MAX_PENDING_INBOUND_CONNECTIONS));
+        assert!(pending_inbound_at_capacity(
+            MAX_PENDING_INBOUND_CONNECTIONS + 1
+        ));
     }
 }

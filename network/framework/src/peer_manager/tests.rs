@@ -41,6 +41,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     sync::Arc,
+    time::Duration,
 };
 use tokio::runtime::{Handle, Runtime};
 use tokio_util::compat::{
@@ -298,6 +299,85 @@ fn peer_manager_simultaneous_dial_two_inbound() {
             &mut peer_manager,
         )
         .await;
+    };
+
+    runtime.block_on(test);
+}
+
+#[test]
+fn peer_manager_duplicate_inbound_replacement_cooldown() {
+    // Regression test for #21139: rapid duplicate inbound dials with the
+    // same PeerId must not repeatedly replace the live connection.
+    let runtime = create_test_runtime();
+    let ids = ordered_peer_ids(2);
+    let (mut peer_manager, _request_tx, _connection_reqs_tx, _conn_status_rx) =
+        build_test_peer_manager(runtime.handle().clone(), ids[1]);
+
+    let test = async move {
+        // First inbound connection is accepted.
+        let (_outbound1, inbound1) = build_test_connection();
+        add_peer_to_manager(
+            &mut peer_manager,
+            inbound1,
+            ids[0],
+            None,
+            ConnectionOrigin::Inbound,
+            0,
+        );
+
+        // The first duplicate may replace it (legitimate reconnect).
+        let (_outbound2, inbound2) = build_test_connection();
+        add_peer_to_manager(
+            &mut peer_manager,
+            inbound2,
+            ids[0],
+            None,
+            ConnectionOrigin::Inbound,
+            1,
+        );
+        assert_eq!(
+            peer_manager.active_peers[&ids[0]].0.connection_id,
+            ConnectionId::from(1)
+        );
+
+        // A further duplicate within the cooldown is rejected and the live
+        // connection (id 1) is kept.
+        let (_outbound3, inbound3) = build_test_connection();
+        add_peer_to_manager(
+            &mut peer_manager,
+            inbound3,
+            ids[0],
+            None,
+            ConnectionOrigin::Inbound,
+            2,
+        );
+        assert_eq!(
+            peer_manager.active_peers[&ids[0]].0.connection_id,
+            ConnectionId::from(1)
+        );
+
+        // After the cooldown expires, a duplicate replaces as before.
+        peer_manager
+            .time_service
+            .clone()
+            .into_mock()
+            .advance_async(
+                constants::INBOUND_CONNECTION_REPLACEMENT_COOLDOWN + Duration::from_secs(1),
+            )
+            .await;
+        let (_outbound4, inbound4) = build_test_connection();
+        add_peer_to_manager(
+            &mut peer_manager,
+            inbound4,
+            ids[0],
+            None,
+            ConnectionOrigin::Inbound,
+            3,
+        );
+        assert_eq!(
+            peer_manager.active_peers[&ids[0]].0.connection_id,
+            ConnectionId::from(3)
+        );
     };
 
     runtime.block_on(test);
