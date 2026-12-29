@@ -555,6 +555,27 @@ pub fn try_build_context<'a>(
     let Some(mut home_slots) = layout_slots(layouts, 0, view_type_list(home_list)) else {
         return Ok(BuildContextOutcome::Skipped("not all types are concrete"));
     };
+    // The optimizer may remove copies from a home slot when `is_bitwise_copy_type` accepts
+    // its type. Values in that slot must have no owned heap pointers to clone.
+    if cfg!(debug_assertions) {
+        for (generic_ty, ty) in func_ir
+            .home_slot_types
+            .iter()
+            .zip(view_type_list(home_list))
+        {
+            // Copying a reference copies only the pointer recorded in its pointer map.
+            if matches!(view_type(*ty), Type::ImmutRef { .. } | Type::MutRef { .. }) {
+                continue;
+            }
+            if module_ir.module.is_bitwise_copy_type(*generic_ty) {
+                let pointers = PointerMap::of_type(layouts, *ty).map_err(LoweringError::from)?;
+                assert!(
+                    pointers.is_empty(),
+                    "bitwise-copy slot type has owned heap pointers"
+                );
+            }
+        }
+    }
     // `frame_data_size` must be `FRAME_ALIGN`-aligned so that
     // `callee_base = frame_data_size + FRAME_METADATA_SIZE` is also
     // aligned (the runtime writes saved pc/fp/func_id as `u64`s

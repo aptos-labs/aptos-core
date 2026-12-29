@@ -1,0 +1,74 @@
+=== stackless ===
+// module 0x42::deep_chain_scalar_copy
+
+fun probe(r0): u64 {
+  slots: params(1), locals(3), temps(3)
+    r0: u8
+    r1: 0x42::deep_chain_scalar_copy::S0
+    r2: 0x42::deep_chain_scalar_copy::S1
+    r3: 0x42::deep_chain_scalar_copy::S1
+    r4: u8
+    r5: u64
+    r6: u64
+  code:
+  L0:
+    0: r4 := ld_u8 2 @1
+    1: r1 := pack 0x42::deep_chain_scalar_copy::S0, [r0, r4] @2
+    2: r2 := pack 0x42::deep_chain_scalar_copy::S1, [r1, r1] @6
+    3: r3 := copy r2 @8
+    4: r4 := ld_u8 9 @10
+    5: write_loc_field_chain S1::a.S0::a, r3, r4 @14
+    6: r4 := read_loc_field_chain S1::a.S0::a, r2 @18
+    7: r5 := cast_u64 r4 @19
+    8: r5 := mul r5, #100 @21
+    9: r4 := read_loc_field_chain S1::a.S0::a, r3 @25
+    10: r6 := cast_u64 r4 @26
+    11: r6 := mul r6, #10 @28
+    12: r6 := add r5, r6 @29
+    13: r4 := read_loc_field_chain S1::b.S0::b, r3 @33
+    14: r5 := cast_u64 r4 @34
+    15: r5 := add r6, r5 @35
+    16: ret [r5] @36
+}
+
+fun twice(r0): Top * Top {
+  slots: params(1), locals(0), temps(0)
+    r0: 0x42::deep_chain_scalar_copy::Top
+  code:
+  L0:
+    0: ret [r0, r0] @2
+}
+=== micro-ops ===
+// module 0x42::deep_chain_scalar_copy
+
+fun probe() {
+  frame_data_size: 32
+  entry_gas: 157
+  code:
+    0: StoreImm1 [11] <- #2 @1
+    1: Move(1) [2] <- [11] @2
+    2: Move(1) [1] <- [0] @2
+    3: Move(2) [5] <- [1] @6
+    4: Move(2) [3] <- [1] @6
+    5: Move(4) [7] <- [3] @8
+    6: StoreImm1 [11] <- #9 @10
+    7: Move(1) [7] <- [11] @14
+    8: Move(1) [11] <- [3] @18
+    9: IntCast.u8->u64 [16] <- [11] @19
+    10: MulU64Imm [16] <- [16] * #100 @21
+    11: Move(1) [11] <- [7] @25
+    12: IntCast.u8->u64 [24] <- [11] @26
+    13: MulU64Imm [24] <- [24] * #10 @28
+    14: AddU64 [24] <- [16] + [24] @29
+    15: Move(1) [11] <- [10] @33
+    16: IntCast.u8->u64 [16] <- [11] @34
+    17: AddU64 [16] <- [24] + [16] @35
+    18: Move8 [0] <- [16] @36
+    19: Return @36
+}
+
+fun twice(): skipped (not all types are concrete)
+=== frame-layout ===
+// module 0x42::deep_chain_scalar_copy
+fun probe: heap_ptr_offsets=[] zero_frame=false
+fun twice: skipped (not all types are concrete)
