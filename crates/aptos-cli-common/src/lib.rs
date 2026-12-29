@@ -12,7 +12,6 @@ mod profile_sender;
 mod profile_signing;
 mod transaction_json;
 mod types;
-mod user_only_file;
 mod utils;
 
 // Re-export everything for convenient use
@@ -21,7 +20,6 @@ pub use config::*;
 pub use options::*;
 pub use transaction_json::*;
 pub use types::*;
-pub use user_only_file::*;
 pub use utils::*;
 
 // ── CLI styling and shell completions ──
