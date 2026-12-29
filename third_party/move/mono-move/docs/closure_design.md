@@ -35,7 +35,7 @@ Consequences:
 
 The bytecode verifier rejects closures that capture references (mutable or immutable). Captured values are always owned, by-value data. This eliminates aliasing concerns and simplifies GC — the closure's heap object contains only owned values, never pointers into stack frames or other borrowed state.
 
-This restriction could be relaxed in the future. From the runtime's perspective, a captured reference would be a 16-byte fat pointer `(base_ptr, byte_offset)` stored in the closure's heap body. The GC already handles fat pointers in stack frames — it checks whether `base_ptr` falls in the heap range and only traces/relocates heap pointers, ignoring stack pointers. The same logic would apply to fat pointers inside a closure's captured values, so no new GC mechanism would be needed. The closure's `pointer_offsets` would simply include the `base_ptr` half of any captured reference, just as `FrameLayoutMap` does for references in stack frames today. The main challenge would be on the language/verifier side (ensuring borrow safety when references escape into closures), not the runtime.
+This restriction could be relaxed in the future. From the runtime's perspective, a captured reference would be a 16-byte fat pointer `(base_ptr, byte_offset)` stored in the closure's heap body. The GC already handles fat pointers in stack frames — it checks whether `base_ptr` falls in the heap range and only traces/relocates heap pointers, ignoring stack pointers. The same logic would apply to fat pointers inside a closure's captured values, so no new GC mechanism would be needed. The captured data's pointer map would simply hold the `base_ptr` half of any captured reference as a slot, just as a frame's pointer map does for references in stack frames today. The main challenge would be on the language/verifier side (ensuring borrow safety when references escape into closures), not the runtime.
 
 ### No Special Calling Convention for Supporting Closures
 
@@ -126,13 +126,13 @@ Other fields:
 
 #### GC Descriptors
 
-The closure object has a fixed descriptor: `func_ref` is not a heap pointer, `mask` is a scalar, and `captured_data` is always a heap pointer listed in `pointer_offsets`. This descriptor never changes.
+The closure object has a fixed descriptor: `func_ref` is not a heap pointer, `mask` is a scalar, and `captured_data` is always a heap pointer, which the descriptor traces at `CLOSURE_CAPTURED_DATA_PTR_OFFSET`. This descriptor never changes.
 
 The `ClosureCapturedData` heap object has its own descriptor:
 - **Raw**: Trivial — no heap pointers to trace.
-- **Materialized**: Struct-like — `pointer_offsets` lists the captured values that are heap pointers.
+- **Materialized**: Struct-like — `CapturedData { pointers }` holds the pointer map of the captured values (see [Pointer Maps](heap_and_gc.md#pointer-maps)).
 
-We may consider reusing `ObjectDescriptor::Struct` for the Materialized case in the future, since the GC just needs a size and a list of pointer offsets.
+We may consider reusing `ObjectDescriptor::Struct` for the Materialized case in the future, since the GC just needs a size and a pointer map.
 
 ### Micro-Ops
 
@@ -205,7 +205,7 @@ This information is only available at runtime via `func_ref` → `Function` + `m
 
 1. **Safe points**: `PackClosure` allocates and is therefore a GC safe point. The specializer must ensure the safe-point layout at the `PackClosure` instruction accounts for any live heap pointers in the frame (including captured values, since GC occurs before the copy).
 2. **Stack scanning during calls**: For materialized closures, `CallClosure` does not allocate — it reads from the closure, copies into the callee's frame, and performs the call. However, for raw closures, `CallClosure` must materialize the captured data first, which allocates and **may trigger GC**. The PC after `CallClosure` (the return point) is always a safe point, just like after any other call instruction — the callee may trigger GC, and upon return the caller's frame must have a valid pointer layout in the `FrameLayoutMap`.
-3. **Closures capturing closures**: Works naturally for materialized closures — a captured closure is an 8-byte heap pointer in the captured values region, and its offset appears in the Materialized object's `pointer_offsets`.
+3. **Closures capturing closures**: Works naturally for materialized closures — a captured closure is an 8-byte heap pointer in the captured values region, and its offset is a slot in the Materialized object's pointer map.
 
 ### Operations Requiring Structural Access to Captured Values
 

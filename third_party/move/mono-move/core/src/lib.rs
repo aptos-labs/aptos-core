@@ -15,6 +15,7 @@ pub mod memory;
 pub mod native;
 mod object_descriptor;
 pub mod perturb;
+mod pointer_map;
 mod prepared_module;
 pub mod root_pool;
 pub mod storage;
@@ -44,9 +45,9 @@ pub use instruction::{
     captured_values_size, next_captured_value_offset, CallClosureOp, ClosureFuncRef, CmpKind,
     CodeOffset, DescriptorId, FrameOffset, FrameOperandAccess, IntBinaryOp, IntCastOp, IntCmpOp,
     IntNegateOp, IntOperand, IntShiftOp, IntTy, IntWidth, JumpIntCmpOp, JumpValueCmpOp,
-    JumpValueRefCmpOp, MicroOp, OperandKind, OperandLayoutError, PackClosureOp, ShiftOperand,
-    SizedSlot, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, CAPTURED_DATA_BLOB_SIZE_OFFSET,
-    CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
+    JumpValueRefCmpOp, MicroOp, OperandKind, OperandLayoutError, OwnedPointers, PackClosureOp,
+    ShiftOperand, SizedSlot, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp,
+    CAPTURED_DATA_BLOB_SIZE_OFFSET, CAPTURED_DATA_LAYOUT_ID_OFFSET, CAPTURED_DATA_TAG_MATERIALIZED,
     CAPTURED_DATA_TAG_MATERIALIZED_RAW, CAPTURED_DATA_TAG_OFFSET, CAPTURED_DATA_TAG_RAW,
     CAPTURED_DATA_VALUES_OFFSET, CAPTURED_DATA_VALUES_SIZE_OFFSET,
     CLOSURE_CAPTURED_DATA_PTR_OFFSET, CLOSURE_DATA_SIZE, CLOSURE_FLAGS_OFFSET,
@@ -61,14 +62,15 @@ pub use interner::{
 };
 pub use move_binary_format::file_format::{ConstantPoolIndex, FunctionDefinitionIndex};
 pub use object_descriptor::{
-    DescriptorProvider, ObjectDescriptor, ObjectDescriptorInner, ObjectDescriptorTable,
-    CLOSURE_DESCRIPTOR_ID, POINTER_VEC_DESCRIPTOR_ID, RESERVED_DESCRIPTOR_COUNT,
-    TRIVIAL_DESCRIPTOR_ID,
+    DescriptorAndLayoutTables, DescriptorProvider, ObjectDescriptor, ObjectDescriptorInner,
+    ObjectDescriptorTable, CLOSURE_DESCRIPTOR_ID, POINTER_VEC_DESCRIPTOR_ID,
+    RESERVED_DESCRIPTOR_COUNT, TRIVIAL_DESCRIPTOR_ID,
 };
 pub use perturb::{
     run_with_limit_rule, OptPass, PerturbCell, PerturbConfig, PerturbCounter, PerturbRng,
     PerturbSpecError, PerturbStash, ResourceLimit,
 };
+pub use pointer_map::{MapEntry, NestedValue, PointerMap, PointerMapBuilder, PointerMapError};
 pub use prepared_module::{
     intern_sig_token, intern_struct_tag, intern_type_tag, ConstantPoolProvider, FieldDecl,
     FunctionInstantiationSignature, FunctionSignature, NominalFields, PreparedModule,

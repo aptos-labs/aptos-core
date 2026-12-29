@@ -11,7 +11,7 @@
 //! mark is never a real heap pointer. [`is_poison`] tests that mark before the
 //! collector follows a frame root.
 
-use mono_move_core::{FrameOffset, PerturbConfig, PerturbRng};
+use mono_move_core::{PerturbConfig, PerturbRng};
 use std::mem::MaybeUninit;
 
 /// The top 16 bits of every poison word.
@@ -140,52 +140,25 @@ pub(crate) unsafe fn fill_range(base: *mut u8, start: usize, end: usize, seed: u
     fill(bytes, start, seed, stream);
 }
 
-/// Fills frame offsets `[start, end)` of the frame at `fp` with the pattern of
-/// `seed` and `stream`, then writes null to each slot of `pointer_slots` that
-/// lies wholly in that range. The GC reads those slots as pointers: it skips
-/// null and rejects poison. Does nothing when `start >= end`.
+/// Clears the 8-byte pointer at frame offset `slot` only if the whole word
+/// lies in `[start, end)`. GC skips null roots and rejects poison-marked roots
+/// when checking is enabled. The specializer keeps pointer slots on one side
+/// of each boundary. The byte write also supports unaligned slots.
 ///
 /// # Safety
 ///
 /// `[fp + start, fp + end)` must be writable stack memory that no reference
 /// borrows.
-pub(crate) unsafe fn poison_frame(
-    fp: *mut u8,
-    start: usize,
-    end: usize,
-    pointer_slots: &[FrameOffset],
-    seed: u64,
-    stream: u64,
-) {
-    // SAFETY: forwarded from this function's contract.
-    unsafe {
-        fill_range(fp, start, end, seed, stream);
-        null_slots(fp, start, end, pointer_slots);
+pub(crate) unsafe fn null_slot(fp: *mut u8, start: usize, end: usize, slot: usize) {
+    let in_range = slot >= start
+        && slot
+            .checked_add(WORD_SIZE)
+            .is_some_and(|slot_end| slot_end <= end);
+    if in_range {
+        // SAFETY: the bounds check places all eight bytes in the writable,
+        // unborrowed stack range supplied by the caller.
+        unsafe { std::ptr::write_bytes(fp.add(slot), 0, WORD_SIZE) };
     }
-}
-
-/// Clears pointer slots wholly inside `[start, end)`, measured from `fp`.
-/// Slots crossing either boundary retain all their bytes. The specializer's
-/// layouts place no such slots across these boundaries.
-///
-/// # Safety
-///
-/// As for [`poison_frame`].
-pub(crate) unsafe fn null_slots(
-    fp: *mut u8,
-    start: usize,
-    end: usize,
-    pointer_slots: &[FrameOffset],
-) {
-    if start >= end {
-        return;
-    }
-    // SAFETY: `start < end` (checked above). The range is writable stack
-    // memory that no reference borrows (this function's contract). Only
-    // `null_slots_in` uses the slice, which does not outlive this call, so
-    // nothing else reads or writes the bytes while it lives.
-    let bytes = unsafe { range_bytes(fp, start, end) };
-    null_slots_in(bytes, start, pointer_slots);
 }
 
 /// The bytes at offsets `[start, end)` from `base`.
@@ -200,22 +173,6 @@ unsafe fn range_bytes<'a>(base: *mut u8, start: usize, end: usize) -> &'a mut [M
     // writable, and nothing else reads or writes it while the slice lives (the
     // caller's contract). `MaybeUninit` accepts whatever the bytes hold.
     unsafe { std::slice::from_raw_parts_mut(base.add(start) as *mut MaybeUninit<u8>, end - start) }
-}
-
-/// Zeroes complete pointer slots in the frame range starting at `start` and
-/// covered by `bytes`. Byte writes also support unaligned slots.
-fn null_slots_in(bytes: &mut [MaybeUninit<u8>], start: usize, pointer_slots: &[FrameOffset]) {
-    for slot in pointer_slots {
-        let Some(index) = usize::from(*slot).checked_sub(start) else {
-            continue;
-        };
-        let Some(slot_end) = index.checked_add(WORD_SIZE) else {
-            continue;
-        };
-        if let Some(slot_bytes) = bytes.get_mut(index..slot_end) {
-            slot_bytes.fill(MaybeUninit::new(0));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -241,6 +198,39 @@ mod tests {
             .chunks_exact(WORD_SIZE)
             .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("an 8-byte chunk")))
             .collect()
+    }
+
+    /// # Safety
+    ///
+    /// `[fp + start, fp + end)` must be writable stack memory that no
+    /// reference borrows.
+    unsafe fn null_slots(fp: *mut u8, start: usize, end: usize, slots: &[usize]) {
+        for &slot in slots {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { null_slot(fp, start, end, slot) };
+        }
+    }
+
+    /// Models frame poisoning for a flat list of slots. Fills the range with
+    /// the seeded pattern, then clears each pointer word wholly inside it.
+    ///
+    /// # Safety
+    ///
+    /// `[fp + start, fp + end)` must lie in the stack allocation containing
+    /// `fp`, be writable, and be free of reference borrows.
+    unsafe fn poison_frame(
+        fp: *mut u8,
+        start: usize,
+        end: usize,
+        slots: &[usize],
+        seed: u64,
+        stream: u64,
+    ) {
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            fill_range(fp, start, end, seed, stream);
+            null_slots(fp, start, end, slots);
+        }
     }
 
     #[test]
@@ -308,7 +298,7 @@ mod tests {
         // Nulled: 16, and 41, which is not 8-byte aligned. Not nulled: 0
         // (before the first range), 56 (past the second) and 24 (straddles 30,
         // the end of the first).
-        let slots = [0, 16, 24, 41, 56].map(FrameOffset);
+        let slots = [0, 16, 24, 41, 56];
         // SAFETY: both ranges lie in `frame`, which nothing else borrows.
         unsafe {
             poison_frame(fp, 12, 30, &slots, 1, 1);
@@ -328,7 +318,7 @@ mod tests {
     #[test]
     fn null_slots_writes_only_whole_slots_in_range() {
         let mut frame = [UNTOUCHED; 64];
-        let slots = [3, 20, 30, 50].map(FrameOffset);
+        let slots = [3, 20, 30, 50];
         // SAFETY: the range lies in `frame`, which nothing else borrows.
         unsafe { null_slots(frame.as_mut_ptr(), 10, 40, &slots) };
         let mut expected = [UNTOUCHED; 64];
@@ -341,7 +331,7 @@ mod tests {
     fn poison_frame_ignores_an_empty_range() {
         let mut frame = [UNTOUCHED; 64];
         // SAFETY: the range is empty, so nothing is written.
-        unsafe { poison_frame(frame.as_mut_ptr(), 8, 8, &[FrameOffset(8)], 0, 0) };
+        unsafe { poison_frame(frame.as_mut_ptr(), 8, 8, &[8], 0, 0) };
         assert_eq!(frame, [UNTOUCHED; 64]);
     }
 

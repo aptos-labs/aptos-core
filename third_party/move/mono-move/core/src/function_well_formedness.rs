@@ -18,7 +18,8 @@
 //! depends on has failed; that failure is reported.
 //!
 //! The checker is unmetered, so its cost must stay linear, or at worst
-//! `O(n * log(n))`.
+//! `O(n * log(n))`, where `n` measures the combined size of the function and
+//! the distinct struct layouts reachable through its pointer maps.
 //!
 //! # Notation
 //!
@@ -40,8 +41,8 @@
 //! | `Callee`              | `[frame_size, ext_size)`: the callee's argument and return region; the callee's fp is `fp + frame_size` |
 //! | `params`, `param_tys` | `F.param_slots` and the matching types                                                                  |
 //! | `rets`, `ret_tys`     | `F.return_slots` and the matching types                                                                 |
-//! | `base`                | `F.frame_layout.heap_ptr_offsets`: pointer slots the GC scans at every pc                               |
-//! | `safe_points`         | `F.safe_point_layouts.entries()`: `(code_offset, heap_ptr_offsets)` pairs                               |
+//! | `base`                | `F.frame_layout.pointers`: the pointer map the GC scans at every pc                                     |
+//! | `safe_points`         | `F.safe_point_layouts.entries()`: `(code_offset, pointers)` pairs                                       |
 //! | `desc(id)`            | the descriptor for `id`, or none                                                                        |
 //! | `shape(ty)`           | `(width, align)` of `ty`, intrinsic or from a published layout, or none                                 |
 //! | `layout(ty)`          | the published `ValueLayout` for `ty`, or none                                                           |
@@ -74,6 +75,18 @@
 //! For a type list, `pack` applies to the types' shapes and is undefined if any
 //! shape is none. A condition on an undefined `pack` does not hold.
 //!
+//! Each **entry** in a pointer map covers a byte range `(offset, width)`. A direct
+//! entry spans `PTR.width` bytes. A nested entry spans the entire inline struct.
+//! The map's **slots** are the pointer words it traces, including those inside
+//! nested structs.
+//!
+//! A pointer map is **valid for `n` bytes** iff [`PointerMap::check`] accepts it
+//! for a region of `n` bytes. Its entries start at multiples of `PTR.align`, are
+//! ascending and disjoint, and end at or before `n`. The recorded end matches
+//! the end of the last entry. Each nested entry names a struct whose map entries
+//! occupy more than 8 bytes. Every reachable struct layout exists and its map
+//! matches its fields. A map is **valid** iff it is valid for some `n`.
+//!
 //! # Checks
 //!
 //! ## Function shape
@@ -104,31 +117,31 @@
 //!
 //! ## GC layouts
 //!
-//! | Id                                  | Condition                                                                                                                                      | Rationale                                                         |
-//! |-------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
-//! | `gc-base-slots-valid`               | every `offset` in `base` is a valid access `(offset, PTR.width, PTR.align)`                                                                    |                                                                   |
-//! | `gc-base-sorted`                    | `base` is strictly increasing                                                                                                                  |                                                                   |
-//! | `gc-base-initialized-at-entry`      | for each `offset` in `base`: if `offset < param_size`, `[offset, offset + PTR.width)` fits within one parameter slot; otherwise `F.zero_frame` | argument copies do not initialize padding between parameter slots |
-//! | `gc-safe-points-sorted`             | the `code_offset`s of `safe_points` are strictly increasing                                                                                    |                                                                   |
-//! | `gc-safe-points-at-allocating-ops`  | every `code_offset < code_len` and `code[code_offset].is_allocating()`                                                                         |                                                                   |
-//! | `gc-safe-point-slots-valid`         | every entry's `heap_ptr_offsets` is strictly increasing, and each `offset` in it is a valid access `(offset, PTR.width, PTR.align)`            |                                                                   |
-//! | `gc-safe-points-disjoint-from-base` | no offset is in both an entry's `heap_ptr_offsets` and `base`                                                                                  |                                                                   |
+//! | Id                                  | Condition                                                                                                                               | Rationale                                                         |
+//! |-------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------|
+//! | `gc-base-map-valid`                 | `base` is a valid pointer map                                                                                                           |                                                                   |
+//! | `gc-base-slots-valid`               | every entry of `base` is a valid access `(offset, width, PTR.align)`                                                                    |                                                                   |
+//! | `gc-base-initialized-at-entry`      | for each entry of `base`: if `offset < param_size`, `[offset, offset + width)` fits within one parameter slot; otherwise `F.zero_frame` | argument copies do not initialize padding between parameter slots |
+//! | `gc-safe-points-sorted`             | the `code_offset`s of `safe_points` are strictly increasing                                                                             |                                                                   |
+//! | `gc-safe-points-at-allocating-ops`  | every `code_offset < code_len` and `code[code_offset].is_allocating()`                                                                  |                                                                   |
+//! | `gc-safe-point-slots-valid`         | every safe point's `pointers` is a valid pointer map, and each of its entries is a valid access `(offset, width, PTR.align)`            |                                                                   |
+//! | `gc-safe-points-disjoint-from-base` | no entry of a safe point's `pointers` overlaps an entry of `base`                                                                       |                                                                   |
 //!
 //! ## Operand accesses
 //!
 //! For every `pc` and every `(offset, kind, access)` reported by
 //! `code[pc].for_each_frame_operand` (see `instruction::operands`). The
 //! operand's `(width, align)` is fixed by its kind, or comes from the published
-//! layout for `Value(ty)` and `Constant(idx)`.
+//! layout for `NestedPtrs(id)`, `Value(ty)` and `Constant(idx)`.
 //!
-//! | Id                                    | Condition                                                                                                           | Rationale                                                            |
-//! |---------------------------------------|---------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------|
-//! | `operand-access-valid`                | the access `(offset, width, align)` is valid                                                                        |                                                                      |
-//! | `operand-compared-type-has-layout`    | for every op with `compared_type() = Some(ty)`, `layout(ty)` exists                                                 | reference comparisons also interpret their pointee using this layout |
-//! | `operand-compared-type-not-reference` | for every op with `compared_type() = Some(ty)`, `ty` is not a reference type                                        |                                                                      |
-//! | `operand-constant-exists`             | for `Constant(idx)`, `const_ty(idx)` exists                                                                         |                                                                      |
-//! | `operand-constant-has-layout`         | for `Constant(idx)`, `layout(const_ty(idx))` exists                                                                 |                                                                      |
-//! | `operand-scalar-not-gc-root`          | every known non-pointer operand range is disjoint from every root range in `base` and the safe-point layout at `pc` | applies to both reads and writes; see ranges below                   |
+//! | Id                                    | Condition                                                                                                     | Rationale                                                            |
+//! |---------------------------------------|---------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------|
+//! | `operand-access-valid`                | the access `(offset, width, align)` is valid                                                                  |                                                                      |
+//! | `operand-compared-type-has-layout`    | for every op with `compared_type() = Some(ty)`, `layout(ty)` exists                                           | reference comparisons also interpret their pointee using this layout |
+//! | `operand-compared-type-not-reference` | for every op with `compared_type() = Some(ty)`, `ty` is not a reference type                                  |                                                                      |
+//! | `operand-constant-exists`             | for `Constant(idx)`, `const_ty(idx)` exists                                                                   |                                                                      |
+//! | `operand-constant-has-layout`         | for `Constant(idx)`, `layout(const_ty(idx))` exists                                                           |                                                                      |
+//! | `operand-scalar-not-gc-root`          | every known non-pointer operand range is disjoint from every slot of `base` and of the safe-point map at `pc` | applies to both reads and writes; see ranges below                   |
 //!
 //! Known non-pointer ranges, relative to the operand start:
 //!
@@ -149,7 +162,9 @@
 //! | `op-negate-signed`        | `IntNegate`: `ty` is signed                                                                      | the bytecode verifier allows negation only on signed integers                           |
 //! | `op-copy-width-nonzero`   | `size > 0`, or `elem_size > 0`, for the ops listed below                                         | every Move value is at least one byte                                                   |
 //! | `op-heap-window-no-wrap`  | `offset + size` (or `offset + PTR.width`) fits in `u32` for the ops listed below                 | any variant tag may be selected at runtime                                              |
-//! | `op-deep-copy-no-wrap`    | `DeepCopyHeapPtrs`: `base + off` fits in `u32` for every `off` in `offsets`                      |                                                                                         |
+//! | `op-deep-copy-no-wrap`    | `DeepCopyHeapPtrs`: `base + end` fits in `u32`, for the end of the last entry in `pointers`      |                                                                                         |
+//! | `op-deep-copy-span-valid` | `DeepCopyHeapPtrs`: `(base, end, PTR.align)` is a valid access, for the same `end`               |                                                                                         |
+//! | `op-deep-copy-map-valid`  | `DeepCopyHeapPtrs`: `pointers` is a valid pointer map, when it is a `Map`                        |                                                                                         |
 //! | `op-enum-field-skips-tag` | every `Some(offset)` in enum field read/write/borrow tables has `offset >= ENUM_DATA_OFFSET` (8) | offsets include the tag                                                                 |
 //! | `op-jump-in-code`         | every jump `target < code_len`                                                                   |                                                                                         |
 //! | `op-dests-disjoint`       | all nonempty operand ranges with access `Write` or `ReadWrite` are pairwise disjoint             | a read/write operand contributes one destination; source/destination overlap is allowed |
@@ -166,7 +181,7 @@
 //!   `EnumWriteVariantFieldByTag`. `offset + PTR.width`: `HeapMoveFrom8`,
 //!   `HeapMoveTo8`, `HeapMoveToImm8`.
 //! - `op-dests-disjoint` uses the operand schema for every op, including
-//!   `VecUnpack.dsts` and the read/write pointer slots of `DeepCopyHeapPtrs`.
+//!   `VecUnpack.dsts` and the read/write map entries of `DeepCopyHeapPtrs`.
 //!   Heap destinations reached through runtime pointers and internal GC stores
 //!   are not included.
 //!
@@ -175,21 +190,27 @@
 //! | Id                             | Condition                                                                                                                                                    | Rationale                                                |
 //! |--------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
 //! | `desc-heap-new-struct-or-enum` | `HeapNew`: `desc(descriptor_id)` exists and is `Struct` or `Enum`                                                                                            |                                                          |
-//! | `desc-enum-new-variant-exists` | `EnumNew`: `desc(descriptor_id)` exists, is `Enum`, and `variant < len(variant_pointer_offsets)`                                                             |                                                          |
-//! | `desc-vec-stride-matches`      | `VecPushBack`, `VecPack`: `desc(descriptor_id)` exists and is `Trivial`, or `Vector` with non-empty `elem_pointer_offsets` and `elem_size` equal to the op's | the GC strides a vector by the descriptor's element size |
+//! | `desc-enum-new-variant-exists` | `EnumNew`: `desc(descriptor_id)` exists, is `Enum`, and `variant < len(variant_pointers)`                                                                    |                                                          |
+//! | `desc-vec-stride-matches`      | `VecPushBack`, `VecPack`: `desc(descriptor_id)` exists and is `Trivial`, or `Vector` with non-empty `elem_pointers` and `elem_size` equal to the op's        | the GC strides a vector by the descriptor's element size |
+//! | `desc-pointer-maps-valid`      | every pointer map of a descriptor named by `HeapNew`, `EnumNew`, `VecPushBack`, `VecPack`, or `abi.required_descriptors` is valid for the bytes it describes | see the sizes below                                      |
+//!
+//! A map covers the entire `Struct` payload, one `Vector` element, or the `Enum`
+//! payload after the tag. Closures with different amounts of captured data can
+//! share a `CapturedData` descriptor. The `closure-desc-ptrs-in-values` check
+//! bounds its map by each closure's `values_size`.
 //!
 //! ## Calls
 //!
 //! For `CallNative`, where `abi` is the op's `NativeABI` (argument and return
-//! slots, `total_frame_size`, `heap_ptr_offsets`, `required_descriptors`), and
+//! slots, `total_frame_size`, `pointers`, `required_descriptors`), and
 //! for `CallByPtr` or `CallByPtrExempt` to `callee`:
 //!
-//! | Id                         | Condition                                                                                                                                                        | Rationale                                                    |
-//! |----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
-//! | `native-frame-fits`        | `frame_size + abi.total_frame_size <= ext_size`                                                                                                                  |                                                              |
-//! | `native-ptr-slots-in-args` | every `offset` in `abi.heap_ptr_offsets` has `offset + PTR.width <= abi.total_frame_size`, `offset mod PTR.align = 0`, and lies inside an argument slot of `abi` | the GC reads them with aligned `read_ptr` at the native's fp |
-//! | `native-descriptors-exist` | every `id` in `abi.required_descriptors` has `desc(id)`                                                                                                          |                                                              |
-//! | `call-callee-fits`         | `callee.param_size <= ext_size - frame_size` and every slot in `callee.rets` has `end <= ext_size - frame_size`                                                  | arguments and results pass through `Callee`                  |
+//! | Id                         | Condition                                                                                                                                | Rationale                                                    |
+//! |----------------------------|------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------|
+//! | `native-frame-fits`        | `frame_size + abi.total_frame_size <= ext_size`                                                                                          |                                                              |
+//! | `native-ptr-slots-in-args` | `abi.pointers` is valid for the bytes up to the end of the last argument of `abi`, and each of its entries lies inside one argument slot | the GC reads them with aligned `read_ptr` at the native's fp |
+//! | `native-descriptors-exist` | every `id` in `abi.required_descriptors` has `desc(id)`                                                                                  |                                                              |
+//! | `call-callee-fits`         | `callee.param_size <= ext_size - frame_size` and every slot in `callee.rets` has `end <= ext_size - frame_size`                          | arguments and results pass through `Callee`                  |
 //!
 //! `call-callee-fits` relies on the callee having passed its own checks.
 //!
@@ -204,7 +225,7 @@
 //! |---------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------|
 //! | `closure-desc-iff-captures`           | `captured_desc` is `Some` iff `captured` is non-empty                                                                                                    |                                                                                                 |
 //! | `closure-desc-kind`                   | if `captured_desc = Some(id)`, `desc(id)` exists and is `Trivial` or `CapturedData`                                                                      |                                                                                                 |
-//! | `closure-desc-ptrs-in-values`         | if `desc(id)` is `CapturedData {{ pointer_offsets }}`, every `offset` in it has `offset + PTR.width <= values_size`                                      | these descriptors are shared across closures of different sizes                                 |
+//! | `closure-desc-ptrs-in-values`         | if `desc(id)` is `CapturedData`, its pointer map is valid for `values_size` bytes                                                                        | these descriptors are shared across closures of different sizes                                 |
 //! | `closure-captured-slots-well-formed`  | every slot in `captured` is well-formed                                                                                                                  | its alignment drives `align_up`, undefined for 0 or non-powers of two                           |
 //! | `closure-captured-count-matches-mask` | `len(captured) = popcount(mask)`                                                                                                                         |                                                                                                 |
 //! | `closure-mask-fits-callee`            | if `func_ref = Resolved(callee)`: every set bit `i` of `mask` has `i < len(callee.params)`                                                               |                                                                                                 |
@@ -213,7 +234,8 @@
 //! | `closure-layout-iff-captures`         | `captured_layout` is `Some` iff `captured` is non-empty                                                                                                  | the captured-data object records the layout of its values                                       |
 //! | `closure-layout-struct-over-captures` | if `captured_layout = Some(id)`: the layout `id` exists, is a struct, and has `len(captured)` fields                                                     |                                                                                                 |
 //! | `closure-layout-matches-values`       | the layout's size equals `values_size`; field `k` has the offset of slot `k` of that `pack`, and its layout has the `width` and `align` of `captured[k]` | serialization and equality read the captures through this layout                                |
-//! | `closure-layout-ptrs-traced`          | the layout's pointer offsets equal those of the `captured_desc` descriptor, or are empty when it is `Trivial`                                                | a pointer the GC misses dangles after a collection                                              |
+//! | `closure-layout-map-valid`            | the layout's pointer map is the one its fields imply, and likewise for every struct layout it reaches                                                    |                                                                                                 |
+//! | `closure-layout-ptrs-traced`          | the layout's pointer map equals that of the `captured_desc` descriptor, or is empty when it is `Trivial`                                                 | a pointer the GC misses dangles after a collection                                              |
 //! | `closure-layout-matches-param-types`  | if `func_ref = Resolved(callee)`: for the `k`-th set bit `i` of `mask`, field `k` has the layout id of `callee.param_tys[i]`                             |                                                                                                 |
 //! | `closure-args-well-formed`            | every slot in `provided_args` is well-formed                                                                                                             |                                                                                                 |
 //! | `closure-args-in-data`                | every slot in `provided_args` has `end <= data_size`                                                                                                     | interleaved callee writes must not clobber later sources                                        |
@@ -242,18 +264,19 @@
 //!   `closure-layout-matches-param-types`);
 //! - write-before-read of slots.
 //!
-//! Descriptor contents are validated by `ObjectDescriptor`'s constructors at
-//! publish time. Branch gas fields are TODO(metering).
+//! `ObjectDescriptor`'s constructors validate the rest of a descriptor's
+//! contents at publish time. Branch gas fields are TODO(metering).
 use crate::{
     align::{is_valid_align, MAX_ALIGN},
     native::NativeABI,
     types::{view_type, view_type_list, InternedType, Type, PTR_SLOT},
     ClosureFuncRef, CodeOffset, ConstantPoolProvider, DescriptorId, DescriptorProvider,
-    FrameOffset, Function, LayoutKind, LayoutProvider, MicroOp, ObjectDescriptorInner, OperandKind,
-    OperandLayoutError, PackClosureOp, SizedSlot, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET,
-    FRAME_METADATA_SIZE,
+    FrameOffset, Function, LayoutId, LayoutKind, LayoutProvider, MapEntry, MicroOp,
+    ObjectDescriptorInner, OperandKind, OperandLayoutError, OwnedPointers, PackClosureOp,
+    PointerMap, SizedSlot, CLOSURE_DESCRIPTOR_ID, ENUM_DATA_OFFSET, FRAME_METADATA_SIZE,
 };
-use smallvec::SmallVec;
+use shared_dsa::UnorderedSet;
+use smallvec::{smallvec, SmallVec};
 use std::{fmt, ops::Range};
 
 // ---------------------------------------------------------------------------
@@ -297,8 +320,10 @@ macro_rules! fail {
 /// callee through it. The loader meets this by holding the execution guard,
 /// which keeps the global context alive.
 ///
-/// Complexity: O(N * log(N)) in the size of the function: its ops and their
-/// operands, slot lists, and GC layouts.
+/// Complexity: O(N * log(N)) plus the cost of searching nested maps for scalar
+/// accesses (see [`slot_in_range`]). N counts ops, operands, slots, map entries,
+/// and layout fields examined. Successful checks cache each distinct struct
+/// layout. Failed checks can cause later checks to revisit the same layouts.
 pub fn check_function_well_formedness<P, C>(
     func: &Function,
     provider: &P,
@@ -314,6 +339,9 @@ where
         provider,
         constants,
         errors: &mut errors,
+        checked_maps: UnorderedSet::new(),
+        checked_layouts: UnorderedSet::new(),
+        frame_maps_valid: true,
     }
     .run();
     errors
@@ -323,8 +351,7 @@ where
 /// the precondition of [`check_function_well_formedness`] on the function
 /// pointers in `function`.
 ///
-/// Complexity: O(N * log(N)) in the size of the function, as
-/// [`check_function_well_formedness`].
+/// Complexity: as [`check_function_well_formedness`].
 pub fn assert_function_well_formed<P, C>(function: &Function, provider: &P, constants: &C)
 where
     P: DescriptorProvider + LayoutProvider + ?Sized,
@@ -351,6 +378,16 @@ struct FunctionChecker<'a, P: ?Sized, C: ?Sized> {
     provider: &'a P,
     constants: &'a C,
     errors: &'a mut Vec<WellFormednessError>,
+    /// Descriptor maps checked in this function, keyed by descriptor ID and
+    /// region size. Closures can share a descriptor across different capture
+    /// sizes. Only membership matters. Keys come from the lowered function.
+    checked_maps: UnorderedSet<(DescriptorId, u32)>,
+    /// Struct layouts whose maps and reachable struct maps passed
+    /// [`PointerMap::check`] or [`PointerMap::check_struct_layout`]. Only
+    /// membership matters. The default hasher uses table-assigned layout IDs.
+    checked_layouts: UnorderedSet<LayoutId>,
+    /// Whether every frame and safe-point map passed [`PointerMap::check`].
+    frame_maps_valid: bool,
 }
 
 impl<'a, P, C> FunctionChecker<'a, P, C>
@@ -360,8 +397,8 @@ where
 {
     /// Runs every check and records each violation.
     ///
-    /// Complexity: O(N * log(N)) in the size of the function: every operand is
-    /// checked against the sorted GC layouts.
+    /// Complexity: as [`check_function_well_formedness`]. Scalar overlap checks
+    /// search the frame map and the safe-point map at the operand's PC, if any.
     fn run(&mut self) {
         let code = self.func.code.ops();
         // [code-nonempty]
@@ -397,7 +434,7 @@ where
             let safe_point = self
                 .func
                 .safe_point_layout_at(pc)
-                .map(|layout| layout.heap_ptr_offsets.as_slice());
+                .map(|layout| &layout.pointers);
             let mut destinations = SmallVec::<[Range<u64>; 1]>::new();
             instr.for_each_frame_operand(&mut |off, kind, access| {
                 if let Some(width) = self.check_frame_operand(Some(pc), safe_point, off, kind) {
@@ -599,31 +636,34 @@ where
         }
     }
 
-    /// Complexity: O(N * log(N)) in the number of layout slots: each safe-point
-    /// slot is one binary search into `base`.
+    /// Complexity: O(N * log(N)) for N parameter slots, safe points, and map
+    /// entries, plus layout validation. Each base entry starting in the parameter
+    /// region requires one binary search over the slots. Each safe-point map
+    /// entry requires one binary search over the base entries.
     fn check_gc_layouts(&mut self) {
         let code = self.func.code.ops();
-        let base_offsets = &self.func.frame_layout.heap_ptr_offsets;
+        let base = &self.func.frame_layout.pointers;
         let safe_points = self.func.safe_point_layouts.entries();
 
-        // [gc-base-slots-valid, gc-base-sorted]
-        self.check_pointer_offsets(None, base_offsets);
+        // [gc-base-map-valid, gc-base-slots-valid]
+        self.check_frame_map(None, "frame_layout", base);
 
+        let base_ranges = entry_ranges(self.provider, base).collect::<Vec<_>>();
         // [gc-base-initialized-at-entry]
-        for off in base_offsets {
-            if (off.0 as usize) < self.func.param_region_size {
-                if !range_inside_slot(off.0, PTR_SLOT.0, &self.func.param_slots, |slot| {
+        for &(start, width) in &base_ranges {
+            let end = start as u64 + width as u64;
+            if (start as usize) < self.func.param_region_size {
+                if !range_inside_slot(start, width, &self.func.param_slots, |slot| {
                     (slot.offset.0, slot.size)
                 }) {
                     fail!(
                         self,
                         None,
-                        "frame_layout pointer slot {} is not inside one parameter slot",
-                        off.0
+                        "frame_layout traces [{start}, {end}), which is not inside one parameter slot"
                     );
                 }
             } else if !self.func.zero_frame {
-                fail!(self, None, "frame_layout names pointer slot {} beyond param_region_size ({}) but zero_frame is false", off.0, self.func.param_region_size);
+                fail!(self, None, "frame_layout traces [{start}, {end}) beyond param_region_size ({}) but zero_frame is false", self.func.param_region_size);
             }
         }
         // [gc-safe-points-sorted]
@@ -648,42 +688,45 @@ where
                 Some(op) if !op.is_allocating() => fail!(self, co, "safe_point_layouts: code_offset {co} is not at an allocating op; top-frame-only contract — see `SafePointEntry`"),
                 Some(_) => {},
             }
-            let sp_offsets = &entry.layout.heap_ptr_offsets;
+            let safe_point = &entry.layout.pointers;
             // [gc-safe-point-slots-valid]
-            self.check_pointer_offsets(Some(co), sp_offsets);
+            self.check_frame_map(Some(co), "safe_point_layouts", safe_point);
             // [gc-safe-points-disjoint-from-base]
             //
-            // `base` is strictly increasing (`gc-base-sorted`), so each safe-point offset is
-            // one binary search. If `base` is unsorted that is already
-            // reported, and a duplicate missed here is moot.
-            for sp in sp_offsets {
-                if base_offsets.binary_search_by_key(&sp.0, |b| b.0).is_ok() {
+            // `gc-base-map-valid` requires sorted, disjoint entries. If the first
+            // base entry ending after `start` begins at or past `end`, no later
+            // entry can overlap. An invalid base map is reported separately.
+            for (start, width) in entry_ranges(self.provider, safe_point) {
+                let end = start as u64 + width as u64;
+                let i = base_ranges.partition_point(|&(base_start, base_width)| {
+                    base_start as u64 + base_width as u64 <= start as u64
+                });
+                if let Some(&(base_start, base_width)) =
+                    base_ranges.get(i).filter(|range| (range.0 as u64) < end)
+                {
                     fail!(
                         self,
                         co,
-                        "safe_point_layouts: offset {} duplicates frame_layout",
-                        sp.0
+                        "safe_point_layouts: traced [{start}, {end}) overlaps frame_layout [{base_start}, {})",
+                        base_start as u64 + base_width as u64
                     );
                 }
             }
         }
     }
 
-    /// Pointer offsets the GC reads with aligned `read_ptr`: each an in-frame,
-    /// aligned pointer slot; the list strictly increasing.
-    // [gc-base-slots-valid, gc-base-sorted, gc-safe-point-slots-valid]
-    fn check_pointer_offsets(&mut self, pc: Option<usize>, offsets: &[FrameOffset]) {
-        for &off in offsets {
-            self.check_frame_operand(pc, None, off, OperandKind::Ptr);
+    /// Checks the map and each entry's frame bounds and alignment. The GC reads
+    /// pointer slots with aligned `read_ptr` calls.
+    // [gc-base-map-valid, gc-base-slots-valid, gc-safe-point-slots-valid]
+    fn check_frame_map(&mut self, pc: Option<usize>, what: &str, map: &PointerMap) {
+        // `check_access` checks each entry against the frame bounds and metadata,
+        // so `map.check` only needs the `u32` limit here.
+        if let Err(err) = map.check(self.provider, u32::MAX, &mut self.checked_layouts) {
+            self.frame_maps_valid = false;
+            fail!(self, pc, "{what}: invalid pointer map: {err}");
         }
-        if let Some(w) = offsets.windows(2).find(|w| w[0].0 >= w[1].0) {
-            fail!(
-                self,
-                pc,
-                "pointer_offsets not strictly sorted ({} >= {})",
-                w[0].0,
-                w[1].0
-            );
+        for (start, width) in entry_ranges(self.provider, map) {
+            self.check_access(pc, FrameOffset(start), width, PTR_SLOT.1);
         }
     }
 
@@ -857,21 +900,32 @@ where
                     self.check_enum_field_offset(pc, offset);
                 }
             },
-            // [op-deep-copy-no-wrap]
+            // [op-deep-copy-no-wrap, op-deep-copy-span-valid, op-deep-copy-map-valid]
             //
-            // The schema reports the saturated slot; this reports the overflow
-            // itself.
-            DeepCopyHeapPtrs { base, ref offsets } => {
-                for &off in offsets
-                    .iter()
-                    .filter(|&&off| base.0.checked_add(off).is_none())
-                {
+            // The operand schema saturates `base + offset` on overflow. Check for
+            // overflow here and validate the whole span, including gaps between
+            // entries that could cross frame metadata.
+            DeepCopyHeapPtrs { base, ref pointers } => {
+                let end = match pointers {
+                    OwnedPointers::OneSlot(off) => *off as u64 + PTR_SLOT.0 as u64,
+                    OwnedPointers::Map(map) => {
+                        if let Err(err) =
+                            map.check(self.provider, map.end(), &mut self.checked_layouts)
+                        {
+                            fail!(self, pc, "DeepCopyHeapPtrs: invalid pointer map: {err}");
+                        }
+                        map.end() as u64
+                    },
+                };
+                if base.0 as u64 + end > u32::MAX as u64 {
                     fail!(
                         self,
                         pc,
-                        "DeepCopyHeapPtrs: base {} + offset {off} overflows u32",
+                        "DeepCopyHeapPtrs: base {} + map end {end} overflows u32",
                         base.0
                     );
+                } else {
+                    self.check_access(Some(pc), base, end as u32, PTR_SLOT.1);
                 }
             },
 
@@ -898,10 +952,12 @@ where
             // [desc-heap-new-struct-or-enum]
             HeapNew { descriptor_id, .. } => {
                 if let Some(inner) = self.descriptor_or_report(pc, "HeapNew", descriptor_id) {
-                    if !matches!(
+                    if matches!(
                         inner,
                         ObjectDescriptorInner::Struct { .. } | ObjectDescriptorInner::Enum { .. }
                     ) {
+                        self.check_descriptor_maps(pc, "HeapNew", descriptor_id, inner);
+                    } else {
                         fail!(
                             self,
                             pc,
@@ -916,16 +972,24 @@ where
                 variant,
                 ..
             } => match self.descriptor_or_report(pc, "EnumNew", descriptor_id) {
-                Some(ObjectDescriptorInner::Enum {
-                    variant_pointer_offsets,
-                    ..
-                }) => {
-                    let variant_count = variant_pointer_offsets.len();
+                Some(
+                    inner @ ObjectDescriptorInner::Enum {
+                        variant_pointers, ..
+                    },
+                ) => {
+                    let variant_count = variant_pointers.len();
                     if variant as usize >= variant_count {
                         fail!(self, pc, "EnumNew: tag {variant} out of range (descriptor {descriptor_id} has {variant_count} variants)");
                     }
+                    self.check_descriptor_maps(pc, "EnumNew", descriptor_id, inner);
                 },
-                Some(_) => fail!(
+                Some(
+                    ObjectDescriptorInner::Trivial
+                    | ObjectDescriptorInner::Closure
+                    | ObjectDescriptorInner::Vector { .. }
+                    | ObjectDescriptorInner::Struct { .. }
+                    | ObjectDescriptorInner::CapturedData { .. },
+                ) => fail!(
                     self,
                     pc,
                     "EnumNew: descriptor_id {descriptor_id} is not an Enum"
@@ -982,17 +1046,13 @@ where
             (None, true) => {},
             (Some(id), false) => match self.descriptor_or_report(pc, "PackClosure", id) {
                 Some(ObjectDescriptorInner::Trivial) | None => {},
-                Some(ObjectDescriptorInner::CapturedData { pointer_offsets }) => {
-                    // The constructor keeps `pointer_offsets` strictly
-                    // increasing, so the last one bounds them all: O(1) per
-                    // op regardless of the descriptor's size.
-                    if let Some(&off) = pointer_offsets
-                        .last()
-                        .filter(|&&off| off as u64 + PTR_SLOT.0 as u64 > op.values_size as u64)
-                    {
-                        fail!(self, pc, "PackClosure: captured_data pointer offset {off} out of bounds of values_size {}", op.values_size);
-                    }
-                },
+                Some(ObjectDescriptorInner::CapturedData { pointers }) => self.check_pointer_maps(
+                    pc,
+                    "PackClosure",
+                    id,
+                    std::slice::from_ref(pointers),
+                    op.values_size,
+                ),
                 Some(_) => fail!(
                     self,
                     pc,
@@ -1101,7 +1161,8 @@ where
     /// callee's parameter types. `slots_valid` is whether every captured slot
     /// has a valid size and alignment, so that packed offsets are defined.
     ///
-    /// Complexity: linear in the captures and in the layout's pointer offsets.
+    /// Complexity: linear in the captures, callee parameters examined, and
+    /// fields and map entries visited during layout validation and comparison.
     fn check_captured_layout(&mut self, pc: usize, op: &PackClosureOp, slots_valid: bool) {
         // Whether a layout must be present is checked by the caller.
         let Some(id) = op.captured_layout_id else {
@@ -1198,30 +1259,41 @@ where
             }
         }
 
-        // [closure-layout-ptrs-traced]
-        let Some(expected) = self.provider.pointer_offsets(id) else {
-            return fail!(
+        // [closure-layout-map-valid]
+        if let Err(err) =
+            PointerMap::check_struct_layout(self.provider, id, &mut self.checked_layouts)
+        {
+            fail!(
                 self,
                 pc,
-                "PackClosure: captured layout {id:?} has no pointer offsets"
+                "PackClosure: captured layout {id:?} has an invalid pointer map: {err}"
             );
-        };
+        }
+        // [closure-layout-ptrs-traced]
+        let empty = PointerMap::empty();
         let traced = match op
             .captured_data_descriptor_id
             .and_then(|desc_id| self.provider.descriptor(desc_id))
             .map(|desc| desc.inner())
         {
-            Some(ObjectDescriptorInner::Trivial) => &[][..],
-            Some(ObjectDescriptorInner::CapturedData { pointer_offsets }) => &pointer_offsets[..],
+            Some(ObjectDescriptorInner::Trivial) => &empty,
+            Some(ObjectDescriptorInner::CapturedData { pointers }) => pointers,
             // A missing or wrong-kind descriptor is reported by the
             // `closure-desc-*` checks.
-            _ => return,
+            Some(
+                ObjectDescriptorInner::Closure
+                | ObjectDescriptorInner::Vector { .. }
+                | ObjectDescriptorInner::Struct { .. }
+                | ObjectDescriptorInner::Enum { .. },
+            )
+            | None => return,
         };
+        let expected = fields.pointers();
         if expected != traced {
             fail!(
                 self,
                 pc,
-                "PackClosure: captured layout pointer offsets {expected:?} != descriptor offsets {traced:?}"
+                "PackClosure: captured layout pointer map {expected:?} != descriptor pointer map {traced:?}"
             );
         }
     }
@@ -1239,21 +1311,26 @@ where
     }
 
     /// Checks one frame operand per the [`OperandKind`] schema and returns
-    /// its width when known. `safe_point` is the layout at its pc, if any.
+    /// its width when known. `safe_point` is the pointer map at its pc, if any.
     ///
-    /// Complexity: O(log(N)) in the number of GC pointer slots.
+    /// Complexity: as [`slot_in_range`].
     fn check_frame_operand(
         &mut self,
         pc: Option<usize>,
-        safe_point: Option<&[FrameOffset]>,
+        safe_point: Option<&PointerMap>,
         offset: FrameOffset,
         kind: OperandKind,
     ) -> Option<u32> {
-        // [operand-compared-type-has-layout, operand-constant-exists, operand-constant-has-layout]
+        // [operand-compared-type-has-layout, operand-constant-exists, operand-constant-has-layout,
+        // op-deep-copy-map-valid]
         let (width, align) = match kind.width_and_align(self.provider, self.constants) {
             Ok(wa) => wa,
             Err(OperandLayoutError::NoLayout(_)) => {
                 self.err(pc, "value comparison operand type has no published layout");
+                return None;
+            },
+            Err(OperandLayoutError::UnknownLayout(id)) => {
+                fail!(self, pc, "inline struct operand has unknown layout {id:?}");
                 return None;
             },
             Err(OperandLayoutError::NoConstant(idx)) => {
@@ -1290,28 +1367,25 @@ where
     /// `range` does not intersect any pointer slot in
     /// `frame_layout` or in `safe_point`, the layout at the operand's pc.
     ///
-    /// Complexity: O(log(N)) in the number of pointer slots: both lists are
-    /// strictly increasing (`gc-base-sorted`, `gc-safe-point-slots-valid`), so
-    /// each is one binary search.
+    /// An invalid frame or safe-point map disables this check for the whole
+    /// function. The map error is already reported, and [`slot_in_range`] relies
+    /// on valid maps for its complexity bound.
+    ///
+    /// Complexity: as [`slot_in_range`].
     // [operand-scalar-not-gc-root]
     fn check_not_pointer_slot(
         &mut self,
         pc: Option<usize>,
-        safe_point: Option<&[FrameOffset]>,
+        safe_point: Option<&PointerMap>,
         range: Range<u64>,
     ) {
         let Range { start, end } = range;
-        if start == end {
+        if start == end || !self.frame_maps_valid {
             return;
         }
-        let ptr_width = PTR_SLOT.0 as u64;
-        let overlapping = |slots: &[FrameOffset]| -> Option<u32> {
-            // First pointer slot ending after `start`; it overlaps iff it
-            // begins before `end`.
-            let i = slots.partition_point(|b| b.0 as u64 + ptr_width <= start);
-            slots.get(i).filter(|b| (b.0 as u64) < end).map(|b| b.0)
-        };
-        let base = &self.func.frame_layout.heap_ptr_offsets;
+        let provider = self.provider;
+        let overlapping = |map: &PointerMap| slot_in_range(provider, map, start..end);
+        let base = &self.func.frame_layout.pointers;
         if let Some(b) = overlapping(base) {
             fail!(
                 self,
@@ -1393,8 +1467,9 @@ where
     // Calls
     // -----------------------------------------------------------------------
 
-    /// Complexity: O(N * log(N)) in the ABI's pointer offsets and argument
-    /// slots: each offset binary-searches the sorted argument slots.
+    /// Complexity: O(N * log(N)) for N argument slots and map entries, plus
+    /// layout and descriptor checks. Each entry requires one binary search
+    /// over the argument slots.
     // [native-frame-fits, native-ptr-slots-in-args, native-descriptors-exist]
     fn check_native_abi(&mut self, pc: usize, abi: &NativeABI) {
         let base = self.func.frame_size();
@@ -1411,44 +1486,31 @@ where
             Some(_) => {},
         }
         // [native-ptr-slots-in-args]
-        for &off in abi.heap_ptr_offsets() {
-            let off_end = off.0 as u64 + PTR_SLOT.0 as u64;
-            if off_end > total as u64 {
-                fail!(
-                    self,
-                    pc,
-                    "native heap pointer offset {} exceeds the slot region ({total})",
-                    off.0
-                );
-            }
-            if !off.0.is_multiple_of(PTR_SLOT.1) {
-                fail!(
-                    self,
-                    pc,
-                    "native heap pointer offset {} is not {}-byte aligned",
-                    off.0,
-                    PTR_SLOT.1
-                );
-            }
+        let pointers = abi.pointers();
+        if let Err(err) = pointers.check(self.provider, abi.args_end(), &mut self.checked_layouts) {
+            fail!(self, pc, "native ABI: invalid pointer map: {err}");
+        }
+        for (start, width) in entry_ranges(self.provider, pointers) {
             // `args` is sorted by offset and non-overlapping (`NativeABI::new`),
             // so the only candidate is the last slot starting at or before
-            // `off`.
-            let inside_arg = range_inside_slot(off.0, PTR_SLOT.0, abi.args(), |slot| {
-                (slot.offset, slot.size)
-            });
+            // `start`.
+            let inside_arg =
+                range_inside_slot(start, width, abi.args(), |slot| (slot.offset, slot.size));
             if !inside_arg {
                 fail!(
                     self,
                     pc,
-                    "native heap pointer offset {} is not inside an argument slot",
-                    off.0
+                    "native ABI: pointer map traces [{start}, {}), which is not inside one arg",
+                    start as u64 + width as u64
                 );
             }
         }
         // [native-descriptors-exist]
-        for (i, id) in abi.required_descriptors().iter().enumerate() {
-            if self.provider.descriptor(*id).is_none() {
-                fail!(self, pc, "native required descriptor {i} ({id}) is unknown");
+        for (i, &id) in abi.required_descriptors().iter().enumerate() {
+            let provider: &'a P = self.provider;
+            match provider.descriptor(id) {
+                Some(desc) => self.check_descriptor_maps(pc, "CallNative", id, desc.inner()),
+                None => fail!(self, pc, "native required descriptor {i} ({id}) is unknown"),
             }
         }
     }
@@ -1510,10 +1572,18 @@ where
             None | Some(ObjectDescriptorInner::Trivial) => {},
             Some(ObjectDescriptorInner::Vector {
                 elem_size: descriptor_elem_size,
-                elem_pointer_offsets,
-            }) if !elem_pointer_offsets.is_empty() => {
+                elem_pointers,
+            }) if !elem_pointers.is_empty() => {
                 if *descriptor_elem_size != elem_size {
                     fail!(self, pc, "{op}: elem_size {elem_size} does not match Vector descriptor_id {descriptor_id} elem_size {descriptor_elem_size}");
+                } else {
+                    self.check_pointer_maps(
+                        pc,
+                        op,
+                        descriptor_id,
+                        std::slice::from_ref(elem_pointers),
+                        elem_size,
+                    );
                 }
             },
             Some(_) => fail!(
@@ -1521,6 +1591,64 @@ where
                 pc,
                 "{op}: descriptor_id {descriptor_id} is not a non-empty Vector or Trivial"
             ),
+        }
+    }
+
+    /// Checks each map against the size of its region in the descriptor.
+    /// `CapturedData` has no fixed size, so the `PackClosure` check calls
+    /// [`Self::check_pointer_maps`] with the size of the captured values.
+    // [desc-pointer-maps-valid]
+    fn check_descriptor_maps(
+        &mut self,
+        pc: usize,
+        op: &str,
+        descriptor_id: DescriptorId,
+        inner: &ObjectDescriptorInner,
+    ) {
+        let (maps, region_size) = match inner {
+            ObjectDescriptorInner::Struct { size, pointers } => {
+                (std::slice::from_ref(pointers), *size)
+            },
+            ObjectDescriptorInner::Vector {
+                elem_size,
+                elem_pointers,
+            } => (std::slice::from_ref(elem_pointers), *elem_size),
+            ObjectDescriptorInner::Enum {
+                size,
+                variant_pointers,
+            } => (
+                &variant_pointers[..],
+                size.saturating_sub(ENUM_DATA_OFFSET as u32),
+            ),
+            ObjectDescriptorInner::Trivial
+            | ObjectDescriptorInner::Closure
+            | ObjectDescriptorInner::CapturedData { .. } => return,
+        };
+        self.check_pointer_maps(pc, op, descriptor_id, maps, region_size);
+    }
+
+    /// Runs [`PointerMap::check`] on each map once per `(descriptor_id, region_size)`
+    /// pair in this function.
+    // [desc-pointer-maps-valid, closure-desc-ptrs-in-values]
+    fn check_pointer_maps(
+        &mut self,
+        pc: usize,
+        op: &str,
+        descriptor_id: DescriptorId,
+        maps: &[PointerMap],
+        region_size: u32,
+    ) {
+        if !self.checked_maps.insert((descriptor_id, region_size)) {
+            return;
+        }
+        for map in maps {
+            if let Err(err) = map.check(self.provider, region_size, &mut self.checked_layouts) {
+                fail!(
+                    self,
+                    pc,
+                    "{op}: descriptor_id {descriptor_id} has an invalid pointer map: {err}"
+                );
+            }
         }
     }
 
@@ -1590,4 +1718,70 @@ fn range_inside_slot<T>(
         let (offset, size) = bounds(slot);
         start as u64 + width as u64 <= offset as u64 + size as u64
     })
+}
+
+/// Yields `(offset, width)` in offset order. A nested entry spans its whole
+/// struct. If the layout is missing, [`PointerMap::check`] reports the error
+/// and this iterator skips the entry.
+fn entry_ranges<'m, P: LayoutProvider + ?Sized>(
+    provider: &'m P,
+    map: &'m PointerMap,
+) -> impl Iterator<Item = (u32, u32)> + 'm {
+    map.entries().filter_map(|entry| match entry {
+        MapEntry::Slot(offset) => Some((offset, PTR_SLOT.0)),
+        MapEntry::Nested(value) => {
+            let layout = provider.layout(value.layout)?;
+            Some((value.offset, layout.size))
+        },
+    })
+}
+
+/// Returns the offset of a pointer slot that overlaps `range`, if any.
+/// A range can overlap a nested struct without touching any of its pointers.
+///
+/// Complexity: in each valid map with N entries, two binary searches take
+/// O(log(N)) time and queuing K overlapping nested structs takes O(K) time.
+/// A range inside a struct at depth `d` may require a search in the outer map
+/// and in each of the `d` nested maps.
+fn slot_in_range<P: LayoutProvider + ?Sized>(
+    provider: &P,
+    map: &PointerMap,
+    range: Range<u64>,
+) -> Option<u64> {
+    // Maps left to search, each with its region's start and size.
+    let mut pending: SmallVec<[(u64, u64, &PointerMap); 2]> = smallvec![(0, u64::MAX, map)];
+    while let Some((base, size, map)) = pending.pop() {
+        // The first slot ending after `range` starts overlaps iff it begins
+        // before `range` ends.
+        let slots = map.slots();
+        let i =
+            slots.partition_point(|&slot| base + slot as u64 + PTR_SLOT.0 as u64 <= range.start);
+        if let Some(slot) = slots
+            .get(i)
+            .map(|&slot| base + slot as u64)
+            .filter(|&slot| slot < range.end)
+        {
+            return Some(slot);
+        }
+        let nested = map.nested();
+        let i = nested.partition_point(|value| base + (value.offset as u64) < range.end);
+        for value in nested[..i].iter().rev() {
+            let Some(layout) = provider.layout(value.layout) else {
+                continue;
+            };
+            let start = base + value.offset as u64;
+            let layout_size = layout.size as u64;
+            if start + layout_size <= range.start {
+                break;
+            }
+            // Each descent must reduce the region size. This guarantees that the
+            // search terminates even if the layout table contains a cycle.
+            if let LayoutKind::Struct { fields } = &layout.kind {
+                if layout_size < size {
+                    pending.push((start, layout_size, fields.pointers()));
+                }
+            }
+        }
+    }
+    None
 }

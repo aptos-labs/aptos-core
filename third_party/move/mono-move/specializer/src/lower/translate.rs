@@ -8,7 +8,7 @@ use super::{
         concrete_type_size, resolve_variant_field_access, CallSiteInfo, LoweringContext, TypedSlot,
         VariantFieldAccess,
     },
-    gc_layout::type_pointer_offsets,
+    gc_layout::pointer_map_of_types,
     lower_utils::ranges_overlap,
     parallel_copy, LoweringError,
 };
@@ -26,8 +26,8 @@ use mono_move_core::{
     BytecodeOffset, CallClosureOp, ClosureFuncRef, CmpKind, CodeOffset, DescriptorId,
     FrameLayoutInfo, FrameOffset, IntBinaryOp, IntCastOp, IntCmpOp, IntNegateOp, IntOperand,
     IntShiftOp, IntTy, JumpIntCmpOp, JumpValueCmpOp, JumpValueRefCmpOp, LayoutKind, LayoutProvider,
-    MicroOp, PackClosureOp, SafePointEntry, ShiftOperand, SizedSlot, VMInternalError, VMResult,
-    ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, FRAME_METADATA_SIZE,
+    MicroOp, PackClosureOp, PointerMap, SafePointEntry, ShiftOperand, SizedSlot, VMInternalError,
+    VMResult, ValueCmpOp, ValueRefCmpOp, VecPackOp, VecUnpackOp, FRAME_METADATA_SIZE,
 };
 use move_binary_format::file_format::{
     ConstantPoolIndex, FieldHandleIndex, VariantFieldHandleIndex,
@@ -504,28 +504,37 @@ impl<'a> LoweringState<'a> {
 
     /// Append `op`, stamped with `current_origin`. The sole emission path,
     /// so origins stay parallel to the code by construction. An allocating
-    /// `op` also gets a `SafePointEntry` at its index, with pointer offsets
-    /// derived from the live `transfer_bindings`.
+    /// `op` also gets a `SafePointEntry` at its index, with a pointer map
+    /// built from the live `transfer_bindings`.
     fn emit(&mut self, op: MicroOp) -> VMResult<()> {
         if op.is_allocating() {
             let code_offset = CodeOffset(self.out_buf.len() as u32);
-            let mut heap_ptr_offsets = Vec::with_capacity(self.transfer_bindings.len());
-            for ts in self.transfer_bindings.iter().flatten() {
-                let rels = type_pointer_offsets(self.ctx.layouts, ts.ty)?;
-                heap_ptr_offsets
-                    .extend(rels.into_iter().map(|r| FrameOffset(ts.slot.offset.0 + r)));
-            }
-            // TODO(cleanup): revisit the need to sort and dedup.
-            heap_ptr_offsets.sort_by_key(|o| o.0);
-            heap_ptr_offsets.dedup();
+            let pointers = self.live_transfer_pointers()?;
             self.pending_safe_points.push(SafePointEntry {
                 code_offset,
-                layout: FrameLayoutInfo::new(heap_ptr_offsets),
+                layout: FrameLayoutInfo::new(pointers),
             });
         }
         self.out_buf.push(op);
         self.origins_buf.push(self.current_origin);
         Ok(())
+    }
+
+    /// Frame-relative pointer map for live Transfer slots. Overlapping live
+    /// bindings indicate a lowering error.
+    fn live_transfer_pointers(&self) -> VMResult<PointerMap> {
+        let mut live = self
+            .transfer_bindings
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        live.sort_unstable_by_key(|binding| binding.slot.offset.0);
+        pointer_map_of_types(
+            self.ctx.layouts,
+            live.iter()
+                .map(|binding| (binding.slot.offset.0, binding.ty)),
+        )
     }
 
     /// Record a fixup for the branch micro-op about to be emitted next, so
@@ -629,12 +638,10 @@ impl<'a> LoweringState<'a> {
         ) {
             return Ok(());
         }
-        let offsets = type_pointer_offsets(self.ctx.layouts, dst_ty)?;
-        if !offsets.is_empty() {
-            self.emit(MicroOp::deep_copy_heap_ptrs(
-                dst_off,
-                offsets.into_boxed_slice(),
-            ))?;
+        let pointers =
+            PointerMap::of_type(self.ctx.layouts, dst_ty).map_err(LoweringError::from)?;
+        if !pointers.is_empty() {
+            self.emit(MicroOp::deep_copy_heap_ptrs(dst_off, pointers))?;
         }
         Ok(())
     }
@@ -2272,21 +2279,18 @@ impl<'a> LoweringState<'a> {
         };
         let args: Vec<FrameSlot> = cs.arg_slots.iter().map(to_slot).collect();
         let returns: Vec<FrameSlot> = cs.ret_slots.iter().map(to_slot).collect();
-        // Pointer slots among the args, frame-relative, for GC root scanning
-        // while the native is the top frame.
-        let mut heap_ptr_offsets = Vec::new();
-        for s in &cs.arg_slots {
-            let base = s.slot.offset.0 - callee_base;
-            for rel in type_pointer_offsets(self.ctx.layouts, s.ty)? {
-                heap_ptr_offsets.push(FrameOffset(base + rel));
-            }
-        }
-        heap_ptr_offsets.sort_by_key(|o| o.0);
-        heap_ptr_offsets.dedup();
+        // The GC scans the argument map relative to the native frame while that
+        // frame is on top. Argument slots are ordered and disjoint.
+        let pointers = pointer_map_of_types(
+            self.ctx.layouts,
+            cs.arg_slots
+                .iter()
+                .map(|s| (s.slot.offset.0 - callee_base, s.ty)),
+        )?;
         NativeABI::new(
             args,
             returns,
-            heap_ptr_offsets,
+            pointers,
             cs.required_descriptors.clone(),
             cs.ret_slots.iter().map(|s| s.ty).collect(),
         )
