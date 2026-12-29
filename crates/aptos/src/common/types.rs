@@ -69,7 +69,7 @@ use aptos_cli_common::{
     prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction, Network,
 };
 use aptos_global_constants::adjust_gas_headroom;
-use aptos_move_cli::local_account;
+use aptos_move_cli::sign_as_sender;
 use aptos_rest_client::{aptos_api_types::ViewFunction, Transaction};
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
@@ -102,7 +102,17 @@ pub const USER_AGENT: &str = concat!("aptos-cli/", env!("CARGO_PKG_VERSION"));
 #[async_trait]
 pub trait TransactionOptionsExt {
     /// Submit a transaction to the chain, returning the confirmed `Transaction`.
-    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction>;
+    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction> {
+        self.submit_transaction_with_purpose(payload, None).await
+    }
+
+    /// Like `submit_transaction`, with `purpose`, such as "to migrate account 0x1", in the
+    /// prompt that asks to confirm the gas price.
+    async fn submit_transaction_with_purpose(
+        &self,
+        payload: TransactionPayload,
+        purpose: Option<&str>,
+    ) -> CliTypedResult<Transaction>;
 
     /// Fetch the authentication key for an account from the REST API.
     async fn auth_key(&self, sender_address: AccountAddress) -> CliTypedResult<AuthenticationKey>;
@@ -116,7 +126,14 @@ pub trait TransactionOptionsExt {
 
 #[async_trait]
 impl TransactionOptionsExt for TransactionOptions {
-    async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction> {
+    async fn submit_transaction_with_purpose(
+        &self,
+        payload: TransactionPayload,
+        purpose: Option<&str>,
+    ) -> CliTypedResult<Transaction> {
+        let purpose = purpose
+            .map(|purpose| format!(" {purpose}"))
+            .unwrap_or_default();
         let client = self.rest_client()?;
         let (sender_public_key, sender_address) = self.get_public_key_and_address()?;
 
@@ -157,7 +174,7 @@ impl TransactionOptionsExt for TransactionOptions {
         let max_gas = if let Some(max_gas) = self.gas_options.max_gas {
             // If the gas unit price was estimated ask, but otherwise you've chosen hwo much you want to spend
             if ask_to_confirm_price {
-                let message = format!("Do you want to submit transaction for a maximum of {} Octas at a gas unit price of {} Octas?",  max_gas * gas_unit_price, gas_unit_price);
+                let message = format!("Do you want to submit transaction{} for a maximum of {} Octas at a gas unit price of {} Octas?", purpose, max_gas * gas_unit_price, gas_unit_price);
                 prompt_yes_with_override(&message, self.prompt_options)?;
             }
             max_gas
@@ -184,9 +201,7 @@ impl TransactionOptionsExt for TransactionOptions {
             let signed_transaction =
                 sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-            let txns =
-                simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                    .await?;
+            let txns = simulate_with_gas_estimation(&client, &signed_transaction).await?;
             let simulated_txn = txns.first().unwrap();
 
             // Check if the transaction will pass, if it doesn't then fail
@@ -207,7 +222,8 @@ impl TransactionOptionsExt for TransactionOptions {
             let upper_cost_bound = adjusted_max_gas * gas_unit_price;
             let lower_cost_bound = gas_used * gas_unit_price;
             let message = format!(
-                    "Do you want to submit a transaction for a range of [{} - {}] Octas at a gas unit price of {} Octas?",
+                    "Do you want to submit a transaction{} for a range of [{} - {}] Octas at a gas unit price of {} Octas?",
+                    purpose,
                     lower_cost_bound,
                     upper_cost_bound,
                     gas_unit_price);
@@ -225,14 +241,12 @@ impl TransactionOptionsExt for TransactionOptions {
         let transaction = match self.get_transaction_account_type() {
             Ok(AccountType::Local) => {
                 let (private_key, _) = self.get_key_and_address()?;
-                let sender_account =
-                    &mut local_account(sender_address, private_key, sequence_number);
                 let mut txn_builder = transaction_factory.payload(payload);
                 if self.replay_protection_type == ReplayProtectionType::Nonce {
                     let mut rng = rand::thread_rng();
                     txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
                 };
-                sender_account.sign_with_transaction_builder(txn_builder)
+                sign_as_sender(sender_address, private_key, sequence_number, txn_builder)?
             },
             Ok(AccountType::HardwareWallet) => {
                 let sender_account = &mut HardwareWalletAccount::new(
@@ -290,7 +304,7 @@ impl TransactionOptionsExt for TransactionOptions {
             "Transaction submitted: {}",
             explorer_transaction_link(transaction_hash, network)
         );
-        wait_for_signed_transaction(&client, &sender_public_key, &transaction).await
+        wait_for_signed_transaction(&client, &transaction).await
     }
 
     /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an

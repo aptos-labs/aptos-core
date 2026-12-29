@@ -8,14 +8,20 @@
 //!
 //! [Read about AIP-80](https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-80.md)
 
+mod hybrid;
 mod private_key;
+mod profile;
 mod public_key;
+mod sender;
 #[cfg(test)]
 mod tests;
 
 use crate::{CliError, KeyType};
+pub use hybrid::{HybridPrivateKey, HybridPublicKey};
 pub use private_key::AccountPrivateKey;
+pub use profile::{DerivationScheme, ProfileAuthentication};
 pub use public_key::AccountPublicKey;
+pub use sender::{SenderPrivateKey, SenderPublicKey};
 
 /// The error for a key that `purpose` cannot use because it is not Ed25519.
 fn ed25519_only_error(purpose: &str, key_type: KeyType) -> CliError {

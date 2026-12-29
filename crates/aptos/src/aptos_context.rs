@@ -14,7 +14,7 @@ use aptos_cli_common::{
     ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
 };
 use aptos_global_constants::adjust_gas_headroom;
-use aptos_move_cli::local_account;
+use aptos_move_cli::sign_as_sender;
 use aptos_move_debugger::aptos_debugger::AptosDebugger;
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
@@ -199,9 +199,12 @@ where
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
-    let transaction =
-        sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+    let transaction = sign_as_sender(
+        sender_address,
+        sender_key,
+        sequence_number,
+        transaction_factory.payload(payload),
+    )?;
     let hash = transaction.committed_hash();
 
     let debugger = AptosDebugger::rest_client(client)?;
@@ -277,9 +280,12 @@ async fn simulate_using_session(
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, seq_num);
-    let transaction =
-        sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+    let transaction = sign_as_sender(
+        sender_address,
+        sender_key,
+        seq_num,
+        transaction_factory.payload(payload),
+    )?;
     let hash = transaction.committed_hash();
 
     let (vm_status, txn_output) = sess.execute_transaction(transaction, false, false)?;
@@ -380,8 +386,7 @@ async fn submit_to_chain(
 
         let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let txns =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction).await?;
+        let txns = simulate_with_gas_estimation(&client, &signed_transaction).await?;
         let simulated_txn = txns.first().unwrap();
 
         // Check if the transaction will pass
@@ -415,13 +420,12 @@ async fn submit_to_chain(
     let transaction = match options.get_transaction_account_type() {
         Ok(AccountType::Local) => {
             let (private_key, _) = options.get_key_and_address()?;
-            let sender_account = &mut local_account(sender_address, private_key, sequence_number);
             let mut txn_builder = transaction_factory.payload(payload);
             if options.replay_protection_type == ReplayProtectionType::Nonce {
                 let mut rng = rand::thread_rng();
                 txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
             }
-            sender_account.sign_with_transaction_builder(txn_builder)
+            sign_as_sender(sender_address, private_key, sequence_number, txn_builder)?
         },
         Ok(AccountType::HardwareWallet) => {
             let sender_account = &mut HardwareWalletAccount::new(
@@ -479,7 +483,7 @@ async fn submit_to_chain(
         explorer_transaction_link(transaction_hash, network)
     );
 
-    let response = wait_for_signed_transaction(&client, &sender_public_key, &transaction).await?;
+    let response = wait_for_signed_transaction(&client, &transaction).await?;
 
     Ok(TransactionSummary::from(response))
 }

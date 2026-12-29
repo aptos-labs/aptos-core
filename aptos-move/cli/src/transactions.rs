@@ -9,12 +9,16 @@ pub use aptos_cli_common::ReplayProtectionType;
 use aptos_cli_common::{
     format_txn_status, get_account_with_state, simulate_with_gas_estimation, AccountPrivateKey,
     CliError, CliTypedResult, EncodingOptions, GasOptions, PrivateKeyInputOptions, ProfileOptions,
-    PromptOptions, RestOptions, TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    PromptOptions, RestOptions, SenderPrivateKey, TransactionSummary, ACCEPTED_CLOCK_SKEW_US,
+    US_IN_SECS,
 };
 use aptos_crypto::hash::CryptoHash;
 use aptos_resource_viewer::AptosValueAnnotator;
 use aptos_rest_client::Client;
-use aptos_sdk::{transaction_builder::TransactionFactory, types::LocalAccount};
+use aptos_sdk::{
+    transaction_builder::{TransactionBuilder, TransactionFactory},
+    types::LocalAccount,
+};
 use aptos_types::{
     access_path::Path,
     account_address::AccountAddress,
@@ -200,6 +204,35 @@ pub fn local_account(
     }
 }
 
+/// Signs the transaction that `builder` builds, as the account at `address` with `key`. The
+/// transaction has sequence number `sequence_number`, unless it is orderless.
+pub fn sign_as_sender(
+    address: AccountAddress,
+    key: SenderPrivateKey,
+    sequence_number: u64,
+    builder: TransactionBuilder,
+) -> CliTypedResult<SignedTransaction> {
+    match key {
+        SenderPrivateKey::Single(key) => {
+            Ok(local_account(address, key, sequence_number).sign_with_transaction_builder(builder))
+        },
+        SenderPrivateKey::Hybrid(key) => {
+            // As `LocalAccount::sign_with_transaction_builder` builds it.
+            let sequence_number = if builder.has_nonce() {
+                u64::MAX
+            } else {
+                sequence_number
+            };
+            let raw_txn = builder
+                .auth_key(Some(key.public_key().authentication_key()))
+                .sender(address)
+                .sequence_number(sequence_number)
+                .build();
+            key.sign_transaction(raw_txn)
+        },
+    }
+}
+
 /// Transaction options for the `Simulate` and `Replay` commands.
 ///
 /// A lighter-weight alternative to `TransactionOptions` that provides local
@@ -243,7 +276,7 @@ impl TxnOptions {
 
     /// Retrieves the private key and the associated address
     /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
+    pub fn get_key_and_address(&self) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
         self.private_key_options.extract_private_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
@@ -311,16 +344,15 @@ impl TxnOptions {
 
         let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-        let simulated_txn =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    CliError::UnexpectedError(
-                        "Simulation returned an empty transaction list".to_string(),
-                    )
-                })?;
+        let simulated_txn = simulate_with_gas_estimation(&client, &signed_transaction)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                CliError::UnexpectedError(
+                    "Simulation returned an empty transaction list".to_string(),
+                )
+            })?;
 
         let replay_protector = simulated_txn.request.replay_protector();
         let sequence_number = match &replay_protector {
@@ -404,9 +436,12 @@ impl TxnOptions {
             .with_gas_unit_price(gas_unit_price)
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
-        let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
-        let transaction =
-            sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+        let transaction = sign_as_sender(
+            sender_address,
+            sender_key,
+            sequence_number,
+            transaction_factory.payload(payload),
+        )?;
         let hash = transaction.committed_hash();
 
         let debugger = env.create_move_debugger(client)?;
