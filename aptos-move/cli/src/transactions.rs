@@ -9,7 +9,8 @@ pub use aptos_cli_common::ReplayProtectionType;
 use aptos_cli_common::{
     format_txn_status, get_account_with_state, simulate_with_gas_estimation, AccountPrivateKey,
     CliError, CliTypedResult, EncodingOptions, GasOptions, PrivateKeyInputOptions, ProfileOptions,
-    PromptOptions, RestOptions, TransactionSummary, ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    PromptOptions, ResolvedAccount, RestOptions, TransactionSummary, ACCEPTED_CLOCK_SKEW_US,
+    US_IN_SECS,
 };
 use aptos_crypto::hash::CryptoHash;
 use aptos_resource_viewer::AptosValueAnnotator;
@@ -241,21 +242,12 @@ impl TxnOptions {
         self.rest_options.client(&self.profile_options)
     }
 
-    /// Retrieves the private key and the associated address
-    /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
-        self.private_key_options.extract_private_key_and_address(
+    pub fn resolve_account(&self) -> CliTypedResult<ResolvedAccount> {
+        self.private_key_options.resolve_account(
             self.encoding_options.encoding,
             &self.profile_options,
             self.sender_account,
-        )
-    }
-
-    pub fn get_address(&self) -> CliTypedResult<AccountAddress> {
-        self.private_key_options.extract_address(
-            self.encoding_options.encoding,
-            &self.profile_options,
-            self.sender_account,
+            self.rest_options.url.is_some(),
         )
     }
 
@@ -265,10 +257,10 @@ impl TxnOptions {
         payload: TransactionPayload,
         show_details: bool,
     ) -> CliTypedResult<TransactionSummary> {
-        let client = self.rest_client()?;
-        let sender_address = self.get_address()?;
-        let (sender_private_key, _) = self.get_key_and_address()?;
-        let sender_public_key = sender_private_key.public_key();
+        let resolved = self.resolve_account()?;
+        let signer = resolved.signing_plan()?;
+        let sender_address = resolved.address();
+        let client = resolved.rest_client(&self.rest_options)?;
 
         let gas_unit_price = if let Some(gas_unit_price) = self.gas_options.gas_unit_price {
             gas_unit_price
@@ -278,6 +270,7 @@ impl TxnOptions {
 
         // Get sequence number for account
         let (account, state) = get_account_with_state(&client, sender_address).await?;
+        signer.check_on_chain_authentication_key(account.authentication_key)?;
         let sequence_number = account.sequence_number;
 
         // Retrieve local time, and ensure it's within an expected skew of the blockchain
@@ -302,6 +295,7 @@ impl TxnOptions {
         let mut txn_builder = transaction_factory
             .payload(payload.clone())
             .sender(sender_address)
+            .auth_key(Some(signer.authentication_key()))
             .sequence_number(sequence_number)
             .expiration_timestamp_secs(expiration_time_secs);
         if self.replay_protection_type == ReplayProtectionType::Nonce {
@@ -309,18 +303,17 @@ impl TxnOptions {
         }
         let unsigned_transaction = txn_builder.build();
 
-        let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
+        let signed_transaction = signer.simulation_transaction(unsigned_transaction)?;
 
-        let simulated_txn =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    CliError::UnexpectedError(
-                        "Simulation returned an empty transaction list".to_string(),
-                    )
-                })?;
+        let simulated_txn = simulate_with_gas_estimation(&client, &signed_transaction)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                CliError::UnexpectedError(
+                    "Simulation returned an empty transaction list".to_string(),
+                )
+            })?;
 
         let replay_protector = simulated_txn.request.replay_protector();
         let sequence_number = match &replay_protector {
@@ -369,14 +362,17 @@ impl TxnOptions {
             PersistedAuxiliaryInfo,
         ) -> CliTypedResult<(VMStatus, VMOutput)>,
     {
-        let client = self.rest_client()?;
+        let resolved = self.resolve_account()?;
+        let signer = resolved.signing_plan()?;
+        signer.require_local_signers()?;
+        let sender_address = resolved.address();
+        let client = resolved.rest_client(&self.rest_options)?;
 
         // Fetch the chain states required for the simulation
         // TODO(Gas): get the following from the chain
         const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
         const DEFAULT_MAX_GAS: u64 = 2_000_000;
 
-        let (sender_key, sender_address) = self.get_key_and_address()?;
         let gas_unit_price = self
             .gas_options
             .gas_unit_price
@@ -384,6 +380,7 @@ impl TxnOptions {
         let (account, state) = get_account_with_state(&client, sender_address).await?;
         let version = state.version;
         let chain_id = ChainId::new(state.chain_id);
+        signer.check_on_chain_authentication_key(account.authentication_key)?;
         let sequence_number = account.sequence_number;
 
         let balance = client
@@ -404,9 +401,15 @@ impl TxnOptions {
             .with_gas_unit_price(gas_unit_price)
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
-        let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
-        let transaction =
-            sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+        let mut builder = transaction_factory
+            .payload(payload)
+            .sender(sender_address)
+            .sequence_number(sequence_number)
+            .auth_key(Some(signer.authentication_key()));
+        if self.replay_protection_type == ReplayProtectionType::Nonce {
+            builder = builder.upgrade_payload_with_rng(&mut rand::thread_rng(), true, true);
+        }
+        let transaction = signer.sign_raw_transaction(builder.build())?;
         let hash = transaction.committed_hash();
 
         let debugger = env.create_move_debugger(client)?;

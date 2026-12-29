@@ -1,6 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+use super::rotation_journal::{PendingRotation, RotationGuard};
 use crate::common::{
     types::{
         account_address_from_auth_key, AuthenticationKeyInputOptions, CliCommand, CliConfig,
@@ -21,7 +22,7 @@ use aptos_crypto::{
 };
 use aptos_ledger;
 use aptos_rest_client::{
-    aptos_api_types::{AptosErrorCode, MoveModule, MoveModuleBytecode},
+    aptos_api_types::{AptosErrorCode, MoveModule, MoveModuleBytecode, TransactionData},
     error::RestError,
     Client,
 };
@@ -36,7 +37,7 @@ use aptos_types::{
 use async_trait::async_trait;
 use clap::{Args, Parser};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 /// Rotate an account's authentication key
 ///
@@ -54,6 +55,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// key. The CLI refuses a key whose signatures the network does not
 /// accept yet.
 #[derive(Debug, Parser)]
+#[command(group(clap::ArgGroup::new("required_rotation_key").required(true).args([
+    "new_private_key", "new_private_key_file", "new_derivation_index", "new_derivation_path"
+])))]
 pub struct RotateKey {
     #[clap(flatten)]
     pub(crate) txn_options: TransactionOptions,
@@ -66,7 +70,7 @@ pub struct RotateKey {
 }
 
 #[derive(Args, Debug)]
-#[group(required = true, multiple = false)]
+#[group(multiple = false)]
 pub(crate) struct NewAuthKeyOptions {
     /// File name that contains the new private key encoded in the type from `--encoding`
     ///
@@ -142,10 +146,49 @@ impl CliCommand<RotateSummary> for RotateKey {
     }
 
     async fn execute(self) -> CliTypedResult<RotateSummary> {
+        if self.txn_options.local
+            || self.txn_options.benchmark
+            || self.txn_options.profile_gas
+            || self.txn_options.session.is_some()
+        {
+            return Err(CliError::CommandArgumentError("rotate-key does not support local simulation, benchmarking, gas profiling, or sessions".into()));
+        }
+        // Rotation has scheme-specific proof and persistence rules. The generic
+        // signer being able to transact does not imply that it can rotate safely.
+        let independent_source = self.txn_options.private_key_options.has_key_or_file()
+            && self.txn_options.rest_options.url.is_some()
+            && self.txn_options.profile_options.profile.is_none();
+        if !independent_source {
+            match CliConfig::load_profile(
+                self.txn_options.profile_options.profile_name(),
+                ConfigSearchMode::CurrentDirAndParents,
+            ) {
+                Ok(Some(profile)) if profile.authentication.is_some() => {
+                    return Err(CliError::CommandArgumentError(
+                        "rotate-key does not support explicit authentication profiles yet".into(),
+                    ))
+                },
+                Ok(_) => {},
+                Err(CliError::ConfigNotFoundError(_))
+                    if self.txn_options.private_key_options.has_key_or_file() => {},
+                Err(err) => return Err(err),
+            }
+        }
         // Verify profile name before executing rotation operation, to avoid erroring out in a
         // manner that results in corrupted config state.
-        self.check_new_profile_name()?;
         let (current_key, current_address) = self.current_key()?;
+        let store = self
+            .new_profile_options
+            .save_to_profile
+            .as_ref()
+            .map(|target| {
+                let config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
+                require_available(&config, target)?;
+                let guard = RotationGuard::acquire(config.storage_folder()?, current_address)?;
+                guard.require_empty()?;
+                Ok::<_, CliError>((config, guard, target.as_str()))
+            })
+            .transpose()?;
         let new_key = self.new_key()?;
         if new_key.public_key == current_key.public_key {
             return Err(CliError::CommandArgumentError(
@@ -173,12 +216,129 @@ impl CliCommand<RotateSummary> for RotateKey {
                 .await?;
             rotation_from_public_key(&new_key.public_key)?
         };
-        let txn_summary = self.submit(&current_key, payload).await?;
-
-        let saved_profile = if self.new_profile_options.skip_saving_profile {
-            None
+        let expected_auth = new_key.public_key.authentication_key();
+        let candidate = if let Some((mut config, guard, target)) = store {
+            let profile = profile_with_new_key(
+                if independent_source {
+                    ProfileConfig::default()
+                } else {
+                    self.txn_options.profile_options.profile()?
+                },
+                new_key,
+                current_address,
+                &self.txn_options.rest_options,
+            );
+            config
+                .profiles
+                .get_or_insert_with(Default::default)
+                .insert(target.to_owned(), profile);
+            // Preflight the prospective store, not just the unchanged source profile.
+            config.preflight_save()?;
+            Some((config, guard, target))
         } else {
-            Some(self.save_new_profile(new_key, current_address)?)
+            None
+        };
+        if current_key.derivation_path.is_some() {
+            eprintln!("Approve transaction on your Ledger device");
+        }
+        let prepared = self.txn_options.prepare_transaction(payload).await?;
+        if prepared.transaction.sender() != current_address
+            || prepared
+                .transaction
+                .authenticator_ref()
+                .sender()
+                .authentication_key()
+                != Some(current_key.public_key.authentication_key())
+        {
+            return Err(rotation_error(
+                "Source profile changed before submission; nothing was submitted",
+            ));
+        }
+        let hash = prepared.transaction.committed_hash();
+        let journaled = if let Some((_, guard, target)) = &candidate {
+            let checkpoint = prepared
+                .client
+                .get_block_by_version_bcs(prepared.ledger_version, false)
+                .await?;
+            let chain_id = prepared.transaction.chain_id().id();
+            if checkpoint.state().chain_id != chain_id
+                || !(checkpoint.inner().first_version..=checkpoint.inner().last_version)
+                    .contains(&prepared.ledger_version)
+            {
+                return Err(rotation_error(
+                    "Node returned a different chain or checkpoint; nothing was submitted",
+                ));
+            }
+            let record = PendingRotation {
+                hash,
+                chain_id,
+                account: current_address,
+                old_auth_key: current_key.public_key.authentication_key(),
+                new_auth_key: expected_auth,
+                expires_at_secs: prepared.transaction.expiration_timestamp_secs(),
+                checkpoint_version: prepared.ledger_version,
+                checkpoint_block_hash: checkpoint.inner().block_hash,
+                target_profile: (*target).to_owned(),
+            };
+            guard.begin(&record)?;
+            Some(record)
+        } else {
+            None
+        };
+
+        // Also give callers who explicitly skip saving a hash before the ambiguous HTTP boundary.
+        eprintln!(
+            "Rotation transaction: {} for account {}",
+            hash.to_hex_literal(),
+            current_address
+        );
+        let txn_summary = prepared.submit().await.map(TransactionSummary::from).map_err(|e| {
+            if journaled.is_some() {
+                rotation_error(format!("Rotation {} outcome not confirmed. Do not resubmit; use `aptos account recover-rotation --sender-account {current_address}` with the new key.", hash.to_hex_literal()))
+            } else { e }
+        })?;
+        if txn_summary.transaction_hash.0 != hash || txn_summary.sender != Some(current_address) {
+            return Err(rotation_error("Unexpected transaction receipt; do not repeat the rotation. Check the printed hash."));
+        }
+        let saved_profile = match txn_summary.success {
+            Some(true) => match (candidate, journaled) {
+                (Some((config, guard, target)), Some(record)) => {
+                    let saved = async {
+                        let live = read_live_key(
+                            &prepared.client,
+                            &record,
+                            txn_summary
+                                .version
+                                .ok_or_else(|| rotation_error("Missing receipt version"))?,
+                        )
+                        .await?;
+                        committed_action(record.new_auth_key, live, false)?;
+                        config.save()?;
+                        guard.complete(&record)
+                    }
+                    .await;
+                    saved.map_err(|e| rotation_error(format!("Rotation {} committed for {}, but local completion was not confirmed: {e}. Do not rotate again; use `aptos account recover-rotation --sender-account {current_address}` with the new key.", hash.to_hex_literal(), current_address)))?;
+                    Some(format!("Saved new profile {target}"))
+                },
+                (None, None) => None,
+                _ => return Err(rotation_error("Inconsistent rotation journal state")),
+            },
+            Some(false) => {
+                if let (Some((_, guard, _)), Some(record)) = (candidate, journaled) {
+                    guard.complete(&record)?;
+                }
+                return Err(rotation_error(format!(
+                    "Rotation {} executed but failed on chain; no new profile was saved: {}",
+                    hash.to_hex_literal(),
+                    txn_summary.vm_status.as_deref().unwrap_or("unknown status")
+                )));
+            },
+            None => {
+                return Err(rotation_error(format!(
+                    "Rotation {} is not confirmed; do not resubmit.",
+                    hash.to_hex_literal()
+                )))
+            },
         };
         Ok(RotateSummary {
             transaction: txn_summary,
@@ -210,30 +370,6 @@ fn summary_message(
 }
 
 impl RotateKey {
-    fn check_new_profile_name(&self) -> CliTypedResult<()> {
-        if let Some(ref new_profile_name) = self.new_profile_options.save_to_profile {
-            if new_profile_name.is_empty() {
-                return Err(CliError::CommandArgumentError(
-                    "New profile name may not be empty".to_string(),
-                ));
-            };
-
-            // Verify that config exists by attempting to load it.
-            let config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
-
-            // Verify that the new profile name does not already exist in the config.
-            if let Some(profiles) = config.profiles {
-                if profiles.contains_key(new_profile_name) {
-                    return Err(CliError::CommandArgumentError(format!(
-                        "Profile {} already exists",
-                        new_profile_name
-                    )));
-                };
-            }
-        };
-        Ok(())
-    }
-
     /// The current key and address of the account.
     fn current_key(&self) -> CliTypedResult<(RotationKey, AccountAddress)> {
         let profile_options = &self.txn_options.profile_options;
@@ -261,27 +397,8 @@ impl RotateKey {
 
     /// The key to rotate to.
     fn new_key(&self) -> CliTypedResult<RotationKey> {
-        let new_hardware_wallet_options = HardwareWalletOptions {
-            derivation_path: self.new_auth_key_options.new_derivation_path.clone(),
-            derivation_index: self.new_auth_key_options.new_derivation_index.clone(),
-        };
-        if let Some(path) = new_hardware_wallet_options.extract_derivation_path()? {
-            return Ok(RotationKey {
-                public_key: aptos_ledger::get_public_key(&path, false)?.into(),
-                private_key: None,
-                derivation_path: Some(path),
-            });
-        }
-        let new_private_key = self
-            .extract_private_key(self.txn_options.encoding_options.encoding)?
-            .ok_or_else(|| {
-                CliError::CommandArgumentError("Unable to parse new private key".to_string())
-            })?;
-        Ok(RotationKey {
-            public_key: new_private_key.public_key(),
-            private_key: Some(new_private_key),
-            derivation_path: None,
-        })
+        self.new_auth_key_options
+            .load(self.txn_options.encoding_options.encoding)
     }
 
     /// Returns an error if the network's framework cannot parse `new_key`, so that a rotation
@@ -396,75 +513,350 @@ impl RotateKey {
             new_signature.to_bytes().to_vec(),
         ))
     }
+}
 
-    /// Submits the rotation transaction and checks that it succeeded.
-    async fn submit(
-        &self,
-        current_key: &RotationKey,
-        payload: TransactionPayload,
-    ) -> CliTypedResult<TransactionSummary> {
-        if current_key.derivation_path.is_some() {
-            eprintln!("Approve transaction on your Ledger device");
-        };
-        let txn_summary = self
-            .txn_options
-            .submit_transaction(payload)
-            .await
-            .map(TransactionSummary::from)?;
+fn rotation_error(message: impl Into<String>) -> CliError {
+    CliError::CommandArgumentError(message.into())
+}
 
-        let txn_string = serde_json::to_string_pretty(&txn_summary)
-            .map_err(|err| CliError::UnableToParse("transaction summary", err.to_string()))?;
-        eprintln!("{}", txn_string);
+fn require_available(config: &CliConfig, target: &str) -> CliTypedResult<()> {
+    if target.trim().is_empty() || target != target.trim() {
+        return Err(rotation_error(
+            "New profile name must not be empty or have surrounding whitespace",
+        ));
+    }
+    if config.contains_profile(target) {
+        return Err(rotation_error(format!(
+            "Profile {target:?} already exists; refusing to overwrite it"
+        )));
+    }
+    Ok(())
+}
 
-        match txn_summary.success {
-            Some(true) => Ok(txn_summary),
-            Some(false) => Err(CliError::ApiError(
-                "Transaction was not executed successfully".to_string(),
-            )),
-            None => Err(CliError::UnexpectedError(
-                "Malformed transaction response".to_string(),
-            )),
+fn profile_with_new_key(
+    mut profile: ProfileConfig,
+    key: RotationKey,
+    account: AccountAddress,
+    rest: &RestOptions,
+) -> ProfileConfig {
+    profile.public_key = Some(key.public_key);
+    profile.private_key = key.private_key;
+    profile.derivation_path = key.derivation_path;
+    profile.account = Some(account);
+    if let Some(ref url) = rest.url {
+        if !same_endpoint(profile.rest_url.as_deref(), url) {
+            // The explicit endpoint won. Labels/faucets associated with the
+            // previous network must not be inherited by this new profile.
+            profile.network = None;
+            profile.faucet_url = None;
         }
+        profile.rest_url = Some(url.clone().into());
+    }
+    profile
+}
+
+async fn read_live_key(
+    client: &Client,
+    record: &PendingRotation,
+    receipt_version: u64,
+) -> CliTypedResult<AuthenticationKey> {
+    let (account, state) = aptos_cli_common::get_account_with_state(client, record.account)
+        .await
+        .map_err(|_| rotation_error("Could not read the current account from the recovery endpoint; local profile was not changed"))?;
+    if state.chain_id != record.chain_id || state.version < receipt_version {
+        return Err(rotation_error(
+            "Account response is stale or from a different chain; local profile was not changed",
+        ));
+    }
+    Ok(account.authentication_key)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommittedAction {
+    Save,
+    RetireSuperseded,
+}
+
+// Only a verified successful receipt followed by a fresh account-state read may
+// reach here. A changed key is not authority to save the old key as usable.
+fn committed_action(
+    expected: AuthenticationKey,
+    live: AuthenticationKey,
+    retire: bool,
+) -> CliTypedResult<CommittedAction> {
+    match (live == expected, retire) {
+        (true, false) => Ok(CommittedAction::Save),
+        (false, true) => Ok(CommittedAction::RetireSuperseded),
+        (true, true) => Err(rotation_error("The rotated key still controls this account. Supply the same new key to save its profile; journal retained.")),
+        (false, false) => Err(rotation_error("The account no longer has the expected authentication key. No profile was saved. Use recover-rotation --retire-confirmed to retire this superseded journal.")),
+    }
+}
+
+/// Finish local profile saving for an interrupted saved rotation. This command only reads the
+/// chain. It never signs or submits a transaction. Supply the SAME new private key file (or
+/// Ledger derivation path) to finish saving. No key is needed to resolve a failed or expired
+/// transaction. Always use the original network. The journal never stores private keys.
+/// If the intended profile name is now occupied, supply an unused --save-to-profile instead.
+#[derive(Debug, Parser)]
+pub struct RecoverRotation {
+    /// Original account address printed by rotate-key (not the address derived from the new key).
+    #[clap(long)]
+    sender_account: AccountAddress,
+    #[clap(flatten)]
+    rest_options: RestOptions,
+    #[clap(flatten)]
+    profile_options: ProfileOptions,
+    #[clap(flatten)]
+    encoding_options: EncodingOptions,
+    #[clap(flatten)]
+    new_auth_key_options: NewAuthKeyOptions,
+    /// Retire the local journal only if this exact rotation committed successfully and
+    /// the account now has a different key. Does not save a profile or change the account.
+    #[clap(long, conflicts_with_all = ["NewAuthKeyOptions", "save_to_profile"])]
+    retire_confirmed: bool,
+    /// Optional unused destination name when the original name is occupied.
+    #[clap(long)]
+    save_to_profile: Option<String>,
+}
+
+#[async_trait]
+impl CliCommand<String> for RecoverRotation {
+    fn command_name(&self) -> &'static str {
+        "RecoverRotation"
     }
 
-    /// Saves the new key as the profile named by `--save-to-profile`, and says so.
-    fn save_new_profile(
-        &self,
-        new_key: RotationKey,
-        current_address: AccountAddress,
-    ) -> CliTypedResult<String> {
-        // Can safe unwrap here since NewProfileOptions arg group requires either that
-        // skip_saving_profile is set, or that a new profile name is specified. If a new profile is
-        // specified, then it will have already been error checked above.
-        let new_profile_name = self.new_profile_options.save_to_profile.clone().unwrap();
-
-        // If no config exists, then the error should've been caught earlier during the profile
-        // name verification step.
+    async fn execute(self) -> CliTypedResult<String> {
         let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
-        if config.profiles.is_none() {
-            config.profiles = Some(BTreeMap::new());
+        let guard = RotationGuard::acquire(config.storage_folder()?, self.sender_account)?;
+        let record = guard
+            .read()?
+            .ok_or_else(|| rotation_error("No pending rotation for this profile store"))?;
+        if record.account != self.sender_account {
+            return Err(rotation_error(
+                "Rotation record does not match the selected account; journal retained",
+            ));
         }
-
-        // Create new config.
-        let mut new_profile_config = ProfileConfig {
-            public_key: Some(new_key.public_key),
-            account: Some(current_address),
-            private_key: new_key.private_key,
-            derivation_path: new_key.derivation_path,
-            ..self.txn_options.profile_options.profile()?
+        // Resolve once: the URL we persist must be the exact endpoint we checked.
+        let mut rest = self.rest_options;
+        let url = rest.url(&self.profile_options)?;
+        rest.url = Some(url.clone());
+        let client = rest.client(&self.profile_options)?;
+        let result = fetch_rotation_outcome(&client, &record).await?;
+        let receipt_version = match result {
+            RotationOutcome::Committed(version) => version,
+            RotationOutcome::Failed | RotationOutcome::ExpiredUnconfirmed
+                if self.retire_confirmed =>
+            {
+                return Err(rotation_error("This rotation did not commit successfully. Run recover-rotation without --retire-confirmed to resolve its failed or expired record."));
+            },
+            RotationOutcome::Failed => {
+                guard.complete(&record)?;
+                return Ok(format!("Rotation {} failed on chain. Local profile was not changed; no transaction was submitted.", record.hash.to_hex_literal()));
+            },
+            RotationOutcome::ExpiredUnconfirmed => {
+                guard.complete(&record)?;
+                return Ok(format!("Rotation {} expired without a receipt on the retained chain; the account still has its original authentication key. Local profile was not changed; no transaction was submitted.", record.hash.to_hex_literal()));
+            },
         };
 
-        if let Some(url) = self.txn_options.rest_options.url.clone() {
-            new_profile_config.rest_url = Some(url.into());
+        let live = read_live_key(&client, &record, receipt_version)
+            .await
+            .map_err(|e| {
+                rotation_error(format!(
+                    "Rotation {} committed, but local recovery did not run: {e}. Journal retained.",
+                    record.hash.to_hex_literal()
+                ))
+            })?;
+        match committed_action(record.new_auth_key, live, self.retire_confirmed)? {
+            CommittedAction::RetireSuperseded => {
+                guard.complete(&record)?;
+                return Ok(format!("Retired the superseded journal for verified committed rotation {}. No profile was saved and no transaction was submitted.", record.hash.to_hex_literal()));
+            },
+            CommittedAction::Save => {},
         }
+        let key = self
+            .new_auth_key_options
+            .load(self.encoding_options.encoding)?;
+        if key.public_key.authentication_key() != record.new_auth_key {
+            return Err(rotation_error(
+                "Supplied new key does not match the pending rotation; journal retained",
+            ));
+        }
+        let target = self
+            .save_to_profile
+            .as_deref()
+            .unwrap_or(&record.target_profile);
+        if config.contains_profile(target) {
+            // A save can report an error after its atomic publication (e.g. fsync).
+            // Do not overwrite a concurrent writer, even if it used the same account.
+            let matches = config
+                .profiles
+                .as_ref()
+                .and_then(|p| p.get(target))
+                .is_some_and(|existing| {
+                    matches_recovery_target(existing, record.account, &key, &url)
+                });
+            if !matches {
+                return Err(rotation_error(format!("Rotation {} is committed, but profile {target:?} is occupied. Supply an unused --save-to-profile; nothing was overwritten.", record.hash.to_hex_literal())));
+            }
+            config.confirm_save()?;
+        } else {
+            require_available(&config, target)?;
+            // The recovery endpoint was just verified; do not rely on a stale old signer
+            // profile (it may have been removed/renamed while the rotation was pending).
+            let profile = ProfileConfig {
+                public_key: Some(key.public_key),
+                private_key: key.private_key,
+                derivation_path: key.derivation_path,
+                account: Some(record.account),
+                rest_url: Some(url.into()),
+                ..ProfileConfig::default()
+            };
+            config
+                .profiles
+                .get_or_insert_with(Default::default)
+                .insert(target.to_owned(), profile);
+            config.save().map_err(|e| rotation_error(format!("Rotation {} is committed, but profile saving was not confirmed: {e}. Retry only recover-rotation.", record.hash.to_hex_literal())))?;
+        }
+        guard.complete(&record)?;
+        Ok(format!("Verified committed rotation {} for {} and saved profile {target:?}. No transaction was submitted.", record.hash.to_hex_literal(), record.account))
+    }
+}
 
-        config
-            .profiles
-            .as_mut()
-            .unwrap()
-            .insert(new_profile_name.clone(), new_profile_config);
-        config.save()?;
-        Ok(format!("Saved new profile {}", new_profile_name))
+// Idempotence is allowed only when the published profile could itself be used
+// for this account on the endpoint just verified. Don't print endpoint strings:
+// users sometimes put credentials in a fullnode URL.
+fn matches_recovery_target(
+    existing: &ProfileConfig,
+    account: AccountAddress,
+    key: &RotationKey,
+    url: &reqwest::Url,
+) -> bool {
+    existing.account == Some(account)
+        && existing.authentication.is_none()
+        && existing.signers.is_empty()
+        && existing.public_key.as_ref() == Some(&key.public_key)
+        && existing
+            .private_key
+            .as_ref()
+            .map(AccountPrivateKey::public_key)
+            == key.private_key.as_ref().map(AccountPrivateKey::public_key)
+        && existing.derivation_path == key.derivation_path
+        && same_endpoint(existing.rest_url.as_deref(), url)
+}
+
+fn same_endpoint(stored: Option<&str>, expected: &reqwest::Url) -> bool {
+    stored.and_then(|s| reqwest::Url::parse(s).ok()).as_ref() == Some(expected)
+}
+
+enum RotationOutcome {
+    Committed(u64),
+    Failed,
+    ExpiredUnconfirmed,
+}
+
+async fn fetch_rotation_outcome(
+    client: &Client,
+    r: &PendingRotation,
+) -> CliTypedResult<RotationOutcome> {
+    let hash = r.hash.to_hex_literal();
+    // Network IDs can be reused after a testnet/localnet reset. Even an identical
+    // signed transaction can have a receipt on both networks. Check the block
+    // observed *before* submission for every outcome, including success/failure.
+    let checkpoint = client
+        .get_block_by_version_bcs(r.checkpoint_version, false)
+        .await
+        .map_err(|_| rotation_error(format!(
+            "Cannot verify the original chain checkpoint at ledger version {}. Use an endpoint for the original network with retained history; journal retained.",
+            r.checkpoint_version,
+        )))?;
+    if checkpoint.state().chain_id != r.chain_id
+        || checkpoint.state().version < r.checkpoint_version
+        || !(checkpoint.inner().first_version..=checkpoint.inner().last_version)
+            .contains(&r.checkpoint_version)
+        || checkpoint.inner().block_hash != r.checkpoint_block_hash
+    {
+        return Err(rotation_error(
+            "Wrong network or chain checkpoint; journal retained",
+        ));
+    }
+    match client.get_transaction_by_hash_bcs(r.hash).await {
+        Ok(response) => {
+            if response.state().chain_id != r.chain_id {
+                return Err(rotation_error("Wrong network; journal retained"));
+            }
+            match response.into_inner() {
+                TransactionData::Pending(_) => Err(rotation_error(format!("Rotation {hash} is still pending. Do not repeat it; retry recover-rotation later."))),
+                TransactionData::OnChain(data) => {
+                    let aptos_types::transaction::Transaction::UserTransaction(txn) = data.transaction else {
+                        return Err(rotation_error("Unexpected transaction type; journal retained"));
+                    };
+                    if txn.committed_hash() != r.hash || txn.chain_id().id() != r.chain_id || txn.sender() != r.account || data.info.transaction_hash() != r.hash {
+                        return Err(rotation_error("Receipt does not match the recorded signed transaction; journal retained"));
+                    }
+                    if data.info.status().is_success() { Ok(RotationOutcome::Committed(data.version)) }
+                    else { Ok(RotationOutcome::Failed) }
+                },
+            }
+        },
+        Err(RestError::Api(err)) if err.error.error_code == AptosErrorCode::TransactionNotFound => {
+            let unknown = || {
+                rotation_error(format!("No confirmed receipt for rotation {hash}. Do not resubmit; retry recover-rotation against the same network with retained history."))
+            };
+            let s = err.state.as_ref().ok_or_else(unknown)?;
+            if s.chain_id != r.chain_id
+                || s.timestamp_usecs / 1_000_000 <= r.expires_at_secs
+                || s.oldest_ledger_version > r.checkpoint_version
+                || s.version < r.checkpoint_version
+            {
+                return Err(unknown());
+            }
+            let (account, current) = aptos_cli_common::get_account_with_state(client, r.account)
+                .await
+                .map_err(|_| unknown())?;
+            if current.chain_id != r.chain_id
+                || current.version < s.version
+                || account.authentication_key != r.old_auth_key
+            {
+                return Err(unknown());
+            }
+            Ok(RotationOutcome::ExpiredUnconfirmed)
+        },
+        Err(_) => Err(rotation_error(format!(
+            "Could not confirm rotation {hash} from this endpoint. Journal retained. Do not resubmit."
+        ))),
+    }
+}
+
+impl NewAuthKeyOptions {
+    fn load(&self, encoding: EncodingType) -> CliTypedResult<RotationKey> {
+        let new_hardware_wallet_options = HardwareWalletOptions {
+            derivation_path: self.new_derivation_path.clone(),
+            derivation_index: self.new_derivation_index.clone(),
+        };
+        if let Some(path) = new_hardware_wallet_options.extract_derivation_path()? {
+            return Ok(RotationKey {
+                public_key: aptos_ledger::get_public_key(&path, false)?.into(),
+                private_key: None,
+                derivation_path: Some(path),
+            });
+        }
+        let new_private_key = parse_account_private_key(
+            encoding,
+            self.new_private_key_file.clone(),
+            self.new_private_key.clone(),
+        )?
+        .ok_or_else(|| {
+            CliError::CommandArgumentError(
+                "Supply the new private key file or Ledger derivation path to save the profile"
+                    .to_string(),
+            )
+        })?;
+        Ok(RotationKey {
+            public_key: new_private_key.public_key(),
+            private_key: Some(new_private_key),
+            derivation_path: None,
+        })
     }
 }
 
@@ -728,6 +1120,134 @@ mod tests {
 
     fn ml_dsa_key() -> AccountPublicKey {
         AccountPublicKey::MlDsa44(ml_dsa_44::PrivateKey::generate(&mut OsRng).public_key())
+    }
+
+    #[test]
+    fn explicit_endpoint_does_not_inherit_another_networks_metadata() {
+        let original = "https://old.example";
+        let source = || ProfileConfig {
+            network: Some(aptos_cli_common::Network::Testnet),
+            faucet_url: Some("https://old-faucet.example".into()),
+            rest_url: Some(original.into()),
+            ..ProfileConfig::default()
+        };
+        let key = || {
+            let private = AccountPrivateKey::Ed25519(
+                aptos_crypto::ed25519::Ed25519PrivateKey::generate(&mut OsRng),
+            );
+            RotationKey {
+                public_key: private.public_key(),
+                private_key: Some(private),
+                derivation_path: None,
+            }
+        };
+        let override_url = |url| RestOptions::new(Some(reqwest::Url::parse(url).unwrap()), None);
+        let same = profile_with_new_key(
+            source(),
+            key(),
+            AccountAddress::ONE,
+            &override_url(original),
+        );
+        assert_eq!(same.network, Some(aptos_cli_common::Network::Testnet));
+        assert_eq!(
+            same.faucet_url.as_deref(),
+            Some("https://old-faucet.example")
+        );
+        let different = profile_with_new_key(
+            source(),
+            key(),
+            AccountAddress::ONE,
+            &override_url("https://other.example"),
+        );
+        assert_eq!(
+            different.rest_url.as_deref(),
+            Some("https://other.example/")
+        );
+        assert!(different.network.is_none() && different.faucet_url.is_none());
+    }
+
+    #[test]
+    fn only_a_superseded_committed_rotation_can_be_retired() {
+        let expected = AuthenticationKey::new([1; 32]);
+        let other = AuthenticationKey::new([2; 32]);
+        assert_eq!(
+            committed_action(expected, expected, false).unwrap(),
+            CommittedAction::Save
+        );
+        assert!(committed_action(expected, expected, true).is_err());
+        assert!(committed_action(expected, other, false).is_err());
+        assert_eq!(
+            committed_action(expected, other, true).unwrap(),
+            CommittedAction::RetireSuperseded
+        );
+    }
+
+    #[test]
+    fn recovery_can_check_a_receipt_without_a_key_but_rotation_still_requires_one() {
+        assert!(
+            RecoverRotation::try_parse_from(["recover-rotation", "--sender-account", "0x1"])
+                .is_ok()
+        );
+        assert!(RecoverRotation::try_parse_from([
+            "recover-rotation",
+            "--sender-account",
+            "0x1",
+            "--retire-confirmed",
+            "--new-private-key",
+            "bad"
+        ])
+        .is_err());
+        assert!(RotateKey::try_parse_from(["rotate-key", "--skip-saving-profile"]).is_err());
+        assert!(RotateKey::try_parse_from([
+            "rotate-key",
+            "--skip-saving-profile",
+            "--new-private-key-file",
+            "example.test"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn same_signer_on_another_or_missing_endpoint_is_not_an_idempotent_recovery() {
+        let example = || {
+            AccountPrivateKey::from_aip_80_str(
+                "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            )
+            .unwrap()
+        };
+        let private = example();
+        let key = RotationKey {
+            public_key: private.public_key(),
+            private_key: Some(example()),
+            derivation_path: None,
+        };
+        let url = reqwest::Url::parse("https://expected.example").unwrap();
+        let mut existing = ProfileConfig {
+            account: Some(AccountAddress::ONE),
+            public_key: Some(key.public_key.clone()),
+            private_key: Some(private),
+            ..ProfileConfig::default()
+        };
+        assert!(!matches_recovery_target(
+            &existing,
+            AccountAddress::ONE,
+            &key,
+            &url
+        ));
+        existing.rest_url = Some("https://other.example".into());
+        assert!(!matches_recovery_target(
+            &existing,
+            AccountAddress::ONE,
+            &key,
+            &url
+        ));
+        existing.rest_url = Some("https://EXPECTED.example:443/".into());
+        assert!(matches_recovery_target(
+            &existing,
+            AccountAddress::ONE,
+            &key,
+            &url
+        ));
     }
 
     #[test]

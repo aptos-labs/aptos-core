@@ -24,9 +24,9 @@ use aptos_api_types::AptosErrorCode;
 use aptos_cli_common::{
     check_if_file_exists, create_dir_if_not_exist, dir_default_to_current, format_txn_status,
     get_sequence_number, load_account_arg, parse_json_file, prompt_yes_with_override,
-    write_to_file, CliCommand, CliConfig, CliError, CliResult, CliTypedResult, ConfigSearchMode,
-    MoveManifestAccountWrapper, ProfileOptions, PromptOptions, RestOptions, SaveFile,
-    TransactionOptions, TransactionSummary, GIT_IGNORE,
+    write_to_file, CliCommand, CliError, CliResult, CliTypedResult, MoveManifestAccountWrapper,
+    ProfileOptions, PromptOptions, RestOptions, SaveFile, TransactionOptions, TransactionSummary,
+    GIT_IGNORE,
 };
 use aptos_crypto::HashValue;
 use aptos_framework::{
@@ -1544,7 +1544,7 @@ impl CliCommand<TransactionSummary> for CreateObjectAndPublishPackage {
 
     // TODO[Ordereless]: Update this code to support stateless accounts that don't have a sequence number
     async fn execute(mut self) -> CliTypedResult<TransactionSummary> {
-        let sender_address = self.txn_options.get_public_key_and_address()?.1;
+        let sender_address = self.txn_options.sender_address()?;
 
         let chunked_publish_large_packages_module_address =
             if self.chunked_publish_option.chunked_publish {
@@ -1803,7 +1803,7 @@ impl CliCommand<TransactionSummary> for DeployObjectCode {
 
     // TODO[Ordereless]: Update this code to support stateless accounts that don't have a sequence number
     async fn execute(mut self) -> CliTypedResult<TransactionSummary> {
-        let sender_address = self.txn_options.get_public_key_and_address()?.1;
+        let sender_address = self.txn_options.sender_address()?;
 
         let chunked_publish_large_packages_module_address =
             if self.chunked_publish_option.chunked_publish {
@@ -2101,7 +2101,7 @@ async fn submit_chunked_publish_transactions(
     let payloads_length = payloads.len() as u64;
     let mut tx_hashes = vec![];
 
-    let (_, account_address) = txn_options.get_public_key_and_address()?;
+    let account_address = txn_options.sender_address()?;
 
     if !is_staging_area_empty(txn_options, large_packages_module_address).await? {
         let message = format!(
@@ -2164,7 +2164,7 @@ async fn is_staging_area_empty(
     txn_options: &TransactionOptions,
     large_packages_module_address: AccountAddress,
 ) -> CliTypedResult<bool> {
-    let (_, account_address) = txn_options.get_public_key_and_address()?;
+    let account_address = txn_options.sender_address()?;
 
     let staging_area_type_name = format!(
         "{}::large_packages::StagingArea",
@@ -2236,7 +2236,7 @@ impl CliCommand<TransactionSummary> for ClearStagingArea {
     }
 
     async fn execute(self) -> CliTypedResult<TransactionSummary> {
-        let (_, account_address) = self.txn_options.get_public_key_and_address()?;
+        let account_address = self.txn_options.sender_address()?;
 
         let large_packages_module_address = self
             .large_packages_module
@@ -2292,18 +2292,7 @@ impl CliCommand<TransactionSummary> for CreateResourceAccountAndPublishPackage {
             env,
         } = self;
 
-        let account = if let Some(Some(account)) = CliConfig::load_profile(
-            txn_options.profile_options.profile_name(),
-            ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| p.account)
-        {
-            account
-        } else {
-            return Err(CliError::CommandArgumentError(
-                "Please provide an account using --profile or run aptos init".to_string(),
-            ));
-        };
+        let account = txn_options.sender_address()?;
         let seed = seed_args.seed()?;
 
         let resource_address = create_resource_address(account, &seed);

@@ -7,19 +7,13 @@
 //! to the full Aptos CLI environment for network operations, local simulation,
 //! gas profiling, benchmarking, and session-based execution.
 
+use crate::common::types::TransactionOptionsExt;
 use aptos_cli_common::{
-    explorer_transaction_link, format_txn_status, get_account_with_state, prompt_yes_with_override,
-    simulate_with_gas_estimation, wait_for_signed_transaction, AccountType, CliError,
-    CliTypedResult, Network, ReplayProtectionType, TransactionOptions, TransactionSummary,
-    ACCEPTED_CLOCK_SKEW_US, US_IN_SECS,
+    format_txn_status, get_account_with_state, CliError, CliTypedResult, ReplayProtectionType,
+    TransactionOptions, TransactionSummary,
 };
-use aptos_global_constants::adjust_gas_headroom;
-use aptos_move_cli::local_account;
 use aptos_move_debugger::aptos_debugger::AptosDebugger;
-use aptos_sdk::{
-    transaction_builder::TransactionFactory,
-    types::{HardwareWalletAccount, HardwareWalletType, TransactionSigner},
-};
+use aptos_sdk::transaction_builder::TransactionFactory;
 use aptos_types::{
     account_config::AccountResource,
     chain_id::ChainId,
@@ -30,10 +24,6 @@ use aptos_types::{
 use aptos_vm_types::output::VMOutput;
 use async_trait::async_trait;
 use move_core_types::vm_status::VMStatus;
-use std::{
-    cmp::max,
-    time::{SystemTime, UNIX_EPOCH},
-};
 
 /// Real implementation of [`aptos_move_cli::AptosContext`] for the full Aptos CLI.
 ///
@@ -166,17 +156,21 @@ where
         PersistedAuxiliaryInfo,
     ) -> CliTypedResult<(VMStatus, VMOutput)>,
 {
-    let client = options.rest_client()?;
+    let resolved = options.resolve_account()?;
+    let signer = resolved.signing_plan()?;
+    signer.require_local_signers()?;
+    let sender_address = resolved.address();
+    let client = resolved.rest_client(&options.rest_options)?;
 
     const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
     const DEFAULT_MAX_GAS: u64 = 2_000_000;
 
-    let (sender_key, sender_address) = options.get_key_and_address()?;
     let gas_unit_price = options
         .gas_options
         .gas_unit_price
         .unwrap_or(DEFAULT_GAS_UNIT_PRICE);
     let (account, state) = get_account_with_state(&client, sender_address).await?;
+    signer.check_on_chain_authentication_key(account.authentication_key)?;
     let version = state.version;
     let chain_id = ChainId::new(state.chain_id);
     let sequence_number = account.sequence_number;
@@ -199,9 +193,15 @@ where
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, sequence_number);
-    let transaction =
-        sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+    let mut builder = transaction_factory
+        .payload(payload)
+        .sender(sender_address)
+        .sequence_number(sequence_number)
+        .auth_key(Some(signer.authentication_key()));
+    if options.replay_protection_type == ReplayProtectionType::Nonce {
+        builder = builder.upgrade_payload_with_rng(&mut rand::thread_rng(), true, true);
+    }
+    let transaction = signer.sign_raw_transaction(builder.build())?;
     let hash = transaction.committed_hash();
 
     let debugger = AptosDebugger::rest_client(client)?;
@@ -255,10 +255,20 @@ async fn simulate_using_session(
     const DEFAULT_GAS_UNIT_PRICE: u64 = 100;
     const DEFAULT_MAX_GAS: u64 = 2_000_000;
 
-    let (sender_key, sender_address) = options.get_key_and_address()?;
+    let resolved = options.resolve_account()?;
+    let signer = resolved.signing_plan()?;
+    signer.require_local_signers()?;
+    let sender_address = resolved.address();
 
     let account = state_store.get_resource::<AccountResource>(sender_address)?;
-    let seq_num = account.map(|a| a.sequence_number).unwrap_or(0);
+    let seq_num = account.as_ref().map(|a| a.sequence_number).unwrap_or(0);
+    if let Some(account) = &account {
+        // A present resource must agree with the explicitly described scheme.
+        let auth = aptos_types::transaction::authenticator::AuthenticationKey::try_from(
+            account.authentication_key(),
+        )?;
+        signer.check_on_chain_authentication_key(auth)?;
+    }
 
     let gas_unit_price = options
         .gas_options
@@ -277,10 +287,17 @@ async fn simulate_using_session(
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
-    let sender_account = &mut local_account(sender_address, sender_key, seq_num);
-    let transaction =
-        sender_account.sign_with_transaction_builder(transaction_factory.payload(payload));
+    let mut builder = transaction_factory
+        .payload(payload)
+        .sender(sender_address)
+        .sequence_number(seq_num)
+        .auth_key(Some(signer.authentication_key()));
+    if options.replay_protection_type == ReplayProtectionType::Nonce {
+        builder = builder.upgrade_payload_with_rng(&mut rand::thread_rng(), true, true);
+    }
+    let transaction = signer.sign_raw_transaction(builder.build())?;
     let hash = transaction.committed_hash();
+    let replay_protector = transaction.replay_protector();
 
     let (vm_status, txn_output) = sess.execute_transaction(transaction, false, false)?;
 
@@ -295,8 +312,8 @@ async fn simulate_using_session(
         gas_unit_price: Some(gas_unit_price),
         pending: None,
         sender: Some(sender_address),
-        sequence_number: Some(seq_num),
-        replay_protector: None,
+        sequence_number: replay_protector.get_sequence_number(),
+        replay_protector: Some(replay_protector),
         success,
         timestamp_us: None,
         version: None,
@@ -313,173 +330,7 @@ async fn submit_to_chain(
     options: &TransactionOptions,
     payload: TransactionPayload,
 ) -> CliTypedResult<TransactionSummary> {
-    let client = options.rest_client()?;
-    let (sender_public_key, sender_address) = options.get_public_key_and_address()?;
-
-    // Estimate gas unit price if not specified
-    let ask_to_confirm_price;
-    let gas_unit_price = if let Some(gas_unit_price) = options.gas_options.gas_unit_price {
-        ask_to_confirm_price = false;
-        gas_unit_price
-    } else {
-        let gas_unit_price = client.estimate_gas_price().await?.into_inner().gas_estimate;
-        ask_to_confirm_price = true;
-        gas_unit_price
-    };
-
-    // Get sequence number for account
-    let (account, state) = get_account_with_state(&client, sender_address).await?;
-    let sequence_number = account.sequence_number;
-
-    // Retrieve local time and check clock skew
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| CliError::UnexpectedError(err.to_string()))?
-        .as_secs();
-    let now_usecs = now * US_IN_SECS;
-    if now_usecs < state.timestamp_usecs - ACCEPTED_CLOCK_SKEW_US {
-        eprintln!(
-            "Local clock is skewed from blockchain clock. Clock is more than {} seconds behind the blockchain {}",
-            ACCEPTED_CLOCK_SKEW_US,
-            state.timestamp_usecs / US_IN_SECS
-        );
-    }
-    let expiration_time_secs = now + options.gas_options.expiration_secs;
-
-    let chain_id = ChainId::new(state.chain_id);
-
-    // Determine max gas
-    let max_gas = if let Some(max_gas) = options.gas_options.max_gas {
-        if ask_to_confirm_price {
-            let message = format!(
-                "Do you want to submit transaction for a maximum of {} Octas at a gas unit price of {} Octas?",
-                max_gas * gas_unit_price,
-                gas_unit_price
-            );
-            prompt_yes_with_override(&message, options.prompt_options)?;
-        }
-        max_gas
-    } else {
-        let transaction_factory =
-            TransactionFactory::new(chain_id).with_gas_unit_price(gas_unit_price);
-        let txn_builder = transaction_factory
-            .payload(payload.clone())
-            .sender(sender_address)
-            .sequence_number(sequence_number)
-            .expiration_timestamp_secs(expiration_time_secs);
-
-        let unsigned_transaction = if options.replay_protection_type == ReplayProtectionType::Nonce
-        {
-            let mut rng = rand::thread_rng();
-            txn_builder
-                .upgrade_payload_with_rng(&mut rng, true, true)
-                .build()
-        } else {
-            txn_builder.build()
-        };
-
-        let signed_transaction = sender_public_key.simulation_transaction(unsigned_transaction)?;
-
-        let txns =
-            simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction).await?;
-        let simulated_txn = txns.first().unwrap();
-
-        // Check if the transaction will pass
-        if !simulated_txn.info.success {
-            return Err(CliError::SimulationError(
-                simulated_txn.info.vm_status.clone(),
-            ));
-        }
-
-        let gas_used = simulated_txn.info.gas_used.0;
-        let adjusted_max_gas =
-            adjust_gas_headroom(gas_used, max(simulated_txn.request.max_gas_amount.0, 530));
-
-        let upper_cost_bound = adjusted_max_gas * gas_unit_price;
-        let lower_cost_bound = gas_used * gas_unit_price;
-        let message = format!(
-            "Do you want to submit a transaction for a range of [{} - {}] Octas at a gas unit price of {} Octas?",
-            lower_cost_bound, upper_cost_bound, gas_unit_price
-        );
-        prompt_yes_with_override(&message, options.prompt_options)?;
-        adjusted_max_gas
-    };
-
-    // Build the final transaction
-    let transaction_factory = TransactionFactory::new(chain_id)
-        .with_gas_unit_price(gas_unit_price)
-        .with_max_gas_amount(max_gas)
-        .with_transaction_expiration_time(options.gas_options.expiration_secs);
-
-    // Sign with the appropriate signer
-    let transaction = match options.get_transaction_account_type() {
-        Ok(AccountType::Local) => {
-            let (private_key, _) = options.get_key_and_address()?;
-            let sender_account = &mut local_account(sender_address, private_key, sequence_number);
-            let mut txn_builder = transaction_factory.payload(payload);
-            if options.replay_protection_type == ReplayProtectionType::Nonce {
-                let mut rng = rand::thread_rng();
-                txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
-            }
-            sender_account.sign_with_transaction_builder(txn_builder)
-        },
-        Ok(AccountType::HardwareWallet) => {
-            let sender_account = &mut HardwareWalletAccount::new(
-                sender_address,
-                sender_public_key
-                    .clone()
-                    .try_into_ed25519("Hardware wallet signing")?,
-                options
-                    .profile_options
-                    .derivation_path()
-                    .expect("derivative path is missing from profile")
-                    .unwrap(),
-                HardwareWalletType::Ledger,
-                sequence_number,
-            );
-            let mut txn_builder = transaction_factory.payload(payload);
-            if options.replay_protection_type == ReplayProtectionType::Nonce {
-                let mut rng = rand::thread_rng();
-                txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
-            }
-            sender_account.sign_with_transaction_builder(txn_builder)?
-        },
-        Err(err) => return Err(err),
-    };
-
-    // Submit the transaction
-    client
-        .submit_bcs(&transaction)
-        .await
-        .map_err(|err| CliError::ApiError(err.to_string()))?;
-    let transaction_hash = transaction.clone().committed_hash();
-
-    // Print explorer link
-    let network = options.profile_options.profile().ok().and_then(|profile| {
-        if let Some(network) = profile.network {
-            Some(network)
-        } else {
-            profile.rest_url.and_then(|url| {
-                if url.contains("mainnet") {
-                    Some(Network::Mainnet)
-                } else if url.contains("testnet") {
-                    Some(Network::Testnet)
-                } else if url.contains("devnet") {
-                    Some(Network::Devnet)
-                } else if url.contains("localhost") || url.contains("127.0.0.1") {
-                    Some(Network::Local)
-                } else {
-                    None
-                }
-            })
-        }
-    });
-    eprintln!(
-        "Transaction submitted: {}",
-        explorer_transaction_link(transaction_hash, network)
-    );
-
-    let response = wait_for_signed_transaction(&client, &sender_public_key, &transaction).await?;
-
-    Ok(TransactionSummary::from(response))
+    Ok(TransactionSummary::from(
+        options.submit_transaction(payload).await?,
+    ))
 }

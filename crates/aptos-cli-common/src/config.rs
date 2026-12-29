@@ -7,17 +7,23 @@
 //! including network endpoints, keys, and account addresses.
 
 use crate::{
-    create_dir_if_not_exist, current_dir, read_from_file,
+    create_dir_if_not_exist, current_dir,
+    profile_store::{self, StorageSnapshot},
+    read_from_file,
     types::{APTOS_FOLDER_GIT_IGNORE, CONFIG_FOLDER, DEFAULT_PROFILE, GIT_IGNORE},
     utils::deserialize_address_str,
     write_to_user_only_file, AccountPrivateKey, AccountPublicKey, CliError, CliTypedResult,
+    ProfilePrivateKey, ProfilePublicKey,
 };
-use aptos_types::account_address::AccountAddress;
+use aptos_types::{
+    account_address::AccountAddress,
+    transaction::authenticator::{AnyPublicKey, AuthenticationKey, MultiKey},
+};
 use clap::ValueEnum;
 use serde::{Deserialize as DeserializeTrait, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt::{Display, Formatter},
+    fmt::{Debug, Display, Formatter},
     path::PathBuf,
     str::FromStr,
 };
@@ -71,8 +77,147 @@ impl FromStr for Network {
 
 // ── ProfileConfig ──
 
+/// On-chain authentication scheme. Key order is part of the account identity.
+#[derive(Clone, Debug, Serialize, DeserializeTrait)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileAuthentication {
+    Ed25519 {
+        public_key: ProfilePublicKey,
+    },
+    MultiEd25519 {
+        public_keys: Vec<ProfilePublicKey>,
+        threshold: u8,
+    },
+    SingleKey {
+        public_key: ProfilePublicKey,
+    },
+    MultiKey {
+        public_keys: Vec<ProfilePublicKey>,
+        threshold: u8,
+    },
+}
+
+impl ProfileAuthentication {
+    pub fn public_keys(&self) -> &[ProfilePublicKey] {
+        match self {
+            Self::Ed25519 { public_key } | Self::SingleKey { public_key } => {
+                std::slice::from_ref(public_key)
+            },
+            Self::MultiEd25519 { public_keys, .. } | Self::MultiKey { public_keys, .. } => {
+                public_keys
+            },
+        }
+    }
+
+    /// Compute the authentication key using the explicit scheme, including
+    /// SingleKey Ed25519, which differs from legacy Ed25519.
+    pub fn authentication_key(&self) -> CliTypedResult<AuthenticationKey> {
+        let error = |e: anyhow::Error| CliError::CommandArgumentError(e.to_string());
+        Ok(match self {
+            Self::Ed25519 {
+                public_key: ProfilePublicKey(AnyPublicKey::Ed25519 { public_key: key }),
+            } => AuthenticationKey::ed25519(key),
+            Self::Ed25519 { .. } => {
+                return Err(CliError::CommandArgumentError(
+                    "Ed25519 authentication requires an Ed25519 public key".to_string(),
+                ))
+            },
+            Self::SingleKey { public_key } => {
+                AuthenticationKey::any_key(public_key.as_any().clone())
+            },
+            Self::MultiEd25519 {
+                public_keys,
+                threshold,
+            } => {
+                let keys = public_keys
+                    .iter()
+                    .map(|key| match key.as_any() {
+                        AnyPublicKey::Ed25519 { public_key: key } => Ok(key.clone()),
+                        _ => Err(CliError::CommandArgumentError(
+                            "MultiEd25519 requires Ed25519 public keys".to_string(),
+                        )),
+                    })
+                    .collect::<CliTypedResult<Vec<_>>>()?;
+                let keys =
+                    aptos_crypto::multi_ed25519::MultiEd25519PublicKey::new(keys, *threshold)
+                        .map_err(|err| CliError::CommandArgumentError(err.to_string()))?;
+                AuthenticationKey::multi_ed25519(&keys)
+            },
+            Self::MultiKey {
+                public_keys,
+                threshold,
+            } => {
+                let keys = MultiKey::new(
+                    public_keys.iter().map(|key| key.as_any().clone()).collect(),
+                    *threshold,
+                )
+                .map_err(error)?;
+                AuthenticationKey::multi_key(keys)
+            },
+        })
+    }
+}
+
+/// A signer is bound to an index in the ordered public-key list.
+#[derive(Debug, Serialize, DeserializeTrait)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSigner {
+    pub public_key_index: u8,
+    pub source: ProfileSignerSource,
+}
+
+/// Supported storage descriptions. A source being representable does not imply
+/// that every command can sign with it.
+#[derive(Serialize, DeserializeTrait)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileSignerSource {
+    LocalKey {
+        private_key: ProfilePrivateKey,
+    },
+    Ledger {
+        derivation_path: String,
+    },
+    DerivedKey {
+        derivation: ProfileKeyDerivation,
+        parent_public_key_index: u8,
+    },
+    /// Reference only; offline signing never contacts external systems.
+    ExternalSigner {
+        reference: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, DeserializeTrait)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKeyDerivation {
+    #[serde(rename = "petra_slh_dsa_sha2_128s_v1")]
+    PetraSlhDsaSha2_128sV1,
+}
+
+impl Debug for ProfileSignerSource {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalKey { .. } => f.write_str("LocalKey([REDACTED])"),
+            Self::Ledger { derivation_path } => f
+                .debug_struct("Ledger")
+                .field("derivation_path", derivation_path)
+                .finish(),
+            Self::DerivedKey {
+                derivation,
+                parent_public_key_index,
+            } => f
+                .debug_struct("DerivedKey")
+                .field("derivation", derivation)
+                .field("parent_public_key_index", parent_public_key_index)
+                .finish(),
+            Self::ExternalSigner { .. } => f.write_str("ExternalSigner([REDACTED])"),
+        }
+    }
+}
+
 /// An individual profile
 #[derive(Debug, Default, Serialize, DeserializeTrait)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     /// Name of network being used, if setup from aptos init
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,16 +225,23 @@ pub struct ProfileConfig {
     /// Private key for commands.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub private_key: Option<AccountPrivateKey>,
+    /// Explicit account authentication, separate from locally available signers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProfileAuthentication>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<ProfileSigner>,
     /// Public key for commands
-    // `Option::deserialize` keeps this field required, as it was before.
+    // Legacy stores encoded a null when absent; v2 also permits omission.
     #[serde(
         skip_serializing_if = "Option::is_none",
+        default,
         deserialize_with = "Option::deserialize"
     )]
     pub public_key: Option<AccountPublicKey>,
     /// Account for commands
     #[serde(
         skip_serializing_if = "Option::is_none",
+        default,
         deserialize_with = "deserialize_address_str"
     )]
     pub account: Option<AccountAddress>,
@@ -104,6 +256,137 @@ pub struct ProfileConfig {
     pub derivation_path: Option<String>,
 }
 
+impl ProfileConfig {
+    /// Return the scheme represented by a legacy profile without changing its YAML.
+    pub fn resolved_authentication(&self) -> CliTypedResult<Option<ProfileAuthentication>> {
+        if let Some(auth) = &self.authentication {
+            return Ok(Some(auth.clone()));
+        }
+        let key = self
+            .public_key
+            .clone()
+            .or_else(|| self.private_key.as_ref().map(AccountPrivateKey::public_key));
+        Ok(key.map(|public_key| match public_key {
+            AccountPublicKey::Ed25519(_) => ProfileAuthentication::Ed25519 {
+                public_key: public_key.into(),
+            },
+            AccountPublicKey::SlhDsaSha2_128s(_) | AccountPublicKey::MlDsa44(_) => {
+                ProfileAuthentication::SingleKey {
+                    public_key: public_key.into(),
+                }
+            },
+        }))
+    }
+
+    /// Derived signers may refer only to a directly held local Ed25519 seed.
+    /// This forbids self references, recursive chains and cycles.
+    pub(crate) fn derive_signer(
+        &self,
+        derivation: ProfileKeyDerivation,
+        parent_index: u8,
+    ) -> CliTypedResult<ProfilePrivateKey> {
+        let parent = self
+            .signers
+            .iter()
+            .find(|signer| signer.public_key_index == parent_index);
+        match (derivation, parent.map(|signer| &signer.source)) {
+            (
+                ProfileKeyDerivation::PetraSlhDsaSha2_128sV1,
+                Some(ProfileSignerSource::LocalKey { private_key }),
+            ) => private_key.derive_petra_slh_dsa(),
+            _ => Err(CliError::CommandArgumentError(
+                "derived signer requires a directly held local Ed25519 parent".into(),
+            )),
+        }
+    }
+
+    /// Check the scheme and signer bindings, even for partial or watch-only profiles.
+    pub fn validate(&self) -> CliTypedResult<()> {
+        let fail = |message: &str| CliError::CommandArgumentError(message.to_owned());
+        let Some(auth) = &self.authentication else {
+            if !self.signers.is_empty() {
+                return Err(fail("signers require explicit authentication"));
+            }
+            return Ok(());
+        };
+        if self.private_key.is_some() || self.public_key.is_some() || self.derivation_path.is_some()
+        {
+            return Err(fail(
+                "explicit authentication conflicts with legacy key fields",
+            ));
+        }
+        if self.account.is_none() {
+            return Err(fail("explicit authentication requires an account address"));
+        }
+        let keys = auth.public_keys();
+        let threshold = match auth {
+            ProfileAuthentication::Ed25519 { public_key } => {
+                if !public_key.is_ed25519() {
+                    return Err(fail(
+                        "Ed25519 authentication requires an Ed25519 public key",
+                    ));
+                }
+                1
+            },
+            ProfileAuthentication::SingleKey { .. } => 1,
+            ProfileAuthentication::MultiEd25519 { threshold, .. } => {
+                if keys.iter().any(|k| !k.is_ed25519()) {
+                    return Err(fail("MultiEd25519 requires Ed25519 public keys"));
+                }
+                *threshold
+            },
+            ProfileAuthentication::MultiKey { threshold, .. } => *threshold,
+        };
+        if keys.is_empty()
+            || keys.len() > 32
+            || threshold == 0
+            || usize::from(threshold) > keys.len()
+        {
+            return Err(fail("invalid public key count or threshold"));
+        }
+        let mut used = [false; 32];
+        for signer in &self.signers {
+            let index = usize::from(signer.public_key_index);
+            if index >= keys.len() || used[index] {
+                return Err(fail("invalid or duplicate signer index"));
+            }
+            used[index] = true;
+            match &signer.source {
+                ProfileSignerSource::LocalKey { private_key } => {
+                    if private_key.public_key() != keys[index] {
+                        return Err(fail("signer private key does not match public key"));
+                    }
+                },
+                ProfileSignerSource::Ledger { derivation_path } => {
+                    if derivation_path.is_empty() || !keys[index].is_ed25519() {
+                        return Err(fail(
+                            "Ledger signer requires an Ed25519 public key and derivation path",
+                        ));
+                    }
+                },
+                ProfileSignerSource::DerivedKey {
+                    derivation,
+                    parent_public_key_index,
+                } => {
+                    if self
+                        .derive_signer(*derivation, *parent_public_key_index)?
+                        .public_key()
+                        != keys[index]
+                    {
+                        return Err(fail("derived signing key does not match public key"));
+                    }
+                },
+                ProfileSignerSource::ExternalSigner { reference } => {
+                    if reference.trim().is_empty() {
+                        return Err(fail("external signer reference must not be empty"));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
 // ── ProfileSummary ──
 
 /// ProfileConfig but without the private parts
@@ -114,6 +397,8 @@ pub struct ProfileSummary {
     pub has_private_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<AccountPublicKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProfileAuthentication>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_address_str"
@@ -129,8 +414,13 @@ impl From<&ProfileConfig> for ProfileSummary {
     fn from(config: &ProfileConfig) -> Self {
         ProfileSummary {
             network: config.network,
-            has_private_key: config.private_key.is_some(),
+            has_private_key: config.private_key.is_some()
+                || config
+                    .signers
+                    .iter()
+                    .any(|signer| matches!(signer.source, ProfileSignerSource::LocalKey { .. })),
             public_key: config.public_key.clone(),
+            authentication: config.authentication.clone(),
             account: config.account,
             rest_url: config.rest_url.clone(),
             faucet_url: config.faucet_url.clone(),
@@ -148,61 +438,45 @@ pub enum ConfigSearchMode {
 
 // ── CliConfig ──
 
-const CONFIG_FILE: &str = "config.yaml";
-const LEGACY_CONFIG_FILE: &str = "config.yml";
-
-/// Config saved to `.aptos/config.yaml`
+/// Profile configuration, with a storage snapshot for optimistic concurrency.
+/// The snapshot is never serialized; the versioned store owns the disk envelope.
 #[derive(Debug, Serialize, DeserializeTrait)]
+#[serde(deny_unknown_fields)]
 pub struct CliConfig {
-    /// Map of profile configs
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "profile_store::deserialize_profiles"
+    )]
     pub profiles: Option<BTreeMap<String, ProfileConfig>>,
+    #[serde(skip)]
+    pub(crate) storage: Option<StorageSnapshot>,
 }
 
 impl Default for CliConfig {
     fn default() -> Self {
-        CliConfig {
+        Self {
             profiles: Some(BTreeMap::new()),
+            storage: None,
         }
     }
 }
 
 impl CliConfig {
-    /// Checks if the config exists in the current working directory
     pub fn config_exists(mode: ConfigSearchMode) -> bool {
-        if let Ok(folder) = Self::aptos_folder(mode) {
-            let config_file = folder.join(CONFIG_FILE);
-            let old_config_file = folder.join(LEGACY_CONFIG_FILE);
-            config_file.exists() || old_config_file.exists()
-        } else {
-            false
-        }
+        Self::try_config_exists(mode).unwrap_or(false)
     }
 
-    /// Loads the config from the current working directory or one of its parents.
-    pub fn load(mode: ConfigSearchMode) -> CliTypedResult<Self> {
-        let folder = Self::aptos_folder(mode)?;
+    /// Use the fallible check before creating accounts or funding them, so
+    /// permission and IO failures are not mistaken for a missing config.
+    pub fn try_config_exists(mode: ConfigSearchMode) -> CliTypedResult<bool> {
+        profile_store::exists(&Self::aptos_folder(mode)?)
+    }
 
-        let config_file = folder.join(CONFIG_FILE);
-        let old_config_file = folder.join(LEGACY_CONFIG_FILE);
-        if config_file.exists() {
-            serde_yaml::from_str(
-                &String::from_utf8(read_from_file(config_file.as_path())?)
-                    .map_err(CliError::from)?,
-            )
-            .map_err(|e| CliError::UnexpectedError(e.to_string()))
-        } else if old_config_file.exists() {
-            serde_yaml::from_str(
-                &String::from_utf8(read_from_file(old_config_file.as_path())?)
-                    .map_err(CliError::from)?,
-            )
-            .map_err(|e| CliError::UnexpectedError(e.to_string()))
-        } else {
-            Err(CliError::ConfigNotFoundError(format!(
-                "{}",
-                config_file.display()
-            )))
-        }
+    /// Loads the authoritative store. A malformed/unsupported v2 file must never
+    /// cause fallback to its stale legacy snapshot.
+    pub fn load(mode: ConfigSearchMode) -> CliTypedResult<Self> {
+        profile_store::load(&Self::aptos_folder(mode)?)
     }
 
     pub fn load_profile(
@@ -210,68 +484,97 @@ impl CliConfig {
         mode: ConfigSearchMode,
     ) -> CliTypedResult<Option<ProfileConfig>> {
         let mut config = Self::load(mode)?;
-
-        // If no profile was given, use `default`
         if let Some(profile) = profile {
-            if let Some(account_profile) = config.remove_profile(profile) {
-                Ok(Some(account_profile))
-            } else {
-                Err(CliError::CommandArgumentError(format!(
-                    "Profile {} not found",
-                    profile
-                )))
-            }
+            config.take_profile(profile)?.map(Some).ok_or_else(|| {
+                CliError::CommandArgumentError(format!("Profile {profile} not found"))
+            })
         } else {
-            Ok(config.remove_profile(DEFAULT_PROFILE))
+            config.take_profile(DEFAULT_PROFILE)
         }
+    }
+
+    /// Check only the requested entry. Unknown fields in a different legacy
+    /// profile or an unavailable signer type there must not disable this one.
+    pub fn take_profile(&mut self, name: &str) -> CliTypedResult<Option<ProfileConfig>> {
+        profile_store::check_selected(self, name)?;
+        Ok(self.remove_profile(name))
+    }
+
+    pub fn contains_profile(&self, name: &str) -> bool {
+        profile_store::contains(self, name)
+    }
+
+    pub fn storage_folder(&self) -> CliTypedResult<PathBuf> {
+        match &self.storage {
+            Some(storage) => Ok(storage.folder.clone()),
+            None => Self::aptos_folder(ConfigSearchMode::CurrentDir),
+        }
+    }
+
+    pub fn preflight_save(&self) -> CliTypedResult<()> {
+        profile_store::preflight(self, &self.storage_folder()?)
+    }
+
+    pub fn confirm_save(&self) -> CliTypedResult<()> {
+        profile_store::confirm_save(self, &self.storage_folder()?)
+    }
+
+    pub fn delete_profiles(mode: ConfigSearchMode, names: &[String]) -> CliTypedResult<String> {
+        profile_store::delete_profiles(&Self::aptos_folder(mode)?, names)
+    }
+
+    pub fn cleanup_legacy_snapshot(mode: ConfigSearchMode) -> CliTypedResult<String> {
+        profile_store::cleanup_legacy_snapshot(&Self::aptos_folder(mode)?)
     }
 
     pub fn remove_profile(&mut self, profile: &str) -> Option<ProfileConfig> {
-        if let Some(ref mut profiles) = self.profiles {
-            profiles.remove(&profile.to_string())
-        } else {
-            None
-        }
+        self.profiles
+            .as_mut()
+            .and_then(|profiles| profiles.remove(profile))
     }
 
-    /// Saves the config to ./.aptos/config.yaml
+    /// Persist to the store that was loaded, not to a child working directory.
+    /// Concurrent edits cause an error instead of overwriting a newer snapshot.
     pub fn save(&self) -> CliTypedResult<()> {
-        let aptos_folder = Self::aptos_folder(ConfigSearchMode::CurrentDir)?;
-
-        // Create if it doesn't exist
-        let no_dir = !aptos_folder.exists();
-        create_dir_if_not_exist(aptos_folder.as_path())?;
-
-        // If the `.aptos/` doesn't exist, we'll add a .gitignore in it to ignore the config file
-        // so people don't save their credentials...
-        if no_dir {
-            write_to_user_only_file(
-                aptos_folder.join(GIT_IGNORE).as_path(),
-                GIT_IGNORE,
-                APTOS_FOLDER_GIT_IGNORE.as_bytes(),
-            )?;
-        }
-
-        // Save over previous config file
-        let config_file = aptos_folder.join(CONFIG_FILE);
-        let config_bytes = serde_yaml::to_string(&self).map_err(|err| {
-            CliError::UnexpectedError(format!("Failed to serialize config {}", err))
-        })?;
-        write_to_user_only_file(&config_file, CONFIG_FILE, config_bytes.as_bytes())?;
-
-        // As a cleanup, delete the old if it exists
-        let legacy_config_file = aptos_folder.join(LEGACY_CONFIG_FILE);
-        if legacy_config_file.exists() {
-            eprintln!("Removing legacy config file {}", LEGACY_CONFIG_FILE);
-            let _ = std::fs::remove_file(legacy_config_file);
-        }
-        Ok(())
+        profile_store::save(self, &self.storage_folder()?)
     }
 
-    /// Finds the current directory's .aptos folder
+    /// Explicitly upgrade storage, without changing account address, authentication
+    /// scheme, private keys, or issuing any network transaction.
+    /// Returns false when v2 is already active.
+    pub fn upgrade_profiles(mode: ConfigSearchMode) -> CliTypedResult<bool> {
+        profile_store::upgrade(&Self::aptos_folder(mode)?)
+    }
+
     fn aptos_folder(mode: ConfigSearchMode) -> CliTypedResult<PathBuf> {
-        let global_config = GlobalConfig::load()?;
-        global_config.get_config_location(mode)
+        GlobalConfig::load()?.get_config_location(mode)
+    }
+}
+
+/// Upgrade the local profile store without rotating any keys.
+/// The full CLI dispatches this shared command directly.
+#[derive(clap::Parser, Debug)]
+pub struct UpgradeProfiles {}
+
+impl UpgradeProfiles {
+    pub fn run(self) -> CliTypedResult<String> {
+        let upgraded = CliConfig::upgrade_profiles(ConfigSearchMode::CurrentDirAndParents)?;
+        Ok(if upgraded {
+            "Profiles upgraded to profiles-v2.yaml. The legacy snapshot may retain plaintext private keys. When older CLIs are no longer needed, use aptos config cleanup-legacy-snapshot. No account keys or addresses changed.".to_string()
+        } else {
+            "Profiles already use profiles-v2.yaml. No changes made.".to_string()
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::CliCommand<String> for UpgradeProfiles {
+    fn command_name(&self) -> &'static str {
+        "UpgradeProfiles"
+    }
+
+    async fn execute(self) -> CliTypedResult<String> {
+        self.run()
     }
 }
 

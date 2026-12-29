@@ -130,7 +130,7 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
             .txn_options
             .rest_options
             .client(&self.args.txn_options.profile_options)?;
-        let voter_address = self.args.txn_options.profile_options.account_address()?;
+        let voter_address = self.args.txn_options.sender_address()?;
         let remaining_voting_power = get_remaining_voting_power(
             client,
             self.delegation_pool_address,
@@ -179,6 +179,8 @@ pub(crate) async fn delegation_pool_governance_precheck(
     txn_options: &TransactionOptions,
     pool_address: AccountAddress,
 ) -> CliTypedResult<Option<TransactionSummary>> {
+    // Reject conflicting sender overrides before reads or automatic enable transactions.
+    txn_options.sender_address()?;
     let client = &txn_options
         .rest_options
         .client(&txn_options.profile_options)?;

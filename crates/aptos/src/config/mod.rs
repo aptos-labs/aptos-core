@@ -12,7 +12,9 @@ use crate::{
     genesis::git::{from_yaml, to_yaml},
     Tool,
 };
-use aptos_cli_common::generate_cli_completions;
+use aptos_cli_common::{
+    generate_cli_completions, prompt_yes_with_override, PromptOptions, UpgradeProfiles,
+};
 use async_trait::async_trait;
 use clap::{Parser, ValueEnum};
 use clap_complete::Shell;
@@ -29,6 +31,8 @@ pub enum ConfigTool {
     ShowGlobalConfig(ShowGlobalConfig),
     SetGlobalConfig(SetGlobalConfig),
     ShowProfiles(ShowProfiles),
+    UpgradeProfiles(UpgradeProfiles),
+    CleanupLegacySnapshot(CleanupLegacySnapshot),
     ShowPrivateKey(ShowPrivateKey),
     RenameProfile(RenameProfile),
     DeleteProfile(DeleteProfile),
@@ -37,6 +41,7 @@ pub enum ConfigTool {
 impl ConfigTool {
     pub async fn execute(self) -> CliResult {
         match self {
+            ConfigTool::CleanupLegacySnapshot(tool) => tool.execute_serialized().await,
             ConfigTool::DeleteProfile(tool) => tool.execute_serialized().await,
             ConfigTool::GenerateShellCompletions(tool) => tool.execute_serialized_success().await,
             ConfigTool::RenameProfile(tool) => tool.execute_serialized().await,
@@ -44,6 +49,7 @@ impl ConfigTool {
             ConfigTool::ShowGlobalConfig(tool) => tool.execute_serialized().await,
             ConfigTool::ShowPrivateKey(tool) => tool.execute_serialized().await,
             ConfigTool::ShowProfiles(tool) => tool.execute_serialized().await,
+            ConfigTool::UpgradeProfiles(tool) => tool.execute_serialized().await,
         }
     }
 }
@@ -133,29 +139,23 @@ impl CliCommand<String> for ShowPrivateKey {
     }
 
     async fn execute(self) -> CliTypedResult<String> {
-        let config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
-
-        if let Some(profiles) = &config.profiles {
-            if let Some(profile) = profiles.get(&self.profile.clone()) {
-                if let Some(private_key) = &profile.private_key {
-                    Ok(private_key.to_aip_80_string()?)
-                } else {
-                    Err(CliError::CommandArgumentError(format!(
-                        "Profile {} does not have a private key",
-                        self.profile
-                    )))
-                }
-            } else {
-                Err(CliError::CommandArgumentError(format!(
-                    "Profile {} does not exist",
-                    self.profile
-                )))
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
-                "Config has no profiles".to_string(),
-            ))
+        let profile = CliConfig::load_profile(Some(&self.profile), ConfigSearchMode::CurrentDir)?
+            .ok_or_else(|| {
+            CliError::CommandArgumentError(format!("Profile {} not found", self.profile))
+        })?;
+        if profile.authentication.is_some() {
+            return Err(CliError::CommandArgumentError("show-private-key only exports legacy profiles; explicit signer export is not supported".into()));
         }
+        profile
+            .private_key
+            .ok_or_else(|| {
+                CliError::CommandArgumentError(format!(
+                    "Profile {} does not have a private key",
+                    self.profile
+                ))
+            })?
+            .to_aip_80_string()
+            .map_err(Into::into)
     }
 }
 
@@ -180,29 +180,45 @@ impl CliCommand<BTreeMap<String, ProfileSummary>> for ShowProfiles {
 
     async fn execute(self) -> CliTypedResult<BTreeMap<String, ProfileSummary>> {
         // Load the profile config
-        let config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
-        Ok(config
+        let mut config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
+        if let Some(name) = self.profile.as_deref() {
+            if let Some(profile) = config.take_profile(name)? {
+                return Ok(BTreeMap::from([(
+                    name.to_string(),
+                    ProfileSummary::from(&profile),
+                )]));
+            }
+            // Keep the existing filter semantics for a name that is absent.
+            // An existing malformed profile already returned an error above.
+            return Ok(BTreeMap::new());
+        }
+        // Keep healthy profiles visible, and warn with the name of each
+        // unusable profile. Malformed entries were already reported at load.
+        let names: Vec<String> = config
             .profiles
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(key, _)| {
-                if let Some(ref profile) = self.profile {
-                    profile == key
-                } else {
-                    true
-                }
-            })
-            .map(|(key, profile)| (key, ProfileSummary::from(&profile)))
-            .collect())
+            .as_ref()
+            .map(|profiles| profiles.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut summaries = BTreeMap::new();
+        for name in names {
+            match config.take_profile(&name) {
+                Ok(Some(profile)) => {
+                    summaries.insert(name, ProfileSummary::from(&profile));
+                },
+                Ok(None) => {},
+                Err(_) => eprintln!("Warning: profile {name:?} is invalid; it remains on disk."),
+            }
+        }
+        Ok(summaries)
     }
 }
 
-/// Delete the specified profile.
+/// Delete named profiles from the active store (not backups or historical snapshots).
 #[derive(Parser, Debug)]
 pub struct DeleteProfile {
-    /// Which profile to delete
-    #[clap(long)]
-    profile: String,
+    /// Name to delete. Repeat to remove several explicitly named malformed entries.
+    #[clap(long, required = true)]
+    profile: Vec<String>,
 }
 
 #[async_trait]
@@ -212,28 +228,27 @@ impl CliCommand<String> for DeleteProfile {
     }
 
     async fn execute(self) -> CliTypedResult<String> {
-        let mut config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
+        CliConfig::delete_profiles(ConfigSearchMode::CurrentDir, &self.profile)
+    }
+}
 
-        if let Some(profiles) = &mut config.profiles {
-            if profiles.remove(&self.profile).is_none() {
-                Err(CliError::CommandArgumentError(format!(
-                    "Profile {} does not exist",
-                    self.profile
-                )))
-            } else {
-                config.save().map_err(|err| {
-                    CliError::UnexpectedError(format!(
-                        "Unable to save config after deleting profile: {}",
-                        err,
-                    ))
-                })?;
-                Ok(format!("Deleted profile {}", self.profile))
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
-                "Config has no profiles".to_string(),
-            ))
-        }
+/// Permanently retire the unchanged legacy snapshot after switching to v2.
+/// This removes all old-CLI profiles in that snapshot, not just one key.
+#[derive(Parser, Debug)]
+pub struct CleanupLegacySnapshot {
+    #[clap(flatten)]
+    prompt_options: PromptOptions,
+}
+
+#[async_trait]
+impl CliCommand<String> for CleanupLegacySnapshot {
+    fn command_name(&self) -> &'static str {
+        "CleanupLegacySnapshot"
+    }
+
+    async fn execute(self) -> CliTypedResult<String> {
+        prompt_yes_with_override("Retire the entire old CLI snapshot, including all its private keys? Old CLIs will lose access to ALL profiles there. Backups are not erased.", self.prompt_options)?;
+        CliConfig::cleanup_legacy_snapshot(ConfigSearchMode::CurrentDirAndParents)
     }
 }
 
@@ -258,35 +273,24 @@ impl CliCommand<String> for RenameProfile {
     async fn execute(self) -> CliTypedResult<String> {
         let mut config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
 
-        if let Some(profiles) = &mut config.profiles {
-            if profiles.contains_key(&self.new_profile_name.clone()) {
-                Err(CliError::CommandArgumentError(format!(
-                    "Profile {} already exists",
-                    self.new_profile_name
-                )))
-            } else if let Some(profile_config) = profiles.remove(&self.profile) {
-                profiles.insert(self.new_profile_name.clone(), profile_config);
-                config.save().map_err(|err| {
-                    CliError::UnexpectedError(format!(
-                        "Unable to save config after renaming profile: {}",
-                        err,
-                    ))
-                })?;
-                Ok(format!(
-                    "Renamed profile {} to {}",
-                    self.profile, self.new_profile_name
-                ))
-            } else {
-                Err(CliError::CommandArgumentError(format!(
-                    "Profile {} does not exist",
-                    self.profile
-                )))
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
-                "Config has no profiles".to_string(),
-            ))
+        if config.contains_profile(&self.new_profile_name) {
+            return Err(CliError::CommandArgumentError(format!(
+                "Profile {} already exists",
+                self.new_profile_name
+            )));
         }
+        let profile = config.take_profile(&self.profile)?.ok_or_else(|| {
+            CliError::CommandArgumentError(format!("Profile {} does not exist", self.profile))
+        })?;
+        config
+            .profiles
+            .get_or_insert_with(BTreeMap::new)
+            .insert(self.new_profile_name.clone(), profile);
+        config.save()?;
+        Ok(format!(
+            "Renamed profile {} to {}",
+            self.profile, self.new_profile_name
+        ))
     }
 }
 

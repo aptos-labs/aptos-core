@@ -786,6 +786,7 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     async fn execute(mut self) -> CliTypedResult<Vec<TransactionSummary>> {
         // The vote option is a group, so only one of yes and no must be true.
         let vote = self.args.yes;
+        self.args.txn_options.sender_address()?;
 
         let client: &Client = &self
             .args

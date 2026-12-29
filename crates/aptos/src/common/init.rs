@@ -144,7 +144,7 @@ impl CliCommand<()> for InitTool {
 
     #[allow(clippy::literal_string_with_formatting_args)]
     async fn execute(self) -> CliTypedResult<()> {
-        let mut config = if CliConfig::config_exists(ConfigSearchMode::CurrentDir) {
+        let mut config = if CliConfig::try_config_exists(ConfigSearchMode::CurrentDir)? {
             CliConfig::load(ConfigSearchMode::CurrentDir)?
         } else {
             CliConfig::default()
@@ -156,7 +156,13 @@ impl CliCommand<()> for InitTool {
             .unwrap_or(DEFAULT_PROFILE);
 
         // Select profile we're using
-        let mut profile_config = if let Some(profile_config) = config.remove_profile(profile_name) {
+        let mut profile_config = if let Some(profile_config) = config.take_profile(profile_name)? {
+            if profile_config.authentication.is_some() {
+                return Err(CliError::CommandArgumentError(
+                    "aptos init cannot overwrite a profile with explicit authentication"
+                        .to_string(),
+                ));
+            }
             prompt_yes_with_override(&format!("Aptos already initialized for profile {}, do you want to overwrite the existing config?", profile_name), self.prompt_options)?;
             profile_config
         } else {
@@ -376,20 +382,26 @@ impl CliCommand<()> for InitTool {
         profile_config.public_key = Some(public_key.clone());
         profile_config.account = Some(address);
 
-        // Create account if it doesn't exist (and there's a faucet)
-        // Check if account exists
+        // Persist the key before any faucet funding. A storage conflict or
+        // write failure must not leave a newly funded account with a lost key.
+        // If funding later fails, the saved profile can be used to retry.
+        let maybe_faucet_url = if self.skip_faucet {
+            None
+        } else {
+            profile_config.faucet_url.clone()
+        };
+        config
+            .profiles
+            .get_or_insert_with(BTreeMap::new)
+            .insert(profile_name.to_string(), profile_config);
+        config.save()?;
+
+        // Create account if it doesn't exist (and there's a faucet).
         let funded = matches!(client
             .get_account_balance(address, APTOS_COIN_TYPE_STR)
             .await, Ok(res) if *res.inner() > 0);
 
-        // If you want to create a private key, but not fund the account, skipping the faucet is still possible
-        let maybe_faucet_url = if self.skip_faucet {
-            None
-        } else {
-            profile_config.faucet_url.as_ref()
-        };
-
-        if let Some(faucet_url) = maybe_faucet_url {
+        if let Some(faucet_url) = maybe_faucet_url.as_deref() {
             if funded {
                 eprintln!("Account {} has been already funded onchain", address);
             } else {
@@ -415,17 +427,6 @@ impl CliCommand<()> for InitTool {
         } else {
             eprintln!("Account {} has been initialized locally, but you must transfer coins to it to send transactions", address);
         }
-
-        // Ensure the loaded config has profiles setup for a possible empty file
-        if config.profiles.is_none() {
-            config.profiles = Some(BTreeMap::new());
-        }
-        config
-            .profiles
-            .as_mut()
-            .expect("Must have profiles, as created above")
-            .insert(profile_name.to_string(), profile_config);
-        config.save()?;
 
         let profile_name = self
             .profile_options
