@@ -1,4 +1,5 @@
-/// This module defines marker types, constants and test cases for working with BN254 curves using the generic API defined in `algebra.move`.
+#[deprecated]
+/// This module defines marker types, constants and test cases for working with BN254 curves using the generic API defined in `crypto_algebra.move`.
 /// BN254 was sampled as part of the [\[BCTV14\]](https://eprint.iacr.org/2013/879.pdf) paper .
 /// The name denotes that it is a Barreto-Naehrig curve of embedding degree 12, defined over a 254-bit (prime) field.
 /// The scalar field is highly 2-adic which supports subgroups of roots of unity of size <= 2^28.
@@ -8,9 +9,19 @@
 /// It is the same as the `bn254` curve used in Ethereum (eg: [go-ethereum](https://github.com/ethereum/go-ethereum/tree/master/crypto/bn254/cloudflare)).
 ///
 /// #CAUTION
-/// **This curve does not satisfy the 128-bit security level anymore.**
+/// **DEPRECATED: BN254 should be treated as insecure. Do not use it in new code,
+/// and migrate existing code (e.g., to BLS12-381 via `std::bls12381_algebra`).**
 ///
-/// Its current security is estimated at 128-bits (see "Updating Key Size Estimations for Pairings"; by Barbulescu, Razvan and Duquesne, Sylvain; in Journal of Cryptology; 2019; https://doi.org/10.1007/s00145-018-9280-5)
+/// BN254 was designed for the 128-bit security level, but number field sieve attacks on its pairing target field
+/// lowered its estimated security to roughly 100 bits (see "Updating Key Size Estimations for Pairings";
+/// by Barbulescu, Razvan and Duquesne, Sylvain; in Journal of Cryptology; 2019; https://doi.org/10.1007/s00145-018-9280-5).
+/// More recent estimates are lower still, and the Ethereum Foundation has advised that BN254 should be treated as
+/// insecure, including against classical (non-quantum) attackers
+/// (https://blog.ethereum.org/en/2026/12/06/bn254-security-warning).
+///
+/// This module remains available so that existing code keeps working; its behavior is unchanged.
+/// Using its types (including as type arguments to `crypto_algebra` functions) triggers the `deprecated_usage` lint
+/// (`aptos move lint --checks strict`).
 ///
 ///
 /// Curve information:

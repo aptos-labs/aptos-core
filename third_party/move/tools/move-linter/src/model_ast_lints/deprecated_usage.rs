@@ -13,7 +13,8 @@
 //!
 //! The following checkers are provided:
 //! - `DeprecatedUsage` (`ExpChecker`): checks expressions for deprecated calls,
-//!   struct operations, global ops, patterns, etc.
+//!   deprecated structs in call/closure type arguments, struct operations,
+//!   global ops, patterns, etc.
 //! - `DeprecatedUsageInSignatures` (`FunctionChecker`): checks function parameter
 //!   and return types for deprecated structs.
 //! - `DeprecatedUsageInFields` (`StructChecker`): checks struct field types for
@@ -32,6 +33,7 @@ use move_model::{
     },
     ty::Type,
 };
+use std::cell::RefCell;
 
 const CHECKER_NAME: &str = "deprecated_usage";
 
@@ -179,6 +181,26 @@ impl DeprecatedUsage {
         }
     }
 
+    /// Report deprecated structs appearing in the type instantiation of a call or closure,
+    /// e.g. `generic_fun<DeprecatedStruct>()`. This matters for marker types that are only
+    /// ever used as type arguments (e.g. the algebraic structures in `crypto_algebra`).
+    /// Each deprecated struct is reported at most once per call site.
+    fn check_call_instantiation(&self, env: &GlobalEnv, node_id: NodeId, loc: &Loc) {
+        let messages: RefCell<Vec<String>> = RefCell::new(vec![]);
+        let collect = |_: &GlobalEnv, _: &Loc, msg: &str| {
+            let mut messages = messages.borrow_mut();
+            if !messages.iter().any(|m| m == msg) {
+                messages.push(msg.to_string());
+            }
+        };
+        for ty in env.get_node_instantiation(node_id) {
+            check_type_for_deprecated(env, &ty, loc, &collect);
+        }
+        for msg in messages.into_inner() {
+            self.report(env, loc, &msg);
+        }
+    }
+
     fn check_pattern_deprecated(&self, env: &GlobalEnv, pattern: &Pattern) {
         pattern.visit_pre_post(&mut |entering, pat| {
             if entering && let Pattern::Struct(id, qid, _, _) = pat {
@@ -222,9 +244,11 @@ impl ExpChecker for DeprecatedUsage {
                 match op {
                     Operation::MoveFunction(mid, fid) => {
                         self.report_deprecated_function(env, *mid, *fid, &loc);
+                        self.check_call_instantiation(env, *id, &loc);
                     },
                     Operation::Closure(mid, fid, _) => {
                         self.report_deprecated_function(env, *mid, *fid, &loc);
+                        self.check_call_instantiation(env, *id, &loc);
                     },
                     Operation::Pack(mid, sid, _) => {
                         self.report_deprecated_struct(env, *mid, *sid, &loc);
