@@ -140,14 +140,83 @@ impl IpMatcher {
 impl DomainMatcher {
     fn contains(&self, domain: &str) -> bool {
         for d in self.0.iter() {
-            // First check for a "wildcard" domain match. A single "." will match anything.
-            // Otherwise, check that the domains are equal
-            if (d.starts_with('.') && domain.ends_with(d.get(1..).unwrap_or_default()))
-                || d == domain
-            {
-                return true;
+            match d.strip_prefix('.') {
+                // A single "." is a wildcard that matches anything.
+                Some("") => return true,
+                // A leading "." covers the domain itself and its subdomains.
+                Some(parent) => {
+                    if domain == parent || is_subdomain_of(domain, parent) {
+                        return true;
+                    }
+                },
+                // Any other entry has to be the domain itself.
+                None => {
+                    if d == domain {
+                        return true;
+                    }
+                },
             }
         }
         false
+    }
+}
+
+/// Whether `domain` sits under `parent`, comparing on a label boundary so that
+/// "notexample.com" is not taken for a subdomain of "example.com".
+fn is_subdomain_of(domain: &str, parent: &str) -> bool {
+    match domain.len().checked_sub(parent.len() + 1) {
+        // The byte before the suffix must be the label separator.
+        Some(separator) => domain.as_bytes()[separator] == b'.' && domain.ends_with(parent),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainMatcher, NoProxy};
+
+    fn matcher(entries: &[&str]) -> DomainMatcher {
+        DomainMatcher(entries.iter().map(|e| e.to_string()).collect())
+    }
+
+    #[test]
+    fn leading_dot_entry_matches_on_a_label_boundary() {
+        let m = matcher(&[".example.com"]);
+
+        assert!(m.contains("example.com"));
+        assert!(m.contains("api.example.com"));
+        assert!(m.contains("a.b.example.com"));
+
+        assert!(!m.contains("notexample.com"));
+        assert!(!m.contains("evil-example.com"));
+        assert!(!m.contains("api.notexample.com"));
+        assert!(!m.contains("example.com.evil.net"));
+    }
+
+    #[test]
+    fn plain_entry_matches_exactly() {
+        let m = matcher(&["example.com"]);
+
+        assert!(m.contains("example.com"));
+        assert!(!m.contains("notexample.com"));
+    }
+
+    #[test]
+    fn lone_dot_matches_anything() {
+        let m = matcher(&["."]);
+
+        assert!(m.contains("example.com"));
+        assert!(m.contains("anything.at.all"));
+    }
+
+    #[test]
+    fn no_proxy_rejects_a_host_that_only_shares_a_suffix() {
+        let no_proxy = NoProxy {
+            ips: Default::default(),
+            domains: matcher(&[".example.com"]),
+        };
+
+        assert!(no_proxy.contains("api.example.com"));
+        assert!(!no_proxy.contains("notexample.com"));
     }
 }
