@@ -26,3 +26,4 @@ mod transaction_outputs;
 mod transactions;
 mod transactions_or_outputs;
 mod utils;
+mod v2_requests;
