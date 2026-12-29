@@ -5,6 +5,7 @@
 
 use crate::{
     clean_and_optimize::CleanAndOptimizeProcessor,
+    data_invariant_escape::DataInvariantEscapeProcessor,
     data_invariant_instrumentation::DataInvariantInstrumentationProcessor,
     eliminate_imm_refs::EliminateImmRefsProcessor,
     global_invariant_analysis::GlobalInvariantAnalysisProcessor,
@@ -46,6 +47,7 @@ pub fn default_pipeline_with_options(options: &ProverOptions) -> FunctionTargetP
 
     processors.append(&mut vec![
         CleanAndOptimizeProcessor::new(),
+        DataInvariantEscapeProcessor::new(),
         UsageProcessor::new(),
         VerificationAnalysisProcessor::new(),
     ]);
@@ -111,6 +113,7 @@ pub fn experimental_pipeline() -> FunctionTargetPipeline {
         BorrowAnalysisProcessor::new(),
         MemoryInstrumentationProcessor::new(),
         CleanAndOptimizeProcessor::new(),
+        DataInvariantEscapeProcessor::new(),
         UsageProcessor::new(),
         VerificationAnalysisProcessor::new(),
         NormalizeExitsProcessor::new(),
