@@ -69,7 +69,7 @@ use aptos_cli_common::{
     prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction, Network,
 };
 use aptos_global_constants::adjust_gas_headroom;
-use aptos_move_cli::local_account;
+use aptos_move_cli::sign_as_sender;
 use aptos_rest_client::{aptos_api_types::ViewFunction, Transaction};
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
@@ -184,9 +184,7 @@ impl TransactionOptionsExt for TransactionOptions {
             let signed_transaction =
                 sender_public_key.simulation_transaction(unsigned_transaction)?;
 
-            let txns =
-                simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                    .await?;
+            let txns = simulate_with_gas_estimation(&client, &signed_transaction).await?;
             let simulated_txn = txns.first().unwrap();
 
             // Check if the transaction will pass, if it doesn't then fail
@@ -225,14 +223,12 @@ impl TransactionOptionsExt for TransactionOptions {
         let transaction = match self.get_transaction_account_type() {
             Ok(AccountType::Local) => {
                 let (private_key, _) = self.get_key_and_address()?;
-                let sender_account =
-                    &mut local_account(sender_address, private_key, sequence_number);
                 let mut txn_builder = transaction_factory.payload(payload);
                 if self.replay_protection_type == ReplayProtectionType::Nonce {
                     let mut rng = rand::thread_rng();
                     txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
                 };
-                sender_account.sign_with_transaction_builder(txn_builder)
+                sign_as_sender(sender_address, private_key, sequence_number, txn_builder)?
             },
             Ok(AccountType::HardwareWallet) => {
                 let sender_account = &mut HardwareWalletAccount::new(
@@ -290,7 +286,7 @@ impl TransactionOptionsExt for TransactionOptions {
             "Transaction submitted: {}",
             explorer_transaction_link(transaction_hash, network)
         );
-        wait_for_signed_transaction(&client, &sender_public_key, &transaction).await
+        wait_for_signed_transaction(&client, &transaction).await
     }
 
     /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an

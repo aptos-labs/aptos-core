@@ -5,8 +5,8 @@
 //! shared by `aptos` and `aptos-move-cli` commands.
 
 use crate::{
-    AccountPrivateKey, AccountPublicKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
-    Network, ProfileConfig, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
+    AccountPrivateKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode, Network,
+    ProfileConfig, SenderPrivateKey, SenderPublicKey, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
@@ -454,33 +454,29 @@ impl PrivateKeyInputOptions {
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
-    ) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
+    ) -> CliTypedResult<(SenderPublicKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
         // 3. Derived
         if let Some(private_key) = self.extract_private_key_cli(encoding)? {
             // If we use the CLI inputs, then we should derive or use the address from the input
-            if let Some(address) = maybe_address {
-                Ok((private_key.public_key(), address))
-            } else {
-                let address = private_key.public_key().account_address();
-                Ok((private_key.public_key(), address))
-            }
-        } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
+            let public_key = private_key.public_key();
+            let address = maybe_address.unwrap_or_else(|| public_key.account_address());
+            Ok((SenderPublicKey::Single(public_key), address))
+        } else if let Some(profile) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.public_key, p.account))
-        {
-            match (maybe_address, maybe_config_address) {
-                (Some(address), _) => Ok((public_key, address)),
-                (_, Some(address)) => Ok((public_key, address)),
-                (None, None) => {
-                    let address = public_key.account_address();
-                    Ok((public_key, address))
-                },
-            }
+        )? {
+            let Some(public_key) = profile.sender_public_key()? else {
+                return Err(CliError::CommandArgumentError(
+                    "One of ['--private-key', '--private-key-file'], or ['public_key'] must present in profile".to_string(),
+                ));
+            };
+            let address = maybe_address
+                .or(profile.account)
+                .unwrap_or_else(|| public_key.account_address());
+            Ok((public_key, address))
         } else {
             Err(CliError::CommandArgumentError(
                 "One of ['--private-key', '--private-key-file'], or ['public_key'] must present in profile".to_string(),
@@ -532,33 +528,27 @@ impl PrivateKeyInputOptions {
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
-    ) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
+    ) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
         // Order of operations
         // 1. CLI inputs
         // 2. Profile
         // 3. Derived
         if let Some(key) = self.extract_private_key_cli(encoding)? {
             // If we use the CLI inputs, then we should derive or use the address from the input
-            if let Some(address) = maybe_address {
-                Ok((key, address))
-            } else {
-                let address = key.public_key().account_address();
-                Ok((key, address))
-            }
-        } else if let Some((Some(key), maybe_config_address)) = CliConfig::load_profile(
+            let address = maybe_address.unwrap_or_else(|| key.public_key().account_address());
+            Ok((key.into(), address))
+        } else if let Some(profile) = CliConfig::load_profile(
             profile.profile_name(),
             ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.private_key, p.account))
-        {
-            match (maybe_address, maybe_config_address) {
-                (Some(address), _) => Ok((key, address)),
-                (_, Some(address)) => Ok((key, address)),
-                (None, None) => {
-                    let address = key.public_key().account_address();
-                    Ok((key, address))
-                },
-            }
+        )? {
+            let address = maybe_address.or(profile.account);
+            let Some(key) = profile.into_sender_private_key()? else {
+                return Err(CliError::CommandArgumentError(
+                    "One of ['--private-key', '--private-key-file'] must be used".to_string(),
+                ));
+            };
+            let address = address.unwrap_or_else(|| key.public_key().account_address());
+            Ok((key, address))
         } else {
             Err(CliError::CommandArgumentError(
                 "One of ['--private-key', '--private-key-file'] must be used".to_string(),
@@ -1110,7 +1100,7 @@ impl TransactionOptions {
 
     /// Retrieves the private key and the associated address
     /// TODO: Cache this information
-    pub fn get_key_and_address(&self) -> CliTypedResult<(AccountPrivateKey, AccountAddress)> {
+    pub fn get_key_and_address(&self) -> CliTypedResult<(SenderPrivateKey, AccountAddress)> {
         self.private_key_options.extract_private_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,
@@ -1118,7 +1108,7 @@ impl TransactionOptions {
         )
     }
 
-    pub fn get_public_key_and_address(&self) -> CliTypedResult<(AccountPublicKey, AccountAddress)> {
+    pub fn get_public_key_and_address(&self) -> CliTypedResult<(SenderPublicKey, AccountAddress)> {
         self.private_key_options.extract_public_key_and_address(
             self.encoding_options.encoding,
             &self.profile_options,

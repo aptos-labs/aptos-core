@@ -13,6 +13,7 @@ use crate::common::{
 use aptos_cached_packages::aptos_stdlib;
 use aptos_cli_common::{
     parse_account_private_key, AccountPrivateKey, AccountPublicKey, ReplayProtectionType,
+    SenderPrivateKey,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PublicKey, Ed25519Signature},
@@ -53,6 +54,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// The new key can be an Ed25519, an SLH-DSA-SHA2-128s or an ML-DSA-44
 /// key. The CLI refuses a key whose signatures the network does not
 /// accept yet.
+///
+/// A post-quantum account, whose transactions both its Ed25519 key and
+/// its SLH-DSA-SHA2-128s key sign, can rotate to a single new key.
 #[derive(Debug, Parser)]
 pub struct RotateKey {
     #[clap(flatten)]
@@ -147,7 +151,10 @@ impl CliCommand<RotateSummary> for RotateKey {
         self.check_new_profile_name()?;
         let (current_key, current_address) = self.current_key()?;
         let new_key = self.new_key()?;
-        if new_key.public_key == current_key.public_key {
+        if current_key
+            .as_ref()
+            .is_some_and(|key| key.public_key == new_key.public_key)
+        {
             return Err(CliError::CommandArgumentError(
                 "New public key cannot be the same as the current public key".to_string(),
             ));
@@ -164,16 +171,20 @@ impl CliCommand<RotateSummary> for RotateKey {
         self.check_framework_parses_new_key(&new_key.public_key)
             .await?;
 
-        let proven = chain_checks_rotation_proof(&current_key.public_key, &new_key.public_key);
-        let payload = if proven {
-            self.rotation_with_proof(&current_key, &new_key, current_address)
+        let proof_key = current_key
+            .as_ref()
+            .filter(|key| chain_checks_rotation_proof(&key.public_key, &new_key.public_key));
+        let proven = proof_key.is_some();
+        let payload = if let Some(current_key) = proof_key {
+            self.rotation_with_proof(current_key, &new_key, current_address)
                 .await?
         } else {
             self.check_orderless_rotation_finds_account(current_address)
                 .await?;
             rotation_from_public_key(&new_key.public_key)?
         };
-        let txn_summary = self.submit(&current_key, payload).await?;
+        let on_ledger = current_key.is_some_and(|key| key.derivation_path.is_some());
+        let txn_summary = self.submit(on_ledger, payload).await?;
 
         let saved_profile = if self.new_profile_options.skip_saving_profile {
             None
@@ -234,8 +245,9 @@ impl RotateKey {
         Ok(())
     }
 
-    /// The current key and address of the account.
-    fn current_key(&self) -> CliTypedResult<(RotationKey, AccountAddress)> {
+    /// The current key and address of the account. The key is `None` for a post-quantum account,
+    /// whose two keys sign the rotation transaction but no rotation proof.
+    fn current_key(&self) -> CliTypedResult<(Option<RotationKey>, AccountAddress)> {
         let profile_options = &self.txn_options.profile_options;
         let derivation_path = if profile_options.profile.is_some() {
             profile_options.derivation_path()?
@@ -248,13 +260,16 @@ impl RotateKey {
                 private_key: None,
                 derivation_path,
             };
-            return Ok((key, profile_options.account_address()?));
+            return Ok((Some(key), profile_options.account_address()?));
         }
-        let (private_key, address) = self.txn_options.get_key_and_address()?;
-        let key = RotationKey {
-            public_key: private_key.public_key(),
-            private_key: Some(private_key),
-            derivation_path: None,
+        let (sender_key, address) = self.txn_options.get_key_and_address()?;
+        let key = match sender_key {
+            SenderPrivateKey::Single(private_key) => Some(RotationKey {
+                public_key: private_key.public_key(),
+                private_key: Some(private_key),
+                derivation_path: None,
+            }),
+            SenderPrivateKey::Hybrid(_) => None,
         };
         Ok((key, address))
     }
@@ -400,10 +415,10 @@ impl RotateKey {
     /// Submits the rotation transaction and checks that it succeeded.
     async fn submit(
         &self,
-        current_key: &RotationKey,
+        on_ledger: bool,
         payload: TransactionPayload,
     ) -> CliTypedResult<TransactionSummary> {
-        if current_key.derivation_path.is_some() {
+        if on_ledger {
             eprintln!("Approve transaction on your Ledger device");
         };
         let txn_summary = self
@@ -445,10 +460,11 @@ impl RotateKey {
             config.profiles = Some(BTreeMap::new());
         }
 
-        // Create new config.
+        // Create new config. The account now signs with the new key alone.
         let mut new_profile_config = ProfileConfig {
             public_key: Some(new_key.public_key),
             account: Some(current_address),
+            authentication: None,
             private_key: new_key.private_key,
             derivation_path: new_key.derivation_path,
             ..self.txn_options.profile_options.profile()?

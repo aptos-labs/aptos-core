@@ -11,6 +11,7 @@ use crate::{
     types::{APTOS_FOLDER_GIT_IGNORE, CONFIG_FOLDER, DEFAULT_PROFILE, GIT_IGNORE},
     utils::deserialize_address_str,
     write_to_user_only_file, AccountPrivateKey, AccountPublicKey, CliError, CliTypedResult,
+    ProfileAuthentication,
 };
 use aptos_types::account_address::AccountAddress;
 use clap::ValueEnum;
@@ -93,6 +94,9 @@ pub struct ProfileConfig {
         deserialize_with = "deserialize_address_str"
     )]
     pub account: Option<AccountAddress>,
+    /// How the account signs, if not with `private_key` alone
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub authentication: Option<ProfileAuthentication>,
     /// URL for the Aptos rest endpoint
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_url: Option<String>,
@@ -120,6 +124,8 @@ pub struct ProfileSummary {
     )]
     pub account: Option<AccountAddress>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<ProfileAuthentication>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faucet_url: Option<String>,
@@ -132,6 +138,7 @@ impl From<&ProfileConfig> for ProfileSummary {
             has_private_key: config.private_key.is_some(),
             public_key: config.public_key.clone(),
             account: config.account,
+            authentication: config.authentication,
             rest_url: config.rest_url.clone(),
             faucet_url: config.faucet_url.clone(),
         }
@@ -212,18 +219,22 @@ impl CliConfig {
         let mut config = Self::load(mode)?;
 
         // If no profile was given, use `default`
-        if let Some(profile) = profile {
+        let profile = if let Some(profile) = profile {
             if let Some(account_profile) = config.remove_profile(profile) {
-                Ok(Some(account_profile))
+                Some(account_profile)
             } else {
-                Err(CliError::CommandArgumentError(format!(
+                return Err(CliError::CommandArgumentError(format!(
                     "Profile {} not found",
                     profile
-                )))
+                )));
             }
         } else {
-            Ok(config.remove_profile(DEFAULT_PROFILE))
+            config.remove_profile(DEFAULT_PROFILE)
+        };
+        if let Some(profile) = &profile {
+            profile.validate()?;
         }
+        Ok(profile)
     }
 
     pub fn remove_profile(&mut self, profile: &str) -> Option<ProfileConfig> {
