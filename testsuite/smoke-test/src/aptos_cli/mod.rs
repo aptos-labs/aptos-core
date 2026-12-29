@@ -7,5 +7,6 @@ mod account;
 mod governance_bundle;
 #[cfg(feature = "cli-framework-test-move")]
 mod r#move;
+mod pq_migrate;
 mod single_key_account;
 pub mod validator;

@@ -41,7 +41,7 @@ const PQ_KEY_TYPES: [PqKeyType; 2] = [
 
 /// Generates a `key_type` key pair into `key_file` and `{key_file}.pub` with the CLI, and
 /// returns the encoded public key.
-async fn generate_key(key_type: &str, key_file: &str) -> String {
+pub(super) async fn generate_key(key_type: &str, key_file: &str) -> String {
     run(&format!(
         "key generate --key-type {key_type} --output-file {key_file} --assume-yes"
     ))
@@ -50,7 +50,7 @@ async fn generate_key(key_type: &str, key_file: &str) -> String {
 }
 
 /// Runs `aptos <args>` and returns the `Result` of its JSON output.
-async fn run(args: &str) -> Value {
+pub(super) async fn run(args: &str) -> Value {
     try_run(args)
         .await
         .unwrap_or_else(|err| panic!("`aptos {args}` failed: {err}"))
