@@ -8,7 +8,7 @@ use crate::common::{
         HardwareWalletOptions, ProfileConfig, ProfileOptions, PublicKeyInputOptions, RestOptions,
         TransactionOptions, TransactionOptionsExt, TransactionSummary,
     },
-    utils::check_key_type_enabled,
+    utils::{check_key_type_enabled, prompt_yes_with_override},
 };
 use aptos_cached_packages::aptos_stdlib;
 use aptos_cli_common::{
@@ -54,6 +54,11 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// The new key can be an Ed25519, an SLH-DSA-SHA2-128s or an ML-DSA-44
 /// key. The CLI refuses a key whose signatures the network does not
 /// accept yet.
+///
+/// To protect an Ed25519 account against quantum computers, use `aptos
+/// account pq-migrate` instead. It makes the account need both an Ed25519
+/// and an SLH-DSA-SHA2-128s signature, where rotating to an
+/// SLH-DSA-SHA2-128s or an ML-DSA-44 key makes it need only that one.
 ///
 /// A post-quantum account, whose transactions both its Ed25519 key and
 /// its SLH-DSA-SHA2-128s key sign, can rotate to a single new key.
@@ -159,17 +164,8 @@ impl CliCommand<RotateSummary> for RotateKey {
                 "New public key cannot be the same as the current public key".to_string(),
             ));
         }
-        // After rotating to a key whose signatures the network does not accept yet, the
-        // account could not send any transaction until the network accepts them.
-        check_key_type_enabled(
-            &self.txn_options.rest_client()?,
-            &new_key.public_key,
-            "Rotating to this key would leave the account unable to send transactions until the \
-             feature is enabled",
-        )
-        .await?;
-        self.check_framework_parses_new_key(&new_key.public_key)
-            .await?;
+        check_network_accepts_new_key(&self.txn_options, &new_key.public_key).await?;
+        self.confirm_post_quantum_key_alone(&new_key.public_key, current_address)?;
 
         let proof_key = current_key
             .as_ref()
@@ -179,8 +175,7 @@ impl CliCommand<RotateSummary> for RotateKey {
             self.rotation_with_proof(current_key, &new_key, current_address)
                 .await?
         } else {
-            self.check_orderless_rotation_finds_account(current_address)
-                .await?;
+            check_orderless_rotation_finds_account(&self.txn_options, current_address).await?;
             rotation_from_public_key(&new_key.public_key)?
         };
         let on_ledger = current_key.is_some_and(|key| key.derivation_path.is_some());
@@ -299,67 +294,28 @@ impl RotateKey {
         })
     }
 
-    /// Returns an error if the network's framework cannot parse `new_key`, so that a rotation
-    /// to it would abort.
-    async fn check_framework_parses_new_key(
+    /// Before a rotation to a post-quantum key that would then control the account alone,
+    /// recommends a post-quantum account and asks whether to go on.
+    fn confirm_post_quantum_key_alone(
         &self,
         new_key: &AccountPublicKey,
-    ) -> CliTypedResult<()> {
-        if any_public_key_variant(new_key).is_none() {
-            return Ok(());
-        }
-        let module = self
-            .txn_options
-            .rest_client()?
-            .get_account_module(CORE_CODE_ADDRESS, "single_key")
-            .await
-            .map_err(|err| CliError::ApiError(err.to_string()))?
-            .into_inner();
-        // Without an ABI, the CLI could not deserialize the module, which is then newer than
-        // the CLI and parses every key type that the CLI knows.
-        match module.try_parse_abi() {
-            Ok(MoveModuleBytecode { abi: Some(abi), .. }) => {
-                check_framework_has_key_type(&abi, new_key)
-            },
-            Ok(MoveModuleBytecode { abi: None, .. }) | Err(_) => Ok(()),
-        }
-    }
-
-    /// Refuses a rotation without a proof in an orderless transaction from an account that has
-    /// no `Account` resource yet, which is a stateless account (AIP-115) that has sent no
-    /// transaction with a sequence number. `account::rotate_authentication_key_from_public_key`
-    /// reads that resource without creating it, and only a transaction with sequence number 0
-    /// creates it before its payload runs, so the rotation would abort.
-    async fn check_orderless_rotation_finds_account(
-        &self,
         address: AccountAddress,
     ) -> CliTypedResult<()> {
-        match self.txn_options.replay_protection_type {
-            ReplayProtectionType::Seqnum => return Ok(()),
-            ReplayProtectionType::Nonce => {},
-        }
-        let rest_client = self.txn_options.rest_client()?;
-        match rest_client
-            .get_account_resource(address, "0x1::account::Account")
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(RestError::Api(err))
-                if matches!(
-                    err.error.error_code,
-                    AptosErrorCode::ResourceNotFound | AptosErrorCode::AccountNotFound
-                ) =>
-            {
-                Err(CliError::CommandArgumentError(format!(
-                    "Account {} has no `0x1::account::Account` resource yet, which \
-                     `account::rotate_authentication_key_from_public_key` needs, and a \
-                     transaction with `--replay-protection-type nonce` does not create it. Rotate \
-                     with `--replay-protection-type seqnum`, which creates it",
-                    address
-                )))
-            },
-            Err(err) => Err(err.into()),
-        }
+        let key_type = match new_key {
+            AccountPublicKey::Ed25519(_) => return Ok(()),
+            AccountPublicKey::SlhDsaSha2_128s(_) => "SLH-DSA-SHA2-128s",
+            AccountPublicKey::MlDsa44(_) => "ML-DSA-44",
+        };
+        eprintln!(
+            "WARNING: You are rotating account {address} to a 1-out-of-1 post-quantum {key_type} \
+             account. For the best security, we recommend a 2-out-of-2 Ed25519 + \
+             SLH-DSA-SHA2-128s account instead, which `aptos account pq-migrate` rotates an \
+             Ed25519 account to."
+        );
+        prompt_yes_with_override(
+            &format!("Do you still want to rotate to the 1-out-of-1 {key_type} key?"),
+            self.txn_options.prompt_options,
+        )
     }
 
     /// The `account::rotate_authentication_key` payload, with the rotation proof challenge
@@ -514,6 +470,86 @@ impl RotationKey {
     }
 }
 
+/// Returns an error if the network would not let the account use `new_key` after a rotation to
+/// it: it does not accept the key's signatures yet, or its framework cannot parse the key.
+pub(super) async fn check_network_accepts_new_key(
+    txn_options: &TransactionOptions,
+    new_key: &AccountPublicKey,
+) -> CliTypedResult<()> {
+    let client = txn_options.rest_client()?;
+    // After rotating to a key whose signatures the network does not accept yet, the
+    // account could not send any transaction until the network accepts them.
+    check_key_type_enabled(
+        &client,
+        new_key,
+        "Rotating to this key would leave the account unable to send transactions until the \
+         feature is enabled",
+    )
+    .await?;
+    check_framework_parses_new_key(&client, new_key).await
+}
+
+/// Returns an error if the network's framework cannot parse `new_key`, so that a rotation
+/// to it would abort.
+async fn check_framework_parses_new_key(
+    client: &Client,
+    new_key: &AccountPublicKey,
+) -> CliTypedResult<()> {
+    if any_public_key_variant(new_key).is_none() {
+        return Ok(());
+    }
+    let module = client
+        .get_account_module(CORE_CODE_ADDRESS, "single_key")
+        .await
+        .map_err(|err| CliError::ApiError(err.to_string()))?
+        .into_inner();
+    // Without an ABI, the CLI could not deserialize the module, which is then newer than
+    // the CLI and parses every key type that the CLI knows.
+    match module.try_parse_abi() {
+        Ok(MoveModuleBytecode { abi: Some(abi), .. }) => {
+            check_framework_has_key_type(&abi, new_key)
+        },
+        Ok(MoveModuleBytecode { abi: None, .. }) | Err(_) => Ok(()),
+    }
+}
+
+/// Refuses a rotation without a proof in an orderless transaction from an account that has
+/// no `Account` resource yet, which is a stateless account (AIP-115) that has sent no
+/// transaction with a sequence number. `account::rotate_authentication_key_from_public_key`
+/// reads that resource without creating it, and only a transaction with sequence number 0
+/// creates it before its payload runs, so the rotation would abort.
+pub(super) async fn check_orderless_rotation_finds_account(
+    txn_options: &TransactionOptions,
+    address: AccountAddress,
+) -> CliTypedResult<()> {
+    match txn_options.replay_protection_type {
+        ReplayProtectionType::Seqnum => return Ok(()),
+        ReplayProtectionType::Nonce => {},
+    }
+    let rest_client = txn_options.rest_client()?;
+    match rest_client
+        .get_account_resource(address, "0x1::account::Account")
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(RestError::Api(err))
+            if matches!(
+                err.error.error_code,
+                AptosErrorCode::ResourceNotFound | AptosErrorCode::AccountNotFound
+            ) =>
+        {
+            Err(CliError::CommandArgumentError(format!(
+                "Account {} has no `0x1::account::Account` resource yet, which \
+                 `account::rotate_authentication_key_from_public_key` needs, and a transaction \
+                 with `--replay-protection-type nonce` does not create it. Rotate with \
+                 `--replay-protection-type seqnum`, which creates it",
+                address
+            )))
+        },
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// The variant of `0x1::single_key::AnyPublicKey` that holds `public_key`, or `None` for an
 /// Ed25519 key, which `account::rotate_authentication_key_from_public_key` does not parse as an
 /// `AnyPublicKey`.
@@ -664,6 +700,23 @@ pub async fn lookup_address(
         .lookup_address(address_key, must_exist)
         .await?
         .into_inner())
+}
+
+/// The authentication key of the account at `address`. An account that is not on chain gets
+/// the authentication key of its address when it is created.
+pub async fn account_authentication_key(
+    rest_client: &Client,
+    address: AccountAddress,
+) -> CliTypedResult<AuthenticationKey> {
+    match rest_client.get_account(address).await {
+        Ok(account) => Ok(account.into_inner().authentication_key),
+        Err(RestError::Api(err))
+            if matches!(err.error.error_code, AptosErrorCode::AccountNotFound) =>
+        {
+            Ok(AuthenticationKey::new(address.into_bytes()))
+        },
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Checks that the key with authentication key `auth_key` controls the account at `address`,

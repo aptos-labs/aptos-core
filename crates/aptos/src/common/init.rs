@@ -3,7 +3,10 @@
 
 use super::types::FaucetOptions;
 use crate::{
-    account::key_rotation::{check_key_controls_account, lookup_address},
+    account::{
+        key_rotation::{account_authentication_key, check_key_controls_account, lookup_address},
+        pq_migrate::migrated_account,
+    },
     common::{
         types::{
             get_mint_site_url, CliCommand, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
@@ -16,7 +19,7 @@ use crate::{
         },
     },
 };
-use aptos_cli_common::{AccountPrivateKey, AccountPublicKey};
+use aptos_cli_common::{AccountPrivateKey, AccountPublicKey, ProfileAuthentication};
 use aptos_crypto::encoding_type::EncodingType;
 use aptos_ledger;
 use aptos_rest_client::{aptos_api_types::AptosErrorCode, error::RestError, AptosBaseUrl, Client};
@@ -38,7 +41,10 @@ const NUM_DEFAULT_OCTAS: u64 = 100000000;
 /// Whether the account at `address` exists on chain: it has an `Account` resource or holds APT.
 /// With stateless accounts (AIP-115), the REST API returns an account for every address, so
 /// `get_account` cannot tell.
-async fn account_is_on_chain(client: &Client, address: AccountAddress) -> CliTypedResult<bool> {
+pub(crate) async fn account_is_on_chain(
+    client: &Client,
+    address: AccountAddress,
+) -> CliTypedResult<bool> {
     match client
         .get_account_resource(address, "0x1::account::Account")
         .await
@@ -65,15 +71,7 @@ async fn check_key_controls_given_account(
     address: AccountAddress,
     auth_key: &AuthenticationKey,
 ) -> CliTypedResult<()> {
-    let account_auth_key = match client.get_account(address).await {
-        Ok(account) => account.into_inner().authentication_key,
-        Err(RestError::Api(err))
-            if matches!(err.error.error_code, AptosErrorCode::AccountNotFound) =>
-        {
-            AuthenticationKey::new(address.into_bytes())
-        },
-        Err(err) => return Err(err.into()),
-    };
+    let account_auth_key = account_authentication_key(client, address).await?;
     if account_auth_key == *auth_key {
         return Ok(());
     }
@@ -121,6 +119,9 @@ pub struct InitTool {
     /// Without it, `init` looks the account up by the key. That does not find an account that
     /// rotated to the key without a rotation proof, as every `aptos account rotate-key` to or
     /// from an SLH-DSA-SHA2-128s or ML-DSA-44 key does.
+    ///
+    /// An Ed25519 key also finds its post-quantum account, as `aptos account pq-migrate` or a
+    /// wallet sets one up, and the profile then signs with both keys of the account.
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub account: Option<AccountAddress>,
 
@@ -335,16 +336,28 @@ impl CliCommand<()> for InitTool {
         )
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
+        // A key generated just now controls no account yet.
+        let hybrid = match (&private_key, key_generated) {
+            (Some(key), false) => migrated_account(&client, key, self.account).await?,
+            (Some(_), true) | (None, _) => None,
+        };
+        // A post-quantum account also signs with its SLH-DSA-SHA2-128s key.
+        let signing_key = match &hybrid {
+            Some((key, _)) => AccountPublicKey::SlhDsaSha2_128s(key.slh_dsa().clone()),
+            None => public_key.clone(),
+        };
         check_key_type_enabled(
             &client,
-            &public_key,
+            &signing_key,
             "An account with this key cannot send transactions until the feature is enabled, \
              so `init` does not fund it or save a profile for it",
         )
         .await?;
 
         let auth_key = public_key.authentication_key();
-        let address = if let Some(address) = self.account {
+        let address = if let Some((_, address)) = &hybrid {
+            *address
+        } else if let Some(address) = self.account {
             check_key_controls_given_account(&client, address, &auth_key).await?;
             address
         } else {
@@ -375,6 +388,7 @@ impl CliCommand<()> for InitTool {
         profile_config.private_key = private_key;
         profile_config.public_key = Some(public_key.clone());
         profile_config.account = Some(address);
+        profile_config.authentication = hybrid.map(|_| ProfileAuthentication::HYBRID);
 
         // Create account if it doesn't exist (and there's a faucet)
         // Check if account exists
