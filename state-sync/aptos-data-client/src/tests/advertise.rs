@@ -331,6 +331,54 @@ async fn optimal_chunk_size_calculations() {
     assert_eq!(400, optimal_chunk_sizes.transaction_output_chunk_size);
 }
 
+#[tokio::test]
+async fn optimal_chunk_size_calculations_ignore_zeros() {
+    // Create a test data client config
+    let max_epoch_chunk_size = 600;
+    let max_state_chunk_size = 500;
+    let max_transaction_chunk_size = 700;
+    let max_transaction_output_chunk_size = 800;
+    let data_client_config = AptosDataClientConfig {
+        max_epoch_chunk_size,
+        max_state_chunk_size,
+        max_transaction_chunk_size,
+        max_transaction_output_chunk_size,
+        ..Default::default()
+    };
+
+    // A strict majority of zero-chunk advertisements must not produce zeros
+    let optimal_chunk_sizes = calculate_optimal_chunk_sizes(
+        &data_client_config,
+        vec![0, 0, 0],
+        vec![0, 0, 0],
+        vec![0, 0, 0],
+        vec![0, 0, 0],
+    );
+    assert_eq!(max_epoch_chunk_size, optimal_chunk_sizes.epoch_chunk_size);
+    assert_eq!(max_state_chunk_size, optimal_chunk_sizes.state_chunk_size);
+    assert_eq!(
+        max_transaction_chunk_size,
+        optimal_chunk_sizes.transaction_chunk_size
+    );
+    assert_eq!(
+        max_transaction_output_chunk_size,
+        optimal_chunk_sizes.transaction_output_chunk_size
+    );
+
+    // Zero advertisements must be discarded before taking the median
+    let optimal_chunk_sizes = calculate_optimal_chunk_sizes(
+        &data_client_config,
+        vec![0, 0, 10],
+        vec![0, 100, 200],
+        vec![0, 50, 90],
+        vec![0, 40],
+    );
+    assert_eq!(10, optimal_chunk_sizes.epoch_chunk_size);
+    assert_eq!(200, optimal_chunk_sizes.state_chunk_size);
+    assert_eq!(90, optimal_chunk_sizes.transaction_chunk_size);
+    assert_eq!(40, optimal_chunk_sizes.transaction_output_chunk_size);
+}
+
 /// Requests transactions up to the specified version and verifies the request fails
 async fn fetch_transactions_and_verify_failure(
     data_client_config: &AptosDataClientConfig,
