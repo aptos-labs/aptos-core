@@ -77,17 +77,27 @@ fn request(calls: Vec<p::Call>, gas: u64) -> Vec<u8> {
 }
 
 fn request_with_limits(calls: Vec<p::Call>, limits: p::Limits) -> Vec<u8> {
+    let calls = calls
+        .into_iter()
+        .map(|call| p::Call {
+            limits: limits.clone(),
+            ..call
+        })
+        .collect();
+    request_of("scalar.move", SOURCE, calls)
+}
+
+fn request_of(name: &str, text: &str, calls: Vec<p::Call>) -> Vec<u8> {
     let request = p::Request {
         version: p::PAYLOAD_VERSION,
         compile: p::CompileSpec {
             sources: vec![p::SourceFile {
-                name: "scalar.move".to_string(),
-                text: SOURCE.to_string(),
+                name: name.to_string(),
+                text: text.to_string(),
             }],
             addresses: Default::default(),
             language: 2,
         },
-        limits,
         calls,
     };
     serde_json::to_vec(&request).expect("request serialization is infallible")
@@ -96,8 +106,12 @@ fn request_with_limits(calls: Vec<p::Call>, limits: p::Limits) -> Vec<u8> {
 fn call(function: &str, args: Vec<p::Value>) -> p::Call {
     p::Call {
         function: function.to_string(),
-        signers: vec![],
         args,
+        limits: p::Limits {
+            gas: 10_000_000_000,
+            heap: None,
+        },
+        commit: false,
     }
 }
 
@@ -144,6 +158,7 @@ fn a_scalar_call_and_an_abort_return_normalized_outcomes() {
 
     let p::Outcome::Returned {
         values,
+        state,
         gas_used,
         gc_count: _,
     } = &response.outcomes[0]
@@ -154,6 +169,7 @@ fn a_scalar_call_and_an_abort_return_normalized_outcomes() {
         );
     };
     assert_eq!(values, &vec![integer(64, false, "3")]);
+    assert!(state.is_empty());
     assert!(*gas_used > 0);
 
     let p::Outcome::Aborted {
@@ -240,27 +256,14 @@ fn a_malformed_function_reference_is_an_abi_error_outcome() {
 
 #[test]
 fn a_broken_source_is_a_compile_error_outcome_for_every_call() {
-    let mut request = p::Request {
-        version: p::PAYLOAD_VERSION,
-        compile: p::CompileSpec {
-            sources: vec![p::SourceFile {
-                name: "broken.move".to_string(),
-                text: "module 0x42::broken { public fun f(): u64 { } }".to_string(),
-            }],
-            addresses: Default::default(),
-            language: 2,
-        },
-        limits: p::Limits {
-            gas: 10_000_000_000,
-            heap: None,
-        },
-        calls: vec![
+    let bytes = request_of(
+        "broken.move",
+        "module 0x42::broken { public fun f(): u64 { } }",
+        vec![
             call("0x42::broken::f", vec![]),
             call("0x42::broken::f", vec![]),
         ],
-    };
-    request.version = p::PAYLOAD_VERSION;
-    let bytes = serde_json::to_vec(&request).expect("request serialization is infallible");
+    );
     let response = run(&bytes);
     assert_eq!(response.outcomes.len(), 2);
     assert!(response
@@ -355,4 +358,188 @@ fn heap_exhaustion_is_reported_as_exhausted() {
     assert_eq!(response.outcomes, vec![p::Outcome::Exhausted {
         resource: p::ExhaustedResource::Heap,
     }]);
+}
+
+const STORAGE_SOURCE: &str = r#"
+module 0x42::store {
+    struct Counter has key, drop { value: u64 }
+    struct Empty has key, drop {}
+    struct Tagged<phantom T> has key, drop { choice: Choice }
+    enum Choice has copy, store, drop {
+        None,
+        Some { value: u64, flags: vector<bool> },
+    }
+
+    public fun publish(account: &signer, value: u64) {
+        move_to(account, Counter { value });
+    }
+
+    public fun publish_more(first: u64, account: signer) {
+        move_to(&account, Empty {});
+        move_to(&account, Tagged<Counter> { choice: Choice::Some { value: first, flags: vector[true] } });
+    }
+
+    public fun bump(at: address, delta: u64): u64 acquires Counter {
+        let counter = &mut Counter[at];
+        counter.value = counter.value + delta;
+        assert!(counter.value < 100, 7);
+        counter.value
+    }
+
+    public fun touch(at: address) acquires Counter {
+        let value = &mut Counter[at].value;
+        *value = *value;
+    }
+
+    public fun take(at: address): Counter acquires Counter {
+        move_from<Counter>(at)
+    }
+
+    public fun next(choice: Choice): Choice {
+        match (choice) {
+            None => Choice::Some { value: 0, flags: vector[] },
+            Some { value, flags } => Choice::Some { value: value + 1, flags },
+        }
+    }
+
+    public fun is_empty(_empty: Empty): bool { true }
+}
+"#;
+
+fn signer(address: &str) -> p::Value {
+    p::Value::Signer {
+        address: address.to_string(),
+    }
+}
+
+fn nominal(name: &str, variant: Option<&str>, fields: Vec<p::Value>) -> p::Value {
+    p::Value::Nominal {
+        name: format!("0x42::store::{name}"),
+        variant: variant.map(str::to_string),
+        fields,
+    }
+}
+
+fn counter(value: &str) -> p::Value {
+    nominal("Counter", None, vec![integer(64, false, value)])
+}
+
+fn resource(address: &str, name: &str, value: p::Value) -> p::Resource {
+    p::Resource {
+        address: address.to_string(),
+        resource: format!("0x42::store::{name}"),
+        value,
+    }
+}
+
+fn committed(call: p::Call) -> p::Call {
+    p::Call {
+        commit: true,
+        ..call
+    }
+}
+
+fn run_storage(calls: Vec<p::Call>) -> Vec<p::Outcome> {
+    run(&request_of("store.move", STORAGE_SOURCE, calls)).outcomes
+}
+
+fn returned(outcome: &p::Outcome) -> (&[p::Value], &[p::Resource]) {
+    match outcome {
+        p::Outcome::Returned { values, state, .. } => (values, state),
+        other => panic!("expected the call to return, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_call_reports_the_final_state_and_only_a_commit_outlives_it() {
+    let bump = |delta: &str| {
+        call("0x42::store::bump", vec![
+            address("0x7"),
+            integer(64, false, delta),
+        ])
+    };
+    let outcomes = run_storage(vec![
+        committed(call("0x42::store::publish", vec![
+            signer("0x7"),
+            integer(64, false, "1"),
+        ])),
+        bump("10"),
+        committed(bump("20")),
+        // An abort keeps the state it started from, also when it is committed.
+        committed(bump("90")),
+        // A write of the value read is dropped from the write set, and the
+        // resource is still part of the state.
+        call("0x42::store::touch", vec![address("0x7")]),
+        committed(call("0x42::store::take", vec![address("0x7")])),
+        call("0x42::store::take", vec![address("0x7")]),
+    ]);
+    let state = |value: &str| vec![resource("0x7", "Counter", counter(value))];
+    assert_eq!(returned(&outcomes[0]), (&[][..], &state("1")[..]));
+    assert_eq!(
+        returned(&outcomes[1]),
+        (&[integer(64, false, "11")][..], &state("11")[..])
+    );
+    assert_eq!(
+        returned(&outcomes[2]),
+        (&[integer(64, false, "21")][..], &state("21")[..])
+    );
+    assert!(matches!(outcomes[3], p::Outcome::Aborted { code: 7, .. }));
+    assert_eq!(returned(&outcomes[4]), (&[][..], &state("21")[..]));
+    assert_eq!(returned(&outcomes[5]), (&[counter("21")][..], &[][..]));
+    assert!(matches!(&outcomes[6], p::Outcome::Failed { failure, .. }
+        if failure == "InvalidOperation"));
+}
+
+#[test]
+fn nominal_values_round_trip() {
+    let some = |value: &str, flags: Vec<p::Value>| {
+        nominal("Choice", Some("Some"), vec![
+            integer(64, false, value),
+            vector_of(flags),
+        ])
+    };
+    let flag = || vec![p::Value::Bool { value: true }];
+    let outcomes = run_storage(vec![
+        call("0x42::store::publish_more", vec![
+            integer(64, false, "5"),
+            signer("0x8"),
+        ]),
+        call("0x42::store::next", vec![some("5", flag())]),
+        call("0x42::store::next", vec![nominal(
+            "Choice",
+            Some("None"),
+            vec![],
+        )]),
+        call("0x42::store::is_empty", vec![nominal(
+            "Empty",
+            None,
+            vec![],
+        )]),
+        call("0x42::store::next", vec![nominal(
+            "Choice",
+            Some("Other"),
+            vec![],
+        )]),
+    ]);
+    assert_eq!(
+        returned(&outcomes[0]),
+        (
+            &[][..],
+            &[
+                resource("0x8", "Empty", nominal("Empty", None, vec![])),
+                resource(
+                    "0x8",
+                    "Tagged<0x42::store::Counter>",
+                    nominal("Tagged", None, vec![some("5", flag())])
+                ),
+            ][..]
+        )
+    );
+    assert_eq!(returned(&outcomes[1]).0, &[some("6", flag())]);
+    assert_eq!(returned(&outcomes[2]).0, &[some("0", vec![])]);
+    assert_eq!(returned(&outcomes[3]).0, &[p::Value::Bool { value: true }]);
+    assert!(matches!(&outcomes[4], p::Outcome::Error {
+        stage: p::Stage::Abi,
+        ..
+    }));
 }

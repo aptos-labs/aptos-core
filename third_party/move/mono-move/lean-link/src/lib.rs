@@ -32,6 +32,7 @@ compile_error!(
 pub mod engine;
 pub mod marshal;
 pub mod payload;
+mod storage;
 
 use payload::{Outcome, Request, Response, Stage, PAYLOAD_VERSION};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -246,8 +247,7 @@ mod tests {
         let request = r#"{
             "version": 99,
             "compile": {"sources": [], "language": 2},
-            "limits": {"gas": 1000},
-            "calls": [{"function": "0x1::m::f", "args": []}]
+            "calls": [{"function": "0x1::m::f", "args": [], "limits": {"gas": 1000}}]
         }"#;
         let bytes = run_bytes(request.as_bytes());
         let response: Response = serde_json::from_slice(&bytes).expect("valid response");
