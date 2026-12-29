@@ -486,9 +486,11 @@ async fn create_proposal(
 
 /// The transaction executing one step of a proposal.
 fn execution_payload(bytecode: Vec<u8>, proposal_id: u64) -> TransactionPayload {
-    TransactionPayload::Script(Script::new(bytecode, vec![], vec![
-        TransactionArgument::U64(proposal_id),
-    ]))
+    TransactionPayload::Script(Script::new(
+        bytecode,
+        vec![],
+        vec![TransactionArgument::U64(proposal_id)],
+    ))
 }
 
 /// Retrieve the Metadata from the given URL
@@ -786,6 +788,7 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     async fn execute(mut self) -> CliTypedResult<Vec<TransactionSummary>> {
         // The vote option is a group, so only one of yes and no must be true.
         let vote = self.args.yes;
+        self.args.txn_options.sender_address()?;
 
         let client: &Client = &self
             .args

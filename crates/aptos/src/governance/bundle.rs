@@ -150,7 +150,7 @@ impl CliCommand<ProposalSubmissionSummary> for ProposeBundle {
 
         let pool_address = self.pool_address_args.pool_address;
         let client = self.txn_options.rest_client()?;
-        let (_, sender) = self.txn_options.get_public_key_and_address()?;
+        let sender = self.txn_options.sender_address()?;
         let pool = proposer_pool(&client, pool_address).await?;
         let enabled_partial_governance_voting = match pool {
             ProposerPool::Stake(_) => None,

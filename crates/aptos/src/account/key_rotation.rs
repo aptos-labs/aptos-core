@@ -142,6 +142,29 @@ impl CliCommand<RotateSummary> for RotateKey {
     }
 
     async fn execute(self) -> CliTypedResult<RotateSummary> {
+        if self.txn_options.local
+            || self.txn_options.benchmark
+            || self.txn_options.profile_gas
+            || self.txn_options.session.is_some()
+        {
+            return Err(CliError::CommandArgumentError("rotate-key does not support local simulation, benchmarking, gas profiling, or sessions".into()));
+        }
+        // Rotation has scheme-specific proof and persistence rules. The generic
+        // signer being able to transact does not imply that it can rotate safely.
+        match CliConfig::load_profile(
+            self.txn_options.profile_options.profile_name(),
+            ConfigSearchMode::CurrentDirAndParents,
+        ) {
+            Ok(Some(profile)) if profile.authentication.is_some() => {
+                return Err(CliError::CommandArgumentError(
+                    "rotate-key does not support explicit authentication profiles yet".into(),
+                ))
+            },
+            Ok(_) => {},
+            Err(CliError::ConfigNotFoundError(_))
+                if self.txn_options.private_key_options.has_key_or_file() => {},
+            Err(err) => return Err(err),
+        }
         // Verify profile name before executing rotation operation, to avoid erroring out in a
         // manner that results in corrupted config state.
         self.check_new_profile_name()?;

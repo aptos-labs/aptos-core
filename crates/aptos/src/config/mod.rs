@@ -12,7 +12,7 @@ use crate::{
     genesis::git::{from_yaml, to_yaml},
     Tool,
 };
-use aptos_cli_common::generate_cli_completions;
+use aptos_cli_common::{generate_cli_completions, UpgradeProfiles};
 use async_trait::async_trait;
 use clap::{Parser, ValueEnum};
 use clap_complete::Shell;
@@ -29,6 +29,7 @@ pub enum ConfigTool {
     ShowGlobalConfig(ShowGlobalConfig),
     SetGlobalConfig(SetGlobalConfig),
     ShowProfiles(ShowProfiles),
+    UpgradeProfiles(UpgradeProfiles),
     ShowPrivateKey(ShowPrivateKey),
     RenameProfile(RenameProfile),
     DeleteProfile(DeleteProfile),
@@ -44,6 +45,7 @@ impl ConfigTool {
             ConfigTool::ShowGlobalConfig(tool) => tool.execute_serialized().await,
             ConfigTool::ShowPrivateKey(tool) => tool.execute_serialized().await,
             ConfigTool::ShowProfiles(tool) => tool.execute_serialized().await,
+            ConfigTool::UpgradeProfiles(tool) => tool.execute_serialized().await,
         }
     }
 }
@@ -137,6 +139,11 @@ impl CliCommand<String> for ShowPrivateKey {
 
         if let Some(profiles) = &config.profiles {
             if let Some(profile) = profiles.get(&self.profile.clone()) {
+                if profile.authentication.is_some() {
+                    return Err(CliError::CommandArgumentError(
+                        "show-private-key only exports legacy profiles; explicit signer export is not supported".into(),
+                    ));
+                }
                 if let Some(private_key) = &profile.private_key {
                     Ok(private_key.to_aip_80_string()?)
                 } else {

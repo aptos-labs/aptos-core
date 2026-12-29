@@ -709,6 +709,11 @@ impl RawTransaction {
         self.sender
     }
 
+    /// Return the chain ID encoded in this raw transaction.
+    pub fn chain_id(&self) -> ChainId {
+        self.chain_id
+    }
+
     /// Return the signing message for creating transaction signature.
     pub fn signing_message(&self) -> Result<Vec<u8>, CryptoMaterialError> {
         signing_message(self)

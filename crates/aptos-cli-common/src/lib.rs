@@ -7,7 +7,9 @@
 mod account_key;
 mod config;
 mod options;
+mod profile_keys;
 mod profile_signing;
+mod profile_store;
 mod transaction_json;
 mod types;
 mod utils;
@@ -16,6 +18,8 @@ mod utils;
 pub use account_key::*;
 pub use config::*;
 pub use options::*;
+pub use profile_keys::{ProfilePrivateKey, ProfilePublicKey};
+pub use profile_signing::SigningPlan;
 pub use transaction_json::*;
 pub use types::*;
 pub use utils::*;

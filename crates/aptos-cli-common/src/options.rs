@@ -6,7 +6,7 @@
 
 use crate::{
     AccountPrivateKey, AccountPublicKey, CliConfig, CliError, CliTypedResult, ConfigSearchMode,
-    Network, ProfileConfig, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
+    Network, ProfileConfig, SigningPlan, DEFAULT_EXPIRATION_SECS, DEFAULT_PROFILE,
 };
 use aptos_crypto::{
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey},
@@ -37,10 +37,14 @@ pub enum ReplayProtectionType {
 
 impl Display for ReplayProtectionType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", match self {
-            ReplayProtectionType::Nonce => "nonce",
-            ReplayProtectionType::Seqnum => "seqnum",
-        })
+        write!(
+            f,
+            "{}",
+            match self {
+                ReplayProtectionType::Nonce => "nonce",
+                ReplayProtectionType::Seqnum => "seqnum",
+            }
+        )
     }
 }
 
@@ -62,16 +66,7 @@ pub struct ProfileOptions {
 
 impl ProfileOptions {
     pub fn account_address(&self) -> CliTypedResult<AccountAddress> {
-        let profile = self.profile()?;
-        if let Some(account) = profile.account {
-            return Ok(account);
-        }
-
-        Err(CliError::ConfigNotFoundError(
-            self.profile
-                .clone()
-                .unwrap_or_else(|| DEFAULT_PROFILE.to_string()),
-        ))
+        self.profile()?.resolved_address()
     }
 
     pub fn derivation_path(&self) -> CliTypedResult<Option<String>> {
@@ -81,6 +76,11 @@ impl ProfileOptions {
 
     pub fn public_key(&self) -> CliTypedResult<Ed25519PublicKey> {
         let profile = self.profile()?;
+        if profile.authentication.is_some() {
+            return Err(CliError::CommandArgumentError(
+                "this command requires a legacy Ed25519 public key; use an explicit key or authentication key if supported".into(),
+            ));
+        }
         if let Some(public_key) = profile.public_key {
             return public_key.try_into_ed25519("This command");
         }
@@ -410,6 +410,56 @@ pub struct PrivateKeyInputOptions {
 
 impl ParseEd25519PrivateKey for PrivateKeyInputOptions {}
 
+/// The profile (and its endpoints) loaded once for a transaction command.
+pub struct ResolvedAccount {
+    profile: ProfileConfig,
+    address: AccountAddress,
+}
+
+impl ResolvedAccount {
+    pub fn address(&self) -> AccountAddress {
+        self.address
+    }
+    pub fn signing_plan(&self) -> CliTypedResult<SigningPlan<'_>> {
+        self.profile.signing_plan(self.address)
+    }
+    pub fn rest_client(&self, options: &RestOptions) -> CliTypedResult<Client> {
+        let url = options.url.clone().map(Ok).unwrap_or_else(|| {
+            let url = self.profile.rest_url.as_deref().ok_or_else(|| {
+                CliError::CommandArgumentError(
+                    "No rest url given; use --url or a profile with rest_url".into(),
+                )
+            })?;
+            reqwest::Url::parse(url)
+                .map_err(|err| CliError::UnableToParse("Rest URL", err.to_string()))
+        })?;
+        options.client_from_url(url)
+    }
+    pub fn network(&self, options: &RestOptions) -> Option<Network> {
+        if options.url.is_none() {
+            if let Some(network) = self.profile.network {
+                return Some(network);
+            }
+        }
+        let url = options
+            .url
+            .as_ref()
+            .map(|url| url.as_str())
+            .or(self.profile.rest_url.as_deref())?;
+        if url.contains("mainnet") {
+            Some(Network::Mainnet)
+        } else if url.contains("testnet") {
+            Some(Network::Testnet)
+        } else if url.contains("devnet") {
+            Some(Network::Devnet)
+        } else if url.contains("localhost") || url.contains("127.0.0.1") {
+            Some(Network::Local)
+        } else {
+            None
+        }
+    }
+}
+
 impl PrivateKeyInputOptions {
     pub fn from_private_key(private_key: &Ed25519PrivateKey) -> CliTypedResult<Self> {
         Ok(PrivateKeyInputOptions {
@@ -442,6 +492,80 @@ impl PrivateKeyInputOptions {
 
     pub fn has_key_or_file(&self) -> bool {
         self.private_key.is_some() || self.private_key_file.is_some()
+    }
+
+    /// Resolve address, authentication, and signing material from one profile snapshot.
+    /// CLI key overrides keep their legacy semantics; an explicitly named modern
+    /// profile cannot be silently downgraded to a different key or sender.
+    pub fn resolve_account(
+        &self,
+        encoding: EncodingType,
+        profile_options: &ProfileOptions,
+        sender: Option<AccountAddress>,
+        allow_missing_profile: bool,
+    ) -> CliTypedResult<ResolvedAccount> {
+        let cli_key = self.extract_private_key_cli(encoding)?;
+        // Explicit raw key plus explicit endpoint or session is self-contained.
+        // Historically these flags worked without an initialized profile.
+        let independent = cli_key.is_some() && allow_missing_profile;
+        let profile = match CliConfig::load(ConfigSearchMode::CurrentDirAndParents) {
+            Ok(mut config) => {
+                let name = profile_options.profile_name().unwrap_or(DEFAULT_PROFILE);
+                let selected = config.remove_profile(name);
+                if selected.is_none() && profile_options.profile_name().is_some() && !independent {
+                    return Err(CliError::CommandArgumentError(format!(
+                        "Profile {name} not found"
+                    )));
+                }
+                selected
+            },
+            Err(CliError::ConfigNotFoundError(_)) if independent => None,
+            Err(err) => return Err(err),
+        };
+        Self::resolve_loaded_account(
+            cli_key,
+            profile,
+            profile_options.profile_name().is_some(),
+            sender,
+        )
+    }
+
+    fn resolve_loaded_account(
+        cli_key: Option<AccountPrivateKey>,
+        profile: Option<ProfileConfig>,
+        explicitly_named: bool,
+        sender: Option<AccountAddress>,
+    ) -> CliTypedResult<ResolvedAccount> {
+        let mut profile = profile.unwrap_or_default();
+        let address = if let Some(key) = cli_key {
+            if explicitly_named && profile.authentication.is_some() {
+                return Err(CliError::CommandArgumentError(
+                    "cannot combine a private-key override with explicit profile authentication"
+                        .into(),
+                ));
+            }
+            let public_key = key.public_key();
+            let address = sender.unwrap_or_else(|| public_key.account_address());
+            // Preserve endpoints/settings of the selected profile, not its unrelated identity.
+            profile.account = Some(address);
+            profile.authentication = None;
+            profile.signers.clear();
+            profile.derivation_path = None;
+            profile.public_key = Some(public_key);
+            profile.private_key = Some(key);
+            address
+        } else {
+            if profile.authentication.is_some() && sender.is_some() && sender != profile.account {
+                return Err(CliError::CommandArgumentError(
+                    "sender does not match the explicit profile account".into(),
+                ));
+            }
+            match sender {
+                Some(address) => address,
+                None => profile.resolved_address()?,
+            }
+        };
+        Ok(ResolvedAccount { profile, address })
     }
 
     /// Extract public key from CLI args with fallback to config
@@ -488,42 +612,20 @@ impl PrivateKeyInputOptions {
         }
     }
 
-    /// Extract address
+    /// Extract an address without requiring a locally held signing key.
     pub fn extract_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
     ) -> CliTypedResult<AccountAddress> {
-        // Order of operations
-        // 1. CLI inputs
-        // 2. Profile
-        // 3. Derived
         if let Some(address) = maybe_address {
             return Ok(address);
         }
-
-        if let Some(private_key) = self.extract_private_key_cli(encoding)? {
-            // If we use the CLI inputs, then we should derive or use the address from the input
-            let address = private_key.public_key().account_address();
-            Ok(address)
-        } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
-            profile.profile_name(),
-            ConfigSearchMode::CurrentDirAndParents,
-        )?
-        .map(|p| (p.public_key, p.account))
-        {
-            if let Some(address) = maybe_config_address {
-                Ok(address)
-            } else {
-                let address = public_key.account_address();
-                Ok(address)
-            }
-        } else {
-            Err(CliError::CommandArgumentError(
-                "One of ['--private-key', '--private-key-file'], or ['public_key'] must present in profile".to_string(),
-            ))
+        if let Some(key) = self.extract_private_key_cli(encoding)? {
+            return Ok(key.public_key().account_address());
         }
+        profile.profile()?.resolved_address()
     }
 
     /// Extract private key from CLI args with fallback to config
@@ -776,7 +878,10 @@ impl RestOptions {
     }
 
     pub fn client(&self, profile: &ProfileOptions) -> CliTypedResult<Client> {
-        let mut client = Client::builder(AptosBaseUrl::Custom(self.url(profile)?))
+        self.client_from_url(self.url(profile)?)
+    }
+    fn client_from_url(&self, url: reqwest::Url) -> CliTypedResult<Client> {
+        let mut client = Client::builder(AptosBaseUrl::Custom(url))
             .timeout(Duration::from_secs(self.connection_timeout_secs))
             .header(aptos_api_types::X_APTOS_CLIENT, X_APTOS_CLIENT_VALUE)?;
         if let Some(node_api_key) = &self.node_api_key {
@@ -813,22 +918,11 @@ impl FromStr for AccountAddressWrapper {
 /// Loads an account arg and allows for naming based on profiles
 pub fn load_account_arg(str: &str) -> Result<AccountAddress, CliError> {
     if let Ok(account_address) = AccountAddress::from_str(str) {
-        Ok(account_address)
-    } else if let Some(Some(account_address)) =
-        CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
-            .map(|p| p.account)
-    {
-        Ok(account_address)
-    } else if let Some(Some(private_key)) =
-        CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
-            .map(|p| p.private_key)
-    {
-        Ok(private_key.public_key().account_address())
-    } else {
-        Err(CliError::CommandArgumentError(
-            "'--account' or '--profile' after using aptos init must be provided".to_string(),
-        ))
+        return Ok(account_address);
     }
+    CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
+        .ok_or_else(|| CliError::CommandArgumentError("account profile not found".into()))?
+        .resolved_address()
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -855,29 +949,9 @@ impl FromStr for MoveManifestAccountWrapper {
 pub fn load_manifest_account_arg(str: &str) -> Result<Option<AccountAddress>, CliError> {
     if str == "_" {
         Ok(None)
-    } else if let Ok(account_address) = AccountAddress::from_str(str) {
-        Ok(Some(account_address))
-    } else if let Some(account_address) =
-        CliConfig::load_profile(Some(str), ConfigSearchMode::CurrentDirAndParents)?
-            .and_then(profile_account_address)
-    {
-        Ok(Some(account_address))
     } else {
-        Err(CliError::CommandArgumentError(
-            "Invalid Move manifest account address".to_string(),
-        ))
+        load_account_arg(str).map(Some)
     }
-}
-
-/// The address of a profile's account: its saved `account`, which stays the account's address
-/// after a key rotation, or else the address derived from its private key, as in
-/// [`load_account_arg`].
-fn profile_account_address(profile: ProfileConfig) -> Option<AccountAddress> {
-    profile.account.or_else(|| {
-        profile
-            .private_key
-            .map(|private_key| private_key.public_key().account_address())
-    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1086,26 +1160,24 @@ impl TransactionOptions {
         self.rest_options.client(&self.profile_options)
     }
 
+    pub fn resolve_account(&self) -> CliTypedResult<ResolvedAccount> {
+        self.private_key_options.resolve_account(
+            self.encoding_options.encoding,
+            &self.profile_options,
+            self.sender_account,
+            self.rest_options.url.is_some() || self.session.is_some(),
+        )
+    }
+
+    /// Legacy classification retained for callers; transaction commands use SigningPlan.
     pub fn get_transaction_account_type(&self) -> CliTypedResult<AccountType> {
-        if self.private_key_options.private_key.is_some()
-            || self.private_key_options.private_key_file.is_some()
-        {
-            Ok(AccountType::Local)
-        } else if let Some(profile) = CliConfig::load_profile(
-            self.profile_options.profile_name(),
-            ConfigSearchMode::CurrentDirAndParents,
-        )? {
-            if profile.private_key.is_some() {
-                Ok(AccountType::Local)
-            } else {
-                Ok(AccountType::HardwareWallet)
-            }
+        let account = self.resolve_account()?;
+        let plan = account.signing_plan()?;
+        Ok(if plan.legacy_ledger().is_some() {
+            AccountType::HardwareWallet
         } else {
-            Err(CliError::CommandArgumentError(
-                "One of ['--private-key', '--private-key-file'] or profile must be used"
-                    .to_string(),
-            ))
-        }
+            AccountType::Local
+        })
     }
 
     /// Retrieves the private key and the associated address
@@ -1127,7 +1199,10 @@ impl TransactionOptions {
     }
 
     pub fn sender_address(&self) -> CliTypedResult<AccountAddress> {
-        Ok(self.get_key_and_address()?.1)
+        // Preflight reads and construction must use the same sender selection as submission.
+        // In particular, an explicit profile must reject conflicting overrides before a
+        // command can silently return success from an empty pool lookup.
+        Ok(self.resolve_account()?.address())
     }
 
     pub fn get_public_key(&self) -> CliTypedResult<Ed25519PublicKey> {
@@ -1213,18 +1288,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            profile_account_address(profile(Some(rotated), Some(private_key()))),
+            profile(Some(rotated), Some(private_key()))
+                .resolved_address()
+                .ok(),
             Some(rotated)
         );
         assert_eq!(
-            profile_account_address(profile(None, Some(private_key()))),
+            profile(None, Some(private_key())).resolved_address().ok(),
             Some(derived)
         );
         assert_eq!(
-            profile_account_address(profile(Some(rotated), None)),
+            profile(Some(rotated), None).resolved_address().ok(),
             Some(rotated)
         );
-        assert_eq!(profile_account_address(profile(None, None)), None);
+        assert_eq!(profile(None, None).resolved_address().ok(), None);
     }
 
     #[cfg(unix)]
@@ -1253,5 +1330,311 @@ mod tests {
             .unwrap();
         assert_eq!(mode(path), 0o600);
         assert_eq!(std::fs::read(path).unwrap(), b"second");
+    }
+}
+
+// Subprocess fixtures isolate HOME; Windows uses an OS-known profile folder.
+#[cfg(all(test, unix))]
+mod resolved_account_tests {
+    use super::*;
+    use aptos_types::{
+        chain_id::ChainId,
+        transaction::{RawTransaction, Script},
+    };
+    use std::{fs, process::Command};
+
+    fn fixture_transaction(address: AccountAddress) -> RawTransaction {
+        RawTransaction::new_script(
+            address,
+            0,
+            Script::new(vec![], vec![], vec![]),
+            1000,
+            100,
+            1_000_000,
+            ChainId::test(),
+        )
+    }
+
+    #[test]
+    fn command_options_before_and_after_upgrade() {
+        // Never change the test runner's CWD/HOME; these are global to all tests.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let work = root.path().join("work");
+        fs::create_dir_all(work.join(".aptos")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let mut fixture: CliConfig =
+            serde_yaml::from_str(include_str!("account_key/tests/profile_examples.yaml")).unwrap();
+        let mut cfg = CliConfig::default();
+        let mut legacy = fixture.remove_profile("legacy_ed25519").unwrap();
+        legacy.account = Some(AccountAddress::from_str("0x1234").unwrap());
+        legacy.rest_url = Some("https://example.invalid/v1".into());
+        cfg.profiles
+            .as_mut()
+            .unwrap()
+            .insert("audit_rotated".into(), legacy);
+        let ledger = ProfileConfig {
+            account: Some(AccountAddress::from_str("0x55").unwrap()),
+            public_key: cfg.profiles.as_ref().unwrap()["audit_rotated"]
+                .public_key
+                .clone(),
+            derivation_path: Some("m/44'/637'/0'/0'/0'".into()),
+            ..ProfileConfig::default()
+        };
+        cfg.profiles
+            .as_mut()
+            .unwrap()
+            .insert("audit_ledger".into(), ledger);
+        fs::write(
+            work.join(".aptos/config.yaml"),
+            serde_yaml::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "options::resolved_account_tests::command_options_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn direct_key_and_url_without_config() {
+        let root = tempfile::tempdir().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "options::resolved_account_tests::direct_key_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess helper; run by direct_key_and_url_without_config"]
+    fn direct_key_child() {
+        for extra in [vec![], vec!["--profile", "missing"]] {
+            let mut args = vec![
+                "txn",
+                "--private-key",
+                "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "--url",
+                "https://example.invalid/v1",
+            ];
+            args.extend(extra);
+            let options = TransactionOptions::try_parse_from(args).unwrap();
+            let account = options.resolve_account().unwrap();
+            let signer = account.signing_plan().unwrap();
+            assert_eq!(
+                account.address(),
+                signer.authentication_key().account_address()
+            );
+            assert!(signer
+                .sign_raw_transaction(fixture_transaction(account.address()))
+                .unwrap()
+                .verify_signature()
+                .is_ok());
+            assert_eq!(
+                account
+                    .rest_client(&options.rest_options)
+                    .unwrap()
+                    .build_path("ledger_info")
+                    .unwrap()
+                    .host_str(),
+                Some("example.invalid")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess helper; run by command_options_before_and_after_upgrade"]
+    fn command_options_child() {
+        let options =
+            TransactionOptions::try_parse_from(["txn", "--profile", "audit_rotated"]).unwrap();
+        let expected = AccountAddress::from_str("0x1234").unwrap();
+        let check_legacy = || {
+            assert_eq!(options.sender_address().unwrap(), expected);
+            assert_eq!(load_account_arg("audit_rotated").unwrap(), expected);
+            assert_eq!(
+                load_manifest_account_arg("audit_rotated").unwrap(),
+                Some(expected)
+            );
+            assert_eq!(load_manifest_account_arg("_").unwrap(), None);
+            let resolved = options.resolve_account().unwrap();
+            assert_eq!(resolved.address(), expected);
+            assert_eq!(
+                resolved
+                    .rest_client(&options.rest_options)
+                    .unwrap()
+                    .build_path("ledger_info")
+                    .unwrap()
+                    .host_str(),
+                Some("example.invalid")
+            );
+            let signer = resolved.signing_plan().unwrap();
+            let auth = signer.authentication_key();
+            assert!(signer.legacy_ledger().is_none());
+            assert!(signer
+                .sign_raw_transaction(fixture_transaction(expected))
+                .unwrap()
+                .verify_signature()
+                .is_ok());
+            assert_eq!(options.get_key_and_address().unwrap().1, expected);
+            assert_eq!(options.get_public_key_and_address().unwrap().1, expected);
+            let ledger_options =
+                TransactionOptions::try_parse_from(["txn", "--profile", "audit_ledger"]).unwrap();
+            let ledger = ledger_options.resolve_account().unwrap();
+            let ledger_plan = ledger.signing_plan().unwrap();
+            assert_eq!(
+                ledger_plan.legacy_ledger().unwrap().1,
+                "m/44'/637'/0'/0'/0'"
+            );
+            assert!(ledger_plan.require_local_signers().is_err());
+            assert!(ledger_plan
+                .simulation_transaction(fixture_transaction(ledger.address()))
+                .is_ok());
+            assert!(matches!(
+                ledger_options.get_transaction_account_type().unwrap(),
+                AccountType::HardwareWallet
+            ));
+            auth
+        };
+        let auth_before = check_legacy();
+        assert!(CliConfig::upgrade_profiles(ConfigSearchMode::CurrentDirAndParents).unwrap());
+        assert_eq!(check_legacy(), auth_before);
+        let mut cfg = CliConfig::load(ConfigSearchMode::CurrentDirAndParents).unwrap();
+        let mut fixture: CliConfig =
+            serde_yaml::from_str(include_str!("account_key/tests/profile_examples.yaml")).unwrap();
+        for name in [
+            "ed25519",
+            "single_key",
+            "multi_ed25519",
+            "multi_ed_partial",
+            "keyless_watch_only",
+        ] {
+            let mut profile = fixture.remove_profile(name).unwrap();
+            profile.rest_url = Some("https://explicit.example.invalid/v1".into());
+            cfg.profiles
+                .as_mut()
+                .unwrap()
+                .insert(format!("audit_{name}"), profile);
+        }
+        cfg.save().unwrap();
+        for name in [
+            "audit_ed25519",
+            "audit_single_key",
+            "audit_multi_ed25519",
+            "audit_multi_ed_partial",
+            "audit_keyless_watch_only",
+        ] {
+            let options = TransactionOptions::try_parse_from(["txn", "--profile", name]).unwrap();
+            let address = options.sender_address().unwrap();
+            assert_eq!(load_manifest_account_arg(name).unwrap(), Some(address));
+            let resolved = options.resolve_account().unwrap();
+            assert_eq!(resolved.address(), address);
+            assert_eq!(
+                resolved
+                    .rest_client(&options.rest_options)
+                    .unwrap()
+                    .build_path("ledger_info")
+                    .unwrap()
+                    .host_str(),
+                Some("explicit.example.invalid")
+            );
+            if ["audit_multi_ed_partial", "audit_keyless_watch_only"].contains(&name) {
+                assert!(resolved.signing_plan().is_err());
+            } else {
+                let signer = resolved.signing_plan().unwrap();
+                let simulation = signer
+                    .simulation_transaction(fixture_transaction(address))
+                    .unwrap();
+                let signed = signer
+                    .sign_raw_transaction(fixture_transaction(address))
+                    .unwrap();
+                assert!(signed.verify_signature().is_ok());
+                assert!(simulation.verify_signature().is_err());
+                assert_eq!(
+                    simulation.authenticator_ref().sender().authentication_key(),
+                    signed.authenticator_ref().sender().authentication_key()
+                );
+                assert!(signer
+                    .check_on_chain_authentication_key(AuthenticationKey::new([0; 32]))
+                    .is_err());
+                assert!(signer
+                    .check_on_chain_authentication_key(signer.authentication_key())
+                    .is_ok());
+            }
+        }
+        let options = TransactionOptions::try_parse_from([
+            "txn",
+            "--profile",
+            "audit_single_key",
+            "--sender-account",
+            "0x1234",
+        ])
+        .unwrap();
+        assert!(options.resolve_account().is_err());
+        assert!(options.sender_address().is_err());
+        let options = TransactionOptions::try_parse_from([
+            "txn",
+            "--profile",
+            "audit_single_key",
+            "--private-key",
+            "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        ])
+        .unwrap();
+        assert!(options.resolve_account().is_err());
+        assert!(options.sender_address().is_err());
+        // Legacy direct key override keeps both CLI sender and URL precedence.
+        let options = TransactionOptions::try_parse_from([
+            "txn",
+            "--profile",
+            "audit_rotated",
+            "--sender-account",
+            "0x88",
+            "--private-key",
+            "ed25519-priv-0x9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "--url",
+            "https://override.example.invalid/v1",
+        ])
+        .unwrap();
+        let resolved = options.resolve_account().unwrap();
+        assert_eq!(options.sender_address().unwrap(), resolved.address());
+        assert_eq!(
+            resolved.address(),
+            AccountAddress::from_str("0x88").unwrap()
+        );
+        assert_eq!(
+            resolved
+                .rest_client(&options.rest_options)
+                .unwrap()
+                .build_path("ledger_info")
+                .unwrap()
+                .host_str(),
+            Some("override.example.invalid")
+        );
     }
 }

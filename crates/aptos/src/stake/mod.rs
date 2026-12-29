@@ -525,10 +525,8 @@ impl CliCommand<TransactionSummary> for CreateStakingContract {
     }
 
     async fn execute(mut self) -> CliTypedResult<TransactionSummary> {
-        let pool_address = default_stake_pool_address(
-            self.txn_options.profile_options.account_address()?,
-            self.operator,
-        );
+        let pool_address =
+            default_stake_pool_address(self.txn_options.sender_address()?, self.operator);
         prompt_yes_with_override(
             &format!(
                 "Creating a new staking contract with pool address 0x{}. Confirm?",

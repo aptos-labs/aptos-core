@@ -66,10 +66,9 @@ pub use aptos_cli_common::{
 };
 use aptos_cli_common::{
     explorer_transaction_link, get_account_with_state, get_auth_key, get_sequence_number,
-    prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction, Network,
+    prompt_yes_with_override, simulate_with_gas_estimation, wait_for_signed_transaction,
 };
 use aptos_global_constants::adjust_gas_headroom;
-use aptos_move_cli::local_account;
 use aptos_rest_client::{aptos_api_types::ViewFunction, Transaction};
 use aptos_sdk::{
     transaction_builder::TransactionFactory,
@@ -117,8 +116,15 @@ pub trait TransactionOptionsExt {
 #[async_trait]
 impl TransactionOptionsExt for TransactionOptions {
     async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction> {
-        let client = self.rest_client()?;
-        let (sender_public_key, sender_address) = self.get_public_key_and_address()?;
+        if self.local || self.benchmark || self.profile_gas || self.session.is_some() {
+            return Err(CliError::CommandArgumentError(
+                "this command does not support local simulation, benchmarking, gas profiling, or sessions; no transaction was submitted".into(),
+            ));
+        }
+        let resolved = self.resolve_account()?;
+        let signer = resolved.signing_plan()?;
+        let sender_address = resolved.address();
+        let client = resolved.rest_client(&self.rest_options)?;
 
         // Ask to confirm price if the gas unit price is estimated above the lowest value when
         // it is automatically estimated
@@ -135,6 +141,7 @@ impl TransactionOptionsExt for TransactionOptions {
 
         // Get sequence number for account
         let (account, state) = get_account_with_state(&client, sender_address).await?;
+        signer.check_on_chain_authentication_key(account.authentication_key)?;
         let sequence_number = account.sequence_number;
 
         // Retrieve local time, and ensure it's within an expected skew of the blockchain
@@ -152,7 +159,6 @@ impl TransactionOptionsExt for TransactionOptions {
         let expiration_time_secs = now + self.gas_options.expiration_secs;
 
         let chain_id = ChainId::new(state.chain_id);
-        // TODO: Check auth key against current private key and provide a better message
 
         let max_gas = if let Some(max_gas) = self.gas_options.max_gas {
             // If the gas unit price was estimated ask, but otherwise you've chosen hwo much you want to spend
@@ -168,6 +174,7 @@ impl TransactionOptionsExt for TransactionOptions {
             let txn_builder = transaction_factory
                 .payload(payload.clone())
                 .sender(sender_address)
+                .auth_key(Some(signer.authentication_key()))
                 .sequence_number(sequence_number)
                 .expiration_timestamp_secs(expiration_time_secs);
 
@@ -181,13 +188,12 @@ impl TransactionOptionsExt for TransactionOptions {
                 txn_builder.build()
             };
 
-            let signed_transaction =
-                sender_public_key.simulation_transaction(unsigned_transaction)?;
+            let signed_transaction = signer.simulation_transaction(unsigned_transaction)?;
 
-            let txns =
-                simulate_with_gas_estimation(&client, &sender_public_key, &signed_transaction)
-                    .await?;
-            let simulated_txn = txns.first().unwrap();
+            let txns = simulate_with_gas_estimation(&client, &signed_transaction).await?;
+            let simulated_txn = txns.first().ok_or_else(|| {
+                CliError::UnexpectedError("Simulation returned no transactions".into())
+            })?;
 
             // Check if the transaction will pass, if it doesn't then fail
             if !simulated_txn.info.success {
@@ -221,40 +227,28 @@ impl TransactionOptionsExt for TransactionOptions {
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
 
-        // Sign it with the appropriate signer
-        let transaction = match self.get_transaction_account_type() {
-            Ok(AccountType::Local) => {
-                let (private_key, _) = self.get_key_and_address()?;
-                let sender_account =
-                    &mut local_account(sender_address, private_key, sequence_number);
-                let mut txn_builder = transaction_factory.payload(payload);
-                if self.replay_protection_type == ReplayProtectionType::Nonce {
-                    let mut rng = rand::thread_rng();
-                    txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
-                };
-                sender_account.sign_with_transaction_builder(txn_builder)
-            },
-            Ok(AccountType::HardwareWallet) => {
-                let sender_account = &mut HardwareWalletAccount::new(
-                    sender_address,
-                    sender_public_key
-                        .clone()
-                        .try_into_ed25519("Hardware wallet signing")?,
-                    self.profile_options
-                        .derivation_path()
-                        .expect("derivative path is missing from profile")
-                        .unwrap(),
-                    HardwareWalletType::Ledger,
-                    sequence_number,
-                );
-                let mut txn_builder = transaction_factory.payload(payload);
-                if self.replay_protection_type == ReplayProtectionType::Nonce {
-                    let mut rng = rand::thread_rng();
-                    txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
-                };
-                sender_account.sign_with_transaction_builder(txn_builder)?
-            },
-            Err(err) => return Err(err),
+        // Reuse the signer selection prepared before simulation.
+        let mut txn_builder = transaction_factory.payload(payload);
+        if self.replay_protection_type == ReplayProtectionType::Nonce {
+            let mut rng = rand::thread_rng();
+            txn_builder = txn_builder.upgrade_payload_with_rng(&mut rng, true, true);
+        }
+        let transaction = if let Some((public_key, derivation_path)) = signer.legacy_ledger() {
+            let mut sender_account = HardwareWalletAccount::new(
+                sender_address,
+                public_key.clone(),
+                derivation_path.to_string(),
+                HardwareWalletType::Ledger,
+                sequence_number,
+            );
+            sender_account.sign_with_transaction_builder(txn_builder)?
+        } else {
+            let raw = txn_builder
+                .sender(sender_address)
+                .sequence_number(sequence_number)
+                .auth_key(Some(signer.authentication_key()))
+                .build();
+            signer.sign_raw_transaction(raw)?
         };
 
         // Submit the transaction, printing out a useful transaction link
@@ -263,34 +257,12 @@ impl TransactionOptionsExt for TransactionOptions {
             .await
             .map_err(|err| CliError::ApiError(err.to_string()))?;
         let transaction_hash = transaction.clone().committed_hash();
-        let network = self.profile_options.profile().ok().and_then(|profile| {
-            if let Some(network) = profile.network {
-                Some(network)
-            } else {
-                // Approximate network from URL
-                match profile.rest_url {
-                    None => None,
-                    Some(url) => {
-                        if url.contains("mainnet") {
-                            Some(Network::Mainnet)
-                        } else if url.contains("testnet") {
-                            Some(Network::Testnet)
-                        } else if url.contains("devnet") {
-                            Some(Network::Devnet)
-                        } else if url.contains("localhost") || url.contains("127.0.0.1") {
-                            Some(Network::Local)
-                        } else {
-                            None
-                        }
-                    },
-                }
-            }
-        });
+        let network = resolved.network(&self.rest_options);
         eprintln!(
             "Transaction submitted: {}",
             explorer_transaction_link(transaction_hash, network)
         );
-        wait_for_signed_transaction(&client, &sender_public_key, &transaction).await
+        wait_for_signed_transaction(&client, &transaction).await
     }
 
     /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an
