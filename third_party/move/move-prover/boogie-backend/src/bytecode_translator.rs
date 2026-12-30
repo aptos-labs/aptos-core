@@ -9622,7 +9622,7 @@ impl FunctionTranslator<'_> {
         let temp_writer = CodeWriter::new(env.internal_loc());
         let mut temp_trans = SpecTranslator::new(&temp_writer, env, self.parent.options);
         temp_trans.share_collected_declarations(&self.parent.spec_translator);
-        temp_trans.translate(&rewritten, inst);
+        temp_trans.translate_ghost_field_initializer_inst(&rewritten, inst);
         let mut result = temp_writer.extract_result();
         if result.ends_with('\n') {
             result.pop();

@@ -16,7 +16,8 @@ use crate::{
         boogie_spec_fun_name, boogie_spec_var_name, boogie_struct_name, boogie_struct_variant_name,
         boogie_type, boogie_type_for_struct_field, boogie_type_suffix, boogie_value_blob,
         boogie_variant_field_update, boogie_well_formed_expr, bv_flag_for_type,
-        compute_evaluator_memory_union, EmittedEntities, MAX_TUPLE_SIZE,
+        compute_evaluator_memory_union, field_bv_flag_global_state, EmittedEntities,
+        MAX_TUPLE_SIZE,
     },
     bytecode_translator::has_native_equality,
     inline_functions::InlineFunctions,
@@ -185,6 +186,11 @@ pub struct SpecTranslator<'env> {
     /// a runtime borrow operation: the inner field path is translated and the
     /// surrounding `in_old_context` flag selects pre- vs post-state.
     in_behavior_pred_arg: RefCell<bool>,
+    /// True while translating a ghost-field initializer (`ghost f: T = e;`).
+    /// Ghost fields are stored as integers in Boogie regardless of how `e` is
+    /// classified; spec-function calls use their declared bv/int instance and
+    /// bv-classified results are converted to int at the boundary.
+    ghost_field_initializer: RefCell<bool>,
 }
 
 /// A struct which contains information about a lifted choice expression (like `some x:int: p(x)`).
@@ -243,6 +249,7 @@ impl<'env> SpecTranslator<'env> {
             declared_mem_names: RefCell::new(BTreeSet::new()),
             value_state_vars: RefCell::new(BTreeMap::new()),
             in_behavior_pred_arg: RefCell::new(false),
+            ghost_field_initializer: RefCell::new(false),
         }
     }
 
@@ -3269,7 +3276,7 @@ impl SpecTranslator<'_> {
             emit!(self.writer, sep);
             if let Some(init) = field.get_init_exp() {
                 let prepared = self.prepare_ghost_init(struct_env, inst, pack_args, init.clone());
-                self.translate_exp(&prepared);
+                self.translate_ghost_field_initializer(&prepared);
             } else {
                 let ty = field.get_type().instantiate(inst);
                 let loc = self.env.get_node_loc(pack_id);
@@ -3287,6 +3294,76 @@ impl SpecTranslator<'_> {
                 );
             }
             *sep = ", ";
+        }
+    }
+
+    /// Whether a spec function's declared result renders as a bitvector.
+    fn spec_fun_result_bv_flag(&self, module_id: ModuleId, fun_id: SpecFunId) -> bool {
+        let global_state = self
+            .env
+            .get_extension::<GlobalNumberOperationState>()
+            .expect("global number operation state");
+        let module_env = self.env.get_module(module_id);
+        let fun = module_env.get_spec_fun(fun_id);
+        global_state
+            .spec_fun_operation_map
+            .get(&(module_id, fun_id))
+            .map(|(_, ret_map)| {
+                bv_flag_for_type(self.env, &ret_map[0], &self.inst(&fun.result_type))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Rendering of a ghost-field initializer's value. Spec-function roots use
+    /// the function's declared result classification so the correct generic
+    /// instance is called.
+    fn ghost_initializer_result_rendering(&self, exp: &Exp) -> (bool, Type) {
+        if let ExpData::Call(id, Operation::SpecFunction(mid, fid, _), _) = exp.as_ref() {
+            let ty = self.get_node_type(*id).skip_reference().clone();
+            return (self.spec_fun_result_bv_flag(*mid, *fid), ty);
+        }
+        if let ExpData::Call(id, Operation::Select(mid, sid, field_id), _) = exp.as_ref() {
+            let struct_env = self.env.get_module(*mid).into_struct(*sid);
+            let field_env = struct_env.get_field(*field_id);
+            let ty = self.get_node_type(*id).skip_reference().clone();
+            let global_state = self
+                .env
+                .get_extension::<GlobalNumberOperationState>()
+                .expect("global number operation state");
+            let bv = field_bv_flag_global_state(&global_state, &field_env, self.env, &ty);
+            return (bv, ty);
+        }
+        self.operand_rendering(exp)
+    }
+
+    /// Translate a ghost-field initializer to an integer-valued Boogie
+    /// expression (ghost fields are stored as `int` in Boogie).
+    pub(crate) fn translate_ghost_field_initializer(&self, exp: &Exp) {
+        let (renders_bv, render_ty) = self.ghost_initializer_result_rendering(exp);
+        *self.ghost_field_initializer.borrow_mut() = true;
+        if renders_bv && render_ty.is_unsigned_int() {
+            let base = boogie_num_type_base(
+                self.env,
+                Some(self.env.get_node_loc(exp.node_id())),
+                &render_ty,
+                false,
+            );
+            emit!(self.writer, "$bv2int.{}(", base);
+            self.translate_exp(exp);
+            emit!(self.writer, ")");
+        } else {
+            self.translate_exp(exp);
+        }
+        *self.ghost_field_initializer.borrow_mut() = false;
+    }
+
+    pub(crate) fn translate_ghost_field_initializer_inst(&self, exp: &Exp, type_inst: &[Type]) {
+        if type_inst.is_empty() {
+            self.translate_ghost_field_initializer(exp);
+        } else {
+            let mut trans = self.clone();
+            type_inst.clone_into(&mut trans.type_inst);
+            trans.translate_ghost_field_initializer(exp);
         }
     }
 
@@ -3357,7 +3434,11 @@ impl SpecTranslator<'_> {
         } else {
             node_id
         };
-        let bv_flag = self.node_bv_flag(flag_node);
+        let bv_flag = if *self.ghost_field_initializer.borrow() {
+            self.spec_fun_result_bv_flag(module_id, fun_id)
+        } else {
+            self.node_bv_flag(flag_node)
+        };
         let name = boogie_spec_fun_name(module_env, fun_id, inst, bv_flag);
         emit!(self.writer, "{}(", name);
         let mut first = true;
