@@ -782,6 +782,18 @@ module aptos_framework::big_ordered_map {
                 invariant spec_iter_valid(iter, self);
                 invariant spec_len(self) == spec_len(old(self));
                 invariant !(iter is IteratorPtr::End<K>) ==> spec_contains_key(self, iter.key);
+                // The key set never changes, entries at or after the cursor still hold their
+                // original values, and `f` did not abort on any entry before the cursor.
+                // Only for callers which set `pragma inline_opt_in_invariants`.
+                invariant [opt_in] forall k: K: spec_contains_key(self, k) == spec_contains_key(old(self), k);
+                invariant [opt_in] forall k: K where spec_contains_key(self, k)
+                    && !(iter is IteratorPtr::End<K>)
+                    && spec_rank(self, k) >= spec_rank(self, iter.key):
+                    spec_get(self, k) == spec_get(old(self), k);
+                invariant [opt_in] forall k: K where spec_contains_key(self, k)
+                    && ((iter is IteratorPtr::End<K>)
+                        || spec_rank(self, k) < spec_rank(self, iter.key)):
+                    !aborts_of<f>(k, spec_get(old(self), k));
             };
             !iter.iter_is_end(self)
         }) {

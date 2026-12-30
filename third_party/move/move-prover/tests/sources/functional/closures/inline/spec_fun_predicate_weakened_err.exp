@@ -1,0 +1,30 @@
+Move prover returns: exiting with compilation errors
+error: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `count`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect
+   ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened_err.move:8:49
+   │
+ 8 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+   │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   ·
+32 │         each_assert(v, |x| { assert!(*x != 3, 7); count = count + 1; });
+   │                        ----------------------------------------------- lambda argument
+
+warning: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `total`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect; the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
+   ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened_err.move:8:49
+   │
+ 8 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+   │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   ·
+46 │             invariant !any_abort(f, v, i); // warning
+   │                        ------------------ this loop invariant condition is dropped
+   ·
+55 │         each_both(v, |x| { assert!(*x != 3, 7); total = total + 1; });
+   │                      ----------------------------------------------- lambda argument
+
+error: `aborts_of` cannot constrain a lambda which writes the captured variable(s) `total`: the captures' values at an application are not expressible; use `folds_of` in a loop invariant to constrain the cumulative effect
+   ┌─ tests/sources/functional/closures/inline/spec_fun_predicate_weakened_err.move:8:49
+   │
+ 8 │         end > 0 && (any_abort(f, v, end - 1) || aborts_of<f>(v[end - 1]))
+   │                                                 ^^^^^^^^^^^^^^^^^^^^^^^^
+   ·
+55 │         each_both(v, |x| { assert!(*x != 3, 7); total = total + 1; });
+   │                      ----------------------------------------------- lambda argument

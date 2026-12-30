@@ -93,8 +93,30 @@ than dishonestly claiming `true` (the callee preconditions themselves are still
 checked at their call sites within the beta-reduced expansion). Derivation
 fails for bodies with loops (no invariants are available), escaping lambda
 values, or writes through references of the enclosing scope. In a loop
-invariant, underivable `ensures_of` warns and weakens the complete invariant
-condition to `true`; other predicates report the "add a spec block" error. On
+invariant, an underivable predicate warns and weakens the complete invariant
+condition to `true`. In other contexts it reports the "add a spec block" error.
+
+Three points of the derivation concern named functions which a lambda calls.
+After a branch of which a path returns (`if (c) { return }; rest`), the rest
+runs only if the branch was not taken: the conditions recorded for it carry
+the negated branch condition (`Frame::live`). A call of an inline function is
+evaluated on the function's body with the parameters bound to the arguments,
+because the body of a named function is analyzed before the inliner has
+written the expanded bodies back. Where the abort condition of a called
+function is neither stated exactly by its specification nor derivable (for
+example the body binds a field of a `&mut` value in a `match` or a `let`
+pattern, or has a loop), the derived condition keeps an `aborts_of` over that
+function, which the backend declares without a definition and which nothing
+relates to the direct call. A loop invariant with such a predicate cannot be
+proved, so its condition is dropped with a warning which names the function
+(`aborts_not_derived_target`).
+
+A predicate in the body of a specialized spec function which cannot be
+resolved for the lambda does not report its errors at once. The specialization
+gets no body and the errors are withheld (`withheld_unresolved_spec_fun`). A
+call of it, direct or through other spec functions, in a loop invariant drops
+the top-level condition of the invariant which holds the call, and the errors
+are given as warnings. Any other call reports them as errors. On
 any such failure the predicate is first left intact over the resolved lambda,
 which keeps the expression well-typed (a constant would not be, for
 `result_of` over a non-bool lambda); the enclosing inliner then performs the
@@ -393,8 +415,10 @@ capture count is bounded by the Boogie tuple maximum (8).
 lambda, `ensures_of` resolves by *dropping* the derived conjuncts that
 mention a capture — a sound weakening; the capture facts are `folds_of`
 material (a generic point-wise `ensures_of` invariant therefore stays
-applicable). `aborts_of` errors, pointing to `folds_of`: the captures' values
-at a given application are not expressible point-wise. `result_of` accepts a
+applicable). `aborts_of` cannot be resolved: the captures' values at a given
+application are not expressible point-wise. In a loop invariant the condition
+which contains it is weakened to `true` with a warning. Elsewhere it is an
+error pointing to `folds_of`. `result_of` accepts a
 derived result which is independent of every mutated capture; it errors when
 the result reads a mutated capture (or cannot be derived), because that value
 depends on the capture's unnameable per-application pre-state. `unchanged_of`

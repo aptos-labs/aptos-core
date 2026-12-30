@@ -413,12 +413,14 @@ A number of pragmas control general behavior of verification. Those are listed i
 | `verify_duration_estimate` | Sets an estimate (in seconds) for how long the verification of a function takes. If the configured `timeout` is less than this value, verification will be skipped.        |
 | `seed`                     | Sets a random seed for a function or module. Overrides the seed provided by command-line flags.                                                                            |
 | `split_vcs_by_assert`      | With the Boogie backend, checks each condition of a function or lemma on its own, with the timeout applying to each. With `--lean`, the prover does not split, but checks the value and placement. See [Checking Conditions One at a Time](spec-proofs.md#checking-conditions-one-at-a-time). |
+| `inline_opt_in_invariants` | Turns on the loop invariants marked `[opt_in]` in the inline functions which are expanded into the function. See [Opt-In Loop Invariants](spec-compositional.md#opt-in-loop-invariants). |
 
 The following properties control general behavior of verification:
 
 | Name            | Description                                          |
 | --------------- | ---------------------------------------------------- |
 | `[deactivated]` | Excludes the associated condition from verification. |
+| `[opt_in]`      | On a loop invariant in the body of an inline function: the invariant is part of the loop only in a function which sets `pragma inline_opt_in_invariants`. See [Opt-In Loop Invariants](spec-compositional.md#opt-in-loop-invariants). |
 
 ## Pre and post state
 

@@ -30,8 +30,8 @@ use crate::{
     pragmas::{
         is_pragma_valid_for_block, is_property_valid_for_condition, valid_pragmas_for_block,
         CONDITION_DEACTIVATED_PROP, CONDITION_EXPORT_PROP, CONDITION_INJECTED_PROP,
-        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, INTRINSIC_PRAGMA, SPLIT_VCS_BY_ASSERT_PRAGMA,
-        WEIGHT_PROP,
+        CONDITION_OPT_IN_PROP, INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+        INLINE_OPT_IN_INVARIANTS_PRAGMA, INTRINSIC_PRAGMA, SPLIT_VCS_BY_ASSERT_PRAGMA, WEIGHT_PROP,
     },
     symbol::{Symbol, SymbolPool},
     ty::{
@@ -1353,6 +1353,10 @@ impl ModuleBuilder<'_, '_> {
         spec_block: &EA::SpecBlock,
         context: SpecBlockContext,
     ) {
+        let in_inline_fun = context
+            .name()
+            .and_then(|name| self.parent.fun_table.get(name))
+            .is_some_and(|entry| entry.kind == FunctionKind::Inline);
         for member in &spec_block.value.members {
             let loc = &self.parent.env.to_loc(&member.loc);
             match &member.value {
@@ -1366,6 +1370,12 @@ impl ModuleBuilder<'_, '_> {
                         let properties = self.translate_properties(properties, &|_, _, prop| {
                             if !is_property_valid_for_condition(&kind, prop) {
                                 Some((loc.clone(), vec![]))
+                            } else if prop == CONDITION_OPT_IN_PROP && !in_inline_fun {
+                                Some((loc.clone(), vec![format!(
+                                    "`{}` is only valid on a loop invariant in the body \
+                                     of an inline function",
+                                    CONDITION_OPT_IN_PROP
+                                )]))
                             } else {
                                 None
                             }
@@ -2944,7 +2954,9 @@ impl ModuleBuilder<'_, '_> {
             },
         };
         if (prop_str == SPLIT_VCS_BY_ASSERT_PRAGMA
-            || prop_str == INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA)
+            || prop_str == INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA
+            || prop_str == INLINE_OPT_IN_INVARIANTS_PRAGMA
+            || prop_str == CONDITION_OPT_IN_PROP)
             && !matches!(value, PropertyValue::Value(Value::Bool(_)))
         {
             self.parent.error(

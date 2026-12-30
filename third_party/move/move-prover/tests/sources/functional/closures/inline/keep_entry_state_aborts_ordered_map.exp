@@ -1,0 +1,239 @@
+Move prover returns: exiting with verification errors
+warning: `pragma inline_keep_entry_state_aborts` has no effect here: no loop invariant with `aborts_of` over a lambda whose abort condition reads global state is expanded directly into this function; if the loop is expanded into an inline function called from here, the pragma belongs on that inline function
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:58:5
+   │
+58 │ ╭     spec check_all_no_opt_in {
+59 │ │         pragma inline_keep_entry_state_aborts = true;
+60 │ │         aborts_if exists k: u64: big_ordered_map::spec_contains_key(m, k)
+61 │ │             && over(big_ordered_map::spec_get(m, k));
+62 │ │     }
+   │ ╰─────^
+
+warning: cannot derive `aborts_of` exactly for this lambda argument: per-application global pre/post states are not expressible in a loop invariant; weakening the enclosing loop invariant; see https://github.com/aptos-labs/aptos-core/issues/20371
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:796:22
+    │
+796 │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:45:9
+    │
+ 45 │         m.for_each_mut(|_k, v| assert!(*v <= Limit[@0x1].max, 7));
+    │         ---------------------------------------------------------
+    │         │              │
+    │         │              lambda argument
+    │         from a call inlined at this callsite
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:49:9
+   │
+49 │ ╭         aborts_if exists k: u64: big_ordered_map::spec_contains_key(m, k)
+50 │ │             && over(big_ordered_map::spec_get(m, k));
+   │ ╰─────────────────────────────────────────────────────^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:44: check_all_no_entry_state
+   =         m = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:44: check_all_no_entry_state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     enter loop, variable(s) m, iter havocked and reassigned
+   =         m = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:780: for_each_mut
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:44: check_all_no_entry_state
+   =         m = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:49: check_all_no_entry_state (spec)
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:60:9
+   │
+60 │ ╭         aborts_if exists k: u64: big_ordered_map::spec_contains_key(m, k)
+61 │ │             && over(big_ordered_map::spec_get(m, k));
+   │ ╰─────────────────────────────────────────────────────^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:55: check_all_no_opt_in
+   =         m = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:55: check_all_no_opt_in
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     enter loop, variable(s) m, iter havocked and reassigned
+   =         m = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:780: for_each_mut
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:55: check_all_no_opt_in
+   =         m = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:60: check_all_no_opt_in (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:58:5
+   │
+56 │           m.for_each_mut(|_k, v| assert!(*v <= Limit[@0x1].max, 7));
+   │                                  ------ abort happened here with code 0x7
+57 │       }
+58 │ ╭     spec check_all_no_opt_in {
+59 │ │         pragma inline_keep_entry_state_aborts = true;
+60 │ │         aborts_if exists k: u64: big_ordered_map::spec_contains_key(m, k)
+61 │ │             && over(big_ordered_map::spec_get(m, k));
+62 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:55: check_all_no_opt_in
+   =         m = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:55: check_all_no_opt_in
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     enter loop, variable(s) m, iter havocked and reassigned
+   =         m = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:800: for_each_mut
+   =         key = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.spec.move:250
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:801: for_each_mut
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:56: check_all_no_opt_in
+   =         m = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:56: check_all_no_opt_in
+   =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:73:5
+   │
+69 │               assert!(*v <= l.max, 7);
+   │               ------ abort happened here with code 0x7
+   ·
+73 │ ╭     spec check_all_lowering {
+74 │ │         pragma inline_opt_in_invariants = true;
+75 │ │         pragma inline_keep_entry_state_aborts = true;
+76 │ │         aborts_if exists k: u64: big_ordered_map::spec_contains_key(m, k)
+77 │ │             && over(big_ordered_map::spec_get(m, k));
+78 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:66: check_all_lowering
+   =         m = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+   =         self = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:66: check_all_lowering
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+   =         iter = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     enter loop, variable(s) m, iter havocked and reassigned
+   =         m = <redacted>
+   =         iter = <redacted>
+   =     loop invariant holds at current state
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:800: for_each_mut
+   =         key = <redacted>
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.spec.move:250
+   =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:801: for_each_mut
+   =         <redacted> = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:68: check_all_lowering
+   =         l = <redacted>
+   =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:69: check_all_lowering
+   =         m = <redacted>
+   =         ABORTED
+
+error: induction case of the loop invariant does not hold
+    ┌─ ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793:17
+    │
+793 │ ╭                 invariant [opt_in] forall k: K where spec_contains_key(self, k)
+794 │ │                     && ((iter is IteratorPtr::End<K>)
+795 │ │                         || spec_rank(self, k) < spec_rank(self, iter.key)):
+796 │ │                     !aborts_of<f>(k, spec_get(old(self), k));
+    │ ╰─────────────────────────────────────────────────────────────^
+    │
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:66: check_all_lowering
+    =         m = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:777: for_each_mut
+    =         self = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:66: check_all_lowering
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:778: for_each_mut
+    =         iter = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:781: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+    =     enter loop, variable(s) m, iter havocked and reassigned
+    =         m = <redacted>
+    =         iter = <redacted>
+    =     loop invariant holds at current state
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:798: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:800: for_each_mut
+    =         key = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.spec.move:250
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:801: for_each_mut
+    =         <redacted> = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:68: check_all_lowering
+    =         l = <redacted>
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:69: check_all_lowering
+    =     at tests/sources/functional/closures/inline/keep_entry_state_aborts_ordered_map.move:70: check_all_lowering
+    =         m = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:802: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.spec.move:427
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:802: for_each_mut
+    =         iter = <redacted>
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:780: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:782: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:783: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:784: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:788: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:789: for_each_mut
+    =     at ../../../aptos-move/framework/aptos-framework/sources/datastructures/big_ordered_map.move:793: for_each_mut

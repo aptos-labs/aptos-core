@@ -149,6 +149,27 @@ pub const INFERENCE_PRAGMA: &str = "inference";
 /// The value must be `true` or `false`.
 pub const INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA: &str = "inline_keep_entry_state_aborts";
 
+/// Turns on the loop invariants marked `[opt_in]` (see `CONDITION_OPT_IN_PROP`)
+/// in the bodies of the inline functions which are expanded into the function
+/// carrying this pragma. Without the pragma those invariants are removed from
+/// the expanded loop before anything in them is resolved. With it they are
+/// loop invariants like any other: proof obligations of the function.
+///
+/// Placement: as for `inline_keep_entry_state_aborts`, the pragma is read on
+/// the function into which the body with the loop is expanded. If the loop
+/// reaches a function through intermediate inline functions, each of them must
+/// carry the pragma as well, since the invariant is removed at the first
+/// expansion into a function without it. An inline function with a
+/// function-typed parameter cannot have a specification block. For it the
+/// pragma is given as a module pragma, which applies to every function of the
+/// module. A pragma of the function overrides the one of its module.
+///
+/// An inline function which is verified on its own keeps the `[opt_in]`
+/// invariants written in its body only if it carries the pragma.
+///
+/// The value must be `true` or `false`.
+pub const INLINE_OPT_IN_INVARIANTS_PRAGMA: &str = "inline_opt_in_invariants";
+
 /// # Pragmas for intrinsic table declaration
 
 /// The intrinsic type for `Map<K, V>`
@@ -768,6 +789,7 @@ const MODULE_PRAGMAS: &[&str] = &[
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
     INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+    INLINE_OPT_IN_INVARIANTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a function specification block.
@@ -799,6 +821,7 @@ const FUNCTION_PRAGMAS: &[&str] = &[
     UNROLL_PRAGMA,
     INFERENCE_PRAGMA,
     INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA,
+    INLINE_OPT_IN_INVARIANTS_PRAGMA,
 ];
 
 /// Pragmas accepted in a struct specification block, besides the associated
@@ -925,6 +948,12 @@ pub const CONDITION_SUSPENDABLE_PROP: &str = "suspendable";
 /// be unrolled to a certain depth, a typical relaxation in bounded model checking.
 pub const CONDITION_UNROLL_PROP: &str = "unroll";
 
+/// A property that can be attached to a loop invariant in the body of an inline
+/// function. The invariant is part of the loop only in a function which sets
+/// `pragma inline_opt_in_invariants` (see `INLINE_OPT_IN_INVARIANTS_PRAGMA`).
+/// In every other function the body is expanded into, the invariant is removed.
+pub const CONDITION_OPT_IN_PROP: &str = "opt_in";
+
 /// A pragama defined in the spec block of a function or a struct
 /// to explicitly specify which argument or field will be translated into a bv type in the boogie file
 /// example: bv=b"0,1"
@@ -957,7 +986,7 @@ pub fn is_property_valid_for_condition(kind: &ConditionKind, prop: &str) -> bool
     use crate::ast::ConditionKind::*;
     match kind {
         LoopInvariant => {
-            matches!(prop, CONDITION_UNROLL_PROP)
+            matches!(prop, CONDITION_UNROLL_PROP | CONDITION_OPT_IN_PROP)
         },
         GlobalInvariant(..) | GlobalInvariantUpdate(..) => {
             matches!(

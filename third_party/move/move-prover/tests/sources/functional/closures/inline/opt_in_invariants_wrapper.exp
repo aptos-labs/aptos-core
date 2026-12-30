@@ -1,0 +1,281 @@
+Move prover returns: exiting with verification errors
+warning: `pragma inline_opt_in_invariants` has no effect here: no loop invariant marked `[opt_in]` is expanded into this function; if the loop reaches this function through another inline function, that function must set the pragma as well
+    ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:98:5
+    │
+ 98 │ ╭     spec off_then_on {
+ 99 │ │         pragma inline_opt_in_invariants = true;
+100 │ │         aborts_if exists j in 0..len(v): v[j] > 10;
+101 │ │     }
+    │ ╰─────^
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:48:5
+   │
+46 │           w2(v, |x| assert!(*x <= 10, 7));
+   │                     ------ abort happened here with code 0x7
+47 │       }
+48 │ ╭     spec check_all_wrong {
+49 │ │         aborts_if exists j in 0..len(v): v[j] > 11;
+50 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:45: check_all_wrong
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:45: check_all_wrong
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:15: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:16: each
+   =     enter loop, variable(s) v, i havocked and reassigned
+   =         v = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:15: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:16: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:10: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:46: check_all_wrong
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:46: check_all_wrong
+   =         ABORTED
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:59:9
+   │
+59 │         aborts_if exists j in 0..len(v): v[j] > 10;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:54: check_all_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     enter loop, variable(s) v, i havocked and reassigned
+   =         v = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:54: check_all_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:59: check_all_off (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:57:5
+   │
+55 │           w2(v, |x| assert!(*x <= 10, 7));
+   │                     ------ abort happened here with code 0x7
+56 │       }
+57 │ ╭     spec check_all_off {
+58 │ │         pragma inline_opt_in_invariants = false;
+59 │ │         aborts_if exists j in 0..len(v): v[j] > 10;
+60 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:54: check_all_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     enter loop, variable(s) v, i havocked and reassigned
+   =         v = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:10: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:55: check_all_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:55: check_all_off
+   =         ABORTED
+
+error: function does not abort under this condition
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:81:9
+   │
+81 │         aborts_if exists j in 0..len(v): v[j] > 10;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:77: on_then_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     enter loop, variable(s) v, i havocked and reassigned
+   =         v = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:77: on_then_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:81: on_then_off (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:80:5
+   │
+78 │           opt_in_wrapper_on::w2(v, |x| assert!(*x <= 10, 7));
+   │                                        ------ abort happened here with code 0x7
+79 │       }
+80 │ ╭     spec on_then_off {
+81 │ │         aborts_if exists j in 0..len(v): v[j] > 10;
+82 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:77: on_then_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+   =         i = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+   =         n = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     enter loop, variable(s) v, i havocked and reassigned
+   =         v = <redacted>
+   =         i = <redacted>
+   =     loop invariant holds at current state
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:10: each
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:78: on_then_off
+   =         v = <redacted>
+   =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:78: on_then_off
+   =         ABORTED
+
+error: function does not abort under this condition
+    ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:100:9
+    │
+100 │         aborts_if exists j in 0..len(v): v[j] > 10;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:95: off_then_on
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     enter loop, variable(s) v, i havocked and reassigned
+    =         v = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:95: off_then_on
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:100: off_then_on (spec)
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:98:5
+    │
+ 96 │           opt_in_wrapper_off::w(v, |x| assert!(*x <= 10, 7));
+    │                                        ------ abort happened here with code 0x7
+ 97 │       }
+ 98 │ ╭     spec off_then_on {
+ 99 │ │         pragma inline_opt_in_invariants = true;
+100 │ │         aborts_if exists j in 0..len(v): v[j] > 10;
+101 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:95: off_then_on
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     enter loop, variable(s) v, i havocked and reassigned
+    =         v = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:10: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:96: off_then_on
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:96: off_then_on
+    =         ABORTED
+
+error: abort not covered by any of the `aborts_if` clauses
+    ┌─ tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:107:5
+    │
+105 │           opt_in_wrapper_on::w2(v, |x| assert!(*x <= 10, 7));
+    │                                        ------ abort happened here with code 0x7
+106 │       }
+107 │ ╭     spec on_then_on_wrong {
+108 │ │         pragma inline_opt_in_invariants = true;
+109 │ │         aborts_if false;
+110 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:104: on_then_on_wrong
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:6: each
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:104: on_then_on_wrong
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:7: each
+    =         i = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:8: each
+    =         n = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:12: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:15: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:16: each
+    =     enter loop, variable(s) v, i havocked and reassigned
+    =         v = <redacted>
+    =         i = <redacted>
+    =     loop invariant holds at current state
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:13: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:14: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:15: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:16: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:9: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:10: each
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:105: on_then_on_wrong
+    =         v = <redacted>
+    =     at tests/sources/functional/closures/inline/opt_in_invariants_wrapper.move:105: on_then_on_wrong
+    =         ABORTED

@@ -318,6 +318,18 @@ error: cannot resolve `aborts_of` for this lambda argument: add a spec block
        to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
 ```
 
+In a loop invariant, a predicate which cannot be resolved for the caller's lambda is not an error. The prover gives a warning and removes the invariant condition which contains the predicate:
+
+```
+warning: cannot resolve `aborts_of` for this lambda argument; weakening the
+         enclosing loop invariant; to keep it, add a spec block to the lambda
+         (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+```
+
+The removed condition is neither checked nor assumed. The caller still verifies, but a property which needs the removed condition can no longer be proved. The same holds for `aborts_of` over a lambda which writes a captured variable, and for a lambda which calls a function whose abort condition is neither specified nor derivable from its body. In the last case the warning names the function, and a specification with `aborts_if` conditions on that function keeps the invariant.
+
+The predicate can also be in the body of a spec function which the loop invariant calls, like `spec_map_ref_aborts(f, self, i)` in `vector::map_ref`. If it cannot be resolved there, the prover gives the warning and removes the condition of the loop invariant which calls the spec function. It removes the condition as a whole, whether the call is under a negation, on the left of an implication, or under a quantifier. Any other use of that spec function for the same lambda, such as in an `assert`, an `ensures` or an `aborts_if`, remains an error, and so does an unresolved predicate outside of a loop invariant.
+
 The substituted conditions are only *asserted*, never assumed: they are proven against the beta-reduced lambda body at each expansion site, so a wrong lambda spec fails at the call site. Note also that behavioral predicates are the only way to refer to a function parameter in a specification — directly applying it, as in `assert f(x) == 0`, is an error.
 
 For a lambda parameter of type `&mut T`, behavioral predicates must use the canonical *dual-argument* form: `ensures_of<f>(pre, post)` receives the pre-state and post-state values of the `&mut` argument explicitly (`old(param)` in the lambda's spec is substituted by `pre`, plain `param` by `post`), and `aborts_of<f>(pre)` receives the pre-state value. The single-argument form of the [Mutable Reference Parameters](#mutable-reference-parameters) section is not available here.
@@ -569,7 +581,7 @@ When the vector module declares the recursion, the restatement names it as `vect
 
 Exact abort conditions and postconditions in terms of a user abstraction (`spec_sum`) work exactly as in [Bridging to a User Abstraction](#bridging-to-a-user-abstraction), with the bridging lemma restating the transformer: `ensures spec_fold<u64, u64>(|acc, e| acc + e, v, 0, n) == spec_sum(v, n);`.
 
-With a standard vector module that carries `folds_of` in the loop invariants of its iteration functions (`for_each_ref`, `zip_ref`, `enumerate_ref`) and declares `spec_fold`/`spec_fold_idx`, the pattern above applies to `v.for_each_ref(..)` directly. The `ensures_of` predicate remains applicable to capture-writing lambdas by dropping the conditions that mention a capture (a sound weakening — the capture facts are carried by `folds_of`), while `aborts_of` and `result_of` report an error pointing to `folds_of`.
+With a standard vector module that carries `folds_of` in the loop invariants of its iteration functions (`for_each_ref`, `zip_ref`, `enumerate_ref`) and declares `spec_fold`/`spec_fold_idx`, the pattern above applies to `v.for_each_ref(..)` directly. The `ensures_of` predicate remains applicable to capture-writing lambdas by dropping the conditions that mention a capture (a sound weakening — the capture facts are carried by `folds_of`), while `aborts_of` and `result_of` cannot be resolved for such a lambda. In a loop invariant the condition which contains them is removed with a warning. Elsewhere they report an error pointing to `folds_of`.
 
 A lambda may write *several* captures, or accumulate *through a captured `&mut` reference*. Multiple written captures fold as a tuple with a generated (unnameable) recursion, so exact facts are limited to concrete lengths; for symbolic-length facts about coupled state, couple it in a struct behind a single captured `&mut` reference — the accumulator is then the referenced struct value, folded by the restatable generic `spec_fold` with functional field updates as the transformer.
 
@@ -597,6 +609,49 @@ public inline fun for_each_val<K, V>(self: &Table<K, V>, f: |&V|) {
 ```
 
 The vector HOF's invariants then contain predicates over the adapter, whose behavior depends on the wrapper's parameter `f`. These predicates are *deferred*: they are rewritten over `f` at the adapter's composed arguments and resolve at the wrapper's own call site, against the lambda the caller supplies — behavioral predicates are transitive through forwarding wrappers, across any number of levels. For this to work, the adapter must be a *pure forwarder*: an effect-free prelude (typically reference projections) followed by a single unconditional application of the parameter. `folds_of` defers likewise, snapshotting the caller lambda's captures at each entry into the wrapper's expansion — for a bucketed container this yields fold facts *per bucket* (a whole-table index vocabulary is a planned extension).
+
+#### Opt-In Loop Invariants
+
+A loop invariant in an inline higher-order function is a proof obligation in every function the loop is expanded into. A strong invariant helps the callers which need it. It can also make a caller fail which verified without it, or make it slow. An invariant marked `[opt_in]` is only added for the callers which ask for it:
+
+```move
+inline fun for_each_mut<T>(v: &mut vector<T>, f: |&mut T|) {
+    let i = 0;
+    let n = vector::length(v);
+    while (i < n) {
+        f(vector::borrow_mut(v, i));
+        i = i + 1;
+    } spec {
+        invariant i <= n;
+        invariant n == len(v);
+        invariant [opt_in] forall j in 0..i: !aborts_of<f>(old(v)[j]);
+        invariant [opt_in] forall j in i..n: v[j] == old(v)[j];
+    };
+}
+```
+
+A caller asks for the marked invariants with `pragma inline_opt_in_invariants`:
+
+```move
+fun check_all(v: &mut vector<u64>) {
+    for_each_mut(v, |e| assert!(*e <= 10, 7));
+}
+spec check_all {
+    pragma inline_opt_in_invariants = true;
+    aborts_if exists j in 0..len(v): v[j] > 10;
+}
+```
+
+The rules are these.
+
+- Without the pragma the marked invariants are removed from the expanded loop before anything in them is resolved. The caller gets the loop it would get if they were not written. They cause no error, no warning and no proof work.
+- With the pragma the marked invariants are loop invariants like any other. The prover checks them when the loop is entered and after each iteration. They are never assumed without that check.
+- The pragma is read on the function into which the loop is expanded. That is the function whose body contains the call of the inline function.
+- If the loop reaches a function through other inline functions, each of them must set the pragma too. The invariants are removed at the first expansion into a function without it.
+- An inline function with a function-typed parameter cannot have a specification block. For it the pragma is set in its module: `spec module { pragma inline_opt_in_invariants = true; }`. A module pragma applies to every function of the module. A function can switch it off again with `pragma inline_opt_in_invariants = false;`.
+- An inline function which is verified on its own keeps the marked invariants of its body only if it sets the pragma.
+- `[opt_in]` is only accepted on a loop invariant in the body of an inline function.
+- The prover warns if a function sets the pragma to `true` in its own specification block and no marked invariant reaches it.
 
 #### Further Restrictions
 

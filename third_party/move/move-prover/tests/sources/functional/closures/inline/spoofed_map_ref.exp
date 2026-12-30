@@ -1,16 +1,21 @@
-Move prover returns: exiting with compilation errors
-error: cannot resolve `result_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+warning: cannot resolve `result_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`); the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
    ┌─ tests/sources/functional/closures/inline/spoofed_map_ref.move:30:17
    │
+18 │             invariant result == spec_map_ref(f, v, i);
+   │                                 --------------------- this loop invariant condition is dropped
+   ·
 30 │             vec(result_of<f>(v[end - 1]))
    │                 ^^^^^^^^^^^^^^^^^^^^^^^^
    ·
 44 │         map_ref(v, |inner| map_ref(inner, |x| *x + 1))
    │                    ---------------------------------- lambda argument
 
-error: cannot resolve `aborts_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`)
+warning: cannot resolve `aborts_of` for this lambda argument: add a spec block to the lambda (e.g. `|x| .. spec { aborts_if ..; ensures ..; }`); the predicate is in the body of a spec function, so the loop invariant condition which calls that function is dropped
    ┌─ tests/sources/functional/closures/inline/spoofed_map_ref.move:39:20
    │
+19 │             invariant !spec_map_ref_aborts(f, v, i);
+   │                        ---------------------------- this loop invariant condition is dropped
+   ·
 39 │                 || aborts_of<f>(v[end - 1])
    │                    ^^^^^^^^^^^^^^^^^^^^^^^^
    ·

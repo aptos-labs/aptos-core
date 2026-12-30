@@ -1,0 +1,38 @@
+Move prover returns: exiting with compilation errors
+error: property `opt_in` is not valid in this context
+  ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:9:13
+  │
+9 │             invariant [opt_in] i <= n;
+  │             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  │
+  = `opt_in` is only valid on a loop invariant in the body of an inline function
+
+error: the value of `opt_in` must be `true` or `false`
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:20:24
+   │
+20 │             invariant [opt_in = 3] i <= n;
+   │                        ^^^^^^^^^^
+
+error: property `opt_in` is not valid in this context
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:24:13
+   │
+24 │             assert [opt_in] i == n;
+   │             ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: property `opt_in` is not valid in this context
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:30:9
+   │
+30 │         ensures [opt_in] result == n;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the value of `inline_opt_in_invariants` must be `true` or `false`
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:38:16
+   │
+38 │         pragma inline_opt_in_invariants = 1;
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: property `opt_in` is not valid in this context
+   ┌─ tests/sources/functional/closures/inline/opt_in_invariants_err.move:43:9
+   │
+43 │         invariant [opt_in] x > 0;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^

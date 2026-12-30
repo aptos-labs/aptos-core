@@ -271,8 +271,8 @@ module 0x42::keep_entry_state_arg_mut_param {
 // The same loop with a closure which calls a function without a specification
 // whose abort condition is not derived (it has a loop): the kept condition is
 // `old(aborts_of<check>(v[0]))`, which takes `v` at function entry as well and
-// which nothing constrains. The invariant is not provable, so the true list is
-// rejected, and so is the list in terms of the element at entry.
+// which nothing constrains. The invariant is dropped with a warning which names
+// `check`; the true list is not proved, nor is the list over the entry element.
 module 0x42::keep_entry_state_arg_behavior {
     use std::vector;
     struct Flag has key { on: bool }

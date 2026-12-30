@@ -212,6 +212,8 @@ fn make_deriver<'a, 'env, G: ExpGenerator<'env>>(
             store,
             shadowed: BTreeMap::new(),
             diverged: false,
+            returned: false,
+            live: vec![],
             label: LabelState::Concrete(entry_label),
         },
         aborts: vec![],
@@ -1441,14 +1443,28 @@ fn fun_body_over_placeholders(
     if fun_env.is_native() || fun_env.is_inline() || fun_env.is_opaque() {
         return None;
     }
-    let def = fun_env.get_def()?.clone();
-    let params = fun_env.get_parameters();
-    let param_syms: Vec<Symbol> = (0..params.len())
+    let param_syms: Vec<Symbol> = (0..fun_env.get_parameter_count())
         .map(|i| env.symbol_pool().make(&format!("$cs_p{}", i)))
         .collect();
+    let (param_decls, body) = fun_body_over_symbols(env, fun, type_inst, &param_syms)?;
+    Some((param_syms, param_decls, body))
+}
+
+/// The body of `fun`, instantiated with `type_inst`, with its parameters
+/// replaced by the local variables `param_syms`, and the declarations of
+/// those variables. `None` if the function has no body.
+fn fun_body_over_symbols(
+    env: &GlobalEnv,
+    fun: QualifiedId<FunId>,
+    type_inst: &[Type],
+    param_syms: &[Symbol],
+) -> Option<(Vec<(Symbol, Type)>, Exp)> {
+    let fun_env = env.get_function(fun);
+    let def = fun_env.get_def()?.clone();
+    let params = fun_env.get_parameters();
     let param_decls: Vec<(Symbol, Type)> = params
         .iter()
-        .zip(&param_syms)
+        .zip(param_syms)
         .map(|(Parameter(_, ty, _), sym)| (*sym, ty.instantiate(type_inst)))
         .collect();
     // The body references its parameters as temporaries — or, for a
@@ -1467,7 +1483,7 @@ fn fun_body_over_placeholders(
     });
     let param_by_name: BTreeMap<Symbol, Symbol> = params
         .iter()
-        .zip(&param_syms)
+        .zip(param_syms)
         .filter(|(Parameter(name, _, _), _)| !assigned.contains(name))
         .map(|(Parameter(name, _, _), sym)| (*name, *sym))
         .collect();
@@ -1487,7 +1503,7 @@ fn fun_body_over_placeholders(
             .set_type_args(type_inst)
             .rewrite_exp(def)
     };
-    Some((param_syms, param_decls, body))
+    Some((param_decls, body))
 }
 
 /// Whether a condition of a callee is visible to its callers: `[concrete]`
@@ -2580,6 +2596,12 @@ struct Frame {
     shadowed: BTreeMap<Symbol, usize>,
     /// Whether this control path has diverged (returned or aborted).
     diverged: bool,
+    /// Whether a normal return was recorded on some path through this frame.
+    returned: bool,
+    /// Conditions under which control is still on this path although a
+    /// branch behind it returned. They hold in addition to `Deriver::path`:
+    /// after `if (c) { return }` the rest of the body runs under `!c`.
+    live: Vec<Exp>,
     /// The current memory state label.
     label: LabelState,
 }
@@ -2743,8 +2765,10 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
 
     /// The current path condition, or `None` if unconditional.
     fn path_cond(&self) -> Option<Exp> {
-        self.builder
-            .mk_join_bool(Operation::And, self.path.iter().cloned())
+        self.builder.mk_join_bool(
+            Operation::And,
+            self.path.iter().chain(self.frame.live.iter()).cloned(),
+        )
     }
 
     /// Adds an abort condition, guarded by the current path.
@@ -3210,6 +3234,7 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
                 };
                 self.record_return(v)?;
                 self.frame.diverged = true;
+                self.frame.returned = true;
                 Ok(None)
             },
             Sequence(_, exps) => {
@@ -3311,16 +3336,33 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
     ) -> EvalResult {
         match (true_frame.diverged, false_frame.diverged) {
             (true, true) => {
+                let returned = true_frame.returned || false_frame.returned;
                 self.frame = true_frame;
                 self.frame.diverged = true;
+                self.frame.returned = returned;
                 Ok(None)
             },
             (true, false) => {
+                // The code behind the branch runs only if the branch was not
+                // taken. Where the branch aborts on every path, that follows
+                // from its abort conditions; where a path of it returns, the
+                // conditions recorded from here on need the guard.
+                let returned = true_frame.returned;
                 self.frame = false_frame;
+                if returned {
+                    let not_cond = self.builder.mk_not(cond);
+                    self.frame.live.push(not_cond);
+                    self.frame.returned = true;
+                }
                 Ok(false_val)
             },
             (false, true) => {
+                let returned = false_frame.returned;
                 self.frame = true_frame;
+                if returned {
+                    self.frame.live.push(cond);
+                    self.frame.returned = true;
+                }
                 Ok(true_val)
             },
             (false, false) => {
@@ -3336,11 +3378,35 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
                 } else {
                     LabelState::Mixed
                 };
+                // Both sides extend the conditions which held before the
+                // branch; what each added holds on its side only.
+                let common = true_frame
+                    .live
+                    .iter()
+                    .zip(&false_frame.live)
+                    .take_while(|(a, b)| a.as_ref() == b.as_ref())
+                    .count();
+                let mut live = true_frame.live[..common].to_vec();
+                let true_added = self
+                    .builder
+                    .mk_join_bool(Operation::And, true_frame.live[common..].iter().cloned());
+                let false_added = self
+                    .builder
+                    .mk_join_bool(Operation::And, false_frame.live[common..].iter().cloned());
+                if let Some(added) = true_added {
+                    live.push(self.builder.mk_implies(cond.clone(), added));
+                }
+                if let Some(added) = false_added {
+                    let not_cond = self.builder.mk_not(cond.clone());
+                    live.push(self.builder.mk_implies(not_cond, added));
+                }
                 self.frame = Frame {
                     store,
                     // Scopes are balanced within a branch.
                     shadowed: true_frame.shadowed.clone(),
                     diverged: false,
+                    returned: true_frame.returned || false_frame.returned,
+                    live,
                     label,
                 };
                 let val = match (true_val, false_val) {
@@ -4054,9 +4120,10 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
         let env = self.builder.global_env();
         let callee = env.get_function(mid.qualified(fid));
         if callee.is_inline() && !callee.is_inline_opaque_retained() {
-            // Calls to expanded inline functions cannot occur in material
-            // this analysis sees; defensive.
-            return Err(Unsupported);
+            // The body of a named function is analyzed while its calls to
+            // inline functions are not expanded yet: the inliner writes the
+            // expanded bodies back only when it is done with every function.
+            return self.eval_inline_call(id, mid.qualified(fid), arg_vals);
         }
         let type_inst = env.get_node_instantiation(id);
         let param_types = callee
@@ -4164,6 +4231,63 @@ impl<'env, G: ExpGenerator<'env>> Deriver<'_, G> {
             &result_type,
             result_is_used,
         )
+    }
+
+    /// Evaluates a call of an inline function by evaluating its body with
+    /// the parameters bound to the arguments, which is what its expansion
+    /// executes. A reference argument stays the place it refers to, so
+    /// writes through a `&mut` parameter reach it.
+    ///
+    /// Declined: function-typed and tuple arguments, a body which binds a
+    /// name that an argument place is rooted at (the binding would capture
+    /// the place), and whatever the analysis declines in the body itself
+    /// (in particular loops).
+    fn eval_inline_call(
+        &mut self,
+        id: NodeId,
+        callee: QualifiedId<FunId>,
+        arg_vals: Vec<SymVal>,
+    ) -> EvalResult {
+        if self.depth >= 32 {
+            return Err(Unsupported);
+        }
+        if arg_vals
+            .iter()
+            .any(|val| matches!(val, SymVal::Tuple(_) | SymVal::Func(_)))
+        {
+            return Err(Unsupported);
+        }
+        let type_inst = self.builder.global_env().get_node_instantiation(id);
+        let param_syms: Vec<Symbol> = (0..arg_vals.len()).map(|_| self.fresh_sym("ip")).collect();
+        let env = self.builder.global_env();
+        let callee_env = env.get_function(callee);
+        if callee_env.is_native() || callee_env.get_parameter_count() != arg_vals.len() {
+            return Err(Unsupported);
+        }
+        let Some((_, body)) = fun_body_over_symbols(env, callee, &type_inst, &param_syms) else {
+            return Err(Unsupported);
+        };
+        // An inline function cannot return early; a `return` here would be
+        // recorded as a return of the analyzed body.
+        if body.any(&mut |e| matches!(e, ExpData::Return(..))) {
+            return Err(Unsupported);
+        }
+        let bound = body.binder_syms();
+        if arg_vals.iter().any(|val| {
+            matches!(val, SymVal::Ref(place) if place_root(place).is_some_and(|root| bound.contains(&root)))
+        }) {
+            return Err(Unsupported);
+        }
+        let mut saved = vec![];
+        for (sym, val) in param_syms.iter().zip(arg_vals) {
+            saved.push((*sym, self.frame.store.get(sym).cloned()));
+            self.frame.store.insert(*sym, val);
+        }
+        self.depth += 1;
+        let result = self.eval(&body);
+        self.depth -= 1;
+        self.restore_bindings(saved);
+        result
     }
 
     /// Computes the vector-intrinsic WP if the callee is a handled

@@ -46,7 +46,8 @@ use crate::{
     experiments::Experiment,
     options::Options,
 };
-use codespan_reporting::diagnostic::Severity;
+use codespan::FileId;
+use codespan_reporting::diagnostic::{Diagnostic, Label, Severity};
 use itertools::Itertools;
 use log::trace;
 use move_core_types::ability::AbilitySet;
@@ -64,8 +65,8 @@ use move_model::{
         TypeParameter, TypeParameterKind,
     },
     pragmas::{
-        ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP,
-        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, WEIGHT_PROP,
+        ABORTS_IF_IS_PARTIAL_PRAGMA, CONDITION_INFERRED_PROP, CONDITION_OPT_IN_PROP,
+        INLINE_KEEP_ENTRY_STATE_ABORTS_PRAGMA, INLINE_OPT_IN_INVARIANTS_PRAGMA, WEIGHT_PROP,
     },
     pureness_checker::{FunctionPurenessChecker, FunctionPurenessCheckerMode},
     spec_derivation::{self, DerivedSpec, UnknownEffect, UnknownEffectKind, UnknownEffectScan},
@@ -100,6 +101,12 @@ type CallSiteLocations = BTreeMap<(RewriteTarget, QualifiedFunId), BTreeSet<Node
 struct UnresolvedBehaviorNodes {
     nodes: RefCell<BTreeSet<NodeId>>,
     spec_funs: RefCell<BTreeSet<QualifiedId<SpecFunId>>>,
+    /// The specialized spec functions which have no body because a
+    /// behavioral predicate in it could not be resolved, each with the
+    /// errors withheld for it; see `withheld_unresolved_spec_fun`.
+    withheld: RefCell<BTreeMap<QualifiedId<SpecFunId>, Vec<Diagnostic<FileId>>>>,
+    /// The entries of `withheld` whose errors have been reported.
+    withheld_reported: RefCell<BTreeSet<QualifiedId<SpecFunId>>>,
 }
 
 fn unresolved_behavior_nodes(env: &GlobalEnv) -> Rc<UnresolvedBehaviorNodes> {
@@ -134,6 +141,85 @@ fn is_unresolved_behavior(env: &GlobalEnv, exp: &ExpData) -> bool {
                         if unresolved.spec_funs.borrow().contains(&mid.qualified(*sid))
                 )
         })
+}
+
+/// Returns a specialized spec function without a body, which `qid` is or
+/// (transitively) calls. A predicate in the body of such a function could
+/// not be resolved for the lambda it is specialized over. The function says
+/// nothing, so no condition may keep a call which reaches it: a top-level
+/// condition of a loop invariant is dropped as a whole with a warning, and
+/// anywhere else the withheld errors are reported
+/// (`report_withheld_unresolved`).
+fn withheld_unresolved_spec_fun(
+    env: &GlobalEnv,
+    qid: QualifiedId<SpecFunId>,
+) -> Option<QualifiedId<SpecFunId>> {
+    let unresolved = env.get_extension::<UnresolvedBehaviorNodes>()?;
+    let withheld = unresolved.withheld.borrow();
+    if withheld.is_empty() {
+        return None;
+    }
+    let mut pending = vec![qid];
+    let mut visited = BTreeSet::new();
+    while let Some(qid) = pending.pop() {
+        if !visited.insert(qid) {
+            continue;
+        }
+        if withheld.contains_key(&qid) {
+            return Some(qid);
+        }
+        pending.extend(
+            env.get_spec_fun(qid)
+                .callees
+                .iter()
+                .map(|callee| callee.to_qualified_id()),
+        );
+    }
+    None
+}
+
+/// Reports the errors withheld for the specialized spec function `qid`. With
+/// `weakened_at`, the location of a call in a loop invariant which is dropped
+/// because of them, they are warnings; otherwise they are the errors they
+/// were, reported once.
+fn report_withheld_unresolved(
+    env: &GlobalEnv,
+    qid: QualifiedId<SpecFunId>,
+    weakened_at: Option<&Loc>,
+) {
+    let unresolved = unresolved_behavior_nodes(env);
+    let Some(diags) = unresolved.withheld.borrow().get(&qid).cloned() else {
+        return;
+    };
+    match weakened_at {
+        Some(loc) => {
+            if !env.is_verify_mode() {
+                return;
+            }
+            for mut diag in diags {
+                if diag.severity == Severity::Error {
+                    diag.severity = Severity::Warning;
+                    diag.message = format!(
+                        "{}; the predicate is in the body of a spec function, so the \
+                         loop invariant condition which calls that function is dropped",
+                        diag.message
+                    );
+                    diag.labels.push(
+                        Label::secondary(loc.file_id(), loc.span())
+                            .with_message("this loop invariant condition is dropped"),
+                    );
+                }
+                env.add_diag(diag);
+            }
+        },
+        None => {
+            if unresolved.withheld_reported.borrow_mut().insert(qid) {
+                for diag in diags {
+                    env.add_diag(diag);
+                }
+            }
+        },
+    }
 }
 
 fn weaken_or_mark_unresolved(env: &GlobalEnv, exp: Exp) -> Exp {
@@ -461,6 +547,110 @@ fn record_kept_entry_state_predicates(env: &GlobalEnv, fun_id: QualifiedFunId, d
     }
 }
 
+fn is_opt_in_invariant(env: &GlobalEnv, cond: &Condition) -> bool {
+    cond.kind == ConditionKind::LoopInvariant
+        && env.is_property_true(&cond.properties, CONDITION_OPT_IN_PROP) == Some(true)
+}
+
+fn has_opt_in_invariants(env: &GlobalEnv, exp: &Exp) -> bool {
+    exp.any(&mut |e| {
+        matches!(e, ExpData::SpecBlock(_, spec)
+            if spec.conditions.iter().any(|cond| is_opt_in_invariant(env, cond)))
+    })
+}
+
+/// Settles the loop invariants marked `[opt_in]` in `exp`: with `keep` they
+/// lose the mark and are ordinary loop invariants from then on, otherwise they
+/// are removed.
+fn settle_opt_in_invariants(env: &GlobalEnv, exp: Exp, keep: bool) -> Exp {
+    struct Settler<'a> {
+        env: &'a GlobalEnv,
+        keep: bool,
+    }
+    impl ExpRewriterFunctions for Settler<'_> {
+        fn rewrite_exp(&mut self, exp: Exp) -> Exp {
+            if let ExpData::SpecBlock(id, spec) = exp.as_ref()
+                && spec
+                    .conditions
+                    .iter()
+                    .any(|cond| is_opt_in_invariant(self.env, cond))
+            {
+                let mut spec = spec.clone();
+                if self.keep {
+                    let opt_in = self.env.symbol_pool().make(CONDITION_OPT_IN_PROP);
+                    for cond in &mut spec.conditions {
+                        cond.properties.remove(&opt_in);
+                    }
+                } else {
+                    spec.conditions
+                        .retain(|cond| !is_opt_in_invariant(self.env, cond));
+                }
+                return ExpData::SpecBlock(*id, spec).into_exp();
+            }
+            self.rewrite_exp_descent(exp)
+        }
+    }
+    Settler { env, keep }.rewrite_exp(exp)
+}
+
+/// Decides what happens to the `[opt_in]` loop invariants of `body` in
+/// function `fun`, which either contains the body or has it expanded into it:
+/// they stay if the function sets `pragma inline_opt_in_invariants`, and are
+/// removed otherwise. The functions which keep one are recorded in `kept`.
+fn apply_opt_in_invariants(
+    env: &GlobalEnv,
+    fun: Option<QualifiedFunId>,
+    body: Exp,
+    kept: &mut BTreeSet<QualifiedFunId>,
+) -> Exp {
+    if !has_opt_in_invariants(env, &body) {
+        return body;
+    }
+    let Some(fun) = fun.map(|qid| env.get_function(qid)) else {
+        return settle_opt_in_invariants(env, body, false);
+    };
+    if !fun.is_pragma_true(INLINE_OPT_IN_INVARIANTS_PRAGMA, || false) {
+        return settle_opt_in_invariants(env, body, false);
+    }
+    kept.insert(fun.get_qualified_id());
+    if fun.is_inline() {
+        // The mark stays: each function this body is expanded into decides
+        // again.
+        body
+    } else {
+        settle_opt_in_invariants(env, body, true)
+    }
+}
+
+/// Warns about each function of a primary target module which sets
+/// `pragma inline_opt_in_invariants = true` in its own specification block
+/// while no `[opt_in]` invariant reached it.
+fn warn_unused_opt_in_invariants_pragma(env: &GlobalEnv, kept: &BTreeSet<QualifiedFunId>) {
+    for module in env.get_modules() {
+        if !module.is_primary_target() {
+            continue;
+        }
+        for fun in module.get_functions() {
+            if env.is_property_true(&fun.get_spec().properties, INLINE_OPT_IN_INVARIANTS_PRAGMA)
+                == Some(true)
+                && !kept.contains(&fun.get_qualified_id())
+            {
+                env.diag(
+                    Severity::Warning,
+                    &fun.get_spec_loc(),
+                    &format!(
+                        "`pragma {}` has no effect here: no loop invariant marked \
+                         `[{}]` is expanded into this function; if the loop reaches \
+                         this function through another inline function, that \
+                         function must set the pragma as well",
+                        INLINE_OPT_IN_INVARIANTS_PRAGMA, CONDITION_OPT_IN_PROP
+                    ),
+                );
+            }
+        }
+    }
+}
+
 const DEBUG: bool = false;
 
 // ======================================================================================
@@ -479,6 +669,7 @@ pub fn run_inlining(
     let mut targets = RewriteTargets::create(env, scope);
     check_and_maybe_filter_targets(env, &mut targets);
     let mut todo: BTreeSet<_> = targets.keys().collect();
+    let mut opt_in_kept = BTreeSet::new();
 
     // Only look for inlining sites if we have targets to inline into.
     if !todo.is_empty() {
@@ -535,11 +726,34 @@ pub fn run_inlining(
             }
 
             // Now that all inlining finished, actually update definitions in env.
+            opt_in_kept = std::mem::take(&mut inliner.opt_in_kept);
             inliner.inline_targets.write_to_env(env);
+        }
+    }
+    // An inline function which is verified on its own is the function its
+    // `[opt_in]` invariants are in, so its own pragma decides about them.
+    let verified_inline_funs = env
+        .get_modules()
+        .flat_map(|module| module.into_functions())
+        .filter(|fun| fun.is_inline_verified())
+        .map(|fun| fun.get_qualified_id())
+        .collect_vec();
+    for qid in verified_inline_funs {
+        let fun = env.get_function(qid);
+        if let Some(def) = fun.get_def().cloned()
+            && has_opt_in_invariants(env, &def)
+        {
+            let keep = fun.is_pragma_true(INLINE_OPT_IN_INVARIANTS_PRAGMA, || false);
+            if keep {
+                opt_in_kept.insert(qid);
+            }
+            let new_def = settle_opt_in_invariants(env, def, keep);
+            env.set_function_def(qid, new_def);
         }
     }
     if env.is_verify_mode() && !env.has_errors() {
         warn_unused_keep_entry_state_pragma(env);
+        warn_unused_opt_in_invariants_pragma(env, &opt_in_kept);
     }
 
     // Delete all inline functions with bodies from the program rep, even if none were inlined,
@@ -869,6 +1083,9 @@ struct Inliner<'env> {
     /// resolutions in this run, unified across expansions; see
     /// `FoldsOfRecursionEntry`.
     folds_of_unifier: Vec<FoldsOfRecursionEntry>,
+    /// The functions which keep an `[opt_in]` loop invariant of an expanded
+    /// inline function.
+    opt_in_kept: BTreeSet<QualifiedFunId>,
 }
 
 impl<'env> Inliner<'env> {
@@ -883,6 +1100,7 @@ impl<'env> Inliner<'env> {
             lift_inline_funs,
             spec_fun_unifier: vec![],
             folds_of_unifier: vec![],
+            opt_in_kept: BTreeSet::new(),
         }
     }
 
@@ -1013,6 +1231,11 @@ impl<'env, 'inliner> OuterInlinerRewriter<'env, 'inliner> {
             .into_exp();
         };
         let env: &GlobalEnv = self.inliner.env;
+        // A specification which restates the lambda is not a loop invariant:
+        // an unresolved predicate in the spec function is an error here.
+        if let Some(unresolved) = withheld_unresolved_spec_fun(env, spec.qid) {
+            report_withheld_unresolved(env, unresolved, None);
+        }
         let retained_args: Vec<Exp> = spec.retained.iter().map(|pos| args[*pos].clone()).collect();
         spec.make_call(env, loc, range, retained_args, &BTreeMap::new())
     }
@@ -1051,6 +1274,17 @@ impl ExpRewriterFunctions for OuterInlinerRewriter<'_, '_> {
                     let func_env_def = func_env.get_def();
                     func_env_def.cloned()
                 };
+                // Before anything in the body is resolved: a function which
+                // does not opt in gets the loop without the invariants marked
+                // `[opt_in]`.
+                let body_expr = body_expr.map(|expr| {
+                    apply_opt_in_invariants(
+                        self.inliner.env,
+                        self.current_fun_target_opt,
+                        expr,
+                        &mut self.inliner.opt_in_kept,
+                    )
+                });
                 // inline here
                 if let Some(expr) = body_expr {
                     if DEBUG {
@@ -1553,6 +1787,7 @@ impl<'env, 'rewriter> InlinedRewriter<'env, 'rewriter> {
                         (*target == qid && bindings.as_slice() == [(0, lambda_sym)])
                             .then(|| spec.clone())
                             .filter(|spec| spec.underivable_behavior(env).is_none())
+                            .filter(|spec| withheld_unresolved_spec_fun(env, spec.qid).is_none())
                     })
             };
             Some((find(summary.result)?, find(summary.aborts)?))
@@ -2170,6 +2405,17 @@ impl<'env, 'rewriter> InlinedRewriter<'env, 'rewriter> {
             self.folds_of_resolutions.get(id),
         );
         if context == BpContext::LoopInvariant {
+            if *kind == BehaviorKind::AbortsOf
+                && let Some(helper) = aborts_not_derived_target(self.env, &result)
+            {
+                warn_aborts_not_derived(
+                    self.env,
+                    &self.env.get_node_loc(new_id),
+                    Some(&self.env.get_node_loc(lambda.node_id())),
+                    helper,
+                );
+                return Some(self.weaken_or_mark_unresolved(result));
+            }
             if let Some(kind) = underivable_concrete_behavior(self.env, &result) {
                 warn_underivable_concrete_behavior(self.env, &self.env.get_node_loc(new_id), kind);
                 return Some(self.weaken_or_mark_unresolved(result));
@@ -2254,12 +2500,36 @@ impl<'env, 'rewriter> InlinedRewriter<'env, 'rewriter> {
             .iter()
             .map(|pos| self.rewrite_exp(args[*pos].clone()))
             .collect();
+        if let Some(unresolved) = withheld_unresolved_spec_fun(self.env, spec.qid) {
+            if matches!(
+                self.current_condition_kind,
+                Some(ConditionKind::LoopInvariant)
+            ) {
+                // The marked call makes `weaken_unresolved_conjuncts` drop
+                // the top-level condition of the invariant which holds it.
+                report_withheld_unresolved(self.env, unresolved, Some(&loc));
+                let result = spec.make_call(self.env, loc, range, retained_args, &BTreeMap::new());
+                return Some(self.weaken_or_mark_unresolved(result));
+            }
+            report_withheld_unresolved(self.env, unresolved, None);
+        }
         if matches!(
             self.current_condition_kind,
             Some(ConditionKind::LoopInvariant)
         ) {
             if let Some(kind) = spec.underivable_behavior(self.env) {
                 warn_underivable_concrete_behavior(self.env, &loc, kind);
+                let result = spec.make_call(self.env, loc, range, retained_args, &BTreeMap::new());
+                return Some(self.weaken_or_mark_unresolved(result));
+            }
+            let helper = self
+                .env
+                .get_spec_fun(spec.qid)
+                .body
+                .as_ref()
+                .and_then(|body| aborts_not_derived_target(self.env, body));
+            if let Some(helper) = helper {
+                warn_aborts_not_derived(self.env, &loc, None, helper);
                 let result = spec.make_call(self.env, loc, range, retained_args, &BTreeMap::new());
                 return Some(self.weaken_or_mark_unresolved(result));
             }
@@ -3009,6 +3279,14 @@ fn substitute_bp_by_lambda_spec(
         },
         BehaviorKind::AbortsOf => {
             if lambda_spec.is_none() && !mutated_captures.is_empty() {
+                if weakenable_condition && env.is_verify_mode() {
+                    // The predicate is not expressible, and a loop invariant
+                    // may drop it: the marked constant makes
+                    // `weaken_unresolved_conjuncts` drop the enclosing
+                    // conjunct, which no longer is asserted nor assumed.
+                    warn_capture_writing_bp_weakened(env, &loc, &lambda_loc, &mutated_captures);
+                    return weaken_or_mark_unresolved(env, env.new_bool_const(&loc, true));
+                }
                 report_capture_writing_bp(env, &loc, &lambda_loc, kind, &mutated_captures);
                 return intact();
             }
@@ -3455,6 +3733,56 @@ fn underivable_concrete_behavior(env: &GlobalEnv, exp: &Exp) -> Option<BehaviorK
     result
 }
 
+/// Whether `aborts_of` over the function stays without an interpretation
+/// although its body is there to read: its specification does not state its
+/// aborts exactly and they cannot be derived from the body. The backend then
+/// declares the predicate without a definition, and nothing relates it to a
+/// direct call of the function.
+fn move_fun_aborts_not_derived(env: &GlobalEnv, qid: QualifiedFunId, inst: &[Type]) -> bool {
+    let fun_env = env.get_function(qid);
+    !fun_env.is_opaque()
+        && !fun_env.is_native_or_intrinsic()
+        && !spec_derivation::spec_aborts_are_exact(env, qid)
+        && spec_derivation::derive_fun_aborts_conditions(env, qid, inst).is_none()
+}
+
+/// The first function in `exp`, or in the body of a spec function `exp`
+/// calls, which is the target of an `aborts_of` and for which
+/// [`move_fun_aborts_not_derived`] holds.
+fn aborts_not_derived_target(env: &GlobalEnv, exp: &Exp) -> Option<QualifiedFunId> {
+    let mut result = None;
+    let mut pending = vec![exp.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(exp) = pending.pop() {
+        exp.visit_pre_order(&mut |sub| {
+            if let ExpData::Call(_, Operation::Behavior(BehaviorKind::AbortsOf, _), args) = sub
+                && let Some(ExpData::Call(target_id, Operation::Closure(mid, fid, _), _)) =
+                    args.first().map(|arg| arg.as_ref())
+                && move_fun_aborts_not_derived(
+                    env,
+                    mid.qualified(*fid),
+                    &env.get_node_instantiation(*target_id),
+                )
+            {
+                result = Some(mid.qualified(*fid));
+            }
+            result.is_none()
+        });
+        if result.is_some() {
+            break;
+        }
+        for callee in exp.called_spec_funs(env) {
+            let id = callee.to_qualified_id();
+            if visited.insert(id)
+                && let Some(body) = env.get_spec_fun(id).body.clone()
+            {
+                pending.push(body);
+            }
+        }
+    }
+    result
+}
+
 fn move_fun_behavior_is_underivable(
     env: &GlobalEnv,
     qid: QualifiedFunId,
@@ -3678,6 +4006,40 @@ fn warn_underivable_concrete_behavior(env: &GlobalEnv, loc: &Loc, kind: Behavior
     );
 }
 
+/// Warns that a loop invariant is weakened because the lambda argument calls
+/// `helper`, whose abort condition is neither specified nor derivable.
+fn warn_aborts_not_derived(
+    env: &GlobalEnv,
+    loc: &Loc,
+    lambda_loc: Option<&Loc>,
+    helper: QualifiedFunId,
+) {
+    if !env.is_verify_mode() {
+        return;
+    }
+    let fun = env.get_function(helper);
+    let name = fun.get_full_name_str();
+    let mut labels = vec![];
+    if let Some(lambda_loc) = lambda_loc {
+        labels.push((lambda_loc.clone(), "lambda argument".to_string()));
+    }
+    labels.push((
+        fun.get_id_loc(),
+        format!("the abort condition of `{}` is not known", name),
+    ));
+    env.diag_with_labels(
+        Severity::Warning,
+        loc,
+        &format!(
+            "cannot resolve `aborts_of` for this lambda argument: it calls `{name}`, \
+             whose abort condition cannot be derived from its body; weakening the \
+             enclosing loop invariant; to keep it, give `{name}` a specification \
+             which states its `aborts_if` conditions"
+        ),
+        labels,
+    );
+}
+
 fn warn_generic_type_reflection_behavior(env: &GlobalEnv, loc: &Loc) {
     if !env.is_verify_mode() {
         return;
@@ -3836,6 +4198,24 @@ fn report_underivable_bp(
                 lambda_loc.clone(),
                 "lambda argument".to_string(),
             )]);
+        }
+        return true;
+    }
+    if context == BpContext::LoopInvariant {
+        // A loop invariant may drop the predicate: the enclosing conjunct is
+        // then neither asserted nor assumed.
+        if env.is_verify_mode() {
+            env.diag_with_labels(
+                Severity::Warning,
+                loc,
+                &format!(
+                    "cannot resolve `{}` for this lambda argument; weakening the \
+                     enclosing loop invariant; to keep it, add a spec block to the \
+                     lambda (e.g. `|x| .. spec {{ aborts_if ..; ensures ..; }}`)",
+                    kind
+                ),
+                vec![(lambda_loc.clone(), "lambda argument".to_string())],
+            );
         }
         return true;
     }
@@ -4700,6 +5080,32 @@ fn mentions_behavior_over_fun_param(exp: &Exp, params: &BTreeMap<TempIndex, Symb
             false
         }
     })
+}
+
+/// Warns that `aborts_of` over a lambda which writes captured variables is
+/// dropped from a loop invariant.
+fn warn_capture_writing_bp_weakened(
+    env: &GlobalEnv,
+    loc: &Loc,
+    lambda_loc: &Loc,
+    captures: &[MutatedCapture],
+) {
+    let names = captures
+        .iter()
+        .map(|capture| format!("`{}`", capture.name.display(env.symbol_pool())))
+        .join(", ");
+    env.diag_with_labels(
+        Severity::Warning,
+        loc,
+        &format!(
+            "cannot derive `aborts_of` for this lambda argument: the lambda writes \
+             the captured variable(s) {}, whose values at an application are not \
+             expressible; weakening the enclosing loop invariant; use `folds_of` \
+             in a loop invariant to constrain the cumulative effect",
+            names
+        ),
+        vec![(lambda_loc.clone(), "lambda argument".to_string())],
+    );
 }
 
 /// Reports pointwise predicates that require a capture's inductive value.
@@ -7681,9 +8087,11 @@ impl<'env, 'unifier> SpecFunSpecializer<'env, 'unifier> {
             ctx_renames: &ctx_renames,
             shadowed: vec![],
             failed: false,
+            withheld: vec![],
         };
         let new_body = body_rewriter.rewrite_exp(inst_body);
         let rewriter_failed = body_rewriter.failed;
+        let withheld = std::mem::take(&mut body_rewriter.withheld);
         // A behavioral predicate weakened inside this body (or inside a
         // specialization it calls) makes every call of this specialization
         // unresolved too: the polarity of the occurrence is a property of the
@@ -7694,6 +8102,9 @@ impl<'env, 'unifier> SpecFunSpecializer<'env, 'unifier> {
         // which no longer carry the mark.
         let has_weakened_behavior = new_body.any(&mut |sub| is_unresolved_behavior(self.env, sub));
         if rewriter_failed {
+            for diag in withheld {
+                self.env.add_diag(diag);
+            }
             // The body contains a use of an eliminated function parameter
             // which could not be resolved (an error has been reported):
             // installing it would leave a dangling reference to a parameter
@@ -7709,6 +8120,17 @@ impl<'env, 'unifier> SpecFunSpecializer<'env, 'unifier> {
             }
             self.env.get_spec_fun_mut(new_qid).uninterpreted = true;
             return None;
+        }
+        if !withheld.is_empty() {
+            // A predicate in the body could not be resolved for the lambda.
+            // The specialization stays callable but gets no body, and the
+            // errors are withheld: a loop invariant may drop the condition
+            // which calls it, any other use reports them.
+            let unresolved = unresolved_behavior_nodes(self.env);
+            unresolved.withheld.borrow_mut().insert(new_qid, withheld);
+            mark_unresolved_spec_fun(self.env, new_qid);
+            self.env.get_spec_fun_mut(new_qid).uninterpreted = true;
+            return Some(specialization);
         }
         // Replace references to enclosing-function parameters (temporaries in
         // the spliced lambda material) by the context parameters.
@@ -7804,6 +8226,11 @@ struct SpecFunBodyRewriter<'a, 'b, 'env, 'unifier> {
     /// error has been reported): the body then retains a dangling reference,
     /// and `specialize` invalidates the specialization as a whole.
     failed: bool,
+    /// The errors of the behavioral predicates over an eliminated parameter
+    /// which could not be resolved. They are withheld: the specialization
+    /// gets no body, and each of its uses decides (see
+    /// `withheld_unresolved_spec_fun`).
+    withheld: Vec<Diagnostic<FileId>>,
 }
 
 impl SpecFunBodyRewriter<'_, '_, '_, '_> {
@@ -7843,6 +8270,7 @@ impl ExpRewriterFunctions for SpecFunBodyRewriter<'_, '_, '_, '_> {
                         .iter()
                         .map(|arg| self.rewrite_exp(arg.clone()))
                         .collect();
+                    let first_diag = self.specializer.env.diag_count(Severity::Help);
                     let result = substitute_bp_by_lambda_spec(
                         self.specializer.env,
                         self.specializer.target_fun,
@@ -7863,7 +8291,23 @@ impl ExpRewriterFunctions for SpecFunBodyRewriter<'_, '_, '_, '_> {
                                 |target| matches!(target.as_ref(), ExpData::Lambda(..))
                             )
                     ) {
-                        self.failed = true;
+                        // The errors just reported say that the predicate
+                        // cannot be resolved for this lambda. In the body of
+                        // a spec function they are withheld.
+                        let env: &GlobalEnv = self.specializer.env;
+                        let reported = env.take_diags_since(first_diag);
+                        let withhold = env.is_verify_mode()
+                            && self.specializer.bp_context == BpContext::SpecFunBody
+                            && reported.iter().any(|diag| diag.severity == Severity::Error)
+                            && reported.iter().all(|diag| diag.severity <= Severity::Error);
+                        if withhold {
+                            self.withheld.extend(reported);
+                        } else {
+                            for diag in reported {
+                                env.add_diag(diag);
+                            }
+                            self.failed = true;
+                        }
                     }
                     return result;
                 }
