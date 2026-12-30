@@ -25,6 +25,7 @@ use move_prover_boogie_backend::{
 use move_prover_bytecode_pipeline::{
     mono_analysis::{self, MonoAnalysisProcessor, VerificationRoot},
     number_operation::GlobalNumberOperationState,
+    options::ProverOptions,
     pipeline_factory,
 };
 use move_stackless_bytecode::function_target_pipeline::FunctionTargetsHolder;
@@ -244,10 +245,6 @@ fn run_move_prover_with_model_v2_internal<W: WriteColor>(
         error_writer,
         "exiting with model building errors",
     )?;
-
-    // Add the prover options as an extension to the environment, so they can be accessed
-    // from there.
-    env.set_extension(options.prover.clone());
 
     // Populate initial number operation state for each function and struct based on the pragma
     create_init_num_operation_state(env);
@@ -663,8 +660,19 @@ fn report_verification_timing(timing: &VerificationTiming) {
     );
 }
 
-/// Create bytecode and process it.
+/// The options the bytecode pipeline reads from the environment. Whether procedures are
+/// split by assertion is a backend option which also shapes what the pipeline emits.
+fn prover_options(options: &Options) -> ProverOptions {
+    ProverOptions {
+        split_vcs_by_assert: options.backend.split_vcs_by_assert,
+        ..options.prover.clone()
+    }
+}
+
+/// Create bytecode and process it. Installs the prover options in the environment, where
+/// the pipeline and the backend read them.
 pub fn create_and_process_bytecode(options: &Options, env: &GlobalEnv) -> FunctionTargetsHolder {
+    ProverOptions::set(env, prover_options(options));
     let mut targets = FunctionTargetsHolder::default();
     let output_dir = Path::new(&options.output_path)
         .parent()
@@ -802,7 +810,6 @@ mod tests {
                 Experiment::DEFERRED_CLOSURE_FRAMES.to_string(),
             ])
             .unwrap_or_else(|err| panic!("{err}\n{}", String::from_utf8_lossy(errors.as_slice())));
-            env.set_extension(options.prover.clone());
             create_init_num_operation_state(&env);
             let targets = create_and_process_bytecode(&options, &env);
             let (_, split) =
