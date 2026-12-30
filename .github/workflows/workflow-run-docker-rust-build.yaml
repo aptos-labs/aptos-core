@@ -41,12 +41,6 @@ on:
         description: If true, skip the build without reserving a runner; the skipped job still reports its check.
         default: false
     secrets:
-      AWS_ACCESS_KEY_ID:
-        required: false
-      AWS_DOCKER_ARTIFACT_REPO:
-        required: false
-      AWS_SECRET_ACCESS_KEY:
-        required: false
       ENV_ECR_AWS_ACCOUNT_NUM:
         required: false
       GCP_SERVICE_ACCOUNT_EMAIL:
@@ -126,9 +120,6 @@ jobs:
         with:
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SERVICE_ACCOUNT_EMAIL: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DOCKER_ARTIFACT_REPO: ${{ secrets.AWS_DOCKER_ARTIFACT_REPO }}
           GIT_CREDENTIALS: ${{ secrets.GIT_CREDENTIALS }}
 
       - name: Check if docker images already exist

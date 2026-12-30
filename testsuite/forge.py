@@ -53,7 +53,7 @@ VALIDATOR_TESTING_IMAGE_NAME = "validator-testing"
 FORGE_IMAGE_NAME = "forge"
 ECR_REPO_PREFIX = "aptos"
 
-DEFAULT_CONFIG = "forge-wrapper-config"
+DEFAULT_CONFIG = "aptos-forge-wrapper-config"
 DEFAULT_CONFIG_KEY = "forge-wrapper-config.json"
 
 FORGE_TEST_RUNNER_TEMPLATE_PATH = "forge-test-runner-template.yaml"
@@ -1502,7 +1502,7 @@ def test(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.init()
 
     log.debug("Finished sourcing configs")
@@ -1862,7 +1862,7 @@ def list_jobs(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.init()
 
     # Default to show running jobs
@@ -1900,7 +1900,7 @@ def tail(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.init()
 
     job_name = sanitize_forge_resource_name(job_name)
@@ -2028,45 +2028,27 @@ class ForgeConfigBackend:
 
 
 @dataclass
-class S3ForgeConfigBackend(ForgeConfigBackend):
+class GcsForgeConfigBackend(ForgeConfigBackend):
     system: SystemContext
     name: str
     key: str = DEFAULT_CONFIG_KEY
 
+    def url(self) -> str:
+        return f"gs://{self.name}/{self.key}"
+
     def create(self) -> None:
-        self.system.shell.run(["aws", "s3", "mb", f"s3://{self.name}"]).unwrap()
+        self.system.shell.run(
+            ["gcloud", "storage", "buckets", "create", f"gs://{self.name}"]
+        ).unwrap()
 
     def write(self, config: object) -> None:
         temp = self.system.filesystem.mkstemp()
         self.system.filesystem.write(temp, json.dumps(config).encode())
-        self.system.shell.run(
-            [
-                "aws",
-                "s3api",
-                "put-object",
-                "--bucket",
-                self.name,
-                "--key",
-                self.key,
-                "--body",
-                temp,
-            ]
-        ).unwrap()
+        self.system.shell.run(["gcloud", "storage", "cp", temp, self.url()]).unwrap()
 
     def read(self) -> object:
         temp = self.system.filesystem.mkstemp()
-        self.system.shell.run(
-            [
-                "aws",
-                "s3api",
-                "get-object",
-                "--bucket",
-                self.name,
-                "--key",
-                self.key,
-                temp,
-            ]
-        ).unwrap()
+        self.system.shell.run(["gcloud", "storage", "cp", self.url(), temp]).unwrap()
         return json.loads(self.system.filesystem.read(temp))
 
 
@@ -2136,7 +2118,7 @@ def create_config() -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.create()
 
 
@@ -2149,7 +2131,7 @@ def get_config(key: Optional[str]) -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.init()
 
     try:
@@ -2190,7 +2172,7 @@ def set_config(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     old_config = deepcopy(config.dump())
 
@@ -2222,7 +2204,7 @@ def config_edit(ctx: click.Context) -> None:
     filesystem = LocalFilesystem()
     processes = SystemProcesses()
     context = SystemContext(shell, filesystem, processes, SystemTime())
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
     config.init()
 
     temp = filesystem.mkstemp()
@@ -2251,7 +2233,7 @@ def helm_config_get(chart: str) -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     assert_helm_chart_valid(chart)
 
@@ -2281,7 +2263,7 @@ def helm_config_set(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     assert_helm_chart_valid(chart)
 
@@ -2334,7 +2316,7 @@ def cluster_config_delete(
     filesystem = LocalFilesystem()
     processes = SystemProcesses()
     context = SystemContext(shell, filesystem, processes, SystemTime())
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2368,7 +2350,7 @@ def cluster_config_add(cluster: str, y: bool) -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2396,7 +2378,7 @@ def cluster_config_enable(cluster: str, y: bool) -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2427,7 +2409,7 @@ def cluster_config_disable(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2451,7 +2433,7 @@ def cluster_config_list() -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
 
@@ -2489,7 +2471,7 @@ def test_config_add(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2536,7 +2518,7 @@ def test_config_show(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
 
@@ -2564,7 +2546,7 @@ def test_config_list() -> None:
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
 
@@ -2588,7 +2570,7 @@ def test_config_delete(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2628,7 +2610,7 @@ def test_config_enable(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
@@ -2670,7 +2652,7 @@ def test_config_disable(
     processes = SystemProcesses()
     time = SystemTime()
     context = SystemContext(shell, filesystem, processes, time)
-    config = ForgeConfig(S3ForgeConfigBackend(context, DEFAULT_CONFIG))
+    config = ForgeConfig(GcsForgeConfigBackend(context, DEFAULT_CONFIG))
 
     config.init()
     old_config = deepcopy(config.dump())
