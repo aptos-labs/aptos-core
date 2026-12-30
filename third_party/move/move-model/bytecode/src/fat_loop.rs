@@ -27,7 +27,7 @@ use move_model::{
     ast,
     ast::{ConditionKind, ExpData, TempIndex},
     model::{FunId, FunctionEnv, Parameter, QualifiedId, QualifiedInstId, StructId},
-    pragmas::{EMITS_IS_PARTIAL_PRAGMA, UNROLL_PRAGMA},
+    pragmas::{EMITS_IS_PARTIAL_PRAGMA, EMITS_IS_STRICT_PRAGMA, UNROLL_PRAGMA},
     ty::Type,
     well_known::EVENT_EMIT_EVENT,
 };
@@ -959,10 +959,11 @@ impl FatLoopBuilder<'_> {
     }
 }
 
-/// Whether a call of the function may emit events, as far as the caller can tell. An opaque
-/// function emits what its specification says, and any other function also what the
-/// functions it calls emit. The target of a function value call is unknown, and may emit.
-fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<FunId>>) -> bool {
+/// Whether a call of the function may emit events: its specification says so, or it calls a
+/// function which may. The target of a function value call is unknown, and may emit. An
+/// opaque function is not different, as its specification may leave out the events it emits,
+/// unless the function is verified to emit none by `pragma emits_is_strict`.
+pub fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<FunId>>) -> bool {
     if !visited.insert(fun.get_qualified_id()) {
         return false;
     }
@@ -978,7 +979,7 @@ fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<FunId>>
     if fun.is_native_or_intrinsic() {
         return fun.is_well_known(EVENT_EMIT_EVENT);
     }
-    if fun.is_opaque() {
+    if fun.is_opaque() && fun.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false) {
         return false;
     }
     // Without a definition to inspect, assume the function calls a function value.

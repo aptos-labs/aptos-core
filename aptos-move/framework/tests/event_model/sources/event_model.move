@@ -265,4 +265,53 @@ module event_model::event_model {
     spec bitwise_spec_incorrect {
         emits x & 3 to handle;
     }
+
+    /// The specification leaves out the event, which is not checked for this function.
+    public fun opaque_unspecified(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 0 });
+    }
+    spec opaque_unspecified {
+        pragma opaque;
+        aborts_if false;
+        ensures event::guid(handle) == old(event::guid(handle));
+    }
+
+    public fun opaque_unspecified_strict_incorrect(handle: &mut EventHandle<Ping>) {
+        opaque_unspecified(handle);
+    }
+    spec opaque_unspecified_strict_incorrect {
+        pragma emits_is_strict;
+    }
+
+    public fun opaque_unspecified_incorrect(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 1 });
+        opaque_unspecified(handle);
+    }
+    spec opaque_unspecified_incorrect {
+        emits Ping { n: 1 } to handle;
+    }
+
+    public fun opaque_unspecified_partial(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 1 });
+        opaque_unspecified(handle);
+    }
+    spec opaque_unspecified_partial {
+        pragma emits_is_partial;
+        emits Ping { n: 1 } to handle;
+    }
+
+    public fun opaque_without_events(n: u64): u64 {
+        n
+    }
+    spec opaque_without_events {
+        pragma opaque;
+        ensures result == n;
+    }
+
+    public fun opaque_without_events_caller(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: opaque_without_events(1) });
+    }
+    spec opaque_without_events_caller {
+        emits Ping { n: 1 } to handle;
+    }
 }

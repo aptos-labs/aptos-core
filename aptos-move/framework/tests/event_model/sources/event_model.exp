@@ -180,3 +180,35 @@ error: function does not emit the expected event
     =     at tests/event_model/sources/event_model.move:262: bitwise_spec_incorrect
     =         handle = <redacted>
     =     at tests/event_model/sources/event_model.move:266: bitwise_spec_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/event_model.move:282:5
+    │
+282 │ ╭     spec opaque_unspecified_strict_incorrect {
+283 │ │         pragma emits_is_strict;
+284 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/event_model.move:279: opaque_unspecified_strict_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:280: opaque_unspecified_strict_incorrect
+    =     at tests/event_model/sources/event_model.move:279: opaque_unspecified_strict_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:282: opaque_unspecified_strict_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/event_model.move:290:5
+    │
+290 │ ╭     spec opaque_unspecified_incorrect {
+291 │ │         emits Ping { n: 1 } to handle;
+292 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/event_model.move:286: opaque_unspecified_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:287: opaque_unspecified_incorrect
+    =     at tests/event_model/sources/event_model.move:288: opaque_unspecified_incorrect
+    =     at tests/event_model/sources/event_model.move:286: opaque_unspecified_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:291: opaque_unspecified_incorrect (spec)
+    =     at tests/event_model/sources/event_model.move:290: opaque_unspecified_incorrect (spec)

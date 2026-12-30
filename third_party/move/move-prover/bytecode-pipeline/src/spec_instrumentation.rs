@@ -31,6 +31,7 @@ use move_model::{
     ty::{PrimitiveType, ReferenceKind, Type, TypeDisplayContext, BOOL_TYPE, NUM_TYPE},
 };
 use move_stackless_bytecode::{
+    fat_loop::may_emit_events,
     function_data_builder::FunctionDataBuilder,
     function_target::{FunctionData, FunctionTarget},
     function_target_pipeline::{
@@ -1758,6 +1759,12 @@ impl<'a> Instrumenter<'a> {
                     .fun_env
                     .is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false);
             let callee_emits = std::mem::take(&mut callee_spec.emits);
+            // A callee whose specification does not say which events it emits may still
+            // emit some, which its own verification does not check.
+            let callee_emits_unspecified = events_observed
+                && callee_emits.is_empty()
+                && !callee_env.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false)
+                && may_emit_events(&callee_env, &mut BTreeSet::new());
             for (_, msg, handle, cond) in callee_emits.into_iter().filter(|_| events_observed) {
                 self.emit_traces(&callee_spec, &msg);
                 self.emit_traces(&callee_spec, &handle);
@@ -1780,7 +1787,9 @@ impl<'a> Instrumenter<'a> {
             }
             // TODO: We treat the emits spec of a opaque function "strictly" for convenience,
             //   ignoring its own EMITS_IS_STRICT_PRAGMA flag.
-            if callee_env.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false) {
+            if callee_emits_unspecified
+                || callee_env.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false)
+            {
                 self.builder
                     .emit(Call(id, vec![], Operation::EventStoreDiverge, vec![], None));
             }

@@ -1409,6 +1409,8 @@ spec aptos_framework::delegation_pool {
             pool.operator_commission_percentage == old_pool.operator_commission_percentage;
         let active_coins = global<stake::StakePool>(pool_address).active.value
             + global<stake::StakePool>(pool_address).pending_active.value;
+        // Buying `pending_inactive` shares may execute a pending withdrawal, whose events are not specified.
+        pragma emits_is_partial;
         emits DistributeCommissionEvent {
             pool_address,
             operator: stake_pool.operator_address,
