@@ -10072,8 +10072,8 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "futures"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -10086,8 +10086,8 @@ dependencies = [
 
 [[package]]
 name = "futures-channel"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -10095,13 +10095,13 @@ dependencies = [
 
 [[package]]
 name = "futures-core"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 
 [[package]]
 name = "futures-executor"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 dependencies = [
  "futures-core",
  "futures-task",
@@ -10110,8 +10110,8 @@ dependencies = [
 
 [[package]]
 name = "futures-io"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 
 [[package]]
 name = "futures-locks"
@@ -10125,8 +10125,8 @@ dependencies = [
 
 [[package]]
 name = "futures-macro"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10135,13 +10135,13 @@ dependencies = [
 
 [[package]]
 name = "futures-sink"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 
 [[package]]
 name = "futures-task"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 
 [[package]]
 name = "futures-timer"
@@ -10155,8 +10155,8 @@ dependencies = [
 
 [[package]]
 name = "futures-util"
-version = "0.3.30"
-source = "git+https://github.com/aptos-labs/futures-rs?branch=backport#1845d7d36bc4bccbc0b57be68fbc05abd0b8bc68"
+version = "0.3.32"
+source = "git+https://github.com/aptos-labs/futures-rs?branch=0.3.32-backport#19008fb9c0b90b041bb15f5d6c183be73be5a2bb"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -10166,7 +10166,6 @@ dependencies = [
  "futures-task",
  "memchr",
  "pin-project-lite",
- "pin-utils",
  "slab",
 ]
 
