@@ -1742,16 +1742,12 @@ returns (res: int) {
 procedure {:inline 1} $1.event.destroy_handle{{S}}(handle: $1.event.EventHandle{{S}}) {
 }
 
-{{ self::event_store_ops(instance=instance, stream_sel="") }}
 {% endmacro event_module %}
 
 
-{# Event store operations for events of one type. The event stream of a handle is the
-   handle followed by `stream_sel`: an intrinsic handle is the stream itself, and a handle
-   which is a struct selects the field identifying its stream.
-#}
+{# Representation of events of one type, in any event stream. #}
 
-{% macro event_store_ops(instance, stream_sel) %}
+{% macro event_rep(instance) %}
 {%- set S = "'" ~ instance.suffix ~ "'" -%}
 {%- set T = instance.name -%}
 
@@ -1759,12 +1755,23 @@ procedure {:inline 1} $1.event.destroy_handle{{S}}(handle: $1.event.EventHandle{
 function {:constructor} $ToEventRep{{S}}(e: {{T}}): $EventRep;
 axiom (forall v1, v2: {{T}} :: {$ToEventRep{{S}}(v1), $ToEventRep{{S}}(v2)}
     $IsEqual{{S}}(v1, v2) <==> $ToEventRep{{S}}(v1) == $ToEventRep{{S}}(v2));
+{% endmacro event_rep %}
+
+
+{# Event store operations for events of one type emitted to a handle. The event stream is
+   identified by the handle followed by `stream_sel`: an intrinsic handle is the identity
+   itself, and a handle which is a struct selects the field holding it.
+#}
+
+{% macro handle_event_ops(instance, stream_sel) %}
+{%- set S = "'" ~ instance.suffix ~ "'" -%}
+{%- set T = instance.name -%}
 
 function {:inline} $ExtendEventStore{{S}}(
         es: $EventStore, handle: $1.event.EventHandle{{S}}, msg: {{T}}): $EventStore {
-    (var stream := es->streams[handle{{stream_sel}}];
+    (var stream := es->streams[$HandleStream(handle{{stream_sel}})];
     (var stream_new := ExtendMultiset(stream, $ToEventRep{{S}}(msg));
-    $EventStore(es->counter+1, es->streams[handle{{stream_sel}} := stream_new])))
+    $EventStore(es->counter+1, es->streams[$HandleStream(handle{{stream_sel}}) := stream_new])))
 }
 
 function {:inline} $CondExtendEventStore{{S}}(
@@ -1774,4 +1781,25 @@ function {:inline} $CondExtendEventStore{{S}}(
     else
         es
 }
-{% endmacro event_store_ops %}
+{% endmacro handle_event_ops %}
+
+
+{# Event store operations for module events of one type. #}
+
+{% macro module_event_ops(instance) %}
+{%- set S = "'" ~ instance.suffix ~ "'" -%}
+{%- set T = instance.name -%}
+
+function {:inline} $ExtendModuleEventStore{{S}}(es: $EventStore, msg: {{T}}): $EventStore {
+    (var stream := es->streams[$ModuleStream()];
+    (var stream_new := ExtendMultiset(stream, $ToEventRep{{S}}(msg));
+    $EventStore(es->counter+1, es->streams[$ModuleStream() := stream_new])))
+}
+
+function {:inline} $CondExtendModuleEventStore{{S}}(es: $EventStore, msg: {{T}}, cond: bool): $EventStore {
+    if cond then
+        $ExtendModuleEventStore{{S}}(es, msg)
+    else
+        es
+}
+{% endmacro module_event_ops %}

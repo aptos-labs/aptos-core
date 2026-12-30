@@ -59,6 +59,7 @@ spec aptos_framework::event {
 
     spec emit {
         pragma opaque;
+        emits [abstract] msg;
     }
 
     /// Native function use opaque.

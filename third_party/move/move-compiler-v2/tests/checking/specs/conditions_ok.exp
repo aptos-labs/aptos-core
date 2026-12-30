@@ -27,6 +27,8 @@ module 0x42::M {
       emit $t1 to $t0;
       emit $t1 to $t0 if true;
       emit $t1 to $t0 if Gt($t2, 7);
+      emit $t1;
+      emit $t1 if Gt($t2, 7);
     }
 
 } // end 0x42::M
@@ -61,6 +63,8 @@ module 0x42::M {
         emits _msg to _guid;
         emits _msg to _guid if true;
         emits _msg to _guid if x > 7;
+        emits _msg;
+        emits _msg if x > 7;
     }
 
 }

@@ -1230,6 +1230,7 @@ impl Generator {
             | TraceExp(_, _)
             | TraceGlobalMem(_)
             | EmitEvent
+            | EmitModuleEvent
             | EventStoreDiverge => {
                 panic!("specification operation not supported: {:?}", oper)
             },

@@ -1,0 +1,7 @@
+
+Diagnostics:
+error: unexpected token
+  ┌─ tests/more-v1/parser/spec_parsing_emits_unit_fail.move:3:23
+  │
+3 │         emits _msg to ();
+  │                       ^^ Expected an event handle

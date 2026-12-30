@@ -1,0 +1,13 @@
+Move prover returns: exiting with verification errors
+error: function does not emit the expected event
+   ┌─ tests/sources/functional/emits_module_event_syntax.move:12:9
+   │
+12 │         emits Ping { n: 0 };
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/sources/functional/emits_module_event_syntax.move:8: handle_event_incorrect
+   =         handle = <redacted>
+   =     at tests/sources/functional/emits_module_event_syntax.move:9: handle_event_incorrect
+   =     at tests/sources/functional/emits_module_event_syntax.move:8: handle_event_incorrect
+   =         handle = <redacted>
+   =     at tests/sources/functional/emits_module_event_syntax.move:12: handle_event_incorrect (spec)

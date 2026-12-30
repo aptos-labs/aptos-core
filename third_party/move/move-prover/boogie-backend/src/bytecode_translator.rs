@@ -8964,19 +8964,24 @@ impl FunctionTranslator<'_> {
                         let bv_flag = self.temp_bv_flag(srcs[0]);
                         self.track_exp(*kind, *node_id, srcs[0], bv_flag)
                     },
-                    EmitEvent | EventStoreDiverge
+                    EmitEvent | EmitModuleEvent | EventStoreDiverge
                         if !mono_analysis::get_info(env).event_store_declared =>
                     {
                         // No specification observes the event store.
                     },
-                    EmitEvent => {
+                    EmitEvent | EmitModuleEvent => {
                         let msg = srcs[0];
-                        let handle = srcs[1];
+                        let (kind, handle, cond) = if matches!(oper, EmitModuleEvent) {
+                            ("Module", None, srcs.get(1))
+                        } else {
+                            ("", Some(srcs[1]), srcs.get(2))
+                        };
                         let suffix = boogie_type_suffix(env, &self.get_local_type(msg), false);
                         emit!(
                             writer,
-                            "$es := ${}ExtendEventStore'{}'($es, ",
-                            if srcs.len() > 2 { "Cond" } else { "" },
+                            "$es := ${}Extend{}EventStore'{}'($es, ",
+                            if cond.is_some() { "Cond" } else { "" },
+                            kind,
                             suffix
                         );
                         // The event store holds a number message as an integer, and has
@@ -8993,9 +8998,12 @@ impl FunctionTranslator<'_> {
                             }
                             str_local(msg)
                         };
-                        emit!(writer, "{}, {}", str_local(handle), msg_str);
-                        if srcs.len() > 2 {
-                            emit!(writer, ", {}", str_local(srcs[2]));
+                        if let Some(handle) = handle {
+                            emit!(writer, "{}, ", str_local(handle));
+                        }
+                        emit!(writer, "{}", msg_str);
+                        if let Some(cond) = cond {
+                            emit!(writer, ", {}", str_local(*cond));
                         }
                         emitln!(writer, ");");
                     },

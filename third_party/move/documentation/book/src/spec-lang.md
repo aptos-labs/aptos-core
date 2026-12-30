@@ -750,6 +750,52 @@ possible address. Instead, if the programmer adds `modifies global<S>(addr1)`
 to the specification of `mutate_S_test`, then the call to `mutate_at` is checked to make sure that
 modify permissions granted to `mutate_S_test` cover the permissions it grants to `mutate_at`.
 
+## Emits condition
+
+The `emits` condition specifies an event which a function emits. It can occur in a function spec, or in a schema included by one. Move distinguishes module events, emitted with `event::emit`, and events emitted to an `EventHandle` with `event::emit_event`. The latter name the handle with `to`:
+
+```move
+module 0x42::m {
+    use aptos_framework::event::{Self, EventHandle};
+
+    #[event]
+    struct Incremented has drop, store { value: u64 }
+
+    #[event]
+    struct Reset has drop, store {}
+
+    struct Counter has key { value: u64 }
+
+    public fun increment(addr: address) {
+        Counter[addr].value += 1;
+        event::emit(Incremented { value: Counter[addr].value });
+    }
+    spec increment {
+        emits Incremented { value: Counter[addr].value };
+    }
+
+    public fun reset(handle: &mut EventHandle<Reset>, changed: bool) {
+        if (changed) {
+            event::emit_event(handle, Reset {})
+        }
+    }
+    spec reset {
+        emits Reset {} to handle if changed;
+    }
+}
+```
+
+An `emits` condition holds if the function emits the event whenever it does not abort. The expressions are evaluated in the post-state, so `Counter[addr].value` above is the incremented value. The optional `if` makes the event conditional. If the event is of a generic type instantiated with a number type, give the type arguments, as in `emits Changed<u64> { value: x + 1 }`: the type of `x + 1` in a specification is `num`, which is no type an event can have. The order of events is not specified, but equal events are counted: a function which emits an event twice needs two conditions for it.
+
+If a function has at least one `emits` condition, the conditions must cover all events the function emits. Two pragmas change this:
+
+- `pragma emits_is_partial` allows the function to emit further events.
+- `pragma emits_is_strict` requires that a function without `emits` conditions emits no events. Without it, the events of such a function are not checked.
+
+Some events cannot be enumerated, and a function emitting them needs `pragma emits_is_partial` to have `emits` conditions: events emitted in a loop which is not unrolled, by calling a function value, or by calling an opaque function whose specification does not tell all the events it may emit. An opaque function which emits no events, but whose code calls functions which may emit some, can state so with `pragma emits_is_strict`.
+
+For an opaque function whose `emits` conditions are all marked as `[abstract]`, callers assume that it emits exactly the given events, which the prover does not check. If some conditions are marked as `[concrete]`, callers do not know all events of the function, even if there are `[abstract]` conditions as well.
+
 ## Invariant condition
 
 The invariant condition can be applied to structs and at the global level.

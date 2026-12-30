@@ -21,5 +21,7 @@ module 0x42::M {
     emits _msg to _guid;
     emits _msg to _guid if true;
     emits _msg to _guid if x > 7;
+    emits _msg;
+    emits _msg if x > 7;
   }
 }
