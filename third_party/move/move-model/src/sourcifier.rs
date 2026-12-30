@@ -1226,10 +1226,12 @@ impl<'a> Sourcifier<'a> {
                 let exps: Vec<_> = std::iter::once(&cond.exp)
                     .chain(&cond.additional_exps)
                     .collect();
-                // emits <msg> to <handle> [if <cond>]
+                // emits <msg> [to <handle>] [if <cond>]
                 exp_sourcifier.print_exp(Prio::General, false, exps[0]);
-                emit!(self.writer, " to ");
-                exp_sourcifier.print_exp(Prio::General, false, exps[1]);
+                if !self.env().get_node_type(exps[1].node_id()).is_unit() {
+                    emit!(self.writer, " to ");
+                    exp_sourcifier.print_exp(Prio::General, false, exps[1]);
+                }
                 if exps.len() > 2 {
                     emit!(self.writer, " if ");
                     exp_sourcifier.print_exp(Prio::General, false, exps[2]);

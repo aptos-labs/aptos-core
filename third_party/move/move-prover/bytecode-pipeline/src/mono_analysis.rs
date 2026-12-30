@@ -130,9 +130,11 @@ pub struct MonoInfo {
     pub tuple_inst: BTreeSet<Vec<Type>>,
     pub table_inst: BTreeMap<QualifiedId<StructId>, BTreeSet<(Type, Type)>>,
     pub native_inst: BTreeMap<ModuleId, BTreeSet<Vec<Type>>>,
-    /// Message types of the events a spec or an instrumented call extends the event
-    /// store with. The backend declares the event store operations for exactly these.
-    pub event_inst: BTreeSet<Type>,
+    /// Message types of the events a spec or an instrumented call emits to a handle. The
+    /// backend declares the event store operations for exactly these.
+    pub handle_event_inst: BTreeSet<Type>,
+    /// The same for module events.
+    pub module_event_inst: BTreeSet<Type>,
     /// Whether a spec checks the events emitted, reading the event store.
     pub uses_event_store: bool,
     /// Whether the backend declares the event store: a spec reads it, or the backend
@@ -364,12 +366,17 @@ impl FunctionTargetProcessor for MonoAnalysisProcessor {
             }
             writeln!(f, "}}")?;
         }
-        if !info.event_inst.is_empty() {
-            writeln!(f, "events = {{")?;
-            for ty in &info.event_inst {
-                writeln!(f, "  <{}>", ty.display(&tctx))?;
+        for (kind, insts) in [
+            ("handle", &info.handle_event_inst),
+            ("module", &info.module_event_inst),
+        ] {
+            if !insts.is_empty() {
+                writeln!(f, "{} events = {{", kind)?;
+                for ty in insts {
+                    writeln!(f, "  <{}>", ty.display(&tctx))?;
+                }
+                writeln!(f, "}}")?;
             }
-            writeln!(f, "}}")?;
         }
         for (module, insts) in &info.native_inst {
             writeln!(
@@ -1801,7 +1808,12 @@ impl Analyzer<'_> {
                 let struct_env = self.env.get_module(*mid).into_struct(*sid);
                 self.add_struct(struct_env, &inst);
             },
-            Call(_, _, EmitEvent, srcs, _) => self.add_event_inst(target.get_local_type(srcs[0])),
+            Call(_, _, EmitEvent, srcs, _) => {
+                self.add_event_inst(target.get_local_type(srcs[0]), false)
+            },
+            Call(_, _, EmitModuleEvent, srcs, _) => {
+                self.add_event_inst(target.get_local_type(srcs[0]), true)
+            },
             Call(_, _, Invoke, srcs, _) => {
                 if let Some(fun) = srcs.last() {
                     let fun_type =
@@ -1929,9 +1941,14 @@ impl Analyzer<'_> {
     }
 
     /// Records that the event store is extended with an event of the given message type.
-    fn add_event_inst(&mut self, msg_ty: &Type) {
+    fn add_event_inst(&mut self, msg_ty: &Type, is_module_event: bool) {
         let msg_ty = self.instantiate(msg_ty);
-        self.info.event_inst.insert(msg_ty.skip_reference().clone());
+        let insts = if is_module_event {
+            &mut self.info.module_event_inst
+        } else {
+            &mut self.info.handle_event_inst
+        };
+        insts.insert(msg_ty.skip_reference().clone());
     }
 
     fn instantiate(&self, ty: &Type) -> Type {
@@ -2135,10 +2152,14 @@ impl Analyzer<'_> {
             }
             if let ExpData::Call(_, oper, args) = e {
                 match oper {
-                    // The arguments are the event store, the message, the handle, and an
-                    // optional condition.
+                    // The arguments are the event store, the message, the handle (or unit for
+                    // a module event), and an optional condition.
                     ast::Operation::ExtendEventStore => {
-                        self.add_event_inst(&self.env.get_node_type(args[1].node_id()))
+                        let is_module_event = self.env.get_node_type(args[2].node_id()).is_unit();
+                        self.add_event_inst(
+                            &self.env.get_node_type(args[1].node_id()),
+                            is_module_event,
+                        )
                     },
                     ast::Operation::EventStoreIncludes | ast::Operation::EventStoreIncludedIn => {
                         self.info.uses_event_store = true

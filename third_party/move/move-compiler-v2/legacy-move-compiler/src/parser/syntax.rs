@@ -4192,7 +4192,7 @@ fn parse_spec_block_member(context: &mut Context) -> Result<SpecBlockMember, Box
 //      | "aborts_if" <ConditionProperties> <Exp> ["with" <Exp>] ";"
 //      | ("aborts_with" | "modifies") <ConditionProperties> <Exp> [Comma <Exp>]* ";"
 //      | "decreases" <ConditionProperties> <Exp> ";"
-//      | "emits" <ConditionProperties> <Exp> "to" <Exp> [If <Exp>] ";"
+//      | "emits" <ConditionProperties> <Exp> [ "to" <Exp> ] [If <Exp>] ";"
 fn parse_condition(context: &mut Context) -> Result<SpecBlockMember, Box<Diagnostic>> {
     let start_loc = context.tokens.start_loc();
     let kind_ = match context.tokens.content() {
@@ -4240,8 +4240,24 @@ fn parse_condition(context: &mut Context) -> Result<SpecBlockMember, Box<Diagnos
             "an aborts code",
         )?
     } else if kind_ == SpecConditionKind_::Emits {
-        consume_identifier(context.tokens, "to")?;
-        let mut additional_exps = vec![parse_exp(context)?];
+        // An event without a handle to emit it to is a module event. It has the unit
+        // expression in place of the handle.
+        let handle = if context.tokens.peek() == Tok::Identifier && context.tokens.content() == "to"
+        {
+            context.tokens.advance()?;
+            let handle = parse_exp(context)?;
+            if matches!(handle.value, Exp_::Unit) {
+                return Err(Box::new(diag!(
+                    Syntax::UnexpectedToken,
+                    (handle.loc, "Expected an event handle")
+                )));
+            }
+            handle
+        } else {
+            let end = context.tokens.previous_end_loc();
+            sp(make_loc(context.tokens.file_hash(), end, end), Exp_::Unit)
+        };
+        let mut additional_exps = vec![handle];
         if match_token(context.tokens, Tok::If)? {
             additional_exps.push(parse_exp(context)?);
         }

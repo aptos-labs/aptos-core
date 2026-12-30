@@ -1366,7 +1366,12 @@ impl<'a> Ctx<'a> {
             ConditionKind::AbortsWith => out.additional_codes = additional,
             ConditionKind::Emits => {
                 let mut it = additional.into_iter();
-                out.emits_handle = it.next();
+                // The handle of a module event is the unit expression.
+                let is_module_event = cond
+                    .additional_exps
+                    .first()
+                    .is_some_and(|handle| self.env.get_node_type(handle.node_id()).is_unit());
+                out.emits_handle = it.next().filter(|_| !is_module_event);
                 out.emits_condition = it.next();
             },
             ConditionKind::Update => {

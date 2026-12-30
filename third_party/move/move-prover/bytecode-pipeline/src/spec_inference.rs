@@ -5813,6 +5813,7 @@ impl<'env> SpecInferenceAnalyzer<'env> {
                     | Operation::TraceExp(_, _)
                     | Operation::TraceGlobalMem(_)
                     | Operation::EmitEvent
+                    | Operation::EmitModuleEvent
                     | Operation::EventStoreDiverge => {
                         // Extended bytecodes: not applicable for spec inference
                     },

@@ -5695,12 +5695,10 @@ impl fmt::Display for EnvDisplay<'_, Condition> {
             )?,
             ConditionKind::Emits => {
                 let exps = self.val.all_exps().collect_vec();
-                write!(
-                    f,
-                    "emit {} to {}",
-                    exps[0].display(self.env),
-                    exps[1].display(self.env)
-                )?;
+                write!(f, "emit {}", exps[0].display(self.env),)?;
+                if !self.env.get_node_type(exps[1].node_id()).is_unit() {
+                    write!(f, " to {}", exps[1].display(self.env))?;
+                }
                 if exps.len() > 2 {
                     write!(f, " if {}", exps[2].display(self.env))?;
                 }

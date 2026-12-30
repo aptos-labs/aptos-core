@@ -258,3 +258,173 @@ error: emitted event not covered by any of the `emits` clauses
     =     at tests/event_model/sources/event_model.move:366: opaque_intrinsic_caller_incorrect
     =         handle = <redacted>
     =     at tests/event_model/sources/event_model.move:369: opaque_intrinsic_caller_incorrect (spec)
+
+error: function does not emit the expected event
+   ┌─ tests/event_model/sources/module_event.move:29:9
+   │
+29 │         emits Ping { n: 1 };
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/event_model/sources/module_event.move:26: wrong_msg_incorrect
+   =     at tests/event_model/sources/module_event.move:29: wrong_msg_incorrect (spec)
+
+error: function does not emit the expected event
+   ┌─ tests/event_model/sources/module_event.move:37:9
+   │
+37 │         emits Pong { n: 0 };
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/event_model/sources/module_event.move:34: wrong_type_incorrect
+   =     at tests/event_model/sources/module_event.move:37: wrong_type_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+   ┌─ tests/event_model/sources/module_event.move:43:5
+   │
+43 │ ╭     spec strict_incorrect {
+44 │ │         pragma emits_is_strict;
+45 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/event_model/sources/module_event.move:41: strict_incorrect
+   =     at tests/event_model/sources/module_event.move:43: strict_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+   ┌─ tests/event_model/sources/module_event.move:60:5
+   │
+60 │ ╭     spec missing_emits_incorrect {
+61 │ │         emits Ping { n: 0 };
+62 │ │     }
+   │ ╰─────^
+   │
+   =     at tests/event_model/sources/module_event.move:57: missing_emits_incorrect
+   =     at tests/event_model/sources/module_event.move:58: missing_emits_incorrect
+   =     at tests/event_model/sources/module_event.move:61: missing_emits_incorrect (spec)
+   =     at tests/event_model/sources/module_event.move:60: missing_emits_incorrect (spec)
+
+error: function does not emit the expected event
+   ┌─ tests/event_model/sources/module_event.move:70:9
+   │
+70 │         emits Ping { n: 0 };
+   │         ^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/event_model/sources/module_event.move:66: twice_incorrect
+   =     at tests/event_model/sources/module_event.move:69: twice_incorrect (spec)
+   =     at tests/event_model/sources/module_event.move:70: twice_incorrect (spec)
+
+error: function does not emit the expected event
+   ┌─ tests/event_model/sources/module_event.move:88:9
+   │
+88 │         emits Ping { n } if n > 0;
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/event_model/sources/module_event.move:82: conditional_incorrect
+   =         n = <redacted>
+   =     at tests/event_model/sources/module_event.move:83: conditional_incorrect
+   =     at tests/event_model/sources/module_event.move:86: conditional_incorrect
+   =     at tests/event_model/sources/module_event.move:88: conditional_incorrect (spec)
+
+error: function does not emit the expected event
+    ┌─ tests/event_model/sources/module_event.move:139:9
+    │
+139 │         emits Ping { n: 2 };
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/event_model/sources/module_event.move:136: opaque_caller_incorrect
+    =     at tests/event_model/sources/module_event.move:139: opaque_caller_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/module_event.move:155:5
+    │
+155 │ ╭     spec opaque_unspecified_caller_incorrect {
+156 │ │         emits Ping { n: 1 };
+157 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/module_event.move:152: opaque_unspecified_caller_incorrect
+    =     at tests/event_model/sources/module_event.move:153: opaque_unspecified_caller_incorrect
+    =     at tests/event_model/sources/module_event.move:156: opaque_unspecified_caller_incorrect (spec)
+    =     at tests/event_model/sources/module_event.move:155: opaque_unspecified_caller_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/module_event.move:197:5
+    │
+197 │ ╭     spec mixed_missing_module_incorrect {
+198 │ │         emits Ping { n: 1 } to handle;
+199 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/module_event.move:193: mixed_missing_module_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:194: mixed_missing_module_incorrect
+    =     at tests/event_model/sources/module_event.move:195: mixed_missing_module_incorrect
+    =     at tests/event_model/sources/module_event.move:193: mixed_missing_module_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:198: mixed_missing_module_incorrect (spec)
+    =     at tests/event_model/sources/module_event.move:197: mixed_missing_module_incorrect (spec)
+
+error: function does not emit the expected event
+    ┌─ tests/event_model/sources/module_event.move:205:9
+    │
+205 │         emits Ping { n: 0 };
+    │         ^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/event_model/sources/module_event.move:201: handle_is_not_module_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:202: handle_is_not_module_incorrect
+    =     at tests/event_model/sources/module_event.move:201: handle_is_not_module_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:205: handle_is_not_module_incorrect (spec)
+
+error: function does not emit the expected event
+    ┌─ tests/event_model/sources/module_event.move:212:9
+    │
+212 │         emits Ping { n: 0 } to _handle;
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/event_model/sources/module_event.move:208: module_is_not_handle_incorrect
+    =         _handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:209: module_is_not_handle_incorrect
+    =     at tests/event_model/sources/module_event.move:208: module_is_not_handle_incorrect
+    =         _handle = <redacted>
+    =     at tests/event_model/sources/module_event.move:212: module_is_not_handle_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/module_event.move:222:5
+    │
+222 │ ╭     spec loop_incorrect {
+223 │ │         pragma emits_is_strict;
+224 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/module_event.move:215: loop_incorrect
+    =         n = <redacted>
+    =     at tests/event_model/sources/module_event.move:216: loop_incorrect
+    =         i = <redacted>
+    =     at tests/event_model/sources/module_event.move:217: loop_incorrect
+    =     enter loop, variable(s) i havocked and reassigned
+    =         i = <redacted>
+    =     at tests/event_model/sources/module_event.move:222: loop_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/module_event.move:243:5
+    │
+243 │ ╭     spec function_value_incorrect {
+244 │ │         pragma emits_is_strict;
+245 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/module_event.move:240: function_value_incorrect
+    =         emit = <redacted>
+    =     at tests/event_model/sources/module_event.move:241: function_value_incorrect
+    =     at tests/event_model/sources/module_event.move:243: function_value_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/module_event.move:275:5
+    │
+275 │ ╭     spec opaque_concrete_caller_incorrect {
+276 │ │         pragma emits_is_strict;
+277 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/module_event.move:273: opaque_concrete_caller_incorrect
+    =     at tests/event_model/sources/module_event.move:275: opaque_concrete_caller_incorrect (spec)

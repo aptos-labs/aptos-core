@@ -1208,6 +1208,7 @@ impl<'a> FunctionGenerator<'a> {
             | Operation::TraceExp(_, _)
             | Operation::TraceGlobalMem(_)
             | Operation::EmitEvent
+            | Operation::EmitModuleEvent
             | Operation::EventStoreDiverge
             | Operation::OpaqueCallBegin(_, _, _)
             | Operation::OpaqueCallEnd(_, _, _)

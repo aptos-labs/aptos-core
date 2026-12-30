@@ -3623,6 +3623,7 @@ impl ModuleBuilder<'_, '_> {
             ConditionKind::Emits => {
                 // `first` is the "message" part, and `second` is the "handle" part.
                 // For a `second` of type `event::EventHandle<T>`, `first` must have type `T`.
+                // A `second` of unit type stands for no handle: the event is a module event.
                 // The prover rejects any other `second`.
                 let (handle_ty, second) = et.translate_exp_free(&additional_exps[0]);
                 let is_event_handle = |et: &ExpTranslator, mid: &ModuleId, sid: &StructId| {

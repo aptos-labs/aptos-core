@@ -121,6 +121,7 @@ spec aptos_framework::reconfiguration {
         ensures global<Configuration>(@aptos_framework).epoch == 1;
         ensures global<Configuration>(@aptos_framework).events.counter
             == old(global<Configuration>(@aptos_framework).events.counter) + 1;
+        emits NewEpoch { epoch: 1 };
         emits NewEpochEvent { epoch: 1 } to global<Configuration>(@aptos_framework).events;
     }
 

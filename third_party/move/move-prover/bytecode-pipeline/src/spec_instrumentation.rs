@@ -1775,7 +1775,14 @@ impl<'a> Instrumenter<'a> {
                 && may_emit_events(&callee_env, &mut BTreeSet::new());
             for (_, msg, handle, cond) in callee_emits.into_iter().filter(|_| events_observed) {
                 self.emit_traces(&callee_spec, &msg);
-                self.emit_traces(&callee_spec, &handle);
+                let is_module_event = self
+                    .builder
+                    .global_env()
+                    .get_node_type(handle.node_id())
+                    .is_unit();
+                if !is_module_event {
+                    self.emit_traces(&callee_spec, &handle);
+                }
                 if let Some(c) = &cond {
                     self.emit_traces(&callee_spec, c);
                 }
@@ -1783,15 +1790,19 @@ impl<'a> Instrumenter<'a> {
                 // the message and the event handle need to be let-bound without the reference as
                 // we do not want to create mutable references via Assume(Identical) as it
                 // complicates both the live var analysis and the borrow analysis.
-                let temp_msg = self.builder.emit_let_skip_reference(msg).0;
-                let temp_handle = self.builder.emit_let_skip_reference(handle).0;
-
-                let mut temp_list = vec![temp_msg, temp_handle];
+                let mut temp_list = vec![self.builder.emit_let_skip_reference(msg).0];
+                if !is_module_event {
+                    temp_list.push(self.builder.emit_let_skip_reference(handle).0);
+                }
                 if let Some(cond) = cond {
                     temp_list.push(self.builder.emit_let(cond).0);
                 }
-                self.builder
-                    .emit(Call(id, vec![], Operation::EmitEvent, temp_list, None));
+                let oper = if is_module_event {
+                    Operation::EmitModuleEvent
+                } else {
+                    Operation::EmitEvent
+                };
+                self.builder.emit(Call(id, vec![], oper, temp_list, None));
             }
             // The callee may emit events other than the ones above.
             if callee_emits_unspecified

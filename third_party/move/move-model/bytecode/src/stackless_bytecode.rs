@@ -316,7 +316,10 @@ pub enum Operation {
     TraceGlobalMem(QualifiedInstId<StructId>),
 
     // Event
+    /// Emits an event to a handle: message, handle, and optional condition.
     EmitEvent,
+    /// Emits a module event: message and optional condition.
+    EmitModuleEvent,
     EventStoreDiverge,
 }
 
@@ -397,6 +400,7 @@ impl Operation {
             Operation::TraceReturn(..) => false,
             Operation::TraceExp(..) => false,
             Operation::EmitEvent => false,
+            Operation::EmitModuleEvent => false,
             Operation::EventStoreDiverge => false,
             Operation::TraceGlobalMem(..) => false,
         }
@@ -1534,6 +1538,7 @@ impl fmt::Display for OperationDisplay<'_> {
                 )?
             },
             EmitEvent => write!(f, "emit_event")?,
+            EmitModuleEvent => write!(f, "emit_module_event")?,
             EventStoreDiverge => write!(f, "event_store_diverge")?,
             TraceGlobalMem(_) => write!(f, "trace_global_mem")?,
         }

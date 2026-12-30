@@ -3163,16 +3163,22 @@ impl SpecTranslator<'_> {
         let msg_ty = msg_ty.skip_reference();
         let suffix = boogie_type_suffix(self.env, msg_ty, false);
         let with_cond = args.len() == 4;
-        if with_cond {
-            emit!(self.writer, "$CondExtendEventStore'{}'(", suffix)
-        } else {
-            emit!(self.writer, "$ExtendEventStore'{}'(", suffix)
-        }
+        // A module event has the unit expression in place of the handle.
+        let is_module_event = self.get_node_type(args[2].node_id()).is_unit();
+        emit!(
+            self.writer,
+            "${}Extend{}EventStore'{}'(",
+            if with_cond { "Cond" } else { "" },
+            if is_module_event { "Module" } else { "" },
+            suffix
+        );
         self.translate_exp(&args[0]); // event store
         emit!(self.writer, ", ");
         // Next expected argument is the handle.
-        self.translate_exp(&args[2]);
-        emit!(self.writer, ", ");
+        if !is_module_event {
+            self.translate_exp(&args[2]);
+            emit!(self.writer, ", ");
+        }
         // Next comes the event. The event store holds a number message as an integer.
         self.translate_spec_fun_arg(&args[1], msg_ty, Some(false));
         // Next comes the optional condition

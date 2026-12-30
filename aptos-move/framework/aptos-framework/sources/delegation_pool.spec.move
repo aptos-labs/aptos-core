@@ -1409,26 +1409,35 @@ spec aptos_framework::delegation_pool {
             pool.operator_commission_percentage == old_pool.operator_commission_percentage;
         let active_coins = global<stake::StakePool>(pool_address).active.value
             + global<stake::StakePool>(pool_address).pending_active.value;
-        // Buying `pending_inactive` shares may execute a pending withdrawal, whose events are not specified.
+        let commission_active = if (active_coins > old_pool.active_shares.total_coins) {
+            spec_commission(
+                active_coins - old_pool.active_shares.total_coins, old_pool.operator_commission_percentage
+            )
+        } else {
+            0
+        };
+        let commission_pending_inactive = if (pending_inactive_coins > old_pending_inactive.total_coins) {
+            spec_commission(
+                pending_inactive_coins - old_pending_inactive.total_coins, old_pool.operator_commission_percentage
+            )
+        } else {
+            0
+        };
+        // Buying `pending_inactive` shares may execute a pending withdrawal, which emits further events.
         pragma emits_is_partial;
         emits DistributeCommissionEvent {
             pool_address,
             operator: stake_pool.operator_address,
-            commission_active: if (active_coins > old_pool.active_shares.total_coins) {
-                spec_commission(
-                    active_coins - old_pool.active_shares.total_coins, old_pool.operator_commission_percentage
-                )
-            } else {
-                0
-            },
-            commission_pending_inactive: if (pending_inactive_coins > old_pending_inactive.total_coins) {
-                spec_commission(
-                    pending_inactive_coins - old_pending_inactive.total_coins, old_pool.operator_commission_percentage
-                )
-            } else {
-                0
-            }
+            commission_active,
+            commission_pending_inactive
         } to pool.distribute_commission_events;
+        emits DistributeCommission {
+            pool_address,
+            operator: stake_pool.operator_address,
+            beneficiary,
+            commission_active,
+            commission_pending_inactive
+        };
     } proof {
         // Case splits keep each verification condition small.
         split global<stake::StakePool>(pool_address).active.value

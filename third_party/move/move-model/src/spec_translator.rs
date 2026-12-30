@@ -151,6 +151,8 @@ pub struct TranslatedSpec {
     pub post: Vec<(Loc, Exp)>,
     pub aborts: Vec<(Loc, Exp, Option<Exp>)>,
     pub aborts_with: Vec<(Loc, Vec<Exp>)>,
+    /// The message, the handle, and the condition of each `emits`. The handle of a module
+    /// event is the unit expression.
     pub emits: Vec<(Loc, Exp, Exp, Option<Exp>)>,
     pub modifies: Vec<(Loc, Exp)>,
     pub invariants: Vec<(Loc, GlobalId, Exp)>,
@@ -640,7 +642,8 @@ impl<'a, 'b, T: ExpGenerator<'a>> SpecTranslator<'a, 'b, T> {
             let env = self.builder.global_env();
             let handle = &cond.additional_exps[0];
             let handle_ty = env.get_node_type(handle.node_id());
-            if !env.is_wellknown_event_handle_type(handle_ty.skip_reference()) {
+            let is_module_event = handle_ty.is_unit();
+            if !is_module_event && !env.is_wellknown_event_handle_type(handle_ty.skip_reference()) {
                 env.error(
                     &env.get_node_loc(handle.node_id()),
                     &format!(
@@ -653,8 +656,11 @@ impl<'a, 'b, T: ExpGenerator<'a>> SpecTranslator<'a, 'b, T> {
             }
             self.in_post_state = true;
             let event_exp = self.translate_exp(&self.auto_trace(&cond.loc, &cond.exp), false);
-            let handle_exp =
-                self.translate_exp(&self.auto_trace_no_loc(&cond.additional_exps[0]), false);
+            let handle_exp = if is_module_event {
+                handle.clone()
+            } else {
+                self.translate_exp(&self.auto_trace_no_loc(handle), false)
+            };
             let cond_exp = if cond.additional_exps.len() > 1 {
                 Some(self.translate_exp(&self.auto_trace_no_loc(&cond.additional_exps[1]), false))
             } else {

@@ -1053,12 +1053,13 @@ procedure {:inline 1} $1.Signature.ed25519_verify(
 // Universal representation of an an event. For each concrete event type, we generate a constructor.
 type $EventRep;
 
-// Identity of an event stream.
-{%- if event_stream_type %}
-type $EventStream = {{event_stream_type}};
-{%- else %}
-type $EventStream;
+// Identity of an event stream: the one of an event handle, or the one of all module events.
+datatype $EventStream {
+{%- if handle_event_instances %}
+    $HandleStream(id: {{handle_stream_type}}),
 {%- endif %}
+    $ModuleStream()
+}
 
 // Representation of EventStore that consists of event streams.
 datatype $EventStore {
@@ -1103,7 +1104,7 @@ axiom $EventStore__is_empty($EmptyEventStore);
 
 {%- endif %}
 
-{%- if event_handle_intrinsic and event_instances %}
+{%- if event_handle_intrinsic and handle_event_instances %}
 
 // ==================================================================================
 // Native Event module
@@ -1132,13 +1133,30 @@ procedure {:inline 1} $InitEventStore() {
 {%- for instance in event_instances %}
 
 // ----------------------------------------------------------------------------------
-// Event store operations for element type `{{instance.suffix}}`
+// Representation of events of type `{{instance.suffix}}`
+
+{{ native::event_rep(instance=instance) }}
+
+{%- endfor %}
+
+{%- for instance in handle_event_instances %}
+
+// ----------------------------------------------------------------------------------
+// Handle events of type `{{instance.suffix}}`
 
 {%- if event_handle_intrinsic %}
 {{ native::event_module(instance=instance) }}
-{%- else %}
-{{ native::event_store_ops(instance=instance, stream_sel=event_stream_sel) }}
 {%- endif %}
+{{ native::handle_event_ops(instance=instance, stream_sel=handle_stream_sel) }}
+
+{%- endfor %}
+
+{%- for instance in module_event_instances %}
+
+// ----------------------------------------------------------------------------------
+// Module events of type `{{instance.suffix}}`
+
+{{ native::module_event_ops(instance=instance) }}
 
 {%- endfor %}
 
