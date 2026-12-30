@@ -166,3 +166,17 @@ error: emitted event not covered by any of the `emits` clauses
     =     at tests/event_model/sources/event_model.move:239: function_value_incorrect
     =         handle = <redacted>
     =     at tests/event_model/sources/event_model.move:243: function_value_incorrect (spec)
+
+error: function does not emit the expected event
+    ┌─ tests/event_model/sources/event_model.move:266:9
+    │
+266 │         emits x & 3 to handle;
+    │         ^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/event_model/sources/event_model.move:262: bitwise_spec_incorrect
+    =         handle = <redacted>
+    =         x = <redacted>
+    =     at tests/event_model/sources/event_model.move:263: bitwise_spec_incorrect
+    =     at tests/event_model/sources/event_model.move:262: bitwise_spec_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:266: bitwise_spec_incorrect (spec)

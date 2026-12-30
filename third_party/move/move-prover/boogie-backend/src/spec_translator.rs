@@ -3171,8 +3171,9 @@ impl SpecTranslator<'_> {
         // Next expected argument is the handle.
         self.translate_exp(&args[2]);
         emit!(self.writer, ", ");
-        // Next comes the event.
-        self.translate_exp(&args[1]);
+        // Next comes the event. The event store holds a number message as an integer.
+        let msg_ty = self.get_node_type(args[1].node_id());
+        self.translate_spec_fun_arg(&args[1], &msg_ty, Some(false));
         // Next comes the optional condition
         if with_cond {
             emit!(self.writer, ", ");

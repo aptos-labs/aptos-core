@@ -251,4 +251,18 @@ module event_model::event_model {
         pragma emits_is_partial;
         emits 0 to handle if x == 0;
     }
+
+    public fun bitwise_spec(handle: &mut EventHandle<u64>, x: u64) {
+        event::emit_event(handle, x & 1);
+    }
+    spec bitwise_spec {
+        emits x & 1 to handle;
+    }
+
+    public fun bitwise_spec_incorrect(handle: &mut EventHandle<u64>, x: u64) {
+        event::emit_event(handle, x & 1);
+    }
+    spec bitwise_spec_incorrect {
+        emits x & 3 to handle;
+    }
 }
