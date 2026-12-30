@@ -25,10 +25,11 @@ use anyhow::bail;
 use move_binary_format::file_format::CodeOffset;
 use move_model::{
     ast,
-    ast::TempIndex,
-    model::{FunId, Parameter, QualifiedId, QualifiedInstId, StructId},
-    pragmas::UNROLL_PRAGMA,
+    ast::{ConditionKind, ExpData, TempIndex},
+    model::{FunId, FunctionEnv, Parameter, QualifiedId, QualifiedInstId, StructId},
+    pragmas::{EMITS_IS_PARTIAL_PRAGMA, UNROLL_PRAGMA},
     ty::Type,
+    well_known::EVENT_EMIT_EVENT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,6 +64,11 @@ pub struct FatLoopSpecInfo {
     /// Loop-to-DAG transformation havocs these at the loop header, so the
     /// loop-exit path does not retain pre-loop memory.
     pub mem_targets: BTreeSet<QualifiedInstId<StructId>>,
+
+    /// Whether the loop body may emit events, directly or through calls. Loop-to-DAG
+    /// transformation then lets the event store diverge at the loop header, so the
+    /// loop-exit path does not retain the pre-loop event store.
+    pub emits_events: bool,
 }
 
 /// Information about fat loops in a function.
@@ -262,11 +268,13 @@ impl FatLoopBuilder<'_> {
                         let (val_targets, mut_targets) =
                             self.collect_loop_targets(&cfg, func_target, &sub_loops);
                         let mem_targets = self.collect_loop_memory(&cfg, func_target, &sub_loops);
+                        let emits_events = Self::loop_emits_events(&cfg, func_target, &sub_loops);
                         Some(FatLoopSpecInfo {
                             invariants,
                             val_targets,
                             mut_targets,
                             mem_targets,
+                            emits_events,
                         })
                     } else {
                         None
@@ -513,6 +521,34 @@ impl FatLoopBuilder<'_> {
             }
         }
         (val_targets, mut_targets)
+    }
+
+    /// Whether the loop body may emit events: it calls a function value, or a function
+    /// which may emit events.
+    fn loop_emits_events(
+        cfg: &StacklessControlFlowGraph,
+        func_target: &FunctionTarget<'_>,
+        sub_loops: &[NaturalLoop<BlockId>],
+    ) -> bool {
+        let env = func_target.global_env();
+        let code = func_target.get_bytecode();
+        // The functions visited without finding one which may emit events. The search
+        // stops at the first which may, so every one visited before cannot.
+        let mut visited = BTreeSet::new();
+        sub_loops
+            .iter()
+            .flat_map(|l| l.loop_body.iter())
+            .flat_map(|block_id| {
+                cfg.instr_indexes(*block_id)
+                    .expect("A loop body should never contain a dummy block")
+            })
+            .any(|code_offset| match &code[code_offset as usize] {
+                Bytecode::Call(_, _, Operation::Invoke, ..) => true,
+                Bytecode::Call(_, _, Operation::Function(mid, fid, _), ..) => {
+                    may_emit_events(&env.get_function(mid.qualified(*fid)), &mut visited)
+                },
+                _ => false,
+            })
     }
 
     /// Collect global memories that may be modified during loop execution:
@@ -921,4 +957,38 @@ impl FatLoopBuilder<'_> {
             .map(|(lower, upper)| code[lower as usize..=upper as usize].to_vec())
             .collect()
     }
+}
+
+/// Whether a call of the function may emit events, as far as the caller can tell. An opaque
+/// function emits what its specification says, and any other function also what the
+/// functions it calls emit. The target of a function value call is unknown, and may emit.
+fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<FunId>>) -> bool {
+    if !visited.insert(fun.get_qualified_id()) {
+        return false;
+    }
+    if fun
+        .get_spec()
+        .filter_kind(ConditionKind::Emits)
+        .next()
+        .is_some()
+        || fun.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false)
+    {
+        return true;
+    }
+    if fun.is_native_or_intrinsic() {
+        return fun.is_well_known(EVENT_EMIT_EVENT);
+    }
+    if fun.is_opaque() {
+        return false;
+    }
+    // Without a definition to inspect, assume the function calls a function value.
+    let calls_function_value = fun
+        .get_def()
+        .is_none_or(|def| def.any(&mut |e| matches!(e, ExpData::Invoke(..))));
+    calls_function_value
+        || fun.get_called_functions().is_none_or(|callees| {
+            callees
+                .iter()
+                .any(|callee| may_emit_events(&fun.module_env.env.get_function(*callee), visited))
+        })
 }

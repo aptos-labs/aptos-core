@@ -637,6 +637,20 @@ impl<'a, 'b, T: ExpGenerator<'a>> SpecTranslator<'a, 'b, T> {
 
         // Translate emits.
         for cond in spec.filter_kind(ConditionKind::Emits).filter(is_applicable) {
+            let env = self.builder.global_env();
+            let handle = &cond.additional_exps[0];
+            let handle_ty = env.get_node_type(handle.node_id());
+            if !env.is_wellknown_event_handle_type(handle_ty.skip_reference()) {
+                env.error(
+                    &env.get_node_loc(handle.node_id()),
+                    &format!(
+                        "expected a `0x1::event::EventHandle` to emit the event to, but found \
+                         `{}`",
+                        handle_ty.display(&env.get_type_display_ctx())
+                    ),
+                );
+                continue;
+            }
             self.in_post_state = true;
             let event_exp = self.translate_exp(&self.auto_trace(&cond.loc, &cond.exp), false);
             let handle_exp =

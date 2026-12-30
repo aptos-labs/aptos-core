@@ -81,6 +81,10 @@ pub const VECTOR_MOVE_INTRINSICS: &[&str] = &[
 pub const CMP_MODULE: &str = "cmp";
 
 pub const EVENT_MODULE: &str = "event";
+pub const EVENT_HANDLE_STRUCT: &str = "EventHandle";
+/// The field of an event handle which identifies its event stream, if the handle is a
+/// struct.
+pub const EVENT_HANDLE_STREAM_FIELD: &str = "guid";
 
 pub const STRING_MODULE: &str = "string";
 pub const STRING_UTILS_MODULE: &str = "string_utils";

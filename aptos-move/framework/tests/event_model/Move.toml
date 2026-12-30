@@ -1,0 +1,9 @@
+[package]
+name = "EventModel"
+version = "0.0.0"
+
+[addresses]
+event_model = "0x42"
+
+[dependencies]
+AptosFramework = { local = "../../aptos-framework" }

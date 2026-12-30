@@ -3621,11 +3621,23 @@ impl ModuleBuilder<'_, '_> {
                 (first, exps)
             },
             ConditionKind::Emits => {
-                // TODO: `first` is the "message" part, and `second` is the "handle" part.
-                //       `second` should have type std::event::EventHandle<T>, and `first`
-                //       should have type T.
-                let (_, first) = et.translate_exp_free(exp);
-                let (_, second) = et.translate_exp_free(&additional_exps[0]);
+                // `first` is the "message" part, and `second` is the "handle" part.
+                // For a `second` of type `event::EventHandle<T>`, `first` must have type `T`.
+                // The prover rejects any other `second`.
+                let (handle_ty, second) = et.translate_exp_free(&additional_exps[0]);
+                let is_event_handle = |et: &ExpTranslator, mid: &ModuleId, sid: &StructId| {
+                    let name = et.parent.parent.get_struct_name(mid.qualified(*sid));
+                    et.env()
+                        .is_wellknown_event_handle_name(&name.module_name, name.symbol)
+                };
+                let first = match handle_ty.skip_reference() {
+                    Type::Struct(mid, sid, inst)
+                        if inst.len() == 1 && is_event_handle(&et, mid, sid) =>
+                    {
+                        et.translate_exp(exp, &inst[0])
+                    },
+                    _ => et.translate_exp_free(exp).1,
+                };
                 let mut exps = vec![second.into_exp()];
                 if additional_exps.len() > 1 {
                     exps.push(et.translate_exp(&additional_exps[1], &BOOL_TYPE).into_exp());

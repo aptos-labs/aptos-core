@@ -1834,13 +1834,43 @@ impl GlobalEnv {
         if let Type::Struct(mid, sid, _) = ty {
             let module_env = self.get_module(*mid);
             let struct_env = module_env.get_struct(*sid);
-            let module_name = module_env.get_name();
-            module_name.addr() == &Address::Numerical(AccountAddress::ONE)
-                && &*self.symbol_pool.string(module_name.name()) == "event"
-                && &*self.symbol_pool.string(struct_env.get_name()) == "EventHandle"
+            self.is_wellknown_event_handle_name(module_env.get_name(), struct_env.get_name())
         } else {
             false
         }
+    }
+
+    /// Returns true if a struct of the given name in the given module is the well-known
+    /// event handle type. Unlike `is_wellknown_event_handle_type`, this does not need the
+    /// module to be part of the environment yet.
+    pub fn is_wellknown_event_handle_name(
+        &self,
+        module_name: &ModuleName,
+        struct_name: Symbol,
+    ) -> bool {
+        module_name.addr() == &Address::Numerical(AccountAddress::ONE)
+            && self.symbol_pool.string(module_name.name()).as_str() == well_known::EVENT_MODULE
+            && self.symbol_pool.string(struct_name).as_str() == well_known::EVENT_HANDLE_STRUCT
+    }
+
+    /// Returns the well-known event handle struct, if the environment has one.
+    pub fn get_wellknown_event_handle(&self) -> Option<StructEnv<'_>> {
+        let name = self.symbol_pool.make(well_known::EVENT_HANDLE_STRUCT);
+        self.get_modules()
+            .find(|module| self.is_wellknown_event_handle_name(module.get_name(), name))
+            .and_then(|module| {
+                let handle = module.find_struct(name)?.get_id();
+                Some(module.into_struct(handle))
+            })
+    }
+
+    /// Returns true if the type represents the well-known event handle type, and that
+    /// type is intrinsic: an abstract value without state.
+    pub fn is_intrinsic_event_handle_type(&self, ty: &Type) -> bool {
+        self.is_wellknown_event_handle_type(ty)
+            && ty
+                .get_struct(self)
+                .is_some_and(|(struct_env, _)| struct_env.is_intrinsic())
     }
 
     /// Computes the abilities associated with the given type.

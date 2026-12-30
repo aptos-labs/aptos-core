@@ -75,6 +75,18 @@ spec aptos_framework::block {
         ensures global<BlockResource>(@aptos_framework).epoch_interval ==
             old(global<BlockResource>(@aptos_framework).epoch_interval);
         ensures timestamp::spec_now_microseconds() == timestamp;
+        let height = global<BlockResource>(@aptos_framework).new_block_events.counter;
+        ensures global<BlockResource>(@aptos_framework).new_block_events.counter == height + 1;
+        emits NewBlockEvent {
+            hash,
+            epoch,
+            round,
+            height,
+            previous_block_votes_bitvec,
+            proposer,
+            failed_proposer_indices,
+            time_microseconds: timestamp
+        } to global<BlockResource>(@aptos_framework).new_block_events;
     }
 
     spec block_prologue {
@@ -106,6 +118,16 @@ spec aptos_framework::block {
         requires (timestamp::spec_now_microseconds() == 0);
 
         aborts_if false;
+        emits NewBlockEvent {
+            hash: @0x0,
+            epoch: 0,
+            round: 0,
+            height: 0,
+            previous_block_votes_bitvec: vec<u8>(),
+            proposer: @vm_reserved,
+            failed_proposer_indices: vec<u64>(),
+            time_microseconds: 0
+        } to global<BlockResource>(@aptos_framework).new_block_events;
     }
 
     spec emit_new_block_event {
@@ -124,6 +146,8 @@ spec aptos_framework::block {
         requires event::counter(event_handle) == new_block_event.height;
 
         aborts_if false;
+        ensures event::counter(event_handle) == old(event::counter(event_handle)) + 1;
+        emits new_block_event to event_handle;
     }
 
     /// The caller is aptos_framework.

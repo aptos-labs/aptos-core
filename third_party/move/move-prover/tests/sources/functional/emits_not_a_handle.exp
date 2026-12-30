@@ -1,0 +1,6 @@
+Move prover returns: exiting with bytecode transformation errors
+error: expected a `0x1::event::EventHandle` to emit the event to, but found `u64`
+  ┌─ tests/sources/functional/emits_not_a_handle.move:9:20
+  │
+9 │         emits n to n;
+  │                    ^

@@ -191,6 +191,17 @@ fn move_prover_counter_model_test() {
     );
 }
 
+/// The `_incorrect` functions in the package must each be reported; a missing diagnostic
+/// means the event model lets a false claim about emitted events or the handle counter
+/// verify.
+#[test]
+fn move_prover_event_model_test() {
+    run_prover_for_pkg_with_baseline(
+        "aptos-move/framework/tests/event_model/sources/event_model.move",
+        "tests/event_model",
+    );
+}
+
 #[test]
 fn move_token_prover_tests() {
     run_prover_for_pkg("aptos-token");

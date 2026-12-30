@@ -1274,6 +1274,11 @@ impl<'a> Instrumenter<'a> {
                     Some(AbortAction(abort_label, self.abort_local)),
                 ));
                 self.can_abort = true;
+                // The function called is unknown, and may emit events. The divergence of
+                // the event store shares the attributes of the call, so it adds no step to
+                // an error trace.
+                self.builder
+                    .emit(Call(id, vec![], Operation::EventStoreDiverge, vec![], None));
             },
             Call(id, dests, oper, srcs, _) if oper.can_abort() => {
                 let abort_label = self.abort_target();
@@ -1683,10 +1688,11 @@ impl<'a> Instrumenter<'a> {
             // Havoc all &mut parameters, their post-value are to be determined by the post
             // conditions.
             //
-            // There is some special case here about EventHandle types. Even though
-            // they are `&mut`, they are never modified, and this is not expressed in the
-            // specifications. We treat this by skipping the Havoc for them. TODO: find a better
-            // solution
+            // An EventHandle which is a struct has state the callee does modify, and is
+            // havoced like any other. An intrinsic EventHandle is a special case: even though
+            // it is `&mut`, it is never modified, and this is not expressed in the
+            // specifications. We treat this by skipping the Havoc for it.
+            // TODO: find a better solution for the intrinsic EventHandle.
             let mut_srcs = srcs
                 .iter()
                 .cloned()
@@ -1696,7 +1702,7 @@ impl<'a> Instrumenter<'a> {
                         && !self
                             .builder
                             .global_env()
-                            .is_wellknown_event_handle_type(ty.skip_reference())
+                            .is_intrinsic_event_handle_type(ty.skip_reference())
                 })
                 .collect_vec();
             for src in &mut_srcs {
@@ -1741,8 +1747,18 @@ impl<'a> Instrumenter<'a> {
                 self.tag_contract_prop(callee_is_bv_internal);
             }
 
-            // Emit the events in the `emits` specs of the callee.
-            for (_, msg, handle, cond) in std::mem::take(&mut callee_spec.emits) {
+            // Emit the events in the `emits` specs of the callee, unless no specification can
+            // observe them: events are only checked at the exit of a verified function, so
+            // if this is one and its specification does not check events, they are left out
+            // together with the temporaries which define them.
+            let events_observed = !self.builder.data.variant.is_verified()
+                || !spec.emits.is_empty()
+                || self
+                    .builder
+                    .fun_env
+                    .is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false);
+            let callee_emits = std::mem::take(&mut callee_spec.emits);
+            for (_, msg, handle, cond) in callee_emits.into_iter().filter(|_| events_observed) {
                 self.emit_traces(&callee_spec, &msg);
                 self.emit_traces(&callee_spec, &handle);
                 if let Some(c) = &cond {
