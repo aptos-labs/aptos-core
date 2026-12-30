@@ -1759,11 +1759,19 @@ impl<'a> Instrumenter<'a> {
                     .fun_env
                     .is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false);
             let callee_emits = std::mem::take(&mut callee_spec.emits);
-            // A callee whose specification does not say which events it emits may still
-            // emit some, which its own verification does not check.
+            // The caller does not know all events of a callee whose specification has no
+            // `emits` clauses, as the events are then not checked for the callee, or has
+            // some which do not apply to calls. The callee can state to emit no events with
+            // `emits_is_strict`, which is trusted, like any specification, if the callee is
+            // not verified.
+            let num_declared_emits = callee_env
+                .get_spec()
+                .filter_kind(ast::ConditionKind::Emits)
+                .count();
             let callee_emits_unspecified = events_observed
-                && callee_emits.is_empty()
-                && !callee_env.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false)
+                && (callee_emits.len() < num_declared_emits
+                    || num_declared_emits == 0
+                        && !callee_env.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false))
                 && may_emit_events(&callee_env, &mut BTreeSet::new());
             for (_, msg, handle, cond) in callee_emits.into_iter().filter(|_| events_observed) {
                 self.emit_traces(&callee_spec, &msg);
@@ -1772,10 +1780,10 @@ impl<'a> Instrumenter<'a> {
                     self.emit_traces(&callee_spec, c);
                 }
 
-                let temp_msg = self.builder.emit_let(msg).0;
-                // the event handle needs to be let-bound without the reference as we do not want
-                // to create mutable references via Assume(Identical) as it complicates both
-                // the live var analysis and the borrow analysis.
+                // the message and the event handle need to be let-bound without the reference as
+                // we do not want to create mutable references via Assume(Identical) as it
+                // complicates both the live var analysis and the borrow analysis.
+                let temp_msg = self.builder.emit_let_skip_reference(msg).0;
                 let temp_handle = self.builder.emit_let_skip_reference(handle).0;
 
                 let mut temp_list = vec![temp_msg, temp_handle];
@@ -1785,8 +1793,7 @@ impl<'a> Instrumenter<'a> {
                 self.builder
                     .emit(Call(id, vec![], Operation::EmitEvent, temp_list, None));
             }
-            // TODO: We treat the emits spec of a opaque function "strictly" for convenience,
-            //   ignoring its own EMITS_IS_STRICT_PRAGMA flag.
+            // The callee may emit events other than the ones above.
             if callee_emits_unspecified
                 || callee_env.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false)
             {

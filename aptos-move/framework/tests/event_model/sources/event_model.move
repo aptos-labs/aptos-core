@@ -314,4 +314,95 @@ module event_model::event_model {
     spec opaque_without_events_caller {
         emits Ping { n: 1 } to handle;
     }
+
+    /// A clause which only holds for the function itself does not hide the event from callers.
+    public fun opaque_concrete(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 0 });
+    }
+    spec opaque_concrete {
+        pragma opaque;
+        pragma emits_is_strict;
+        aborts_if false;
+        ensures event::guid(handle) == old(event::guid(handle));
+        emits [concrete] Ping { n: 0 } to handle;
+    }
+
+    public fun opaque_concrete_caller_incorrect(handle: &mut EventHandle<Ping>) {
+        opaque_concrete(handle);
+    }
+    spec opaque_concrete_caller_incorrect {
+        pragma emits_is_strict;
+    }
+
+    public fun opaque_partly_concrete(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 0 });
+        event::emit_event(handle, Ping { n: 1 });
+    }
+    spec opaque_partly_concrete {
+        pragma opaque;
+        aborts_if false;
+        ensures event::guid(handle) == old(event::guid(handle));
+        emits Ping { n: 0 } to handle;
+        emits [concrete] Ping { n: 1 } to handle;
+    }
+
+    public fun opaque_partly_concrete_caller_incorrect(handle: &mut EventHandle<Ping>) {
+        opaque_partly_concrete(handle);
+    }
+    spec opaque_partly_concrete_caller_incorrect {
+        emits Ping { n: 0 } to handle;
+    }
+
+    /// The prover has no implementation for this function, so its code counts.
+    public fun opaque_intrinsic(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: 0 });
+    }
+    spec opaque_intrinsic {
+        pragma opaque;
+        pragma intrinsic;
+        aborts_if false;
+    }
+
+    public fun opaque_intrinsic_caller_incorrect(handle: &mut EventHandle<Ping>) {
+        opaque_intrinsic(handle);
+    }
+    spec opaque_intrinsic_caller_incorrect {
+        pragma emits_is_strict;
+    }
+
+    public fun opaque_strict(n: u64): u64 {
+        n
+    }
+    spec opaque_strict {
+        pragma opaque;
+        pragma emits_is_strict;
+        ensures result == n;
+    }
+
+    public fun opaque_strict_caller(handle: &mut EventHandle<Ping>) {
+        event::emit_event(handle, Ping { n: opaque_strict(1) });
+    }
+    spec opaque_strict_caller {
+        emits Ping { n: 1 } to handle;
+    }
+
+    public fun reference_msg(handle: &mut EventHandle<Ping>, msg: &mut Ping) {
+        msg.n = 1;
+        event::emit_event(handle, *msg);
+    }
+    spec reference_msg {
+        pragma opaque;
+        aborts_if false;
+        ensures msg.n == 1;
+        ensures event::guid(handle) == old(event::guid(handle));
+        emits msg to handle;
+    }
+
+    public fun reference_msg_caller(handle: &mut EventHandle<Ping>) {
+        let msg = Ping { n: 0 };
+        reference_msg(handle, &mut msg);
+    }
+    spec reference_msg_caller {
+        emits Ping { n: 1 } to handle;
+    }
 }

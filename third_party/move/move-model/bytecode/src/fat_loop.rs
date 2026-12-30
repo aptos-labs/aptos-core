@@ -962,7 +962,7 @@ impl FatLoopBuilder<'_> {
 /// Whether a call of the function may emit events: its specification says so, or it calls a
 /// function which may. The target of a function value call is unknown, and may emit. An
 /// opaque function is not different, as its specification may leave out the events it emits,
-/// unless the function is verified to emit none by `pragma emits_is_strict`.
+/// unless it states to emit none by `pragma emits_is_strict`.
 pub fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<FunId>>) -> bool {
     if !visited.insert(fun.get_qualified_id()) {
         return false;
@@ -976,7 +976,10 @@ pub fn may_emit_events(fun: &FunctionEnv, visited: &mut BTreeSet<QualifiedId<Fun
     {
         return true;
     }
-    if fun.is_native_or_intrinsic() {
+    // The code of a function marked as intrinsic which the prover does not implement is as
+    // relevant as that of any other. For one it implements, the implementation is trusted.
+    // A native which calls back into Move has to say so in its opaque specification.
+    if fun.is_native_or_intrinsic() && !fun.is_unimplemented_intrinsic() {
         return fun.is_well_known(EVENT_EMIT_EVENT);
     }
     if fun.is_opaque() && fun.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false) {

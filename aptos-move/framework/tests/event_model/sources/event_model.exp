@@ -212,3 +212,49 @@ error: emitted event not covered by any of the `emits` clauses
     =         handle = <redacted>
     =     at tests/event_model/sources/event_model.move:291: opaque_unspecified_incorrect (spec)
     =     at tests/event_model/sources/event_model.move:290: opaque_unspecified_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/event_model.move:333:5
+    │
+333 │ ╭     spec opaque_concrete_caller_incorrect {
+334 │ │         pragma emits_is_strict;
+335 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/event_model.move:330: opaque_concrete_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:331: opaque_concrete_caller_incorrect
+    =     at tests/event_model/sources/event_model.move:330: opaque_concrete_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:333: opaque_concrete_caller_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/event_model.move:352:5
+    │
+352 │ ╭     spec opaque_partly_concrete_caller_incorrect {
+353 │ │         emits Ping { n: 0 } to handle;
+354 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/event_model.move:349: opaque_partly_concrete_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:350: opaque_partly_concrete_caller_incorrect
+    =     at tests/event_model/sources/event_model.move:349: opaque_partly_concrete_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:353: opaque_partly_concrete_caller_incorrect (spec)
+    =     at tests/event_model/sources/event_model.move:352: opaque_partly_concrete_caller_incorrect (spec)
+
+error: emitted event not covered by any of the `emits` clauses
+    ┌─ tests/event_model/sources/event_model.move:369:5
+    │
+369 │ ╭     spec opaque_intrinsic_caller_incorrect {
+370 │ │         pragma emits_is_strict;
+371 │ │     }
+    │ ╰─────^
+    │
+    =     at tests/event_model/sources/event_model.move:366: opaque_intrinsic_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:367: opaque_intrinsic_caller_incorrect
+    =     at tests/event_model/sources/event_model.move:366: opaque_intrinsic_caller_incorrect
+    =         handle = <redacted>
+    =     at tests/event_model/sources/event_model.move:369: opaque_intrinsic_caller_incorrect (spec)

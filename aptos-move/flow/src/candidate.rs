@@ -23,8 +23,8 @@ use move_model::{
         ADDITION_OVERFLOW_UNCHECKED_PRAGMA, ASSUME_NO_ABORT_FROM_HERE_PRAGMA,
         CONDITION_ABSTRACT_PROP, CONDITION_CONCRETE_PROP, CONDITION_INFERRED_PROP,
         CONDITION_INFERRED_VACUOUS, DELEGATE_INVARIANTS_TO_CALLER_PRAGMA,
-        DISABLE_INVARIANTS_IN_BODY_PRAGMA, EMITS_IS_PARTIAL_PRAGMA, UNROLL_PRAGMA,
-        VERIFY_DURATION_ESTIMATE_PRAGMA, VERIFY_PRAGMA,
+        DISABLE_INVARIANTS_IN_BODY_PRAGMA, EMITS_IS_PARTIAL_PRAGMA, EMITS_IS_STRICT_PRAGMA,
+        UNROLL_PRAGMA, VERIFY_DURATION_ESTIMATE_PRAGMA, VERIFY_PRAGMA,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -978,8 +978,9 @@ pub fn contract_fingerprint(env: &GlobalEnv, function: &FunctionEnv<'_>) -> Stri
         function.is_pragma_true(ABORTS_IF_IS_PARTIAL_PRAGMA, || false)
     ));
     parts.push(format!(
-        "emits_is_partial {}",
-        function.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false)
+        "emits_is_partial {}, emits_is_strict {}",
+        function.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false),
+        function.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false)
     ));
     parts.push(format!(
         "aborts_if_is_strict {}",

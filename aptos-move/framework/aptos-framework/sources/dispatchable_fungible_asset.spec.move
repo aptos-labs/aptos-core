@@ -29,18 +29,26 @@ spec aptos_framework::dispatchable_fungible_asset {
 
     spec dispatchable_withdraw {
         pragma opaque;
+        // Calls arbitrary Move code, which may emit events.
+        pragma emits_is_partial;
     }
 
     spec dispatchable_deposit {
         pragma opaque;
+        // Calls arbitrary Move code, which may emit events.
+        pragma emits_is_partial;
     }
 
     spec dispatchable_derived_balance {
         pragma opaque;
+        // Calls arbitrary Move code, which may emit events.
+        pragma emits_is_partial;
     }
 
     spec dispatchable_derived_supply {
         pragma opaque;
+        // Calls arbitrary Move code, which may emit events.
+        pragma emits_is_partial;
     }
 
     // Opaque, mirroring the natives they replace.

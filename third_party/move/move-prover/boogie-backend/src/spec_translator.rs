@@ -3159,7 +3159,9 @@ impl SpecTranslator<'_> {
     }
 
     fn translate_extend_event_store(&self, args: &[Exp]) {
-        let suffix = boogie_type_suffix(self.env, &self.get_node_type(args[1].node_id()), false);
+        let msg_ty = self.get_node_type(args[1].node_id());
+        let msg_ty = msg_ty.skip_reference();
+        let suffix = boogie_type_suffix(self.env, msg_ty, false);
         let with_cond = args.len() == 4;
         if with_cond {
             emit!(self.writer, "$CondExtendEventStore'{}'(", suffix)
@@ -3172,8 +3174,7 @@ impl SpecTranslator<'_> {
         self.translate_exp(&args[2]);
         emit!(self.writer, ", ");
         // Next comes the event. The event store holds a number message as an integer.
-        let msg_ty = self.get_node_type(args[1].node_id());
-        self.translate_spec_fun_arg(&args[1], &msg_ty, Some(false));
+        self.translate_spec_fun_arg(&args[1], msg_ty, Some(false));
         // Next comes the optional condition
         if with_cond {
             emit!(self.writer, ", ");
