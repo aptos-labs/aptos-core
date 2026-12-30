@@ -21,6 +21,15 @@ spec aptos_framework::chunky_dkg {
         ensures old(spec_is_session_started(dealer_epoch))
             ==> global<ChunkyDKGState>(@aptos_framework)
                 == old(global<ChunkyDKGState>(@aptos_framework));
+        emits ChunkyDKGStartEvent {
+            start_time_us: timestamp::spec_now_microseconds(),
+            session_metadata: ChunkyDKGSessionMetadata {
+                dealer_epoch,
+                chunky_dkg_config,
+                dealer_validator_set,
+                target_validator_set
+            }
+        } if !old(spec_is_session_started(dealer_epoch));
     }
 
     spec last_completed_session(): Option<ChunkyDKGSessionState> {

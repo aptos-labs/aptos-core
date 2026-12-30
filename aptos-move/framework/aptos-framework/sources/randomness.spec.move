@@ -81,36 +81,43 @@ spec aptos_framework::randomness {
         aborts_if n > 0 && !exists<PerBlockRandomness>(@aptos_framework);
         aborts_if n > MAX_U64 - 31;
         ensures len(result) == n;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u8_integer(): u8 {
         include NextBlobAbortsIf;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u16_integer(): u16 {
         pragma unroll = 2;
         include NextBlobAbortsIf;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u32_integer(): u32 {
         pragma unroll = 4;
         include NextBlobAbortsIf;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u64_integer(): u64 {
         pragma unroll = 8;
         include NextBlobAbortsIf;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u128_integer(): u128 {
         pragma unroll = 16;
         include NextBlobAbortsIf;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u256_integer(): u256 {
         pragma unroll = 32;
         include NextBlobAbortsIf;
         ensures [abstract] result == spec_u256_integer();
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u256_integer_internal(): u256 {
@@ -125,18 +132,21 @@ spec aptos_framework::randomness {
         include NextBlobAbortsIf;
         aborts_if min_incl >= max_excl;
         ensures result >= min_incl && result < max_excl;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u64_range(min_incl: u64, max_excl: u64): u64 {
         include NextBlobAbortsIf;
         aborts_if min_incl >= max_excl;
         ensures result >= min_incl && result < max_excl;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u256_range(min_incl: u256, max_excl: u256): u256 {
         include NextBlobAbortsIf;
         aborts_if min_incl >= max_excl;
         ensures result >= min_incl && result < max_excl;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec safe_add_mod_for_verification(a: u256, b: u256, m: u256): u256 {
@@ -163,6 +173,7 @@ spec aptos_framework::randomness {
         aborts_if n > 1 && option::is_none(global<PerBlockRandomness>(@aptos_framework).seed);
         aborts_if n > 1 && !spec_is_unbiasable();
         ensures len(result) == n;
+        emits RandomnessGeneratedEvent {};
     }
 
     spec u64_range_internal(min_incl: u64, max_excl: u64): u64 {

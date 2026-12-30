@@ -301,4 +301,33 @@ module event_model::module_event {
     spec number_type_argument {
         emits Wrap<u64> { value: n / 2 };
     }
+
+    /// An event can report what the function returns.
+    public fun returned(n: u64): (u64, bool) {
+        event::emit(Ping { n: n / 2 });
+        (n / 2, n > 7)
+    }
+    spec returned {
+        pragma opaque;
+        aborts_if false;
+        ensures result_1 == n / 2;
+        emits Ping { n: result_1 };
+    }
+
+    public fun returned_caller(): u64 {
+        let (half, _) = returned(6);
+        half
+    }
+    spec returned_caller {
+        emits Ping { n: result };
+        emits Ping { n: 3 } if false;
+    }
+
+    public fun returned_incorrect(n: u64): u64 {
+        event::emit(Ping { n });
+        n / 2
+    }
+    spec returned_incorrect {
+        emits Ping { n: result };
+    }
 }

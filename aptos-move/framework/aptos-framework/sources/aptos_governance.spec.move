@@ -124,6 +124,7 @@ spec aptos_framework::aptos_governance {
         ensures new_governance_config.voting_duration_secs == voting_duration_secs;
         ensures new_governance_config.min_voting_threshold == min_voting_threshold;
         ensures new_governance_config.required_proposer_stake == required_proposer_stake;
+        emits UpdateConfig { min_voting_threshold, required_proposer_stake, voting_duration_secs };
     }
 
     /// Signer address must be @aptos_framework.
@@ -200,6 +201,17 @@ spec aptos_framework::aptos_governance {
         is_multi_step_proposal: bool,
     ): u64 {
         include CreateProposalAbortsIf;
+        pragma emits_is_partial;
+        emits CreateProposal {
+            proposer: signer::address_of(proposer),
+            stake_pool,
+            proposal_id: result,
+            execution_hash,
+            proposal_metadata: simple_map::spec_set(
+                simple_map::spec_set(
+                    simple_map::spec_new<String, vector<u8>>(), utf8(METADATA_LOCATION_KEY), metadata_location),
+                utf8(METADATA_HASH_KEY), metadata_hash)
+        };
     }
 
     /// `stake_pool` must exist StakePool.
@@ -326,6 +338,14 @@ spec aptos_framework::aptos_governance {
         should_pass: bool,
     ) {
         include VoteAbortIf;
+        pragma emits_is_partial;
+        emits Vote {
+            proposal_id,
+            voter: signer::address_of(voter),
+            stake_pool,
+            num_votes: min(voting_power, old(spec_get_remaining_voting_power(stake_pool, proposal_id))),
+            should_pass
+        };
     }
 
     spec schema VoteAbortIf {

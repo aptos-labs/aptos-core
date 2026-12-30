@@ -428,3 +428,17 @@ error: emitted event not covered by any of the `emits` clauses
     │
     =     at tests/event_model/sources/module_event.move:273: opaque_concrete_caller_incorrect
     =     at tests/event_model/sources/module_event.move:275: opaque_concrete_caller_incorrect (spec)
+
+error: function does not emit the expected event
+    ┌─ tests/event_model/sources/module_event.move:331:9
+    │
+331 │         emits Ping { n: result };
+    │         ^^^^^^^^^^^^^^^^^^^^^^^^^
+    │
+    =     at tests/event_model/sources/module_event.move:326: returned_incorrect
+    =         n = <redacted>
+    =     at tests/event_model/sources/module_event.move:327: returned_incorrect
+    =     at tests/event_model/sources/module_event.move:328: returned_incorrect
+    =     at tests/event_model/sources/module_event.move:326: returned_incorrect
+    =         result = <redacted>
+    =     at tests/event_model/sources/module_event.move:331: returned_incorrect (spec)

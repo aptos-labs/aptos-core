@@ -307,6 +307,14 @@ spec aptos_framework::account {
         include scheme == MULTI_ED25519_SCHEME ==>
             multi_ed25519::NewUnvalidatedPublicKeyFromBytesAbortsIf { bytes: new_public_key_bytes };
         modifies global<Account>(addr);
+        emits KeyRotationToPublicKey {
+            account: addr,
+            verified_public_key_bit_map: vector[0x00, 0x00, 0x00, 0x00],
+            public_key_scheme: scheme,
+            public_key: new_public_key_bytes,
+            old_auth_key: old(global<Account>(addr).authentication_key),
+            new_auth_key: global<Account>(addr).authentication_key
+        };
     }
 
     spec fun spec_assert_valid_rotation_proof_signature_and_get_auth_key(scheme: u8, public_key_bytes: vector<u8>, signature: vector<u8>, challenge: RotationProofChallenge): vector<u8>;
@@ -410,6 +418,15 @@ spec aptos_framework::account {
         let post auth_key = global<Account>(addr).authentication_key;
         /// [high-level-req-10.3]
         ensures auth_key == new_auth_key_vector;
+        pragma emits_is_partial;
+        emits KeyRotationToPublicKey {
+            account: addr,
+            verified_public_key_bit_map: vector[0x80, 0x00, 0x00, 0x00],
+            public_key_scheme: to_scheme,
+            public_key: to_public_key_bytes,
+            old_auth_key: current_auth_key_bytes,
+            new_auth_key: new_auth_key_vector
+        } if to_scheme == ED25519_SCHEME;
     }
 
     spec rotate_authentication_key_with_rotation_capability(
@@ -465,6 +482,15 @@ spec aptos_framework::account {
 
         let post auth_key = global<Account>(rotation_cap_offerer_address).authentication_key;
         ensures auth_key == new_auth_key_vector;
+        pragma emits_is_partial;
+        emits KeyRotationToPublicKey {
+            account: rotation_cap_offerer_address,
+            verified_public_key_bit_map: vector[0x80, 0x00, 0x00, 0x00],
+            public_key_scheme: new_scheme,
+            public_key: new_public_key_bytes,
+            old_auth_key: offerer_account_resource.authentication_key,
+            new_auth_key: new_auth_key_vector
+        } if new_scheme == ED25519_SCHEME;
     }
 
     spec offer_rotation_capability(
@@ -812,6 +838,7 @@ spec aptos_framework::account {
     spec register_coin<CoinType>(account_addr: address) {
         pragma opaque;
         aborts_if !type_info::spec_is_struct<CoinType>();
+        emits CoinRegister { account: account_addr, type_info: type_info::type_of<CoinType>() };
     }
 
     spec create_signer_with_capability(capability: &SignerCapability): signer {
@@ -843,6 +870,11 @@ spec aptos_framework::account {
         };
         ensures account_resource
             == update_field(old(account_resource), authentication_key, new_auth_key_vector);
+        emits KeyRotation {
+            account: originating_addr,
+            old_authentication_key: old(account_resource).authentication_key,
+            new_authentication_key: new_auth_key_vector
+        };
     }
     spec schema UpdateAuthKeyAndOriginatingAddressTableAbortsIf {
         originating_addr: address;

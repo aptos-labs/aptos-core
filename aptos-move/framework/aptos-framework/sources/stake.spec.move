@@ -239,6 +239,7 @@ spec aptos_framework::stake {
             pending_active,
             concat(validator_set.pending_active,
                 vec(ValidatorInfo { addr: pool_address, voting_power, config: validator_config })));
+        emits JoinValidatorSet { pool_address };
     }
 
     /// The operator of an existing stake pool with enough stake queues it to join the validator set.
@@ -350,6 +351,7 @@ spec aptos_framework::stake {
         // The returned coins are exactly what left the pool.
         ensures result.value + post_stake_pool.inactive.value + post_stake_pool.pending_inactive.value
             == stake_pool.inactive.value + stake_pool.pending_inactive.value;
+        emits WithdrawStake { pool_address, amount_withdrawn: result.value } if result.value != 0;
     }
 
     spec leave_validator_set(operator: &signer, pool_address: address) {
@@ -397,6 +399,7 @@ spec aptos_framework::stake {
             !option::is_some(
                 spec_find_validator(p_validator_set.pending_active, pool_address)
             );
+        emits LeaveValidatorSet { pool_address } if !validator_find_bool;
     }
 
     spec initialize_owner(owner: &signer) {
@@ -442,6 +445,7 @@ spec aptos_framework::stake {
         ensures stake_pool == update_field(
             update_field(pre_stake_pool, active, stake_pool.active),
             pending_inactive, stake_pool.pending_inactive);
+        emits UnlockStake { pool_address, amount_unlocked: min_amount } if amount != 0;
     }
 
     // Only active validator can update locked_until_secs.
@@ -471,6 +475,11 @@ spec aptos_framework::stake {
         ensures stake_pool.pending_inactive == pre_stake_pool.pending_inactive;
         ensures stake_pool.operator_address == pre_stake_pool.operator_address;
         ensures stake_pool.delegated_voter == pre_stake_pool.delegated_voter;
+        emits IncreaseLockup {
+            pool_address,
+            old_locked_until_secs: pre_stake_pool.locked_until_secs,
+            new_locked_until_secs: lockup + now_seconds
+        };
     }
 
     spec update_network_and_fullnode_addresses(
@@ -492,6 +501,13 @@ spec aptos_framework::stake {
 
         ensures validator_info.network_addresses == new_network_addresses;
         ensures validator_info.fullnode_addresses == new_fullnode_addresses;
+        emits UpdateNetworkAndFullnodeAddresses {
+            pool_address,
+            old_network_addresses: old(global<ValidatorConfig>(pool_address).network_addresses),
+            new_network_addresses,
+            old_fullnode_addresses: old(global<ValidatorConfig>(pool_address).fullnode_addresses),
+            new_fullnode_addresses
+        };
     }
 
     spec set_operator_with_cap(owner_cap: &OwnerCapability, new_operator: address) {
@@ -505,6 +521,7 @@ spec aptos_framework::stake {
         ensures exists<StakePool>(pool_address);
         ensures post_stake_pool == update_field(
             old(global<StakePool>(pool_address)), operator_address, new_operator);
+        emits SetOperator { pool_address, old_operator: old(global<StakePool>(pool_address).operator_address), new_operator };
     }
 
     spec reactivate_stake_with_cap(owner_cap: &OwnerCapability, amount: u64) {
@@ -531,6 +548,7 @@ spec aptos_framework::stake {
         ensures stake_pool == update_field(
             update_field(pre_stake_pool, active, stake_pool.active),
             pending_inactive, stake_pool.pending_inactive);
+        emits ReactivateStake { pool_address, amount: min_amount };
     }
 
     spec rotate_consensus_key(
@@ -554,6 +572,11 @@ spec aptos_framework::stake {
         include StakedValueNochange;
 
         ensures validator_info.consensus_pubkey == new_consensus_pubkey;
+        emits RotateConsensusKey {
+            pool_address,
+            old_consensus_pubkey: old(global<ValidatorConfig>(pool_address).consensus_pubkey),
+            new_consensus_pubkey
+        };
     }
 
     spec set_delegated_voter_with_cap(owner_cap: &OwnerCapability, new_voter: address) {
@@ -772,6 +795,8 @@ spec aptos_framework::stake {
                 >= stake_pool.pending_inactive.value + rewards_amount_2;
         ensures !expired && no_fee ==> post_pending_inactive_value
             == stake_pool.pending_inactive.value + rewards_amount_2;
+        pragma emits_is_partial;
+        emits DistributeRewards { pool_address, rewards_amount: rewards_amount_1 + rewards_amount_2 };
     }
 
     spec schema UpdateStakePoolAbortsIf {
@@ -1037,6 +1062,7 @@ spec aptos_framework::stake {
         aborts_if amount != 0 && !exists<ValidatorSet>(@aptos_framework);
         aborts_if amount != 0 && !exists<staking_config::StakingConfig>(@aptos_framework);
         include AddStakeWithCapAbortsIfAndEnsures { amount };
+        emits AddStake { pool_address: owner_cap.pool_address, amount_added: amount } if amount != 0;
     }
 
     spec add_stake {

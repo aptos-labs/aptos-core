@@ -205,5 +205,7 @@ spec aptos_framework::transaction_fee {
     }
 
     /// Never aborts.
-    spec emit_fee_statement {}
+    spec emit_fee_statement {
+        emits fee_statement;
+    }
 }

@@ -3035,9 +3035,12 @@ impl<'env, 'translator> ModuleBuilder<'env, 'translator> {
                 for (idx, Parameter(n, ty, loc)) in entry.params.iter().enumerate() {
                     et.define_local(loc, *n, ty.clone(), None, Some(idx));
                 }
-                // Define the placeholders for the result values of a function if this is an
-                // Ensures condition.
-                if matches!(kind, ConditionKind::Ensures | ConditionKind::LetPost(..)) {
+                // Define the placeholders for the result values of a function if this condition
+                // is evaluated when the function returns.
+                if matches!(
+                    kind,
+                    ConditionKind::Ensures | ConditionKind::Emits | ConditionKind::LetPost(..)
+                ) {
                     et.enter_scope();
                     if let Type::Tuple(ts) = &entry.result_type {
                         for (i, ty) in ts.iter().enumerate() {

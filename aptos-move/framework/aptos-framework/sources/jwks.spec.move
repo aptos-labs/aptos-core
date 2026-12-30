@@ -124,6 +124,10 @@ spec aptos_framework::jwks {
         pragma aborts_if_is_partial;
         aborts_if std::signer::address_of(fx) != @aptos_framework;
         aborts_if !exists<ObservedJWKs>(@aptos_framework);
+        emits ObservedJWKsUpdated {
+            epoch: reconfiguration::current_epoch(),
+            jwks: global<ObservedJWKs>(@aptos_framework).jwks
+        };
     }
 
     spec regenerate_patched_jwks() {
@@ -209,6 +213,10 @@ spec aptos_framework::jwks {
         aborts_if !exists<ObservedJWKs>(@aptos_framework);
         ensures option::is_some(result) ==> vector::spec_contains(
             old(global<ObservedJWKs>(@aptos_framework)).jwks.entries, option::borrow(result));
+        emits ObservedJWKsUpdated {
+            epoch: reconfiguration::current_epoch(),
+            jwks: global<ObservedJWKs>(@aptos_framework).jwks
+        };
     }
 
 

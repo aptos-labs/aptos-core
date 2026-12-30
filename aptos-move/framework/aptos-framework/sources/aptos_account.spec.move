@@ -149,6 +149,9 @@ spec aptos_framework::aptos_account {
         /// [high-level-req-4]
         ensures exists<DirectTransferConfig>(addr);
         ensures global<DirectTransferConfig>(addr).allow_arbitrary_coin_transfers == allow;
+        emits DirectCoinTransferConfigUpdated { account: addr, new_allow_direct_transfers: allow }
+            if old(!exists<DirectTransferConfig>(addr)
+                || global<DirectTransferConfig>(addr).allow_arbitrary_coin_transfers != allow);
     }
 
     spec batch_transfer(source: &signer, recipients: vector<address>, amounts: vector<u64>) {

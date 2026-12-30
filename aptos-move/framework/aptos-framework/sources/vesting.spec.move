@@ -285,6 +285,14 @@ spec aptos_framework::vesting {
         /// [high-level-req-7]
         ensures !not_due ==> post_vc.vesting_schedule.last_vested_period == schedule.last_vested_period + 1;
         ensures post_vc.remaining_grant <= pre.remaining_grant;
+        pragma emits_is_partial;
+        emits Vest {
+            admin: pre.admin,
+            vesting_contract_address: contract_address,
+            staking_pool_address: pre.staking.pool_address,
+            period_vested: schedule.last_vested_period + 1,
+            amount: pre.remaining_grant - post_vc.remaining_grant
+        } if !not_due;
     }
 
     spec vest_many(contract_addresses: vector<address>) {
@@ -317,6 +325,8 @@ spec aptos_framework::vesting {
         let post post_vesting_contract = global<VestingContract>(contract_address);
         ensures post_vesting_contract.state == VESTING_POOL_TERMINATED;
         ensures post_vesting_contract.remaining_grant == 0;
+        pragma emits_is_partial;
+        emits Terminate { admin: vesting_contract.admin, vesting_contract_address: contract_address };
     }
 
     spec admin_withdraw(admin: &signer, contract_address: address) {
@@ -355,6 +365,15 @@ spec aptos_framework::vesting {
         let post post_vesting_contract = global<VestingContract>(contract_address);
         ensures post_vesting_contract.staking.operator == new_operator;
         ensures post_vesting_contract.staking.commission_percentage == commission_percentage;
+        pragma emits_is_partial;
+        emits UpdateOperator {
+            admin: vesting_contract.admin,
+            vesting_contract_address: contract_address,
+            staking_pool_address: vesting_contract.staking.pool_address,
+            old_operator,
+            new_operator,
+            commission_percentage
+        };
     }
 
     /// Switches the operator and keeps the commission percentage.
@@ -416,6 +435,14 @@ spec aptos_framework::vesting {
         let staker = vesting_contract.signer_cap.account;
 
         include staking_contract::UpdateVoterSchema;
+        pragma emits_is_partial;
+        emits UpdateVoter {
+            admin: vesting_contract.admin,
+            vesting_contract_address: contract_address,
+            staking_pool_address: vesting_contract.staking.pool_address,
+            old_voter: vesting_contract.staking.voter,
+            new_voter
+        };
     }
 
     spec reset_lockup(
@@ -436,6 +463,13 @@ spec aptos_framework::vesting {
         let staking_contract = simple_map::spec_get(store.staking_contracts, operator);
         let pool_address = staking_contract.owner_cap.pool_address;
         aborts_if !exists<stake::StakePool>(vesting_contract.staking.pool_address);
+        pragma emits_is_partial;
+        emits ResetLockup {
+            admin: vesting_contract.admin,
+            vesting_contract_address: contract_address,
+            staking_pool_address: vesting_contract.staking.pool_address,
+            new_lockup_expiration_secs: global<stake::StakePool>(vesting_contract.staking.pool_address).locked_until_secs
+        };
     }
 
     spec set_beneficiary(
@@ -449,6 +483,18 @@ spec aptos_framework::vesting {
         include VerifyAdminAbortsIf;
         let post vesting_contract = global<VestingContract>(contract_address);
         ensures simple_map::spec_contains_key(vesting_contract.beneficiaries,shareholder);
+        let old_contract = global<VestingContract>(contract_address);
+        emits SetBeneficiary {
+            admin: old_contract.admin,
+            vesting_contract_address: contract_address,
+            shareholder,
+            old_beneficiary: if (simple_map::spec_contains_key(old_contract.beneficiaries, shareholder)) {
+                simple_map::spec_get(old_contract.beneficiaries, shareholder)
+            } else {
+                shareholder
+            },
+            new_beneficiary
+        };
     }
 
     spec reset_beneficiary(

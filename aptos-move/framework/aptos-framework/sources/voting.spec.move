@@ -55,6 +55,7 @@ spec aptos_framework::voting {
         aborts_if !type_info::spec_is_struct<ProposalType>();
 
         ensures exists<VotingForum<ProposalType>>(addr);
+        emits RegisterForum { hosting_account: addr, proposal_type_info: type_info::type_of<ProposalType>() };
     }
 
     spec create_proposal<ProposalType: store>(
@@ -96,6 +97,14 @@ spec aptos_framework::voting {
         aborts_if !exists<timestamp::CurrentTimeMicroseconds>(@aptos_framework);
         // property 1: Verify the proposal_id of the newly created proposal.
         ensures result == old(global<VotingForum<ProposalType>>(voting_forum_address)).next_proposal_id;
+        emits CreateProposal {
+            proposal_id: result,
+            early_resolution_vote_threshold,
+            execution_hash,
+            expiration_secs,
+            metadata: table::spec_get(global<VotingForum<ProposalType>>(voting_forum_address).proposals, result).metadata,
+            min_vote_threshold
+        };
     }
 
     spec schema CreateProposalAbortsIfAndEnsures<ProposalType> {
@@ -170,6 +179,7 @@ spec aptos_framework::voting {
         let timestamp_secs_bytes = std::bcs::serialize(timestamp::spec_now_seconds());
         let key = std::string::spec_utf8(RESOLVABLE_TIME_METADATA_KEY);
         ensures simple_map::spec_get(post_proposal.metadata, key) == timestamp_secs_bytes;
+        emits Vote { proposal_id, num_votes };
     }
 
     spec is_proposal_resolvable<ProposalType: store>(
@@ -226,6 +236,12 @@ spec aptos_framework::voting {
         aborts_if option::is_none(proposal.execution_content);
         ensures result == option::borrow(proposal.execution_content);
         ensures option::is_none(post_proposal.execution_content);
+        emits ResolveProposal {
+            proposal_id,
+            yes_votes: proposal.yes_votes,
+            no_votes: proposal.no_votes,
+            resolved_early: spec_can_be_resolved_early(proposal)
+        };
     }
 
     spec resolve_proposal_v2<ProposalType: store>(
@@ -263,6 +279,12 @@ spec aptos_framework::voting {
         ensures (len(next_execution_hash) == 0 && is_multi_step) ==> simple_map::spec_get(post_proposal.metadata, multi_step_in_execution_key) == std::bcs::serialize(false);
         // property 4: For multi-step proposals, it ensures that the next_execution_hash parameter contains the hash of the next step.
         ensures len(next_execution_hash) != 0 ==> post_proposal.execution_hash == next_execution_hash;
+        emits ResolveProposal {
+            proposal_id,
+            yes_votes: proposal.yes_votes,
+            no_votes: proposal.no_votes,
+            resolved_early: spec_can_be_resolved_early(proposal)
+        };
     }
 
     spec next_proposal_id<ProposalType: store>(voting_forum_address: address): u64 {
