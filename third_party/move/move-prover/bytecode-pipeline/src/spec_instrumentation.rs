@@ -31,6 +31,7 @@ use move_model::{
     ty::{PrimitiveType, ReferenceKind, Type, TypeDisplayContext, BOOL_TYPE, NUM_TYPE},
 };
 use move_stackless_bytecode::{
+    fat_loop::may_emit_events,
     function_data_builder::FunctionDataBuilder,
     function_target::{FunctionData, FunctionTarget},
     function_target_pipeline::{
@@ -1274,6 +1275,11 @@ impl<'a> Instrumenter<'a> {
                     Some(AbortAction(abort_label, self.abort_local)),
                 ));
                 self.can_abort = true;
+                // The function called is unknown, and may emit events. The divergence of
+                // the event store shares the attributes of the call, so it adds no step to
+                // an error trace.
+                self.builder
+                    .emit(Call(id, vec![], Operation::EventStoreDiverge, vec![], None));
             },
             Call(id, dests, oper, srcs, _) if oper.can_abort() => {
                 let abort_label = self.abort_target();
@@ -1683,10 +1689,11 @@ impl<'a> Instrumenter<'a> {
             // Havoc all &mut parameters, their post-value are to be determined by the post
             // conditions.
             //
-            // There is some special case here about EventHandle types. Even though
-            // they are `&mut`, they are never modified, and this is not expressed in the
-            // specifications. We treat this by skipping the Havoc for them. TODO: find a better
-            // solution
+            // An EventHandle which is a struct has state the callee does modify, and is
+            // havoced like any other. An intrinsic EventHandle is a special case: even though
+            // it is `&mut`, it is never modified, and this is not expressed in the
+            // specifications. We treat this by skipping the Havoc for it.
+            // TODO: find a better solution for the intrinsic EventHandle.
             let mut_srcs = srcs
                 .iter()
                 .cloned()
@@ -1696,7 +1703,7 @@ impl<'a> Instrumenter<'a> {
                         && !self
                             .builder
                             .global_env()
-                            .is_wellknown_event_handle_type(ty.skip_reference())
+                            .is_intrinsic_event_handle_type(ty.skip_reference())
                 })
                 .collect_vec();
             for src in &mut_srcs {
@@ -1741,18 +1748,42 @@ impl<'a> Instrumenter<'a> {
                 self.tag_contract_prop(callee_is_bv_internal);
             }
 
-            // Emit the events in the `emits` specs of the callee.
-            for (_, msg, handle, cond) in std::mem::take(&mut callee_spec.emits) {
+            // Emit the events in the `emits` specs of the callee, unless no specification can
+            // observe them: events are only checked at the exit of a verified function, so
+            // if this is one and its specification does not check events, they are left out
+            // together with the temporaries which define them.
+            let events_observed = !self.builder.data.variant.is_verified()
+                || !spec.emits.is_empty()
+                || self
+                    .builder
+                    .fun_env
+                    .is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false);
+            let callee_emits = std::mem::take(&mut callee_spec.emits);
+            // The caller does not know all events of a callee whose specification has no
+            // `emits` clauses, as the events are then not checked for the callee, or has
+            // some which do not apply to calls. The callee can state to emit no events with
+            // `emits_is_strict`, which is trusted, like any specification, if the callee is
+            // not verified.
+            let num_declared_emits = callee_env
+                .get_spec()
+                .filter_kind(ast::ConditionKind::Emits)
+                .count();
+            let callee_emits_unspecified = events_observed
+                && (callee_emits.len() < num_declared_emits
+                    || num_declared_emits == 0
+                        && !callee_env.is_pragma_true(EMITS_IS_STRICT_PRAGMA, || false))
+                && may_emit_events(&callee_env, &mut BTreeSet::new());
+            for (_, msg, handle, cond) in callee_emits.into_iter().filter(|_| events_observed) {
                 self.emit_traces(&callee_spec, &msg);
                 self.emit_traces(&callee_spec, &handle);
                 if let Some(c) = &cond {
                     self.emit_traces(&callee_spec, c);
                 }
 
-                let temp_msg = self.builder.emit_let(msg).0;
-                // the event handle needs to be let-bound without the reference as we do not want
-                // to create mutable references via Assume(Identical) as it complicates both
-                // the live var analysis and the borrow analysis.
+                // the message and the event handle need to be let-bound without the reference as
+                // we do not want to create mutable references via Assume(Identical) as it
+                // complicates both the live var analysis and the borrow analysis.
+                let temp_msg = self.builder.emit_let_skip_reference(msg).0;
                 let temp_handle = self.builder.emit_let_skip_reference(handle).0;
 
                 let mut temp_list = vec![temp_msg, temp_handle];
@@ -1762,9 +1793,10 @@ impl<'a> Instrumenter<'a> {
                 self.builder
                     .emit(Call(id, vec![], Operation::EmitEvent, temp_list, None));
             }
-            // TODO: We treat the emits spec of a opaque function "strictly" for convenience,
-            //   ignoring its own EMITS_IS_STRICT_PRAGMA flag.
-            if callee_env.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false) {
+            // The callee may emit events other than the ones above.
+            if callee_emits_unspecified
+                || callee_env.is_pragma_true(EMITS_IS_PARTIAL_PRAGMA, || false)
+            {
                 self.builder
                     .emit(Call(id, vec![], Operation::EventStoreDiverge, vec![], None));
             }

@@ -119,6 +119,9 @@ spec aptos_framework::reconfiguration {
         let config_ref = global<Configuration>(@aptos_framework);
         aborts_if !(config_ref.epoch == 0 && config_ref.last_reconfiguration_time == 0);
         ensures global<Configuration>(@aptos_framework).epoch == 1;
+        ensures global<Configuration>(@aptos_framework).events.counter
+            == old(global<Configuration>(@aptos_framework).events.counter) + 1;
+        emits NewEpochEvent { epoch: 1 } to global<Configuration>(@aptos_framework).events;
     }
 
     spec last_reconfiguration_time {

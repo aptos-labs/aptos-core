@@ -1,0 +1,6 @@
+Move prover returns: exiting with compilation errors
+error: expected `Ping` but found a value of type `Pong`
+   ┌─ tests/sources/functional/emits_handle_type.move:20:15
+   │
+20 │         emits Pong { n: 0 } to handle;
+   │               ^^^^^^^^^^^^^

@@ -6635,6 +6635,25 @@ impl FunctionTranslator<'_> {
         bv_flag_for_type(self.parent.env, num_oper, ty)
     }
 
+    /// Return the value of the given temp as an integer, where `local` is the temp in
+    /// Boogie: converted if the temp renders as a bitvector, and as is otherwise.
+    fn int_of_temp(&self, attr_id: AttrId, idx: TempIndex, local: String) -> String {
+        if self.temp_bv_flag(idx) {
+            format!(
+                "$bv2int.{}({})",
+                boogie_num_type_base(
+                    self.parent.env,
+                    Some(self.fun_target.get_bytecode_loc(attr_id)),
+                    &self.get_local_type(idx),
+                    false,
+                ),
+                local
+            )
+        } else {
+            local
+        }
+    }
+
     /// Return whether the value of the given temp renders as a bitvector,
     /// pairing the temp's number-operation slot with its instantiated type.
     /// The classification is checked before the type fetch: `Bitwise` slots
@@ -8945,6 +8964,11 @@ impl FunctionTranslator<'_> {
                         let bv_flag = self.temp_bv_flag(srcs[0]);
                         self.track_exp(*kind, *node_id, srcs[0], bv_flag)
                     },
+                    EmitEvent | EventStoreDiverge
+                        if !mono_analysis::get_info(env).event_store_declared =>
+                    {
+                        // No specification observes the event store.
+                    },
                     EmitEvent => {
                         let msg = srcs[0];
                         let handle = srcs[1];
@@ -8955,7 +8979,21 @@ impl FunctionTranslator<'_> {
                             if srcs.len() > 2 { "Cond" } else { "" },
                             suffix
                         );
-                        emit!(writer, "{}, {}", str_local(handle), str_local(msg));
+                        // The event store holds a number message as an integer, and has
+                        // no representation for other messages over bit vectors.
+                        let msg_str = if self.get_local_type(msg).skip_reference().is_number() {
+                            self.int_of_temp(attr_id, msg, str_local(msg))
+                        } else {
+                            if self.temp_bv_flag(msg) {
+                                env.error(
+                                    &loc,
+                                    "cannot emit an event of this type whose numbers are used \
+                                     in bitwise operations",
+                                );
+                            }
+                            str_local(msg)
+                        };
+                        emit!(writer, "{}, {}", str_local(handle), msg_str);
                         if srcs.len() > 2 {
                             emit!(writer, ", {}", str_local(srcs[2]));
                         }
@@ -8998,20 +9036,7 @@ impl FunctionTranslator<'_> {
                 }
             },
             Abort(_, src, _) => {
-                let int2bv_str = if self.temp_bv_flag(*src) {
-                    format!(
-                        "$bv2int.{}({})",
-                        boogie_num_type_base(
-                            self.parent.env,
-                            Some(self.fun_target.get_bytecode_loc(attr_id)),
-                            &self.get_local_type(*src),
-                            false,
-                        ),
-                        str_local(*src)
-                    )
-                } else {
-                    str_local(*src)
-                };
+                let int2bv_str = self.int_of_temp(attr_id, *src, str_local(*src));
                 emitln!(writer, "$abort_code := {};", int2bv_str);
                 emitln!(writer, "$abort_flag := true;");
                 emitln!(writer, "return;")

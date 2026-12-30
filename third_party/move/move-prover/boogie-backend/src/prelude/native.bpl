@@ -1709,11 +1709,6 @@ function $IsValid'$1.event.EventHandle{{S}}'(h: $1.event.EventHandle{{S}}): bool
     true
 }
 
-// Embed event `{{T}}` into universal $EventRep
-function {:constructor} $ToEventRep{{S}}(e: {{T}}): $EventRep;
-axiom (forall v1, v2: {{T}} :: {$ToEventRep{{S}}(v1), $ToEventRep{{S}}(v2)}
-    $IsEqual{{S}}(v1, v2) <==> $ToEventRep{{S}}(v1) == $ToEventRep{{S}}(v2));
-
 // Creates a new event handle. This ensures each time it is called that a unique new abstract event handler is
 // returned.
 // TODO: we should check (and abort with the right code) if no generator exists for the signer.
@@ -1747,11 +1742,29 @@ returns (res: int) {
 procedure {:inline 1} $1.event.destroy_handle{{S}}(handle: $1.event.EventHandle{{S}}) {
 }
 
+{{ self::event_store_ops(instance=instance, stream_sel="") }}
+{% endmacro event_module %}
+
+
+{# Event store operations for events of one type. The event stream of a handle is the
+   handle followed by `stream_sel`: an intrinsic handle is the stream itself, and a handle
+   which is a struct selects the field identifying its stream.
+#}
+
+{% macro event_store_ops(instance, stream_sel) %}
+{%- set S = "'" ~ instance.suffix ~ "'" -%}
+{%- set T = instance.name -%}
+
+// Embed event `{{T}}` into universal $EventRep
+function {:constructor} $ToEventRep{{S}}(e: {{T}}): $EventRep;
+axiom (forall v1, v2: {{T}} :: {$ToEventRep{{S}}(v1), $ToEventRep{{S}}(v2)}
+    $IsEqual{{S}}(v1, v2) <==> $ToEventRep{{S}}(v1) == $ToEventRep{{S}}(v2));
+
 function {:inline} $ExtendEventStore{{S}}(
         es: $EventStore, handle: $1.event.EventHandle{{S}}, msg: {{T}}): $EventStore {
-    (var stream := es->streams[handle];
+    (var stream := es->streams[handle{{stream_sel}}];
     (var stream_new := ExtendMultiset(stream, $ToEventRep{{S}}(msg));
-    $EventStore(es->counter+1, es->streams[handle := stream_new])))
+    $EventStore(es->counter+1, es->streams[handle{{stream_sel}} := stream_new])))
 }
 
 function {:inline} $CondExtendEventStore{{S}}(
@@ -1761,4 +1774,4 @@ function {:inline} $CondExtendEventStore{{S}}(
     else
         es
 }
-{% endmacro event_module %}
+{% endmacro event_store_ops %}

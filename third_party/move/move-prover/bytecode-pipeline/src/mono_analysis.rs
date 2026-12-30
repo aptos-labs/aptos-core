@@ -130,6 +130,16 @@ pub struct MonoInfo {
     pub tuple_inst: BTreeSet<Vec<Type>>,
     pub table_inst: BTreeMap<QualifiedId<StructId>, BTreeSet<(Type, Type)>>,
     pub native_inst: BTreeMap<ModuleId, BTreeSet<Vec<Type>>>,
+    /// Message types of the events a spec or an instrumented call extends the event
+    /// store with. The backend declares the event store operations for exactly these.
+    pub event_inst: BTreeSet<Type>,
+    /// Whether a spec checks the events emitted, reading the event store.
+    pub uses_event_store: bool,
+    /// Whether the backend declares the event store: a spec reads it, or the backend
+    /// implements the event module for an intrinsic event handle. Updates of the event
+    /// store are unobservable otherwise, and the backend omits them. A read of an
+    /// undeclared store does not compile, so no check can pass for an omitted update.
+    pub event_store_declared: bool,
     /// Type instantiations observed at calls to intrinsic/native functions, keyed by
     /// callee. `info.funs` isn't populated for these callees, so post-passes use this
     /// map to ask which intrinsic roles were called and with which type args.
@@ -275,6 +285,15 @@ impl MonoAnalysisProcessor {
         }
         analyzer.analyze_funs();
         analyzer.register_intrinsic_associated_types();
+        analyzer.info.event_store_declared = analyzer.info.uses_event_store
+            || env.get_wellknown_event_handle().is_some_and(|handle| {
+                handle.is_intrinsic()
+                    && analyzer
+                        .info
+                        .native_inst
+                        .get(&handle.module_env.get_id())
+                        .is_some_and(|insts| !insts.is_empty())
+            });
         if analyzer.selected_root.is_some() {
             analyzer.info.root_slices = analyzer.compute_root_slices();
         }
@@ -342,6 +361,13 @@ impl FunctionTargetProcessor for MonoAnalysisProcessor {
             writeln!(f, "spec fun {}::{} = {{", mname, fname)?;
             for inst in insts {
                 writeln!(f, "  <{}>", display_inst(inst))?;
+            }
+            writeln!(f, "}}")?;
+        }
+        if !info.event_inst.is_empty() {
+            writeln!(f, "events = {{")?;
+            for ty in &info.event_inst {
+                writeln!(f, "  <{}>", ty.display(&tctx))?;
             }
             writeln!(f, "}}")?;
         }
@@ -1775,6 +1801,7 @@ impl Analyzer<'_> {
                 let struct_env = self.env.get_module(*mid).into_struct(*sid);
                 self.add_struct(struct_env, &inst);
             },
+            Call(_, _, EmitEvent, srcs, _) => self.add_event_inst(target.get_local_type(srcs[0])),
             Call(_, _, Invoke, srcs, _) => {
                 if let Some(fun) = srcs.last() {
                     let fun_type =
@@ -1899,6 +1926,12 @@ impl Analyzer<'_> {
     /// method for call-site brevity.
     fn normalize_fun_ty(&self, ty: Type) -> Type {
         ty.normalize_fun()
+    }
+
+    /// Records that the event store is extended with an event of the given message type.
+    fn add_event_inst(&mut self, msg_ty: &Type) {
+        let msg_ty = self.instantiate(msg_ty);
+        self.info.event_inst.insert(msg_ty.skip_reference().clone());
     }
 
     fn instantiate(&self, ty: &Type) -> Type {
@@ -2099,6 +2132,19 @@ impl Analyzer<'_> {
                 let fun_type = self
                     .normalize_fun_ty(self.instantiate(&self.env.get_node_type(target.node_id())));
                 self.info.applied_fun_types.insert(fun_type);
+            }
+            if let ExpData::Call(_, oper, args) = e {
+                match oper {
+                    // The arguments are the event store, the message, the handle, and an
+                    // optional condition.
+                    ast::Operation::ExtendEventStore => {
+                        self.add_event_inst(&self.env.get_node_type(args[1].node_id()))
+                    },
+                    ast::Operation::EventStoreIncludes | ast::Operation::EventStoreIncludedIn => {
+                        self.info.uses_event_store = true
+                    },
+                    _ => {},
+                }
             }
             if let ExpData::Call(node_id, ast::Operation::SpecFunction(mid, fid, _), _) = e {
                 let actuals = self.instantiate_vec(&self.env.get_node_instantiation(*node_id));

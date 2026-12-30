@@ -52,8 +52,9 @@ spec aptos_framework::event {
         pragma opaque;
         aborts_if [abstract] false;
         /// [high-level-req-4]
-        ensures [concrete] handle_ref.counter == old(handle_ref.counter) + 1;
-        ensures [concrete] handle_ref.guid == old(handle_ref.guid);
+        ensures handle_ref.counter == old(handle_ref.counter) + 1;
+        ensures handle_ref.guid == old(handle_ref.guid);
+        emits [abstract] msg to handle_ref;
     }
 
     spec emit {

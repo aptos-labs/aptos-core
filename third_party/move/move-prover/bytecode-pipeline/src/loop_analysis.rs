@@ -669,6 +669,19 @@ impl LoopAnalysisProcessor {
                             }
                         }
 
+                        // let the event store diverge if the loop body may emit events
+                        if loop_info.spec_info().emits_events && !options.for_interpretation {
+                            builder.emit_with(|attr_id| {
+                                Bytecode::Call(
+                                    attr_id,
+                                    vec![],
+                                    Operation::EventStoreDiverge,
+                                    vec![],
+                                    None,
+                                )
+                            });
+                        }
+
                         // trace implicitly reassigned variables after havocking
                         let affected_variables: BTreeSet<_> = loop_info
                             .spec_info()

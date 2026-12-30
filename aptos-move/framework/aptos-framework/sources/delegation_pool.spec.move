@@ -1407,11 +1407,46 @@ spec aptos_framework::delegation_pool {
                 == global<NextCommissionPercentage>(pool_address).commission_percentage_next_lockup_cycle;
         ensures !spec_next_commission_percentage_effective(pool_address) ==>
             pool.operator_commission_percentage == old_pool.operator_commission_percentage;
+        let active_coins = global<stake::StakePool>(pool_address).active.value
+            + global<stake::StakePool>(pool_address).pending_active.value;
+        // Buying `pending_inactive` shares may execute a pending withdrawal, whose events are not specified.
+        pragma emits_is_partial;
+        emits DistributeCommissionEvent {
+            pool_address,
+            operator: stake_pool.operator_address,
+            commission_active: if (active_coins > old_pool.active_shares.total_coins) {
+                spec_commission(
+                    active_coins - old_pool.active_shares.total_coins, old_pool.operator_commission_percentage
+                )
+            } else {
+                0
+            },
+            commission_pending_inactive: if (pending_inactive_coins > old_pending_inactive.total_coins) {
+                spec_commission(
+                    pending_inactive_coins - old_pending_inactive.total_coins, old_pool.operator_commission_percentage
+                )
+            } else {
+                0
+            }
+        } to pool.distribute_commission_events;
     } proof {
         // Case splits keep each verification condition small.
+        split global<stake::StakePool>(pool_address).active.value
+            + global<stake::StakePool>(pool_address).pending_active.value
+            > global<DelegationPool>(pool_address).active_shares.total_coins;
         split exists<GovernanceRecords>(pool_address);
         split global<stake::StakePool>(pool_address).inactive.value
             > global<DelegationPool>(pool_address).total_coins_inactive;
+    }
+
+    /// The operator's commission on `rewards` at the commission percentage `pct`. The function is uninterpreted
+    /// and defined by an axiom, so that two commissions on equal rewards are equal without reasoning about the
+    /// product.
+    spec fun spec_commission(rewards: num, pct: num): num;
+
+    spec module {
+        axiom forall rewards: num, pct: num {spec_commission(rewards, pct)}:
+            spec_commission(rewards, pct) == rewards * pct / MAX_FEE;
     }
 
     /// The rewards since the last synchronization and the operator's commission on them, for the active stake and
@@ -1439,9 +1474,9 @@ spec aptos_framework::delegation_pool {
         ensures result_1 == lockup_cycle_ended;
         ensures result_2 == active;
         ensures result_3 == pending_inactive;
-        ensures result_4 == if (active > pool_active) { (active - pool_active) * pct / MAX_FEE } else { 0 };
+        ensures result_4 == if (active > pool_active) { spec_commission(active - pool_active, pct) } else { 0 };
         ensures result_5 == if (pending_inactive > pool_pending_inactive) {
-            (pending_inactive - pool_pending_inactive) * pct / MAX_FEE
+            spec_commission(pending_inactive - pool_pending_inactive, pct)
         } else { 0 };
     }
 

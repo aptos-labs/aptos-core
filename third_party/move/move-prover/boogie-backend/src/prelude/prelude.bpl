@@ -1045,61 +1045,51 @@ procedure {:inline 1} $1.Signature.ed25519_verify(
 {%- endfor %}
 
 
+{%- if event_store_used %}
+
 // ==================================================================================
-// Native Event module
-
-{% set emit_generic_event = true %}
-{%- for instance in event_instances %}
-{%- if emit_generic_event %}
-{% set_global emit_generic_event = false %}
-
-// Generic code for dealing with mutations (havoc) still requires type and memory declarations.
-type $1.event.EventHandleGenerator;
-var $1.event.EventHandleGenerator_$memory: $Memory $1.event.EventHandleGenerator;
-
-// Abstract type of event handles.
-type $1.event.EventHandle;
-
-// Global state to implement uniqueness of event handles.
-var $1.event.EventHandles: [$1.event.EventHandle]bool;
+// Event store
 
 // Universal representation of an an event. For each concrete event type, we generate a constructor.
 type $EventRep;
 
+// Identity of an event stream.
+{%- if event_stream_type %}
+type $EventStream = {{event_stream_type}};
+{%- else %}
+type $EventStream;
+{%- endif %}
+
 // Representation of EventStore that consists of event streams.
 datatype $EventStore {
-    $EventStore(counter: int, streams: [$1.event.EventHandle]Multiset $EventRep)
+    $EventStore(counter: int, streams: [$EventStream]Multiset $EventRep)
 }
 
 // Global state holding EventStore.
 var $es: $EventStore;
 
-procedure {:inline 1} $InitEventStore() {
-    assume $EventStore__is_empty($es);
-}
-
 function {:inline} $EventStore__is_empty(es: $EventStore): bool {
     (es->counter == 0) &&
-    (forall handle: $1.event.EventHandle ::
-        (var stream := es->streams[handle];
+    (forall stream_id: $EventStream ::
+        (var stream := es->streams[stream_id];
         IsEmptyMultiset(stream)))
 }
 
 // This function returns (es1 - es2). This function assumes that es2 is a subset of es1.
 function {:inline} $EventStore__subtract(es1: $EventStore, es2: $EventStore): $EventStore {
     $EventStore(es1->counter-es2->counter,
-        (lambda handle: $1.event.EventHandle ::
+        (lambda stream_id: $EventStream ::
         SubtractMultiset(
-            es1->streams[handle],
-            es2->streams[handle])))
+            es1->streams[stream_id],
+            es2->streams[stream_id])))
 }
 
 function {:inline} $EventStore__is_subset(es1: $EventStore, es2: $EventStore): bool {
     (es1->counter <= es2->counter) &&
-    (forall handle: $1.event.EventHandle ::
+    (forall stream_id: $EventStream ::
         IsSubsetMultiset(
-            es1->streams[handle],
-            es2->streams[handle]
+            es1->streams[stream_id],
+            es2->streams[stream_id]
         )
     )
 }
@@ -1113,18 +1103,44 @@ axiom $EventStore__is_empty($EmptyEventStore);
 
 {%- endif %}
 
-// ----------------------------------------------------------------------------------
-// Native Event implementation for element type `{{instance.suffix}}`
+{%- if event_handle_intrinsic and event_instances %}
 
-{{ native::event_module(instance=instance) }}
+// ==================================================================================
+// Native Event module
 
-{%- endfor %}
+// Generic code for dealing with mutations (havoc) still requires type and memory declarations.
+type $1.event.EventHandleGenerator;
+var $1.event.EventHandleGenerator_$memory: $Memory $1.event.EventHandleGenerator;
 
-{%- if emit_generic_event %}
-{# Need to at least define this procedure #}
+// Abstract type of event handles.
+type $1.event.EventHandle;
+
+// Global state to implement uniqueness of event handles.
+var $1.event.EventHandles: [$1.event.EventHandle]bool;
+
+procedure {:inline 1} $InitEventStore() {
+    assume $EventStore__is_empty($es);
+}
+
+{%- else %}
+
 procedure {:inline 1} $InitEventStore() {
 }
+
 {%- endif %}
+
+{%- for instance in event_instances %}
+
+// ----------------------------------------------------------------------------------
+// Event store operations for element type `{{instance.suffix}}`
+
+{%- if event_handle_intrinsic %}
+{{ native::event_module(instance=instance) }}
+{%- else %}
+{{ native::event_store_ops(instance=instance, stream_sel=event_stream_sel) }}
+{%- endif %}
+
+{%- endfor %}
 
 // ============================================================================================
 // Type Reflection on Type Parameters

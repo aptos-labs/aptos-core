@@ -49,6 +49,7 @@ use move_model::{
         INTRINSIC_FUN_MAP_UPSERT_ALL, INTRINSIC_FUN_MAP_VALUES,
     },
     ty::{PrimitiveType, Type},
+    well_known,
 };
 use move_prover_bytecode_pipeline::mono_analysis;
 use serde::{Deserialize, Serialize};
@@ -503,7 +504,60 @@ pub fn add_prelude(
     context.insert("bcs_instances", &bcs_instances);
     let from_bcs_instances = filter_native_ensure_one_inst(FROM_BCS_MODULE);
     context.insert("from_bcs_instances", &from_bcs_instances);
-    let event_instances = filter_native_ensure_one_inst(EVENT_MODULE);
+    // An intrinsic event handle is an abstract value identifying its event stream, and the
+    // prelude implements the event module for every instance of it. A handle which is a
+    // struct identifies its stream by one of its fields, and the event store operations
+    // are declared for the events a spec or an instrumented call extends the store with.
+    // Without instances, the type identifying an event stream may not be declared.
+    let event_handle = env.get_wellknown_event_handle();
+    let event_handle_intrinsic = event_handle
+        .as_ref()
+        .is_some_and(|handle| handle.is_intrinsic());
+    let (event_instances, event_stream_type, event_stream_sel) = match &event_handle {
+        Some(_) if event_handle_intrinsic => {
+            let instances = filter_native_ensure_one_inst(EVENT_MODULE);
+            let stream_type = if instances.is_empty() {
+                String::new()
+            } else {
+                "$1.event.EventHandle".to_string()
+            };
+            (instances, stream_type, String::new())
+        },
+        Some(handle) if mono_info.uses_event_store && !mono_info.event_inst.is_empty() => {
+            let stream_field = env
+                .symbol_pool()
+                .make(well_known::EVENT_HANDLE_STREAM_FIELD);
+            if let Some(field) = handle.find_field(stream_field) {
+                let instances = mono_info
+                    .event_inst
+                    .iter()
+                    .unique_by(|ty| Type::normalize_inst(std::slice::from_ref(*ty)))
+                    .map(|ty| TypeInfo::new(env, options, ty, false))
+                    .sorted()
+                    .collect_vec();
+                (
+                    instances,
+                    boogie_type(env, &field.get_type(), false),
+                    format!("->{}", boogie_field_sel(&field)),
+                )
+            } else {
+                env.error(
+                    &handle.get_loc(),
+                    &format!(
+                        "cannot verify emitted events: event handle has no field `{}` \
+                         identifying its event stream",
+                        well_known::EVENT_HANDLE_STREAM_FIELD
+                    ),
+                );
+                Default::default()
+            }
+        },
+        _ => Default::default(),
+    };
+    context.insert("event_store_used", &mono_info.event_store_declared);
+    context.insert("event_handle_intrinsic", &event_handle_intrinsic);
+    context.insert("event_stream_sel", &event_stream_sel);
+    context.insert("event_stream_type", &event_stream_type);
     context.insert("event_instances", &event_instances);
 
     // handle cmp module
