@@ -1,0 +1,16 @@
+---
+remote_endpoint: ~
+name: "enable-aip-137-slh-dsa"
+proposals:
+  - name: step_1_enable_slh_dsa_sha2_128s_signature
+    metadata:
+      title: "AIP-137: Enable post-quantum Aptos accounts via SLH-DSA-SHA2-128s"
+      description: "Enables feature flag 107 (SLH_DSA_SHA2_128S_SIGNATURE), which turns on the SLH-DSA-SHA2-128s signature scheme for transaction authentication, as specified in AIP-137."
+      source_code_url: "https://github.com/aptos-labs/aptos-core"
+      discussion_url: "https://github.com/aptos-foundation/AIPs/discussions/640"
+    execution_mode: MultiStep
+    update_sequence:
+      - FeatureFlag:
+          enabled:
+            - slh_dsa_sha2_128s_signature
+          disabled: []
