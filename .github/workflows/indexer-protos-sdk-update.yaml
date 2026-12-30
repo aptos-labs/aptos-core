@@ -16,20 +16,22 @@ jobs:
     outputs:
       changes: ${{ steps.check_changes.outputs.changes }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # Install buf, which we use to generate code from the protos for Rust and TS.
       - name: Install buf
-        uses: bufbuild/buf-setup-action@v1.24.0
+        uses: bufbuild/buf-setup-action@d5f79ca09dab494736bae6976ce973d76d8853e1 # v1.24.0
         with:
           version: 1.28.1
-      - uses: pre-commit/action@v3.0.0
+      - uses: pre-commit/action@646c83fcd040023954eafda54b4db0192ce70507 # v3.0.0
       # Install protoc itself.
       - name: Install Protoc
-        uses: arduino/setup-protoc@v2
+        uses: arduino/setup-protoc@a8b67ba40b37d35169e222f3bb352603327985b6 # v2
         with:
           version: "25.x"
       # Set up pnpm.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       # Set up Poetry.
       - name: Install Python deps for generating code from protos
         uses: ./.github/actions/python-setup
@@ -67,11 +69,13 @@ jobs:
       )
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Install buf, which we use to generate code from the protos for Rust and TS.
       - name: Install buf
-        uses: bufbuild/buf-setup-action@v1.24.0
+        uses: bufbuild/buf-setup-action@d5f79ca09dab494736bae6976ce973d76d8853e1 # v1.24.0
         with:
           version: 1.28.1
     
@@ -90,19 +94,19 @@ jobs:
       
       - name: Google Cloud Auth
         id: auth
-        uses: "google-github-actions/auth@v2"
+        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
       - name: Get Secret Manager Secrets
         id: secrets
-        uses: 'google-github-actions/get-secretmanager-secrets@v2'
+        uses: 'google-github-actions/get-secretmanager-secrets@2b5f97c5a4b9c105e64646762ad4fc3f5128e6f5' # v2
         with:
           secrets: |-
             token:aptos-ci/github-actions-repository-dispatch
 
       - name: Dispatch Event to SDK Repo
-        uses: peter-evans/repository-dispatch@v3.0.0
+        uses: peter-evans/repository-dispatch@ff45666b9427631e3450c54a1bcbee4d9ff4d7c0 # v3.0.0
         with:
           token: ${{ steps.secrets.outputs.token }}
           repository: 'aptos-labs/aptos-indexer-processor-sdk'

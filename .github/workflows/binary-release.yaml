@@ -89,20 +89,27 @@ jobs:
     name: "Build Linux x86_64"
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build Binary
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
+          CRATE_NAME: ${{ inputs.crate_name }}
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           scripts/binary_release/build_binary_release.sh \
-            "${{ inputs.binary_name }}" \
-            "${{ inputs.crate_name }}" \
-            "${{ inputs.build_profile }}" \
-            "${{ inputs.release_version }}" \
-            "${{ inputs.skip_checks }}"
+            "$BINARY_NAME" \
+            "$CRATE_NAME" \
+            "$BUILD_PROFILE" \
+            "$RELEASE_VERSION" \
+            "$SKIP_CHECKS"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-builds-x86_64-unknown-linux-gnu
           path: |
@@ -113,20 +120,27 @@ jobs:
     name: "Build Linux ARM64"
     runs-on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build Binary
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
+          CRATE_NAME: ${{ inputs.crate_name }}
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           scripts/binary_release/build_binary_release.sh \
-            "${{ inputs.binary_name }}" \
-            "${{ inputs.crate_name }}" \
-            "${{ inputs.build_profile }}" \
-            "${{ inputs.release_version }}" \
-            "${{ inputs.skip_checks }}"
+            "$BINARY_NAME" \
+            "$CRATE_NAME" \
+            "$BUILD_PROFILE" \
+            "$RELEASE_VERSION" \
+            "$SKIP_CHECKS"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-builds-aarch64-unknown-linux-gnu
           path: |
@@ -137,20 +151,27 @@ jobs:
     name: "Build macOS x86_64"
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build Binary
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
+          CRATE_NAME: ${{ inputs.crate_name }}
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           scripts/binary_release/build_binary_release.sh \
-            "${{ inputs.binary_name }}" \
-            "${{ inputs.crate_name }}" \
-            "${{ inputs.build_profile }}" \
-            "${{ inputs.release_version }}" \
-            "${{ inputs.skip_checks }}"
+            "$BINARY_NAME" \
+            "$CRATE_NAME" \
+            "$BUILD_PROFILE" \
+            "$RELEASE_VERSION" \
+            "$SKIP_CHECKS"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-builds-x86_64-apple-darwin
           path: |
@@ -161,20 +182,27 @@ jobs:
     name: "Build macOS ARM64"
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/cli-rust-setup@main
       - name: Build Binary
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
+          CRATE_NAME: ${{ inputs.crate_name }}
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           scripts/binary_release/build_binary_release.sh \
-            "${{ inputs.binary_name }}" \
-            "${{ inputs.crate_name }}" \
-            "${{ inputs.build_profile }}" \
-            "${{ inputs.release_version }}" \
-            "${{ inputs.skip_checks }}"
+            "$BINARY_NAME" \
+            "$CRATE_NAME" \
+            "$BUILD_PROFILE" \
+            "$RELEASE_VERSION" \
+            "$SKIP_CHECKS"
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-builds-aarch64-apple-darwin
           path: |
@@ -185,8 +213,9 @@ jobs:
     name: "Build Windows x86_64"
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_git_ref_override || github.sha }}
       # Ensure we use caching
       - name: Run cargo cache
@@ -196,16 +225,22 @@ jobs:
         run: git config --global core.longpaths true
         shell: bash
       - name: Build Binary
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
+          CRATE_NAME: ${{ inputs.crate_name }}
+          BUILD_PROFILE: ${{ inputs.build_profile }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           .\scripts\binary_release\build_binary_release.ps1 `
-            -BinaryName "${{ inputs.binary_name }}" `
-            -CrateName "${{ inputs.crate_name }}" `
-            -BuildProfile "${{ inputs.build_profile }}" `
-            -Version "${{ inputs.release_version }}" `
-            -SkipChecks $${{ inputs.skip_checks }}
+            -BinaryName "$env:BINARY_NAME" `
+            -CrateName "$env:CRATE_NAME" `
+            -BuildProfile "$env:BUILD_PROFILE" `
+            -Version "$env:RELEASE_VERSION" `
+            -SkipChecks ([System.Convert]::ToBoolean($env:SKIP_CHECKS))
         shell: powershell
       - name: Upload Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-builds-x86_64-pc-windows-msvc
           path: |
@@ -227,33 +262,39 @@ jobs:
     if: ${{ inputs.dry_run == false }}
     steps:
       - name: Download prebuilt binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: binary-builds-*
           merge-multiple: true
       - name: List downloaded artifacts
         run: ls -lh
       - name: Create combined SHA256SUMS file
+        env:
+          BINARY_NAME: ${{ inputs.binary_name }}
         run: |
-          cat ${{ inputs.binary_name }}-*.zip.sha256 > SHA256SUMS
+          cat "${BINARY_NAME}"-*.zip.sha256 > SHA256SUMS
           echo "Combined checksums:"
           cat SHA256SUMS
       - name: Determine release title
         id: release_info
+        env:
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
-          if [ -n "${{ inputs.release_title }}" ]; then
-            echo "title=${{ inputs.release_title }}" >> $GITHUB_OUTPUT
+          if [ -n "$RELEASE_TITLE" ]; then
+            echo "title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
           else
-            echo "title=${{ inputs.binary_name }} v${{ inputs.release_version }}" >> $GITHUB_OUTPUT
+            echo "title=$BINARY_NAME v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           fi
-          echo "tag=${{ inputs.binary_name }}-v${{ inputs.release_version }}" >> $GITHUB_OUTPUT
+          echo "tag=$BINARY_NAME-v$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release
-        uses: marvinpinto/action-automatic-releases@919008cf3f741b179569b7a6fb4d8860689ab7f0 # pin@v1.2.1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          automatic_release_tag: "${{ steps.release_info.outputs.tag }}"
+          token: "${{ secrets.GITHUB_TOKEN }}"
+          tag_name: "${{ steps.release_info.outputs.tag }}"
           prerelease: false
-          title: "${{ steps.release_info.outputs.title }}"
+          name: "${{ steps.release_info.outputs.title }}"
           files: |
             ${{ inputs.binary_name }}-*.zip
             ${{ inputs.binary_name }}-*.zip.sha256

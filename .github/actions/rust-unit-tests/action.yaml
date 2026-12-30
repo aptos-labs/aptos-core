@@ -58,8 +58,8 @@ runs:
 
     - name: Upload results
       # Run this step even if the test step ahead fails
-      if: "!cancelled() && ${{ inputs.TRUNK_API_TOKEN }}"
-      uses: trunk-io/analytics-uploader@main
+      if: ${{ !cancelled() && inputs.TRUNK_API_TOKEN != '' }}
+      uses: trunk-io/analytics-uploader@6bc623e3c4b7a80d7a35badde2a8e8be1e78605d # main
       with:
         # Configured in the nextest.toml file
         junit-paths: target/nextest/ci/junit.xml

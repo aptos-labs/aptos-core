@@ -12,7 +12,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dsherret/rust-toolchain-file@v1
+    - uses: dsherret/rust-toolchain-file@3551321aa44dd44a0393eb3b6bdfbc5d25ecf621 # v1
     # rust-cache action will cache ~/.cargo and ./target
     # https://github.com/Swatinem/rust-cache#cache-details
     - name: Run cargo cache
@@ -27,9 +27,11 @@ runs:
     - name: Setup git credentials
       if: inputs.GIT_CREDENTIALS != ''
       shell: bash
+      env:
+        GIT_CREDENTIALS: ${{ inputs.GIT_CREDENTIALS }}
       run: |
         git config --global credential.helper store
-        echo "${{ inputs.GIT_CREDENTIALS }}" > ~/.git-credentials
+        echo "$GIT_CREDENTIALS" > ~/.git-credentials
 
     # Display the rust toolchain version being installed
     - name: Setup rust toolchain

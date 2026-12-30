@@ -3,10 +3,7 @@
 name: Continuous Forge Tests - Land Blocking
 
 permissions:
-  issues: write
-  pull-requests: write
   contents: read
-  id-token: write
 
 on:
   # Allow triggering manually
@@ -44,10 +41,15 @@ jobs:
   # Because the docker build happens in a reusable workflow, have a separate job that collects the right metadata
   # for the subsequent docker builds. Reusable workflows do not currently have the "env" context: https://github.com/orgs/community/discussions/26671
   determine-docker-build-metadata:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check]
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: aptos-labs/aptos-core/.github/actions/docker-setup@main
         with:
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -77,6 +79,11 @@ jobs:
       FORGE_NAMESPACE_SUFFIX: ${{ steps.normalize.outputs.FORGE_NAMESPACE_SUFFIX }}
 
   forge-e2e-test:
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
     needs:
       - permission-check
       - determine-docker-build-metadata
@@ -95,6 +102,9 @@ jobs:
 
   # This job determines the last released docker image tag, which is used by forge compat test.
   fetch-last-released-docker-image-tag:
+    permissions:
+      contents: read
+      id-token: write
     needs:
       - permission-check
     #  runs only when need to run forge-compat-test or forge-framework-upgrade-test
@@ -103,8 +113,9 @@ jobs:
     runs-on: 2cpu-gh-ubuntu24-x64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 1
           ref: ${{ github.ref }}
 
@@ -136,6 +147,11 @@ jobs:
       IMAGE_TAG: ${{ steps.get-docker-image-tag.outputs.IMAGE_TAG }}
 
   forge-compat-test:
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
     needs:
       - permission-check
       - fetch-last-released-docker-image-tag
@@ -154,6 +170,11 @@ jobs:
       SEND_RESULTS_TO_TRUNK: true
 
   forge-framework-upgrade-test:
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pull-requests: write
     needs:
       - permission-check
       - fetch-last-released-docker-image-tag

@@ -23,7 +23,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write # Required for GCP Workload Identity federation which we use to login into Google Artifact Registry
 
 jobs:
   permission-check:
@@ -37,11 +36,14 @@ jobs:
 
   # These tests ensure that the faucet works with the nodes running on devnet.
   run-tests-devnet:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check]
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests')
     runs-on: runs-on,cpu=64,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.GIT_SHA || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/docker-setup@main
@@ -60,6 +62,9 @@ jobs:
 
   # These tests ensure that the faucet works with the nodes running on testnet.
   run-tests-testnet:
+    permissions:
+      contents: read
+      id-token: write
     needs: [permission-check]
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'CICD:non-required-tests')
     runs-on: runs-on,cpu=64,family=c7,disk=large,image=aptos-ubuntu-x64,run-id=${{ github.run_id }}
@@ -67,7 +72,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.GIT_SHA || github.sha }}
       - uses: aptos-labs/aptos-core/.github/actions/docker-setup@main

@@ -113,8 +113,9 @@ jobs:
     if: ${{ !inputs.SKIP_JOB }}
     runs-on: runs-on,cpu=64,family=c7,image=aptos-ubuntu-x64,run-id=${{ github.run_id }},spot=co,disk=large
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ env.GIT_SHA }}
 
       - uses: runs-on/snapshot@7f35246a1fc848ef9daef2e4a5c7e52345077c40 # pin v1.0.4
@@ -146,7 +147,7 @@ jobs:
 
       - name: Authenticate to Google Cloud
         id: auth
-        uses: "google-github-actions/auth@v2"
+        uses: "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed" # v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}

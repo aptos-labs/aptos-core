@@ -38,8 +38,9 @@ jobs:
       docker_images: ${{ steps.selection.outputs.docker_images }}
       mode: ${{ env.E2E_MODE }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           # Only the planner sources are needed here; the action checks out the
           # analyzed revision with history. Legacy selection also works for
           # revisions predating the planner.
