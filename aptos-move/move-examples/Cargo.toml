@@ -18,7 +18,6 @@ aptos-types = { workspace = true }
 clap = { workspace = true }
 move-model = { workspace = true }
 move-package = { workspace = true }
-move-prover = { workspace = true }
 move-unit-test = { workspace = true }
 move-vm-runtime = { workspace = true }
 
