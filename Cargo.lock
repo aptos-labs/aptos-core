@@ -3464,7 +3464,6 @@ dependencies = [
  "mono-move-unit-test-backend",
  "move-model",
  "move-package",
- "move-prover",
  "move-unit-test",
  "move-vm-runtime",
  "tempfile",

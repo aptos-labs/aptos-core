@@ -1,0 +1,9 @@
+[package]
+name = "name_registry"
+version = "0.0.0"
+
+[addresses]
+name_registry = "_"
+
+[dependencies]
+AptosFramework = { local = "../../framework/aptos-framework" }
