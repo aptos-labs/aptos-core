@@ -785,7 +785,7 @@ module 0x42::m {
 }
 ```
 
-An `emits` condition holds if the function emits the event whenever it does not abort. The expressions are evaluated in the post-state, so `Counter[addr].value` above is the incremented value. The optional `if` makes the event conditional. If the event is of a generic type instantiated with a number type, give the type arguments, as in `emits Changed<u64> { value: x + 1 }`: the type of `x + 1` in a specification is `num`, which is no type an event can have. The order of events is not specified, but equal events are counted: a function which emits an event twice needs two conditions for it.
+An `emits` condition holds if the function emits the event whenever it does not abort. The expressions are evaluated in the post-state, so `Counter[addr].value` above is the incremented value. As in `ensures`, `result` refers to the value the function returns. The optional `if` makes the event conditional. If the event is of a generic type instantiated with a number type, give the type arguments, as in `emits Changed<u64> { value: x + 1 }`: the type of `x + 1` in a specification is `num`, which is no type an event can have. The order of events is not specified, but equal events are counted: a function which emits an event twice needs two conditions for it.
 
 If a function has at least one `emits` condition, the conditions must cover all events the function emits. Two pragmas change this:
 

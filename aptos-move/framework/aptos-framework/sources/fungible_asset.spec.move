@@ -268,6 +268,11 @@ spec aptos_framework::fungible_asset {
             && aggregator_v2::spec_get_value(global<ConcurrentFungibleBalance>(addr).balance) != 0;
         ensures !exists<FungibleStore>(addr);
         ensures !exists<ConcurrentFungibleBalance>(addr);
+        emits FungibleStoreDeletion {
+            store: addr,
+            owner: old(global<object::ObjectCore>(addr).owner),
+            metadata: old(global<FungibleStore>(addr).metadata.inner)
+        };
     }
 
     spec extract(self: &mut FungibleAsset, amount: u64): FungibleAsset {
@@ -321,6 +326,7 @@ spec aptos_framework::fungible_asset {
             == if (option::is_some(maximum_supply)) { option::borrow(maximum_supply) } else { MAX_U128 };
         ensures !concurrent ==> global<Supply>(addr) == Supply { current: 0, maximum: maximum_supply };
         ensures result.inner == addr;
+        emits Creation { metadata: addr, name, symbol, decimals, icon_uri, project_uri, maximum_supply };
     }
 
     spec schema AddFungibilityAbortsIf {
@@ -469,11 +475,13 @@ spec aptos_framework::fungible_asset {
     spec unchecked_deposit(store_addr: address, fa: FungibleAsset) {
         pragma opaque;
         include UncheckedDeposit;
+        emits Deposit { store: store_addr, amount: fa.amount } if fa.amount != 0;
     }
 
     spec unchecked_withdraw(store_addr: address, amount: u64): FungibleAsset {
         pragma opaque;
         include UncheckedWithdraw;
+        emits Withdraw { store: store_addr, amount } if amount != 0;
     }
 
     spec mint_internal(metadata: Object<Metadata>, amount: u64): FungibleAsset {

@@ -490,6 +490,7 @@ spec aptos_framework::object {
         /// [high-level-req-5]
         aborts_if object.owner != self.owner;
         ensures global<ObjectCore>(self.self).owner == to;
+        emits Transfer { object: self.self, from: self.owner, to };
     }
 
     spec transfer_call(

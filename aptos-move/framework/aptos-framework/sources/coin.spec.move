@@ -858,6 +858,14 @@ spec aptos_framework::coin {
         let removed = if (exists<CoinStore<CoinType>>(account)) { coin_store.coin.value } else { 0 };
         ensures supply<CoinType> == old(supply<CoinType>) - removed;
         include CoinSupplyDelta<CoinType> { added: 0, removed };
+        pragma emits_is_partial;
+        emits CoinStoreDeletion {
+            coin_type: type_info::type_name<CoinType>(),
+            event_handle_creation_address: coin_store.deposit_events.guid.id.addr,
+            deleted_deposit_event_handle_creation_number: coin_store.deposit_events.guid.id.creation_num,
+            deleted_withdraw_event_handle_creation_number: coin_store.withdraw_events.guid.id.creation_num
+        } if old(exists<CoinStore<CoinType>>(account) && global<CoinStore<CoinType>>(account).coin.value > 0
+            && exists<CoinInfo<CoinType>>(type_info::type_of<CoinType>().account_address));
     }
 
     spec migrate_to_fungible_store<CoinType>(account: &signer) {

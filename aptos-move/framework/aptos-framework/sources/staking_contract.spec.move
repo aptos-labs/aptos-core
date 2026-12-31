@@ -215,6 +215,10 @@ spec aptos_framework::staking_contract {
         let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
         ensures result == account::spec_create_resource_address(staker_address, seed_1);
         ensures simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address == result;
+        emits stake::SetOperator { pool_address: result, old_operator: result, new_operator: operator }
+            if operator != result;
+        emits stake::AddStake { pool_address: result, amount_added: amount } if amount != 0;
+        emits CreateStakingContract { operator, voter, pool_address: result, principal: amount, commission_percentage };
     }
 
     /// The staker's paired store holds enough to withdraw.
@@ -250,6 +254,8 @@ spec aptos_framework::staking_contract {
         // additional stake amount.
         /// [high-level-req-3]
         ensures post_staking_contract.principal == staking_contract.principal + amount;
+        pragma emits_is_partial;
+        emits AddStake { operator, pool_address: staking_contract.pool_address, amount };
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -267,6 +273,13 @@ spec aptos_framework::staking_contract {
         // to modify the assigned voter address and ensure it accurately reflects their desired choice.
         /// [high-level-req-4]
         ensures new_delegated_voter == new_voter;
+        let old_pool_address = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address;
+        emits UpdateVoter {
+            operator,
+            pool_address: old_pool_address,
+            old_voter: old(global<stake::StakePool>(old_pool_address).delegated_voter),
+            new_voter
+        };
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -276,6 +289,13 @@ spec aptos_framework::staking_contract {
         /// [high-level-req-5]
         include ContractExistsAbortsIf { staker: staker_address };
         include IncreaseLockupWithCapAbortsIf { staker: staker_address };
+        let pool_address = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address;
+        emits stake::IncreaseLockup {
+            pool_address,
+            old_locked_until_secs: old(global<stake::StakePool>(pool_address).locked_until_secs),
+            new_locked_until_secs: global<stake::StakePool>(pool_address).locked_until_secs
+        };
+        emits ResetLockup { operator, pool_address };
     }
 
     spec update_commision(staker: &signer, operator: address, new_commission_percentage: u64) {
@@ -284,6 +304,15 @@ spec aptos_framework::staking_contract {
         let staker_address = signer::address_of(staker);
         aborts_if new_commission_percentage > 100;
         include ContractExistsAbortsIf { staker: staker_address };
+        pragma emits_is_partial;
+        emits UpdateCommission {
+            staker: staker_address,
+            operator,
+            old_commission_percentage: old(
+                simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).commission_percentage
+            ),
+            new_commission_percentage
+        };
     }
 
     /// Only staker, operator or the operator's beneficiary can call this.
@@ -321,6 +350,18 @@ spec aptos_framework::staking_contract {
             * staking_contract.commission_percentage / 100;
         ensures result == commission_amount;
         ensures staking_contract.principal == total_active_stake - commission_amount;
+        emits AddDistribution { operator, pool_address: staking_contract.pool_address, amount: commission_amount }
+            if commission_amount != 0;
+        emits stake::UnlockStake {
+            pool_address: staking_contract.pool_address,
+            amount_unlocked: aptos_std::math64::min(commission_amount, stake_pool.active.value)
+        } if commission_amount != 0;
+        emits RequestCommission {
+            operator,
+            pool_address: staking_contract.pool_address,
+            accumulated_rewards: total_active_stake - old(staking_contract).principal,
+            commission_amount
+        } if commission_amount != 0;
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -372,6 +413,13 @@ spec aptos_framework::staking_contract {
         ensures amount != 0 ==> post_pool.active.value == active_after_commission - unlocked;
         ensures amount != 0 ==> post_contract.principal == total_active - commission - unlocked;
         ensures amount != 0 ==> post_contract.pool_address == contract.pool_address;
+        pragma emits_is_partial;
+        emits UnlockStake {
+            pool_address: contract.pool_address,
+            operator,
+            amount: unlocked,
+            commission_paid: commission
+        } if amount != 0;
     }
 
     /// Aborts of distributing the inactive stake, up to the distribution loop.
@@ -438,6 +486,8 @@ spec aptos_framework::staking_contract {
         let pre_active = coin::value(pre_pool.active) + coin::value(pre_pool.pending_active);
         let commission = (pre_active - pre_contract.principal) * pre_contract.commission_percentage / 100;
         ensures post_contract.principal == pre_active - commission;
+        pragma emits_is_partial;
+        emits SwitchOperator { pool_address: pre_contract.pool_address, old_operator, new_operator };
     }
 
     /// Requires the operator beneficiary change feature.
@@ -445,6 +495,16 @@ spec aptos_framework::staking_contract {
         aborts_if !features::spec_is_enabled(features::OPERATOR_BENEFICIARY_CHANGE);
         ensures global<BeneficiaryForOperator>(signer::address_of(operator)).beneficiary_for_operator
             == new_beneficiary;
+        let operator_addr = signer::address_of(operator);
+        emits SetBeneficiaryForOperator {
+            operator: operator_addr,
+            old_beneficiary: old(if (exists<BeneficiaryForOperator>(operator_addr)) {
+                global<BeneficiaryForOperator>(operator_addr).beneficiary_for_operator
+            } else {
+                operator_addr
+            }),
+            new_beneficiary
+        };
     }
 
     /// Staking_contract exists the stacker/operator pair.
@@ -530,6 +590,7 @@ spec aptos_framework::staking_contract {
         /// The pool is revalued to the pending_inactive stake, then `recipient` buys in with `coins_amount`.
         ensures staking_contract.distribution_pool.total_coins
             == global<stake::StakePool>(pool_address).pending_inactive.value + coins_amount;
+        emits AddDistribution { operator, pool_address, amount: coins_amount };
     }
 
     /// The StakePool exists under the pool_address of StakingContract.

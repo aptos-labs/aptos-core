@@ -758,6 +758,12 @@ spec aptos_framework::delegation_pool {
         let post next = global<NextCommissionPercentage>(pool_address);
         ensures next.commission_percentage_next_lockup_cycle == new_commission_percentage;
         ensures next.effective_after_secs == global<stake::StakePool>(pool_address).locked_until_secs;
+        pragma emits_is_partial;
+        emits CommissionPercentageChange {
+            pool_address,
+            owner: owner_address,
+            commission_percentage_next_lockup_cycle: new_commission_percentage
+        };
     }
 
     spec fun spec_beneficiary_for_operator(operator: address): address {
@@ -777,6 +783,11 @@ spec aptos_framework::delegation_pool {
     spec set_beneficiary_for_operator(operator: &signer, new_beneficiary: address) {
         aborts_if false;
         ensures spec_beneficiary_for_operator(signer::address_of(operator)) == new_beneficiary;
+        emits SetBeneficiaryForOperator {
+            operator: signer::address_of(operator),
+            old_beneficiary: old(spec_beneficiary_for_operator(signer::address_of(operator))),
+            new_beneficiary
+        };
     }
 
     /// Delegated voters can no longer be set on delegation pools.
@@ -929,6 +940,8 @@ spec aptos_framework::delegation_pool {
             global<GovernanceRecords>(pool_address).vote_delegation, signer::address_of(delegator));
         ensures vote_delegation.pending_voter == new_voter;
         include StakePoolActiveUnchanged;
+        pragma emits_is_partial;
+        emits DelegateVotingPower { pool_address, delegator: signer::address_of(delegator), voter: new_voter };
     }
 
     spec fun spec_allowlist(pool_address: address): SmartTable<address, bool> {
@@ -987,6 +1000,7 @@ spec aptos_framework::delegation_pool {
             spec_allowlist(pool_address) == old(spec_allowlist(pool_address));
         ensures !old(exists<DelegationPoolAllowlisting>(pool_address)) ==>
             (forall addr: address: !smart_table::spec_contains(spec_allowlist(pool_address), addr));
+        emits EnableDelegatorsAllowlisting { pool_address } if !old(exists<DelegationPoolAllowlisting>(pool_address));
     }
 
     /// Disabling allowlisting removes the allowlist, so every delegator is allowlisted.
@@ -994,6 +1008,7 @@ spec aptos_framework::delegation_pool {
         include OwnerAllowlistAbortsIf;
         let pool_address = global<DelegationPoolOwnership>(signer::address_of(owner)).pool_address;
         ensures !exists<DelegationPoolAllowlisting>(pool_address);
+        emits DisableDelegatorsAllowlisting { pool_address };
     }
 
     spec allowlist_delegator(owner: &signer, delegator_address: address) {
@@ -1003,6 +1018,8 @@ spec aptos_framework::delegation_pool {
         ensures forall addr: address where addr != delegator_address:
             smart_table::spec_contains(spec_allowlist(pool_address), addr)
                 == smart_table::spec_contains(old(spec_allowlist(pool_address)), addr);
+        emits AllowlistDelegator { pool_address, delegator_address }
+            if !smart_table::spec_contains(old(spec_allowlist(pool_address)), delegator_address);
     }
 
     spec remove_delegator_from_allowlist(owner: &signer, delegator_address: address) {
@@ -1012,6 +1029,8 @@ spec aptos_framework::delegation_pool {
         ensures forall addr: address where addr != delegator_address:
             smart_table::spec_contains(spec_allowlist(pool_address), addr)
                 == smart_table::spec_contains(old(spec_allowlist(pool_address)), addr);
+        emits RemoveDelegatorFromAllowlist { pool_address, delegator_address }
+            if smart_table::spec_contains(old(spec_allowlist(pool_address)), delegator_address);
     }
 
     /// Only a delegator that is not allowlisted can be evicted, and it is left without active stake.
@@ -1102,6 +1121,15 @@ spec aptos_framework::delegation_pool {
             - spec_used_voting_power(old_records, voter_address, proposal_id)
             == spec_proposal_used_voting_power(records, proposal_id)
                 - spec_proposal_used_voting_power(old_records, proposal_id);
+        pragma emits_is_partial;
+        emits Vote {
+            voter: voter_address,
+            proposal_id,
+            delegation_pool: pool_address,
+            num_votes: spec_used_voting_power(records, voter_address, proposal_id)
+                - spec_used_voting_power(old_records, voter_address, proposal_id),
+            should_pass
+        };
     }
 
     spec calculate_and_update_voting_delegation(

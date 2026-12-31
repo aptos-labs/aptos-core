@@ -28,6 +28,15 @@ spec aptos_framework::dkg {
         // new event is emitted).
         ensures old(spec_is_session_started(dealer_epoch))
             ==> global<DKGState>(@aptos_framework) == old(global<DKGState>(@aptos_framework));
+        emits DKGStartEvent {
+            start_time_us: timestamp::spec_now_microseconds(),
+            session_metadata: DKGSessionMetadata {
+                dealer_epoch,
+                randomness_config,
+                dealer_validator_set,
+                target_validator_set
+            }
+        } if !old(spec_is_session_started(dealer_epoch));
     }
 
     spec last_completed_session(): Option<DKGSessionState> {

@@ -26,6 +26,8 @@ spec aptos_framework::object_code_deployment {
         aborts_if exists<object::ObjectCore>(object_address);
         ensures global<object::ObjectCore>(object_address).owner == publisher_address;
         ensures global<ManagingRefs>(object_address).extend_ref.self == object_address;
+        pragma emits_is_partial;
+        emits Publish { object_address };
     }
 
     /// The signer of the code object, for its owner.
@@ -48,5 +50,7 @@ spec aptos_framework::object_code_deployment {
         aborts_if !exists<object::ObjectCore>(code_object.inner);
         aborts_if global<object::ObjectCore>(code_object.inner).owner != signer::address_of(publisher);
         aborts_if !exists<ManagingRefs>(code_object.inner);
+        pragma emits_is_partial;
+        emits Upgrade { object_address: old(global<ManagingRefs>(code_object.inner).extend_ref.self) };
     }
 }

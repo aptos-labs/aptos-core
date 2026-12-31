@@ -460,6 +460,7 @@ spec aptos_framework::multisig_account {
         let multisig_address = signer::address_of(multisig_account);
         include UpsertTimelockAbortsIfAndEnsures;
         modifies global<MultisigAccountTimeLock>(multisig_address);
+        emits TimelockUpdated { multisig_account: multisig_address, timelock_period, override_threshold };
     }
 
     spec schema UpsertTimelockAbortsIfAndEnsures {
@@ -524,6 +525,7 @@ spec aptos_framework::multisig_account {
         ensures !exists<MultisigAccountTimeLock>(multisig_address);
         // Frame condition: the MultisigAccount resource itself is not mutated.
         ensures global<MultisigAccount>(multisig_address) == old(global<MultisigAccount>(multisig_address));
+        emits TimelockRemoved { multisig_account: multisig_address };
     }
 
     ////////////////////////// Creation function specs ///////////////////////////////
@@ -818,6 +820,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.7]
         include VoteRecordedEnsures { approved: true };
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved: true };
     }
 
     spec reject_transaction(owner: &signer, multisig_account: address, sequence_number: u64) {
@@ -830,6 +833,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.8]
         include VoteRecordedEnsures { approved: false };
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved: false };
     }
 
     spec vote_transanction(owner: &signer, multisig_account: address, sequence_number: u64, approved: bool) {
@@ -841,6 +845,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.9]
         include VoteRecordedEnsures;
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved };
     }
 
     spec vote_transaction(owner: &signer, multisig_account: address, sequence_number: u64, approved: bool) {
@@ -855,6 +860,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.10]
         include VoteRecordedEnsures;
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved };
     }
 
     spec execute_rejected_transaction(owner: &signer, multisig_account: address) {
@@ -887,6 +893,14 @@ spec aptos_framework::multisig_account {
         ensures post_r.next_sequence_number == pre.next_sequence_number;
         ensures post_r.owners == pre.owners;
         ensures post_r.num_signatures_required == pre.num_signatures_required;
+        emits Vote { multisig_account, owner: owner_addr, sequence_number, approved: false }
+            if features::spec_is_enabled(features::MULTISIG_V2_ENHANCEMENT) && !rejected;
+        emits ExecuteRejectedTransaction {
+            multisig_account,
+            sequence_number,
+            num_rejections: spec_num_rejections(pre.owners, final_votes),
+            executor: owner_addr
+        };
     }
 
     spec vote_transactions(
@@ -972,9 +986,29 @@ spec aptos_framework::multisig_account {
         multisig_account: address,
         transaction_payload: vector<u8>,
     ) {
+        use std::features;
         // Vote-counting arithmetic aborts are not specified.
         pragma aborts_if_is_partial;
         include TransactionExecutionCleanup;
+        let votes = table::spec_get(global<MultisigAccount>(multisig_account).transactions,
+            global<MultisigAccount>(multisig_account).last_executed_sequence_number + 1).votes;
+        let implicit_approval = features::spec_is_enabled(features::MULTISIG_V2_ENHANCEMENT)
+            && !(simple_map::spec_contains_key(votes, executor) && simple_map::spec_get(votes, executor));
+        let num_approvals = spec_num_approvals(global<MultisigAccount>(multisig_account).owners, votes)
+            + if (implicit_approval) 1 else 0;
+        emits Vote {
+            multisig_account,
+            owner: executor,
+            sequence_number: global<MultisigAccount>(multisig_account).last_executed_sequence_number,
+            approved: true
+        } if implicit_approval;
+        emits TransactionExecutionSucceeded {
+            multisig_account,
+            executor,
+            sequence_number: global<MultisigAccount>(multisig_account).last_executed_sequence_number,
+            transaction_payload,
+            num_approvals
+        };
     }
 
     spec failed_transaction_execution_cleanup(
@@ -983,9 +1017,30 @@ spec aptos_framework::multisig_account {
         transaction_payload: vector<u8>,
         execution_error: ExecutionError,
     ) {
+        use std::features;
         // Vote-counting arithmetic aborts are not specified.
         pragma aborts_if_is_partial;
         include TransactionExecutionCleanup;
+        let votes = table::spec_get(global<MultisigAccount>(multisig_account).transactions,
+            global<MultisigAccount>(multisig_account).last_executed_sequence_number + 1).votes;
+        let implicit_approval = features::spec_is_enabled(features::MULTISIG_V2_ENHANCEMENT)
+            && !(simple_map::spec_contains_key(votes, executor) && simple_map::spec_get(votes, executor));
+        let num_approvals = spec_num_approvals(global<MultisigAccount>(multisig_account).owners, votes)
+            + if (implicit_approval) 1 else 0;
+        emits Vote {
+            multisig_account,
+            owner: executor,
+            sequence_number: global<MultisigAccount>(multisig_account).last_executed_sequence_number,
+            approved: true
+        } if implicit_approval;
+        emits TransactionExecutionFailed {
+            multisig_account,
+            executor,
+            sequence_number: global<MultisigAccount>(multisig_account).last_executed_sequence_number,
+            transaction_payload,
+            num_approvals,
+            execution_error
+        };
     }
 
     /// The next pending transaction is removed from the queue and marked as resolved; the owner
@@ -1078,6 +1133,11 @@ spec aptos_framework::multisig_account {
         ensures post_r.last_executed_sequence_number == pre.last_executed_sequence_number;
         ensures post_r.next_sequence_number == pre.next_sequence_number;
         ensures post_r.signer_cap == pre.signer_cap;
+        emits MetadataUpdated {
+            multisig_account: multisig_address,
+            old_metadata: pre.metadata,
+            new_metadata: post_r.metadata
+        } if emit_event;
     }
 
     spec validate_owners(owners: &vector<address>, multisig_account: address) {

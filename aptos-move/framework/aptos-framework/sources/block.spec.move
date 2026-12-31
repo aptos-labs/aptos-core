@@ -240,6 +240,10 @@ spec aptos_framework::block {
     ) {
         /// [high-level-req-3.1]
         include UpdateEpochIntervalMicrosecs;
+        emits UpdateEpochInterval {
+            old_epoch_interval: old(global<BlockResource>(@aptos_framework).epoch_interval),
+            new_epoch_interval
+        };
     }
 
     spec schema UpdateEpochIntervalMicrosecs {
