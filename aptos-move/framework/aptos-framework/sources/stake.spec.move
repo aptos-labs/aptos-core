@@ -795,7 +795,17 @@ spec aptos_framework::stake {
                 >= stake_pool.pending_inactive.value + rewards_amount_2;
         ensures !expired && no_fee ==> post_pending_inactive_value
             == stake_pool.pending_inactive.value + rewards_amount_2;
-        pragma emits_is_partial;
+        let validator_index = validator_config.validator_index;
+        let pending_fees = global<PendingTransactionFee>(@aptos_framework).pending_fee_by_validator;
+        let fee_limit = if (exists<TransactionFeeConfig>(@aptos_framework)) {
+            global<TransactionFeeConfig>(@aptos_framework).max_fee_octa_allowed_per_epoch_per_pool
+        } else { MAX_U64 };
+        let fee_amount = if (!no_fee && big_ordered_map::spec_contains_key(pending_fees, validator_index)) {
+            aptos_std::math64::min(
+                aggregator_v2::read(big_ordered_map::spec_get(pending_fees, validator_index)), fee_limit)
+        } else { 0 };
+        emits DistributeTransactionFee { pool_address, fee_amount }
+            if features::spec_is_enabled(features::DISTRIBUTE_TRANSACTION_FEE) && fee_amount > 0;
         emits DistributeRewards { pool_address, rewards_amount: rewards_amount_1 + rewards_amount_2 };
     }
 

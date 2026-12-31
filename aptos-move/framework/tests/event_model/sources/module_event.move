@@ -319,8 +319,7 @@ module event_model::module_event {
         half
     }
     spec returned_caller {
-        emits Ping { n: result };
-        emits Ping { n: 3 } if false;
+        emits Ping { n: result } if result > 0;
     }
 
     public fun returned_incorrect(n: u64): u64 {
@@ -329,5 +328,27 @@ module event_model::module_event {
     }
     spec returned_incorrect {
         emits Ping { n: result };
+    }
+
+    public fun returned_by_lambda(n: u64): u64 {
+        let f = |x| {
+            event::emit(Ping { n: x });
+            x
+        } spec {
+            ensures result == x;
+            emits Ping { n: result };
+        };
+        f(n)
+    }
+
+    public fun returned_by_lambda_incorrect(n: u64): u64 {
+        let f = |x| {
+            event::emit(Ping { n: x });
+            x / 2
+        } spec {
+            ensures result == x / 2;
+            emits Ping { n: result };
+        };
+        f(n)
     }
 }

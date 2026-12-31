@@ -820,6 +820,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.7]
         include VoteRecordedEnsures { approved: true };
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved: true };
     }
 
     spec reject_transaction(owner: &signer, multisig_account: address, sequence_number: u64) {
@@ -832,6 +833,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.8]
         include VoteRecordedEnsures { approved: false };
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved: false };
     }
 
     spec vote_transanction(owner: &signer, multisig_account: address, sequence_number: u64, approved: bool) {
@@ -858,6 +860,7 @@ spec aptos_framework::multisig_account {
         aborts_if !table::spec_contains(global<MultisigAccount>(multisig_account).transactions, sequence_number);
         /// [high-level-req-14.10]
         include VoteRecordedEnsures;
+        emits Vote { multisig_account, owner: signer::address_of(owner), sequence_number, approved };
     }
 
     spec execute_rejected_transaction(owner: &signer, multisig_account: address) {

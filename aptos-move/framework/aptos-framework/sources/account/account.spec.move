@@ -419,6 +419,11 @@ spec aptos_framework::account {
         /// [high-level-req-10.3]
         ensures auth_key == new_auth_key_vector;
         pragma emits_is_partial;
+        emits KeyRotation {
+            account: addr,
+            old_authentication_key: current_auth_key_bytes,
+            new_authentication_key: new_auth_key_vector
+        };
         emits KeyRotationToPublicKey {
             account: addr,
             verified_public_key_bit_map: vector[0x80, 0x00, 0x00, 0x00],
@@ -483,6 +488,11 @@ spec aptos_framework::account {
         let post auth_key = global<Account>(rotation_cap_offerer_address).authentication_key;
         ensures auth_key == new_auth_key_vector;
         pragma emits_is_partial;
+        emits KeyRotation {
+            account: rotation_cap_offerer_address,
+            old_authentication_key: offerer_account_resource.authentication_key,
+            new_authentication_key: new_auth_key_vector
+        };
         emits KeyRotationToPublicKey {
             account: rotation_cap_offerer_address,
             verified_public_key_bit_map: vector[0x80, 0x00, 0x00, 0x00],

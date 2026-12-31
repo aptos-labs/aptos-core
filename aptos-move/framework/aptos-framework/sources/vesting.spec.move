@@ -435,7 +435,14 @@ spec aptos_framework::vesting {
         let staker = vesting_contract.signer_cap.account;
 
         include staking_contract::UpdateVoterSchema;
-        pragma emits_is_partial;
+        let staking_pool_address =
+            simple_map::spec_get(global<staking_contract::Store>(staker).staking_contracts, operator).pool_address;
+        emits staking_contract::UpdateVoter {
+            operator,
+            pool_address: staking_pool_address,
+            old_voter: old(global<stake::StakePool>(staking_pool_address).delegated_voter),
+            new_voter
+        };
         emits UpdateVoter {
             admin: vesting_contract.admin,
             vesting_contract_address: contract_address,
@@ -463,7 +470,14 @@ spec aptos_framework::vesting {
         let staking_contract = simple_map::spec_get(store.staking_contracts, operator);
         let pool_address = staking_contract.owner_cap.pool_address;
         aborts_if !exists<stake::StakePool>(vesting_contract.staking.pool_address);
-        pragma emits_is_partial;
+        let staking_pool_address =
+            simple_map::spec_get(global<staking_contract::Store>(staker).staking_contracts, operator).pool_address;
+        emits stake::IncreaseLockup {
+            pool_address: staking_pool_address,
+            old_locked_until_secs: old(global<stake::StakePool>(staking_pool_address).locked_until_secs),
+            new_locked_until_secs: global<stake::StakePool>(staking_pool_address).locked_until_secs
+        };
+        emits staking_contract::ResetLockup { operator, pool_address: staking_pool_address };
         emits ResetLockup {
             admin: vesting_contract.admin,
             vesting_contract_address: contract_address,

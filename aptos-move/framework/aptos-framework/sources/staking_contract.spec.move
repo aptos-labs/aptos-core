@@ -215,7 +215,9 @@ spec aptos_framework::staking_contract {
         let seed_1 = concat(concat(concat(seed_0, bcs::to_bytes(operator)), SALT), contract_creation_seed);
         ensures result == account::spec_create_resource_address(staker_address, seed_1);
         ensures simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address == result;
-        pragma emits_is_partial;
+        emits stake::SetOperator { pool_address: result, old_operator: result, new_operator: operator }
+            if operator != result;
+        emits stake::AddStake { pool_address: result, amount_added: amount } if amount != 0;
         emits CreateStakingContract { operator, voter, pool_address: result, principal: amount, commission_percentage };
     }
 
@@ -287,11 +289,13 @@ spec aptos_framework::staking_contract {
         /// [high-level-req-5]
         include ContractExistsAbortsIf { staker: staker_address };
         include IncreaseLockupWithCapAbortsIf { staker: staker_address };
-        pragma emits_is_partial;
-        emits ResetLockup {
-            operator,
-            pool_address: old(simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address)
+        let pool_address = simple_map::spec_get(global<Store>(staker_address).staking_contracts, operator).pool_address;
+        emits stake::IncreaseLockup {
+            pool_address,
+            old_locked_until_secs: old(global<stake::StakePool>(pool_address).locked_until_secs),
+            new_locked_until_secs: global<stake::StakePool>(pool_address).locked_until_secs
         };
+        emits ResetLockup { operator, pool_address };
     }
 
     spec update_commision(staker: &signer, operator: address, new_commission_percentage: u64) {
@@ -346,7 +350,12 @@ spec aptos_framework::staking_contract {
             * staking_contract.commission_percentage / 100;
         ensures result == commission_amount;
         ensures staking_contract.principal == total_active_stake - commission_amount;
-        pragma emits_is_partial;
+        emits AddDistribution { operator, pool_address: staking_contract.pool_address, amount: commission_amount }
+            if commission_amount != 0;
+        emits stake::UnlockStake {
+            pool_address: staking_contract.pool_address,
+            amount_unlocked: aptos_std::math64::min(commission_amount, stake_pool.active.value)
+        } if commission_amount != 0;
         emits RequestCommission {
             operator,
             pool_address: staking_contract.pool_address,

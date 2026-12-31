@@ -201,7 +201,17 @@ spec aptos_framework::aptos_governance {
         is_multi_step_proposal: bool,
     ): u64 {
         include CreateProposalAbortsIf;
-        pragma emits_is_partial;
+        let governance_config = global<GovernanceConfig>(@aptos_framework);
+        let post proposal = table::spec_get(
+            global<voting::VotingForum<GovernanceProposal>>(@aptos_framework).proposals, result);
+        emits voting::CreateProposal {
+            proposal_id: result,
+            early_resolution_vote_threshold: proposal.early_resolution_vote_threshold,
+            execution_hash,
+            expiration_secs: timestamp::spec_now_seconds() + governance_config.voting_duration_secs,
+            metadata: proposal.metadata,
+            min_vote_threshold: governance_config.min_voting_threshold
+        };
         emits CreateProposal {
             proposer: signer::address_of(proposer),
             stake_pool,
@@ -338,7 +348,10 @@ spec aptos_framework::aptos_governance {
         should_pass: bool,
     ) {
         include VoteAbortIf;
-        pragma emits_is_partial;
+        emits voting::Vote {
+            proposal_id,
+            num_votes: min(voting_power, old(spec_get_remaining_voting_power(stake_pool, proposal_id)))
+        };
         emits Vote {
             proposal_id,
             voter: signer::address_of(voter),

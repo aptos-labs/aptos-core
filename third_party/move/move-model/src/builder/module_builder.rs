@@ -3074,7 +3074,9 @@ impl<'env, 'translator> ModuleBuilder<'env, 'translator> {
                     et.define_local(loc, *sym, type_.clone(), None, *index)
                 }
 
-                if from_lambda.is_some() && matches!(kind, ConditionKind::Ensures) {
+                if from_lambda.is_some()
+                    && matches!(kind, ConditionKind::Ensures | ConditionKind::Emits)
+                {
                     let (_, ty) = from_lambda.clone().unwrap();
                     et.enter_scope();
                     if let Type::Tuple(ts) = &ty {
