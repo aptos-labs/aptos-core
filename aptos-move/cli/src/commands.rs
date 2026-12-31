@@ -844,6 +844,11 @@ pub struct ExchangePackage {
     #[clap(long, value_delimiter = ',', conflicts_with = "single_file")]
     modules: Vec<String>,
 
+    /// Export each comma-separated module selection into its numbered subdirectory,
+    /// building the package model once. Repeat for independent selections.
+    #[clap(long, requires = "export_dir", conflicts_with_all = ["single_file", "modules"])]
+    selection: Vec<String>,
+
     /// A single masm file to export (instead of a package)
     #[clap(long, value_parser)]
     masm_file: Option<PathBuf>,
@@ -907,6 +912,7 @@ fn export_package(
     format: ExchangeFormat,
     include_deps: bool,
     modules: &[String],
+    selections: &[String],
 ) -> CliTypedResult<usize> {
     let package_path = move_options.get_package_path()?;
     let compiler_version = move_options
@@ -941,76 +947,199 @@ fn export_package(
         // A dependency exported with its source goes through the full
         // pipeline a target gets, so its inlined and rewritten form is what
         // the export carries.
-        include_deps || !modules.is_empty(),
+        include_deps || !modules.is_empty() || !selections.is_empty(),
     )
     .map_err(|e| CliError::MoveCompilationError(format!("{:#}", e)))?;
     model
         .check_errors("in compilation")
         .map_err(|e| CliError::MoveCompilationError(format!("{:#}", e)))?;
-    let selection = if modules.is_empty() {
-        None
+    let requests = if selections.is_empty() {
+        let selection = if modules.is_empty() {
+            None
+        } else {
+            let selected = exchange::select_modules(&model, modules)
+                .map_err(|e| CliError::CommandArgumentError(format!("{:#}", e)))?;
+            Some(exchange::module_closure(&model, &selected))
+        };
+        vec![(out_dir.to_path_buf(), selection)]
     } else {
-        let selected = exchange::select_modules(&model, modules)
-            .map_err(|e| CliError::CommandArgumentError(format!("{:#}", e)))?;
-        Some(exchange::module_closure(&model, &selected))
+        let mut requests = Vec::with_capacity(selections.len() + usize::from(include_deps));
+        if include_deps {
+            requests.push((out_dir.to_path_buf(), None));
+        }
+        for (index, selection) in selections.iter().enumerate() {
+            let names: Vec<_> = selection.split(',').map(str::to_owned).collect();
+            let selected = exchange::select_modules(&model, &names)
+                .map_err(|e| CliError::CommandArgumentError(format!("{:#}", e)))?;
+            requests.push((
+                out_dir.join(index.to_string()),
+                Some(exchange::module_closure(&model, &selected)),
+            ));
+        }
+        requests
     };
-    std::fs::create_dir_all(out_dir).map_err(|e| CliError::IO(out_dir.display().to_string(), e))?;
     let suffix = match format {
         ExchangeFormat::Xir => ".exchange.json",
         ExchangeFormat::Ast => ".xast.json",
     };
-    // Remove the artifacts of previous runs, so that renamed or
-    // removed modules do not leave stale exports behind.
-    for entry in
-        std::fs::read_dir(out_dir).map_err(|e| CliError::IO(out_dir.display().to_string(), e))?
-    {
-        let path = entry
-            .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?
-            .path();
-        if path.to_string_lossy().ends_with(suffix) {
-            std::fs::remove_file(&path).map_err(|e| CliError::IO(path.display().to_string(), e))?;
-        }
-    }
     let mut exported = 0usize;
-    for module in model.get_modules() {
-        // Dependencies are exported on request, and only when their
-        // source is available (a bytecode-only dependency has no AST).
-        let wanted = match &selection {
-            Some(selection) => {
-                selection.contains(&module.get_id()) && !module.get_source_path().is_empty()
-            },
-            None => module.is_target() || include_deps && !module.get_source_path().is_empty(),
-        };
-        if !wanted {
-            continue;
-        }
-        let name = module.get_full_name_str().replace("::", "_");
-        let dumped = match format {
-            ExchangeFormat::Xir => exchange::dump_module_from_model(&model, module.get_id())
-                .map(|m| m.to_pretty_json()),
-            ExchangeFormat::Ast => {
-                exchange::dump_ast_module(&model, module.get_id()).map(|m| m.to_pretty_json())
-            },
-        };
-        match dumped {
-            Ok(text) => {
-                let path = out_dir.join(format!("{}{}", name, suffix));
-                let mut tmp = tempfile::NamedTempFile::new_in(out_dir)
-                    .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?;
-                tmp.write_all((text + "\n").as_bytes())
+    for (out_dir, selection) in requests {
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?;
+        // Remove stale modules of this selection, as in a standalone export.
+        for entry in std::fs::read_dir(&out_dir)
+            .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?
+        {
+            let path = entry
+                .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?
+                .path();
+            if path.to_string_lossy().ends_with(suffix) {
+                std::fs::remove_file(&path)
                     .map_err(|e| CliError::IO(path.display().to_string(), e))?;
-                tmp.persist_noclobber(&path)
-                    .map_err(|e| CliError::IO(path.display().to_string(), e.error))?;
-                exported += 1;
-            },
-            Err(e) => eprintln!(
-                "warning: skipping module `{}`: {:#}",
-                module.get_full_name_str(),
-                e
-            ),
+            }
+        }
+        for module in model.get_modules() {
+            // Dependencies are exported on request, and only when their
+            // source is available (a bytecode-only dependency has no AST).
+            let wanted = match &selection {
+                Some(selection) => {
+                    selection.contains(&module.get_id()) && !module.get_source_path().is_empty()
+                },
+                None => module.is_target() || include_deps && !module.get_source_path().is_empty(),
+            };
+            if !wanted {
+                continue;
+            }
+            let name = module.get_full_name_str().replace("::", "_");
+            let dumped = match format {
+                ExchangeFormat::Xir => exchange::dump_module_from_model(&model, module.get_id())
+                    .map(|m| m.to_pretty_json()),
+                ExchangeFormat::Ast => {
+                    exchange::dump_ast_module(&model, module.get_id()).map(|m| m.to_pretty_json())
+                },
+            };
+            match dumped {
+                Ok(text) => {
+                    let path = out_dir.join(format!("{}{}", name, suffix));
+                    let mut tmp = tempfile::NamedTempFile::new_in(&out_dir)
+                        .map_err(|e| CliError::IO(out_dir.display().to_string(), e))?;
+                    tmp.write_all((text + "\n").as_bytes())
+                        .map_err(|e| CliError::IO(path.display().to_string(), e))?;
+                    tmp.persist_noclobber(&path)
+                        .map_err(|e| CliError::IO(path.display().to_string(), e.error))?;
+                    exported += 1;
+                },
+                Err(e) => eprintln!(
+                    "warning: skipping module `{}`: {:#}",
+                    module.get_full_name_str(),
+                    e
+                ),
+            }
         }
     }
     Ok(exported)
+}
+
+#[cfg(test)]
+mod multi_selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_requires_an_export_directory_and_excludes_modules() {
+        assert!(ExchangePackage::try_parse_from(["exchange", "--selection", "0x42::a"]).is_err());
+        assert!(ExchangePackage::try_parse_from([
+            "exchange",
+            "--export-dir",
+            "out",
+            "--modules",
+            "0x42::a",
+            "--selection",
+            "0x42::a",
+        ])
+        .is_err());
+    }
+
+    fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selections_match_individual_exports_and_include_global_invariant_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        std::fs::create_dir_all(package.join("sources")).unwrap();
+        std::fs::write(
+            package.join("Move.toml"),
+            "[package]\nname = \"test\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("sources/test.move"),
+            r#"
+module 0x42::c { struct R has key { x: u64 } }
+module 0x42::d { spec module { invariant forall addr: address:
+  exists<0x42::c::R>(addr) ==> exists<0x42::c::R>(@0x42); } }
+module 0x42::a { public fun h(_r: &0x42::c::R) {} }
+module 0x42::unrelated { public fun k(): u64 { 2 } }
+"#,
+        )
+        .unwrap();
+        let parsed = ExchangePackage::try_parse_from([
+            "exchange",
+            "--package-dir",
+            package.to_str().unwrap(),
+            "--export-dir",
+            temp.path().join("shared").to_str().unwrap(),
+            "--selection",
+            "0x42::a",
+            "--selection",
+            "0x42::unrelated",
+            "--format",
+            "ast",
+        ])
+        .unwrap();
+        let shared = temp.path().join("shared");
+        export_package(
+            &parsed.move_options,
+            &shared,
+            parsed.format,
+            false,
+            &[],
+            &parsed.selection,
+        )
+        .unwrap();
+        for (index, selection) in parsed.selection.iter().enumerate() {
+            let separate = temp.path().join(format!("individual-{index}"));
+            export_package(
+                &parsed.move_options,
+                &separate,
+                parsed.format,
+                false,
+                std::slice::from_ref(selection),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                contents(&shared.join(index.to_string())),
+                contents(&separate)
+            );
+        }
+        assert!(contents(&shared.join("0"))
+            .keys()
+            .any(|name| name.contains("_d.xast.json")));
+        assert!(!contents(&shared.join("1"))
+            .keys()
+            .any(|name| name.contains("_d.xast.json")));
+    }
 }
 
 #[async_trait]
@@ -1026,6 +1155,7 @@ impl CliCommand<&'static str> for ExchangePackage {
             format,
             include_deps,
             modules,
+            selection,
             masm_file,
             move_file,
             out_file,
@@ -1072,7 +1202,14 @@ impl CliCommand<&'static str> for ExchangePackage {
         task::spawn_blocking(move || {
             let package_path = move_options.get_package_path()?;
             let out_dir = export_dir.unwrap_or_else(|| package_path.join("exchange-json"));
-            let exported = export_package(&move_options, &out_dir, format, include_deps, &modules)?;
+            let exported = export_package(
+                &move_options,
+                &out_dir,
+                format,
+                include_deps,
+                &modules,
+                &selection,
+            )?;
             println!("Exported {} module(s) to {}", exported, out_dir.display());
             Ok("Success")
         })
