@@ -1,0 +1,10 @@
+Move prover returns: exiting with compilation errors
+error: cannot write local `m` since it is borrowed
+  ┌─ tests/sources/functional/write_while_frozen_err.move:6:9
+  │
+5 │         let r: &u64 = freeze(m);
+  │                       --------- previously borrowed here
+6 │         *m = 7;
+  │         ^^^^^^ write attempted here
+7 │         *r
+  │         -- conflicting reference `r` used here

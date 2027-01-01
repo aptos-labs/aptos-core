@@ -104,20 +104,26 @@ pub fn move_file_to_module(path: &std::path::Path) -> Result<exchange::Module> {
     dump_module_from_model(&env, single_target_module(&env)?)
 }
 
-/// Runs the AST export on a self-contained Move source file: the model is
-/// built through compiler v2's checker and rewriters only (inlining, spec
-/// rewriting, match transforms — the state the prover consumes), without the
-/// AST optimization pipeline, and the target module is dumped as XAST.
+/// Refuses a model with compilation errors, with the compiler's diagnostics
+/// in the error.
+pub fn ensure_compiles(env: &GlobalEnv) -> Result<()> {
+    let mut error_writer = Buffer::no_color();
+    move_compiler_v2::ensure_compiles(env, &mut error_writer, Severity::Error).map_err(|e| {
+        anyhow!(
+            "{}:\n{}",
+            e,
+            String::from_utf8_lossy(&error_writer.into_inner())
+        )
+    })
+}
+
+/// Runs the AST export on a self-contained Move source file the compiler
+/// accepts: the target module is dumped as XAST from the typed AST after
+/// compiler v2's checker and rewriters (inlining, spec rewriting, match
+/// transforms), before the AST optimization pipeline.
 pub fn move_file_to_ast(path: &std::path::Path) -> Result<exchange::ast::XastModule> {
     let compiler_options = single_file_options(path)?;
-    let env = move_compiler_v2::run_checker_and_rewriters(compiler_options)?;
-    if env.has_errors() {
-        let mut error_writer = Buffer::no_color();
-        env.report_diag(&mut error_writer, Severity::Warning);
-        bail!(
-            "Move compilation failed:\n{}",
-            String::from_utf8_lossy(&error_writer.into_inner())
-        );
-    }
+    let env = move_compiler_v2::run_move_compiler_to_typed_ast(compiler_options, |_| {})?;
+    ensure_compiles(&env)?;
     dump_ast_module(&env, single_target_module(&env)?)
 }

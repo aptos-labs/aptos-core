@@ -225,8 +225,7 @@ impl ProverOptions {
             experiments_vec.push(Experiment::UNSAFE_PACKAGE_VISIBILITY.to_string());
         };
         if lean {
-            // The Verex verifier reads the typed AST, which stops after the
-            // checker and rewriters so that it keeps its source shape; the
+            // The Verex verifier reads the typed AST before optimization; the
             // specification rewriter resolves Move functions called in
             // specifications and is asked for explicitly. The Boogie
             // backend's options have no effect on it.
@@ -257,6 +256,9 @@ impl ProverOptions {
             !lean, // with_bytecode: the Boogie prover needs FileFormat bytecode
             lean,  // all_files_as_targets
         )?;
+        if lean {
+            move_compiler_v2::ensure_compiles(&model, writer, Severity::Error)?;
+        }
         // Render stored diagnostics before bailing, otherwise model-building errors
         // are counted but never shown to the user.
         if model.has_errors() {

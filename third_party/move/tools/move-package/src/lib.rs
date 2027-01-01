@@ -256,6 +256,25 @@ impl BuildConfig {
         ret
     }
 
+    /// Build the typed AST model of the package at `path`, which must pass the full compiler
+    /// pipeline and `further_checks` on the compiled model
+    /// (`move_compiler_v2::run_move_compiler_to_typed_ast`).
+    ///
+    /// Only fails on I/O errors, like [`move_model_for_package`](Self::move_model_for_package).
+    pub fn typed_ast_model_for_package(
+        self,
+        path: &Path,
+        model_config: ModelConfig,
+        further_checks: impl FnOnce(&model::GlobalEnv),
+    ) -> Result<model::GlobalEnv> {
+        let resolved_graph = self.resolution_graph_for_package(path, &mut Vec::new())?;
+        let mutx = PackageLock::lock();
+        let ret = ModelBuilder::create(resolved_graph, model_config)
+            .build_typed_ast_model(further_checks);
+        mutx.unlock();
+        ret
+    }
+
     pub fn download_deps_for_package<W: Write>(&self, path: &Path, writer: &mut W) -> Result<()> {
         let path = SourcePackageLayout::try_find_root(path)?;
         let toml_manifest =

@@ -916,9 +916,8 @@ fn export_package(
         .language_version
         .or_else(|| Some(LanguageVersion::latest_stable()));
     // The XIR export needs the full pipeline (it lifts bytecode to
-    // stackless form); the AST export stops after the checker and
-    // rewriters, before AST optimization, so the exported AST keeps
-    // its source shape.
+    // stackless form); the AST export takes the model before AST
+    // optimization, so the exported AST keeps its source shape.
     let with_bytecode = format == ExchangeFormat::Xir;
     // The specification rewriter resolves Move functions called in
     // specifications to their derived spec-function companions; the
@@ -944,8 +943,7 @@ fn export_package(
         include_deps || !modules.is_empty(),
     )
     .map_err(|e| CliError::MoveCompilationError(format!("{:#}", e)))?;
-    model
-        .check_errors("in compilation")
+    exchange::ensure_compiles(&model)
         .map_err(|e| CliError::MoveCompilationError(format!("{:#}", e)))?;
     let selection = if modules.is_empty() {
         None

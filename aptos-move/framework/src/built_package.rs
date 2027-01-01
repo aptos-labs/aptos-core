@@ -197,9 +197,10 @@ pub struct BuiltPackage {
 /// (including Aptos-specific diagnostics) are stored in the returned `GlobalEnv`.
 /// Use `env.check_errors(msg)?` at call sites where compilation errors should be fatal.
 ///
-/// When `with_bytecode` is set, the full compiler pipeline (including bytecode generation)
-/// is run — required by the prover. Otherwise only type checking and AST transforms are
-/// executed.
+/// The full compiler pipeline and the extended checks always run. When `with_bytecode` is
+/// set, the model is the one they produce — required by the Boogie prover. Otherwise it is
+/// the typed AST before optimization, which source-level verification reads, or the
+/// compiled model with its errors if the package does not compile.
 pub fn build_model(
     dev_mode: bool,
     test_mode: bool,
@@ -230,17 +231,27 @@ pub fn build_model(
     )?;
     let compiler_version = compiler_version.unwrap_or_default();
     let language_version = language_version.unwrap_or_default();
-    let env = build_config.move_model_for_package(package_path, ModelConfig {
+    let model_config = ModelConfig {
         target_filter,
         all_files_as_targets,
         compiler_version,
         language_version,
         with_bytecode,
-    })?;
-    // Run Aptos-specific extended checks (require compiled bytecode, so only
-    // run when with_bytecode is set and there are no prior errors).
-    if with_bytecode && !env.has_errors() {
-        extended_checks::run_extended_checks(&env);
+    };
+    let extended_checks = |env: &GlobalEnv| {
+        extended_checks::run_extended_checks(env);
+    };
+    if !with_bytecode {
+        return build_config.typed_ast_model_for_package(
+            package_path,
+            model_config,
+            extended_checks,
+        );
+    }
+    let env = build_config.move_model_for_package(package_path, model_config)?;
+    // The extended checks require compiled bytecode, so only run without prior errors.
+    if !env.has_errors() {
+        extended_checks(&env);
     }
     Ok(env)
 }

@@ -112,9 +112,9 @@ pub fn run_inference_with_bytecode_dump<W: WriteColor>(
 }
 
 /// Verifies the one Move source file of `options` with the Verex verifier.
-/// It reads the typed AST, which stops after the checker and rewriters so
-/// that it keeps its source shape, and inlines dependency code, which the
-/// rewriters prepare for every module of a whole-program compilation.
+/// It reads the typed AST of a source the compiler accepts, and inlines
+/// dependency code, which the rewriters prepare for every module of a
+/// whole-program compilation.
 fn run_move_prover_lean<W: WriteColor>(
     error_writer: &mut W,
     options: Options,
@@ -138,13 +138,8 @@ fn run_move_prover_lean<W: WriteColor>(
         .set_experiment(Experiment::SPEC_REWRITE, true)
         .set_experiment(Experiment::NATIVE_CHECK, false);
     compiler_options.whole_program = true;
-    let env = move_compiler_v2::run_checker_and_rewriters(compiler_options)?;
-    check_errors(
-        &env,
-        &options,
-        error_writer,
-        "exiting with model building errors",
-    )?;
+    let env = move_compiler_v2::run_move_compiler_to_typed_ast(compiler_options, |_| {})?;
+    move_compiler_v2::ensure_compiles(&env, error_writer, options.prover.report_severity)?;
     verex::verify(
         &env,
         source,
