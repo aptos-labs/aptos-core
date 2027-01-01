@@ -301,8 +301,11 @@ The host archives the settings and records response IDs and forwarded effort
 when visible. Forwarded effort alone does not establish effective effort.
 
 Use `sdk-metrics.json` and `harness.mine` for reporting. An unexpected response
-model invalidates the cell. Incomplete queries, missing requests and unequal
-deduplicated message and result totals yield partial coverage. These cells
+model invalidates the cell. Each task request must carry high effort and fall
+inside exactly one indexed query window. Complete wire counters must sum to
+the result totals, with a final output delta and stop event for streams. The
+CLI may report all-zero assistant usage. Any nonzero deduplicated assistant
+total must also match. Cells with partial coverage
 stay in the archive and are excluded from token aggregates. Raw SDK estimates
 are diagnostic only. USD stays null until independent gateway records confirm
 the alias, tier and billing classes against the dated vendor tariff. Before a

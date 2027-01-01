@@ -144,6 +144,7 @@ def write_sdk_metrics(events_path: Path, output_path: Path, *, allow_incomplete_
                 query["first_response_ms"] = elapsed
             if kind == "result":
                 query["result_received_ms"] = elapsed
+                query["result_monotonic_ns"] = event["received_monotonic_ns"]
                 query = None
         if kind == "assistant" or (
             kind == "stream_event" and (message.get("event") or {}).get("type") == "message_start"

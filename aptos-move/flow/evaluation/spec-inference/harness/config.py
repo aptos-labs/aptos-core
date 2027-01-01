@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from . import kimi
 from .artifacts import load_object
 from typing import Any
 from .identifiers import require_plain_name
@@ -70,6 +71,9 @@ class ExperimentConfig:
                 raise ValueError("Codex effort must be low, medium, high, xhigh, or max")
         # Keep historical max-effort Claude configs readable. New Opus and
         # Sonnet profiles select xhigh; GLM and other profiles retain max.
+        elif config.model == kimi.MODEL:
+            if config.effort != "high":
+                raise ValueError("Kimi effort must be high")
         elif config.effort != "max" and not (
             config.model in ("claude-opus-5", "claude-sonnet-5")
             and config.effort == "xhigh"

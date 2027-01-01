@@ -495,9 +495,9 @@ def _aggregate(analyses: list[RunAnalysis], key) -> dict[str, Any]:
     return summary
 
 
-def _distribution(values: list[float]) -> dict[str, float]:
+def _distribution(values: list[float]) -> dict[str, float | None]:
     if not values:
-        return {"total": 0, "median": 0, "maximum": 0}
+        return {"total": None, "median": None, "maximum": None}
     return {
         "total": round(sum(values), 3),
         "median": round(statistics.median(values), 3),
@@ -517,14 +517,19 @@ def render_markdown(report: dict[str, Any]) -> str:
             "{out_of_workspace_searches} | {reverted_edit_pairs} | {whole_file_rewrites} |".format(**item)
         )
     lines.append("")
-    lines.append("| arm | runs | success | turns (total) | API s | out tok | cache-read | cost USD |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| arm | runs | success | usage coverage | turns (total) | API s | out tok | cache-read | cost USD |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for arm, summary in report["by_arm"].items():
+        def total(field):
+            value = summary[field]["total"]
+            return "unavailable" if value is None else f"{value:.0f}"
+
         cost = "unavailable" if summary["cost_usd"] is None else f"{summary['cost_usd']:.2f}"
         lines.append(
             f"| {arm} | {summary['runs']} | {summary['operational_success']} | "
-            f"{summary['model_turns']['total']:.0f} | {summary['api_seconds']['total']:.0f} | "
-            f"{summary['output_tokens']['total']:.0f} | {summary['cache_read_tokens']['total']:.0f} | "
+            f"{summary['usage_complete_runs']}/{summary['runs']} | "
+            f"{total('model_turns')} | {total('api_seconds')} | "
+            f"{total('output_tokens')} | {total('cache_read_tokens')} | "
             f"{cost} |"
         )
     if report["failure_kinds"]:

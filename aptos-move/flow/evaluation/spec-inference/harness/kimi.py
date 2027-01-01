@@ -51,7 +51,12 @@ def observe_response(server, data, request=None):
         return
     # Streaming APIs report input on message_start and final cumulative
     # output on message_delta. Retain only counters, never response content.
-    if event.get("type") == "message_start":
+    kind = event.get("type")
+    if kind == "message_stop":
+        if request is not None:
+            request["wire_complete"] = bool(request.get("final_output_received"))
+        return
+    if kind == "message_start":
         event = event.get("message") or {}
     elif event.get("type") not in ("message", "message_delta"):
         return
@@ -63,7 +68,12 @@ def observe_response(server, data, request=None):
             key: usage[key] for key in TOKEN_FIELDS
             if type(usage.get(key)) is int and usage[key] >= 0
         })
-    if event.get("type") == "message_delta":
+    if request is not None and kind == "message_delta":
+        final = usage.get("output_tokens") if isinstance(usage, dict) else None
+        request["final_output_received"] = type(final) is int and final >= 0
+    if request is not None and kind == "message" and not request.get("streaming"):
+        request["wire_complete"] = True
+    if kind == "message_delta":
         return
     with server.lock:
         if event.get("model") != MODEL:
@@ -118,6 +128,7 @@ class Gateway(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", response.getheader("Content-Type"))
                 self.end_headers()
                 if response.getheader("Content-Type", "").startswith("text/event-stream"):
+                    request["streaming"] = True
                     for line in response:
                         if line.startswith(b"data:"):
                             observe_response(self.server, line[5:], request)
@@ -207,6 +218,15 @@ def audit_cell(directory, server):
     first_query = timings[0]["started_monotonic_ns"] if timings else 0
     warmups = [a for a in server.attempts if a["started_monotonic_ns"] < first_query]
     task = [a for a in server.attempts if a["started_monotonic_ns"] >= first_query]
+    for attempt, effort in zip(server.attempts, server.efforts):
+        attempt["forwarded_effort"] = effort
+    for attempt in task:
+        matches = [
+            index for index, query in enumerate(timings)
+            if query["started_monotonic_ns"] <= attempt["started_monotonic_ns"]
+            <= query.get("result_monotonic_ns", -1)
+        ]
+        attempt["query_index"] = matches[0] if len(matches) == 1 else None
     valid = bool(requests and results) and not (
         not identities_verified(server) or metrics.get("missing_response_identity", True)
     ) and metrics.get("response_models") == [MODEL] and all(
@@ -214,6 +234,9 @@ def audit_cell(directory, server):
     ) and all(set(result.get("modelUsage") or {}) == {MODEL} for result in results)
     complete = (
         valid and metrics.get("totals_complete", False)
+        and len(server.efforts) == len(server.attempts)
+        and all(a.get("forwarded_effort") == "high" for a in task)
+        and {a["query_index"] for a in task} == set(range(len(timings)))
         and len(requests) == len(task)
         and len({r["id"] for r in requests}) == len(requests)
         and len(server.response_ids) == server.requests
@@ -228,11 +251,18 @@ def audit_cell(directory, server):
     request_totals = {}
     if requests and all(type((m.get("usage") or {}).get(f)) is int for m in requests for f in TOKEN_FIELDS):
         request_totals = {field: sum(m["usage"][field] for m in requests) for field in TOKEN_FIELDS}
-        complete = complete and request_totals == metrics["result_usage_totals"]
+        complete = complete and (
+            not any(request_totals.values()) or request_totals == metrics["result_usage_totals"]
+        )
     wire_totals = None
-    if task and all(set(a.get("wire_usage", {})) == set(TOKEN_FIELDS) for a in task):
+    if task and all(
+        a.get("wire_complete") and a.get("http_status") == 200
+        and all(type(a.get("wire_usage", {}).get(field)) is int and a["wire_usage"][field] >= 0
+                for field in TOKEN_FIELDS)
+        for a in server.attempts
+    ):
         wire_totals = {field: sum(a["wire_usage"][field] for a in task) for field in TOKEN_FIELDS}
-        complete = complete and wire_totals == metrics["result_usage_totals"]
+    complete = complete and wire_totals == metrics["result_usage_totals"]
     thinking = [((r.get("usage") or {}).get("output_tokens_details") or {}).get("thinking_tokens")
                 for r in results]
     metrics.update(

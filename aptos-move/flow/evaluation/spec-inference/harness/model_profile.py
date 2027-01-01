@@ -74,7 +74,7 @@ def select_model(
         provider_base_url=PROFILES[model][1],
         effort=(
             "xhigh" if model in ("opus", "sonnet") else
-            "high" if codex_profile else "max"
+            "high" if codex_profile or model == "kimi" else "max"
         ),
         agent_runtime="codex" if codex_profile else "claude",
         codex_cli_version=cli_version,
