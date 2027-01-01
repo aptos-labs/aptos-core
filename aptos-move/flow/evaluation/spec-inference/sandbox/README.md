@@ -280,3 +280,94 @@ Stated plainly, so that a finding can be classified rather than argued:
 - **Not a substitute for the audit.** Blindness to hidden material is enforced by
   mounts; that the *right* material was hidden is checked afterwards by
   `pilot_audit.py` with `--forbidden-path`.
+
+### Kimi via the production gateway
+
+Select `--model kimi` with `python -m harness.model_profile select`, then use
+`python -m harness.model_profile exec --config <config> -- --preflight` on the
+authenticated worker. This checks prod Lite auth and the native CLI version
+without starting inference. The worker needs the native Claude binary under
+`$TOOLS/claude-native/claude` or `MOVE_INFERENCE_CLAUDE_EXECUTABLE`, the
+pinned Python SDK, and the normal Bubblewrap and Landlock prerequisites.
+Run each pilot with concurrency one until gateway limits are known.
+
+The fresh HOME and explicit Claude settings contain only
+an apiKeyHelper returning a public placeholder. The sandbox has its own network
+namespace. Its loopback relay connects to a host Unix socket scoped to this
+cell. The host accepts only Messages POSTs for `ccs-kimi-k3.1-pro`, gets the
+prod token from Lite, and sends the request to the fixed HTTPS gateway without
+following redirects. No host credential or login directory enters the sandbox.
+The host archives the settings and records response IDs and forwarded effort
+when visible. Forwarded effort alone does not establish effective effort.
+
+Use `sdk-metrics.json` and `harness.mine` for reporting. An unexpected response
+model invalidates the cell. Each task request must carry high effort and fall
+inside exactly one indexed query window. Complete wire counters must sum to
+the result totals, with a final output delta and stop event for streams. The
+CLI may report all-zero assistant usage. Any nonzero deduplicated assistant
+total must also match. Cells with partial coverage
+stay in the archive and are excluded from token aggregates. Raw SDK estimates
+are diagnostic only. USD stays null until independent gateway records confirm
+the alias, tier and billing classes against the dated vendor tariff. Before a
+round, check one cell against those records, including startup traffic and any
+unclassified cache writes. The broker records pre-query startup requests separately and excludes them from task usage. After the first query,
+an unexplained background request prevents a complete usage claim.
+
+### Isolated Bash worker (offline integration only)
+
+A Kimi configuration that lists Bash in allowed tools and removes it from the
+denied list selects the worker. Historical configurations are unchanged.
+The only supported package layout has the scheduled package at the workspace
+root. The host needs a pinned stock `move` executable on PATH, matching the
+MoveFlow prover build, with Boogie and Z3, a compiled Landlock launcher and
+Bubblewrap with user, PID and network namespaces. The CLI and trusted stock
+prover share read-only container procfs. The Bash worker has no procfs mount.
+Only a random ticket appears in the native command. The script travels through
+the control socket and a read-only input file. A per-user host lock serializes
+cells using this bridge. Each log records shared procfs and zero concurrent
+peer cells. Other processes in the container can still observe process
+metadata. Do not run unrelated sensitive workloads in that container.
+
+The auth-only HOME file remains separate from the common runtime permission
+setting in `shell-settings.json`. The SDK asks about every Bash invocation.
+Without the explicit ask rule the pinned CLI can execute simple commands
+such as `pwd` before the callback sees them. The callback substitutes a fixed
+client and single-use ticket, retaining the original description or using the
+original command as the default background notification description. The native tool handles
+output, exit status and backgrounding. The SDK recording transport must request
+the stdio permission protocol explicitly. Claude Code's own sandbox option
+adds a sandbox section to the model-facing system prompt, so this experiment
+does not use it.
+
+The host writes `shell-events.jsonl` outside the workspace. A new Bash process
+starts with a fixed environment per command. The foreground working directory
+and per-cell temporary files survive calls. Shell exports are per command.
+Each invocation has a private process tree and network and explicit tool
+mounts. Rejected stock proof invocations return exit 125 and an OS-style
+permission error; no additional diagnostics are supplied by the harness. The only service mounted in
+Bash accepts the scheduled stock proof command, with the exact target and VC
+timeout. Its separate worker sees a fresh copy of the sealed baseline with
+existing source bytes replaced from the workspace through no-follow file
+descriptors. New source paths and edits to manifests are not inputs to this
+probe. The stock prover runs with private Boogie and Z3 mounts. No shell
+worker can reach controller Boogie, MoveFlow, the CLI or the relay. Plugin
+calls stay on their existing MCP path.
+
+Run the adversarial checks with
+`python3 -B -m unittest discover -s tests -p test_isolated_shell.py -v`
+after building `sandbox/landlock-exec`. On a capable worker, run the offline
+request comparison with the pinned SDK installed in a standalone directory
+and the CLI at the specified native path. Set `SDK_DIR`, `NATIVE_CLAUDE`,
+`STRESS` (one of `basic`, `large`, `background`, `timeout`) and `EVIDENCE`
+(a different output directory for each scenario). Run
+`PYTHONPATH=. python3 -B sandbox/run-bash-check.py` once for each scenario.
+
+The fixture drives two stock sessions and one real worker through the pinned
+SDK with a local scripted HTTP responder and a fixed session ID. It compares
+the complete initial bytes and init tool inventory. For later requests it
+records a native-to-native diff and permits substitution only at differing
+occurrences of shaped task IDs and UUIDs, preserving directory structure
+and repeated references. It compares saved output bytes, native Read results
+and the callback sequence against the trusted execution log. The fixture uses
+the common file tools and Bash. Repeat with each scheduled plugin inventory
+before the pilot. No model service is connected to this control.

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import kimi
 from .config import RunSpec
 from .artifacts import write_json
 from .dispatch import INFRASTRUCTURE_TERMINAL_STATUS, dispatch_round, read_terminal_status
@@ -32,6 +33,8 @@ async def run_pilot(
     if concurrency < 1:
         raise ValueError("concurrency must be positive")
     preflight_result = preflight(config_path, schedule_dir, sandbox_wrapper)
+    if preflight_result.get("model") == kimi.MODEL and concurrency != 1:
+        raise ValueError("Kimi pilot concurrency must be one until gateway limits are known")
     if not preflight_result["ready"]:
         failed = [
             check["name"]

@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import kimi
 from .artifacts import write_json
 from .config import RunSpec
 
@@ -128,7 +129,7 @@ class RunAnalysis:
     output_tokens: int
     input_tokens: int
     cache_read_tokens: int
-    cost_usd: float
+    cost_usd: float | None
     tool_calls: int
     tool_call_counts: dict[str, int]
     verifier_calls: int
@@ -142,6 +143,10 @@ class RunAnalysis:
     repair_iterations: int
     post_failure_seconds: float
     longest_gap_seconds: float
+    usage_complete: bool = True
+    query_count: int = 0
+    cache_write_tokens: int = 0
+    thinking_tokens: int | None = None
     gap_after_failure_seconds: list[float] = field(default_factory=list)
 
 
@@ -185,6 +190,14 @@ def analyze_run(run_dir: Path) -> RunAnalysis:
 
     totals, api_ms, model_turns, cost = _session_totals(controller)
 
+    metrics = {}
+    is_kimi = run.get("config", {}).get("model") == kimi.MODEL
+    if is_kimi:
+        metrics = json.loads((run_dir / "sdk-metrics.json").read_text())
+        totals = Counter(metrics["result_usage_totals"])
+        model_turns = len(metrics["api_messages_by_id"])
+        api_ms = sum(s.get("duration_api_ms", 0) for s in metrics["latest_result_by_session"].values())
+
     verifier = [call for call in calls if call.name in VERIFY_TOOLS]
     failures = [call for call in verifier if call.failed]
     failure_kinds = Counter()
@@ -214,7 +227,11 @@ def analyze_run(run_dir: Path) -> RunAnalysis:
         output_tokens=totals["output_tokens"],
         input_tokens=totals["input_tokens"],
         cache_read_tokens=totals["cache_read_input_tokens"],
-        cost_usd=round(cost, 6),
+        cost_usd=None if is_kimi else round(cost, 6),
+        usage_complete=not is_kimi or metrics.get("coverage") == "complete",
+        cache_write_tokens=totals["cache_creation_input_tokens"],
+        thinking_tokens=metrics.get("thinking_tokens"),
+        query_count=metrics.get("result_count", sum(e.get("event") == "agent_result" for e in controller)),
         tool_calls=len(calls),
         tool_call_counts=dict(sorted(Counter(call.name for call in calls).items())),
         verifier_calls=len(verifier),
@@ -452,16 +469,24 @@ def _aggregate(analyses: list[RunAnalysis], key) -> dict[str, Any]:
         grouped.setdefault(key(analysis), []).append(analysis)
     summary = {}
     for name, group in sorted(grouped.items()):
+        invalid = sum(item.terminal_status == "invalid_model_identity" for item in group)
+        group = [item for item in group if item.terminal_status != "invalid_model_identity"]
+        eligible = [item for item in group if item.usage_complete]
         summary[name] = {
+            "invalid_identity_runs": invalid,
+            "usage_complete_runs": len(eligible),
             "runs": len(group),
             "operational_success": sum(
                 1 for item in group if item.terminal_status == "operational_success"
             ),
             "model_turns": _distribution([item.model_turns for item in group]),
             "api_seconds": _distribution([item.api_seconds for item in group]),
-            "output_tokens": _distribution([item.output_tokens for item in group]),
-            "cache_read_tokens": _distribution([item.cache_read_tokens for item in group]),
-            "cost_usd": round(sum(item.cost_usd for item in group), 6),
+            "output_tokens": _distribution([item.output_tokens for item in eligible]),
+            "cache_read_tokens": _distribution([item.cache_read_tokens for item in eligible]),
+            "input_tokens": _distribution([item.input_tokens for item in eligible]),
+            "cache_write_tokens": _distribution([item.cache_write_tokens for item in eligible]),
+            "cost_usd": (round(sum(item.cost_usd for item in eligible), 6)
+                         if eligible and all(item.cost_usd is not None for item in eligible) else None),
             "verifier_failures": sum(item.verifier_failures for item in group),
             "out_of_workspace_searches": sum(item.out_of_workspace_searches for item in group),
             "reverted_edit_pairs": sum(item.reverted_edit_pairs for item in group),
@@ -470,9 +495,9 @@ def _aggregate(analyses: list[RunAnalysis], key) -> dict[str, Any]:
     return summary
 
 
-def _distribution(values: list[float]) -> dict[str, float]:
+def _distribution(values: list[float]) -> dict[str, float | None]:
     if not values:
-        return {"total": 0, "median": 0, "maximum": 0}
+        return {"total": None, "median": None, "maximum": None}
     return {
         "total": round(sum(values), 3),
         "median": round(statistics.median(values), 3),
@@ -492,14 +517,20 @@ def render_markdown(report: dict[str, Any]) -> str:
             "{out_of_workspace_searches} | {reverted_edit_pairs} | {whole_file_rewrites} |".format(**item)
         )
     lines.append("")
-    lines.append("| arm | runs | success | turns (total) | API s | out tok | cache-read | cost USD |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| arm | runs | success | usage coverage | turns (total) | API s | out tok | cache-read | cost USD |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for arm, summary in report["by_arm"].items():
+        def total(field):
+            value = summary[field]["total"]
+            return "unavailable" if value is None else f"{value:.0f}"
+
+        cost = "unavailable" if summary["cost_usd"] is None else f"{summary['cost_usd']:.2f}"
         lines.append(
             f"| {arm} | {summary['runs']} | {summary['operational_success']} | "
-            f"{summary['model_turns']['total']:.0f} | {summary['api_seconds']['total']:.0f} | "
-            f"{summary['output_tokens']['total']:.0f} | {summary['cache_read_tokens']['total']:.0f} | "
-            f"{summary['cost_usd']:.2f} |"
+            f"{summary['usage_complete_runs']}/{summary['runs']} | "
+            f"{total('model_turns')} | {total('api_seconds')} | "
+            f"{total('output_tokens')} | {total('cache_read_tokens')} | "
+            f"{cost} |"
         )
     if report["failure_kinds"]:
         lines.append("")

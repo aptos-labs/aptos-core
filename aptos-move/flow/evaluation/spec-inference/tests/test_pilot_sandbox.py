@@ -203,6 +203,30 @@ class PilotSandboxTest(unittest.TestCase):
         )
         self.assertNotIn("host-value", environment.values())
 
+    def test_kimi_gateway_has_private_network_and_no_host_auth(self):
+        from dataclasses import replace
+        from harness import kimi
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch = replace(_example_launch(root), kimi_gateway=True)
+            with patch("harness.pilot_sandbox._required_executable", return_value=Path("/usr/bin/bwrap")):
+                with self.assertRaises(ValueError):
+                    build_bwrap_command(launch, root)
+                command = build_bwrap_command(launch, root, root / "gateway.sock")
+            with patch.dict(os.environ, {
+                "ANTHROPIC_BASE_URL": "https://example.invalid", "ANTHROPIC_API_KEY": "secret",
+                "ANTHROPIC_AUTH_TOKEN": "secret", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
+            }):
+                env = build_bwrap_environment(launch)
+            self.assertNotIn("secret", env.values())
+            self.assertEqual(env["ANTHROPIC_BASE_URL"], kimi.LOCAL)
+            self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], kimi.MODEL)
+            self.assertIn("--unshare-net", command)
+            self.assertIn("harness.kimi", command)
+            self.assertIn(kimi.SOCKET, command)
+            self.assertEqual(set(kimi.SETTINGS), {"apiKeyHelper"})
+
     def test_codex_environment_excludes_other_provider_credentials(self) -> None:
         launch = dataclasses.replace(
             _example_launch(Path("/eval")),
@@ -417,6 +441,32 @@ class InterruptedEvidenceTest(unittest.TestCase):
             self.assertFalse(metrics['totals_complete'])
             self.assertGreater(metrics['truncated_tail_bytes'], 0)
 
+
+    def test_kimi_signal_retains_hidden_response_without_judge(self):
+        import contextlib
+        import signal
+        from types import SimpleNamespace
+        from harness.pilot_sandbox import run_isolated
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch = dataclasses.replace(_example_launch(root), kimi_gateway=True)
+            server = SimpleNamespace(attempts=[{"http_status": 200, "model": "other", "id": "hidden"}],
+                                     wrong_model=True, efforts=["max"])
+
+            def interrupt(_launch, staging, socket):
+                (staging / launch.run_id).mkdir()
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with patch("harness.pilot_sandbox.kimi.broker", return_value=contextlib.nullcontext(
+                (root / "gateway.sock", server)
+            )), patch("harness.pilot_sandbox.build_bwrap_command", side_effect=interrupt):
+                with self.assertRaises(SystemExit):
+                    run_isolated(launch)
+            evidence = next((launch.artifacts.parent / "interrupted-runs").glob(
+                "*/test-run/gateway-interruption.json"))
+            self.assertTrue(json.loads(evidence.read_text())["wrong_model"])
+            self.assertFalse((evidence.parent / "judge.json").exists())
 
     def test_signal_archives_evidence_and_cleans_private_staging(self):
         import signal

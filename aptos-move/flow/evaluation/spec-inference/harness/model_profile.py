@@ -11,11 +11,13 @@ import platform
 import shutil
 import subprocess
 
+from . import kimi
 from .config import ExperimentConfig
 from .artifacts import sha256_file
 
 
 PROFILES = {
+    "kimi": kimi.PROFILE,
     "glm": ("glm-5.3[1m]", "https://api.z.ai/api/anthropic"),
     "opus": ("claude-opus-5", "https://api.anthropic.com"),
     "sonnet": ("claude-sonnet-5", "https://api.anthropic.com"),
@@ -67,10 +69,12 @@ def select_model(
     config = replace(
         base_config,
         model=PROFILES[model][0],
+        claude_code_version=kimi.CLI if model in ("kimi", "opus") else base_config.claude_code_version,
+        claude_agent_sdk_version=kimi.SDK if model in ("kimi", "opus") else base_config.claude_agent_sdk_version,
         provider_base_url=PROFILES[model][1],
         effort=(
             "xhigh" if model in ("opus", "sonnet") else
-            "high" if codex_profile else "max"
+            "high" if codex_profile or model == "kimi" else "max"
         ),
         agent_runtime="codex" if codex_profile else "claude",
         codex_cli_version=cli_version,
@@ -186,9 +190,23 @@ def launch(config_path: Path, command: list[str]) -> None:
         env["MOVE_INFERENCE_CLAUDE_VERSION"] = config.claude_code_version
         wrapper = str(ROOT / "sandbox/with-glm-env.sh")
         os.execve(wrapper, [wrapper, *command], env)
-    if pair not in SUBSCRIPTION_PROFILES:
+    if pair == kimi.PROFILE:
+        if (config.claude_code_version, config.claude_agent_sdk_version) != (kimi.CLI, kimi.SDK):
+            raise ValueError("Kimi requires pinned Claude Code and SDK")
+        kimi.token()
+        env = dict(os.environ)
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+            env.pop(key, None)
+        env["ANTHROPIC_BASE_URL"] = kimi.ENDPOINT
+        env["MOVE_INFERENCE_KIMI"] = "1"
+        # A native binary only. The host launcher reads unrelated user settings.
+        env["MOVE_INFERENCE_CLAUDE_EXECUTABLE"] = str(
+            env.get("MOVE_INFERENCE_CLAUDE_EXECUTABLE") or Path(env.get("TOOLS", "/home/wrw/work/tools")) / "claude-native/claude"
+        )
+    elif pair not in SUBSCRIPTION_PROFILES:
         raise ValueError("no credential profile for this model/endpoint pair")
-    env = subscription_environment(config, dict(os.environ))
+    else:
+        env = subscription_environment(config, dict(os.environ))
     versioned = Path.home() / ".local/share/claude/versions" / config.claude_code_version
     executable = env.get("MOVE_INFERENCE_CLAUDE_EXECUTABLE") or (
         str(versioned) if versioned.is_file() else shutil.which("claude")
@@ -203,7 +221,7 @@ def launch(config_path: Path, command: list[str]) -> None:
         raise ValueError(f"expected Claude Code {config.claude_code_version}, found {version}")
     env["CLAUDE_CODE_EXECUTABLE"] = executable
     if command == ["--preflight"]:
-        print(f"subscription token resolved; Claude Code {version}; model {config.model}")
+        print(f"provider authentication resolved; Claude Code {version}; model {config.model}")
         return
     os.execvpe(command[0], command, env)
 

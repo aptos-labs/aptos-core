@@ -117,10 +117,20 @@ def preflight(config_path: Path, schedule_dir: Path, sandbox_wrapper: Path) -> d
     identities: set[tuple[str, int, str, str]] = set()
     blocks: dict[tuple[str, int], set[tuple[str, str]]] = {}
     checked_recipes: set[tuple[Path, Path, str]] = set()
+    shell_build = config.agent_runtime == "claude" and "Bash" in config.allowed_builtin_tools
+    if shell_build:
+        manifest = json.loads((schedule_dir / "pilot-manifest.json").read_text())
+        for binary, field in (("move", "move_cli_sha256"), ("move-flow", "move_flow_sha256")):
+            _check_hashed_executable(checks, field, shutil.which(binary), manifest.get(field))
     for path in run_paths:
         try:
             resolved = RunSpec.load(path).resolve_paths(path)
             spec = resolved.spec
+            if shell_build and (
+                spec.move_cli_sha256 != manifest.get("move_cli_sha256")
+                or spec.move_flow_sha256 != manifest.get("move_flow_sha256")
+            ):
+                raise ValueError("run and round prover hashes disagree")
             recipe = (
                 resolved.shared_package,
                 resolved.task_patch,

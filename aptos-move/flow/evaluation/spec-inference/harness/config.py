@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from . import kimi
 from .artifacts import load_object
 from typing import Any
 from .identifiers import require_plain_name
@@ -70,6 +71,9 @@ class ExperimentConfig:
                 raise ValueError("Codex effort must be low, medium, high, xhigh, or max")
         # Keep historical max-effort Claude configs readable. New Opus and
         # Sonnet profiles select xhigh; GLM and other profiles retain max.
+        elif config.model == kimi.MODEL:
+            if config.effort != "high":
+                raise ValueError("Kimi effort must be high")
         elif config.effort != "max" and not (
             config.model in ("claude-opus-5", "claude-sonnet-5")
             and config.effort == "xhigh"
@@ -122,6 +126,7 @@ class RunSpec:
     # its own observations.
     controller_harness_sha256: str | None = None
     move_flow_sha256: str | None = None
+    move_cli_sha256: str | None = None
     # Solver budget for judging and scoring this task, when the round's single
     # budget does not fit it. One target sitting at the solver boundary would
     # otherwise force the whole round to run at its timeout, which hides the
