@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from . import kimi
+from . import isolated_shell, kimi
 from .artifacts import _walk, sha256_file, write_json
 from .boogie_proxy import BoogieProxy
 from .config import ExperimentConfig, RunSpec
@@ -92,6 +92,7 @@ class Launch:
     refutation_mutants: Path | None = None
     agent_runtime: str = "claude"
     kimi_gateway: bool = False
+    shell: isolated_shell.Toolchain | None = None
     codex: Path | None = None
     codex_code_mode_host: Path | None = None
 
@@ -526,6 +527,17 @@ def parse_launch(argv: list[str]) -> Launch:
     mcp_client = _required_mcp_client(evaluation_root)
     z3 = _required_solver("Z3_EXE", "z3")
     python_root = _python_environment_root(executable)
+    shell = None
+    if experiment_config.agent_runtime == "claude" and "Bash" in experiment_config.allowed_builtin_tools:
+        if not use_gateway or "Bash" in experiment_config.denied_builtin_tools:
+            raise SystemExit("isolated Bash requires the Kimi profile and consistent tool lists")
+        if resolved_run.spec.package_relpath != ".":
+            raise SystemExit("isolated Bash requires a self-contained package at workspace root")
+        shell = isolated_shell.Toolchain(
+            landlock, _required_executable("move"), boogie, z3, resolved_run.spec.target,
+            resolved_run.spec.prove_timeout_seconds or experiment_config.eventual_timeout_seconds,
+        )
+        isolated_shell.require_private_proc()
     return Launch(
         command=tuple(argv),
         config=config,
@@ -550,6 +562,7 @@ def parse_launch(argv: list[str]) -> Launch:
         refutation_mutants=refutation_mutants,
         agent_runtime=experiment_config.agent_runtime,
         kimi_gateway=use_gateway,
+        shell=shell,
         codex=codex,
         codex_code_mode_host=codex_code_mode_host,
     )
@@ -756,12 +769,17 @@ def run_isolated(launch: Launch) -> int:
     route = None
     with _cleanup_on_termination():
         try:
-            with (kimi.broker() if launch.kimi_gateway else contextlib.nullcontext()) as route:
+            with contextlib.ExitStack() as stack:
+                route = stack.enter_context(kimi.broker()) if launch.kimi_gateway else None
+                endpoint = stack.enter_context(isolated_shell.bridge(
+                    staging / launch.run_id, launch.shell
+                )) if launch.shell else None
                 if route:
                     settings = staging / ".sandbox-home/.claude/settings.json"
                     settings.parent.mkdir()
                     write_json(settings, kimi.SETTINGS)
-                command = (build_bwrap_command(launch, staging, route[0]) if route
+                command = (build_bwrap_command(launch, staging, route[0], endpoint) if endpoint else
+                           build_bwrap_command(launch, staging, route[0]) if route
                            else build_bwrap_command(launch, staging))
                 process = subprocess.run(
                     command, check=False, env=build_bwrap_environment(launch)
@@ -876,13 +894,18 @@ def _cleanup_on_termination():
                 signal.signal(number, handler)
 
 
-def build_bwrap_command(launch: Launch, staging: Path, gateway: Path | None = None) -> list[str]:
+def build_bwrap_command(launch: Launch, staging: Path, gateway: Path | None = None, shell_socket: Path | None = None) -> list[str]:
     bwrap = _required_executable("bwrap")
     mounts: list[tuple[Path, Path, bool]] = []
 
     def mount(source: Path, target: Path | None = None, writable: bool = False) -> None:
         mounts.append((source.resolve(), (target or source).absolute(), writable))
 
+    if launch.shell:
+        if not launch.kimi_gateway or shell_socket is None:
+            raise ValueError("missing isolated Bash service")
+        mount(shell_socket, Path("/opt/bash.sock"))
+        mount(launch.evaluation_root / "sandbox/bash-client.py", Path("/opt/bash-client.py"))
     if launch.kimi_gateway:
         if gateway is None:
             raise ValueError("gateway socket missing")
@@ -1042,6 +1065,8 @@ def build_bwrap_environment(launch: Launch) -> dict[str, str]:
                 "MOVE_INFERENCE_MCP_CLIENT": str(AGENT_MCP),
             }
         )
+    if launch.shell:
+        environment["MOVE_INFERENCE_ISOLATED_BASH"] = "1"
     if launch.kimi_gateway:
         environment.update({
             "MOVE_INFERENCE_KIMI": "1",

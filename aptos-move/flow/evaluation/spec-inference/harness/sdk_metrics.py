@@ -104,6 +104,11 @@ def recording_transport(options: Any, log: JsonlWriter) -> Any:
             finally:
                 telemetry.flush()
 
+    # The SDK sets this on its own transport only. Our recording transport
+    # must also route permission requests through the control protocol.
+    if getattr(options, "can_use_tool", None):
+        from dataclasses import replace
+        options = replace(options, permission_prompt_tool_name="stdio")
     return RecordingTransport(prompt=empty_prompt(), options=options)
 
 

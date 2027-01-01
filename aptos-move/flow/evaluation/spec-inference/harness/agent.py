@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from . import kimi
+from . import isolated_shell, kimi
 from .artifacts import JsonlWriter
 from .codex_otel import CodexOtelCollector
 from .config import ExperimentConfig
@@ -82,13 +82,20 @@ class ClaudeAgentSession:
         cli_path = shutil.which("claude")
         if cli_path is None:
             raise RuntimeError("the pinned Claude Code executable is not on PATH")
+        shell = "Bash" in config.allowed_builtin_tools
+        if shell and (config.model != kimi.MODEL or os.environ.get("MOVE_INFERENCE_ISOLATED_BASH") != "1"):
+            raise RuntimeError("Bash requires the isolated worker")
+        runtime = dict(kimi.SETTINGS)
+        if shell:
+            runtime.update(isolated_shell.RUNTIME_SETTINGS)
         options = ClaudeAgentOptions(
             # Skills are loaded through the generated plugin exactly as in a
             # normal Flow session (``claude --plugin-dir <plugin>``). The
             # controller activates the selected inference skill with its slash
             # command, rather than advertising an unusable ``Skill`` tool.
             tools=config.allowed_builtin_tools,
-            allowed_tools=[*config.allowed_builtin_tools, *mcp_tools],
+            allowed_tools=[tool for tool in [*config.allowed_builtin_tools, *mcp_tools] if tool != "Bash"],
+            can_use_tool=isolated_shell.redirect_bash if shell else None,
             disallowed_tools=config.denied_builtin_tools,
             model=config.model,
             fallback_model=None,
@@ -100,8 +107,8 @@ class ClaudeAgentSession:
             mcp_servers=mcp_config,
             strict_mcp_config=True,
             setting_sources=[],
-            settings=json.dumps(kimi.SETTINGS) if config.model == kimi.MODEL else None,
-            permission_mode="dontAsk",
+            settings=json.dumps(runtime) if config.model == kimi.MODEL else None,
+            permission_mode="default" if shell else "dontAsk",
             include_partial_messages=True,
             env={
                 "MOVE_FLOW_TELEMETRY_JSONL": str(flow_telemetry),

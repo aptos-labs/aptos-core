@@ -312,3 +312,60 @@ the alias, tier and billing classes against the dated vendor tariff. Before a
 round, check one cell against those records, including startup traffic and any
 unclassified cache writes. The broker records pre-query startup requests separately and excludes them from task usage. After the first query,
 an unexplained background request prevents a complete usage claim.
+
+### Isolated Bash worker (offline integration only)
+
+A Kimi configuration that lists Bash in allowed tools and removes it from the
+denied list selects the worker. Historical configurations are unchanged.
+The only supported package layout has the scheduled package at the workspace
+root. The host needs a pinned stock `move` executable on PATH, matching the
+MoveFlow prover build, with Boogie and Z3, a compiled Landlock launcher and
+Bubblewrap with permission to create a PID namespace and mount a new procfs.
+A failed private procfs probe stops launch before a model session. Never bind
+the host process table into a worker.
+
+The auth-only HOME file remains separate from the common runtime permission
+setting in `shell-settings.json`. The SDK asks about every Bash invocation.
+Without the explicit ask rule the pinned CLI can execute simple commands
+such as `pwd` before the callback sees them. The callback replaces only the
+command with a fixed client plus an encoded argument. The native tool handles
+output, exit status and backgrounding. The SDK recording transport must request
+the stdio permission protocol explicitly. Claude Code's own sandbox option
+adds a sandbox section to the model-facing system prompt, so this experiment
+does not use it.
+
+The host writes `shell-events.jsonl` outside the workspace. A new Bash process
+starts with a fixed environment per command. The foreground working directory
+is carried between calls. Each command gets a private process tree, network,
+temporary directory and explicit tool mounts. The only service mounted in
+Bash accepts the scheduled stock proof command, with the exact target and VC
+timeout. Its separate worker sees a fresh copy of the sealed baseline with
+existing source bytes replaced from the workspace through no-follow file
+descriptors. New source paths and edits to manifests are not inputs to this
+probe. The stock prover runs with private Boogie and Z3 mounts. No shell
+worker can reach controller Boogie, MoveFlow, the CLI or the relay. Plugin
+calls stay on their existing MCP path.
+
+Run the adversarial checks with
+`python3 -B -m unittest discover -s tests -p test_isolated_shell.py -v`
+after building `sandbox/landlock-exec`. On a capable worker, run the offline
+request comparison with the pinned SDK installed in a standalone directory
+and the CLI at the specified native path. The fixture compares the entire
+first request and init inventory using a fixed session ID. It substitutes a
+sentinel for the client to test callback routing independently of the worker.
+
+```sh
+bwrap --unshare-all --die-with-parent --clearenv \
+  --setenv HOME /tmp/h --setenv PATH /bin:/usr/bin --setenv PYTHONPATH /sdk:/eval \
+  --ro-bind /usr /usr --ro-bind /lib /lib --symlink usr/bin /bin --dev /dev \
+  --proc /proc --tmpfs /tmp --dir /tmp/h --dir /tmp/w --chdir /tmp/w \
+  --ro-bind "$SDK_DIR" /sdk --ro-bind "$NATIVE_CLAUDE" /opt/claude \
+  --ro-bind "$PWD/harness" /eval/harness \
+  --ro-bind "$PWD/sandbox/check-bash-request.py" /probe.py -- /usr/bin/python3 -B /probe.py
+```
+
+On hosts using /lib64, add its read-only bind. The fixture has no gateway
+mount. Before live use, require the probe and worker checks, comparison with
+the full scheduled tool and plugin set, matching CLI and MCP prover identities,
+and an end-to-end proof on an actual scheduled package. This change alone
+does not create a plugin-free schedule or establish these prerequisites.
