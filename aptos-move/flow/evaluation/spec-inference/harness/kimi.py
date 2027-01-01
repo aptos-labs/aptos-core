@@ -40,6 +40,25 @@ def token():
     return value.decode("ascii")
 
 
+def observe_response(server, data):
+    """Inspect only response identity, including calls the CLI might hide."""
+    try:
+        event = json.loads(data)
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(event, dict):
+        return
+    if event.get("type") == "message_start":
+        event = event.get("message") or {}
+    elif event.get("type") != "message":
+        return
+    with server.lock:
+        if event.get("model") != MODEL:
+            server.wrong_model = True
+        if isinstance(event.get("id"), str):
+            server.response_ids.append(event["id"])
+
+
 class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log request paths, payloads or credentials.
@@ -63,6 +82,9 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_error(429)
                     return
                 self.server.requests += 1
+                output = payload.get("output_config")
+                effort = output.get("effort") if isinstance(output, dict) else None
+                self.server.efforts.append(effort if effort in ("low", "medium", "high", "max") else None)
             headers = {k: self.headers[k] for k in ("anthropic-version", "anthropic-beta")
                        if k in self.headers}
             headers.update({"Content-Type": "application/json", "x-api-key": token()})
@@ -76,8 +98,15 @@ class Gateway(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", response.getheader("Content-Type"))
                 self.end_headers()
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
+                if response.getheader("Content-Type", "").startswith("text/event-stream"):
+                    for line in response:
+                        if line.startswith(b"data:"):
+                            observe_response(self.server, line[5:])
+                        self.wfile.write(line)
+                else:
+                    data = response.read()
+                    observe_response(self.server, data)
+                    self.wfile.write(data)
             finally:
                 connection.close()
         except (ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError):
@@ -87,6 +116,12 @@ class Gateway(BaseHTTPRequestHandler):
 class Broker(socketserver.ThreadingUnixStreamServer):
     # Drain outstanding requests before publishing the number attempted.
     daemon_threads = False
+
+    def get_request(self):
+        client, address = super().get_request()
+        client.settimeout(30)
+        return client, address
+
     def handle_error(self, *args):
         pass
 
@@ -97,6 +132,8 @@ def broker(limit=None):
         path = Path(directory) / "gateway.sock"
         with Broker(str(path), Gateway) as server:
             server.requests = 0
+            server.response_ids = []
+            server.efforts = []
             server.wrong_model = False
             server.limit = limit
             server.lock = threading.Lock()
@@ -119,6 +156,9 @@ def audit_cell(directory, server):
     write_json(directory / "gateway-settings.json", SETTINGS)
     path = directory / "sdk-metrics.json"
     metrics = json.loads(path.read_text()) if path.exists() else {}
+    metrics.setdefault("api_messages_by_id", {})
+    metrics.setdefault("latest_result_by_session", {})
+    metrics.setdefault("result_usage_totals", {})
     requests = list(metrics.get("api_messages_by_id", {}).values())
     results = [entry["result"] for entry in metrics.get("results", [])]
     valid = bool(requests and results) and not (
@@ -129,6 +169,7 @@ def audit_cell(directory, server):
     complete = (
         valid and metrics.get("totals_complete", False)
         and len(requests) == server.requests
+        and sorted(server.response_ids) == sorted(r["id"] for r in requests)
         and len(results) == len(metrics["query_receipt_timings"])
         and all(r.get("session_id") and not r.get("is_error") for r in results)
         and all(type((message.get("usage") or {}).get(field)) is int
@@ -136,15 +177,16 @@ def audit_cell(directory, server):
                 for message in requests + results for field in TOKEN_FIELDS)
     )
     request_totals = {}
-    if complete:
+    if requests and all(type((m.get("usage") or {}).get(f)) is int for m in requests for f in TOKEN_FIELDS):
         request_totals = {field: sum(m["usage"][field] for m in requests) for field in TOKEN_FIELDS}
-        complete = request_totals == metrics["result_usage_totals"]
-    thinking = [(r.get("usage", {}).get("output_tokens_details") or {}).get("thinking_tokens")
+        complete = complete and request_totals == metrics["result_usage_totals"]
+    thinking = [((r.get("usage") or {}).get("output_tokens_details") or {}).get("thinking_tokens")
                 for r in results]
     metrics.update(
         coverage="complete" if complete else "partial coverage",
         totals_complete=bool(complete), identity_valid=valid,
         gateway_requests=server.requests, request_usage_totals=request_totals,
+        gateway_response_ids=server.response_ids, forwarded_efforts=server.efforts,
         cost_usd=None, thinking_tokens=sum(thinking) if thinking and all(
             type(t) is int for t in thinking) else None,
     )

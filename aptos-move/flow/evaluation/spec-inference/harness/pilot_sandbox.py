@@ -773,11 +773,15 @@ def run_isolated(launch: Launch) -> int:
                     raise RuntimeError(f"refusing to overwrite run artifact: {published}")
                 staged_run.rename(published)
             elif staged_run.exists():
+                if route:
+                    write_json(staged_run / "gateway-settings.json", kimi.SETTINGS)
                 preserve_interrupted_run(staged_run, launch.artifacts, "no terminal judge")
             return process.returncode if (published / "judge.json").is_file() else (process.returncode or 1)
         except BaseException as error:
             staged_run = staging / launch.run_id
             if staged_run.exists():
+                if launch.kimi_gateway:
+                    write_json(staged_run / "gateway-settings.json", kimi.SETTINGS)
                 preserve_interrupted_run(staged_run, launch.artifacts, type(error).__name__)
             raise
         finally:
@@ -808,6 +812,11 @@ def preserve_interrupted_run(staged_run: Path, artifacts: Path, reason: str) -> 
                 staged_run / "sdk-metrics.json",
                 allow_incomplete_tail=True,
             )
+            if (staged_run / "gateway-settings.json").is_file():
+                path = staged_run / "sdk-metrics.json"
+                metrics = json.loads(path.read_text())
+                metrics.update(coverage="partial coverage", totals_complete=False, cost_usd=None)
+                write_json(path, metrics)
         except (ValueError, UnicodeDecodeError, KeyError) as error:
             # Keep corrupt raw evidence rather than losing the entire session.
             metrics_error = type(error).__name__
@@ -1040,6 +1049,7 @@ def build_bwrap_environment(launch: Launch) -> dict[str, str]:
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": kimi.MODEL,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": kimi.MODEL,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": kimi.MODEL,
+            "ANTHROPIC_DEFAULT_FABLE_MODEL": kimi.MODEL,
             "ANTHROPIC_SMALL_FAST_MODEL": kimi.MODEL,
         })
         return environment

@@ -203,6 +203,30 @@ class PilotSandboxTest(unittest.TestCase):
         )
         self.assertNotIn("host-value", environment.values())
 
+    def test_kimi_gateway_has_private_network_and_no_host_auth(self):
+        from dataclasses import replace
+        from harness import kimi
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch = replace(_example_launch(root), kimi_gateway=True)
+            with patch("harness.pilot_sandbox._required_executable", return_value=Path("/usr/bin/bwrap")):
+                with self.assertRaises(ValueError):
+                    build_bwrap_command(launch, root)
+                command = build_bwrap_command(launch, root, root / "gateway.sock")
+            with patch.dict(os.environ, {
+                "ANTHROPIC_BASE_URL": "https://example.invalid", "ANTHROPIC_API_KEY": "secret",
+                "ANTHROPIC_AUTH_TOKEN": "secret", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
+            }):
+                env = build_bwrap_environment(launch)
+            self.assertNotIn("secret", env.values())
+            self.assertEqual(env["ANTHROPIC_BASE_URL"], kimi.LOCAL)
+            self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], kimi.MODEL)
+            self.assertIn("--unshare-net", command)
+            self.assertIn("harness.kimi", command)
+            self.assertIn(kimi.SOCKET, command)
+            self.assertEqual(set(kimi.SETTINGS), {"apiKeyHelper"})
+
     def test_codex_environment_excludes_other_provider_credentials(self) -> None:
         launch = dataclasses.replace(
             _example_launch(Path("/eval")),

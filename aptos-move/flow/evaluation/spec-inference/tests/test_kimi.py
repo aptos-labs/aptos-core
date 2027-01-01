@@ -46,7 +46,8 @@ class KimiTest(unittest.TestCase):
             response = https.return_value.getresponse.return_value
             response.status = 200
             response.getheader.return_value = "application/json"
-            response.read1.side_effect = [b"{}", b""]
+            response.read.return_value = json.dumps({
+                "type": "message", "id": "a", "model": kimi.MODEL}).encode()
             for model, status in [("other", 403), (kimi.MODEL, 200), (kimi.MODEL, 429)]:
                 client = http.client.HTTPConnection("local")
                 client.sock = socket.socket(socket.AF_UNIX)
@@ -57,6 +58,7 @@ class KimiTest(unittest.TestCase):
                 self.assertNotIn(b"fake-token", reply.read())
                 client.close()
             self.assertEqual(server.requests, 1)
+            self.assertEqual(server.response_ids, ["a"])
             self.assertTrue(server.wrong_model)
             https.assert_called_once_with("ai-gateway.aptoslabs.com", timeout=290)
             self.assertEqual(https.return_value.request.call_args.args[3]["x-api-key"], "fake-token")
@@ -82,8 +84,14 @@ class KimiTest(unittest.TestCase):
                 "modelUsage": {kimi.MODEL: {}, **({"other": {}} if background else {})},
                 "total_cost_usd": 88.0})
         write_sdk_metrics(events, root / "sdk-metrics.json")
-        kimi.audit_cell(root, Mock(requests=count, wrong_model=False))
+        kimi.audit_cell(root, Mock(requests=count, wrong_model=False, response_ids=["a"], efforts=["max"]))
         return json.loads((root / "sdk-metrics.json").read_text())
+
+    def test_checks_streamed_identity(self):
+        with kimi.broker() as (_, server):
+            kimi.observe_response(server, b'{"type":"message_start","message":{"id":"b","model":"other"}}')
+            self.assertTrue(server.wrong_model)
+            self.assertEqual(server.response_ids, ["b"])
 
     def test_gated_totals(self):
         good = self.cell("good")

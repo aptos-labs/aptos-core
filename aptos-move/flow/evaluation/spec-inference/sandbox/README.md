@@ -280,3 +280,32 @@ Stated plainly, so that a finding can be classified rather than argued:
 - **Not a substitute for the audit.** Blindness to hidden material is enforced by
   mounts; that the *right* material was hidden is checked afterwards by
   `pilot_audit.py` with `--forbidden-path`.
+
+### Kimi via the production gateway
+
+Select `--model kimi` with `python -m harness.model_profile select`, then use
+`python -m harness.model_profile exec --config <config> -- --preflight` on the
+authenticated worker. This checks prod Lite auth and the native CLI version
+without starting inference. The worker needs the native Claude binary under
+`$TOOLS/claude-native/claude` or `MOVE_INFERENCE_CLAUDE_EXECUTABLE`, the
+pinned Python SDK, and the normal Bubblewrap and Landlock prerequisites.
+Run each pilot with concurrency one until gateway limits are known.
+
+The fresh HOME and explicit compiler-independent Claude settings contain only
+an apiKeyHelper returning a public placeholder. The sandbox has its own network
+namespace. Its loopback relay connects to a host Unix socket scoped to this
+cell. The host accepts only Messages POSTs for `ccs-kimi-k3.1-pro`, gets the
+prod token from Lite, and sends the request to the fixed HTTPS gateway without
+following redirects. No host credential or login directory enters the sandbox.
+The host archives the settings and records response IDs and forwarded effort
+when visible. Forwarded effort alone does not establish effective effort.
+
+Use `sdk-metrics.json` and `harness.mine` for reporting. An unexpected response
+model invalidates the cell. Incomplete queries, missing requests and unequal
+deduplicated message and result totals yield partial coverage. These cells
+stay in the archive and are excluded from token aggregates. Raw SDK estimates
+are diagnostic only. USD stays null until independent gateway records confirm
+the alias, tier and billing classes against the dated vendor tariff. Before a
+round, check one cell against those records, including startup traffic and any
+unclassified cache writes. The broker counts every forwarded Messages call so
+an unexplained background request prevents a complete usage claim.
