@@ -102,6 +102,12 @@ def build_pilot(
     controller_harness_sha256 = tree_hash(evaluation_root / "harness")
     controller_prompts_sha256 = tree_hash(evaluation_root / "prompts")
     move_flow_sha256 = _move_flow_sha256()
+    shell_build = {}
+    if config.agent_runtime == "claude" and "Bash" in config.allowed_builtin_tools:
+        move = shutil.which("move")
+        if not move:
+            raise ValueError("stock move CLI missing from PATH")
+        shell_build["move_cli_sha256"] = sha256_file(Path(move).resolve())
     if move_flow_sha256 is None:
         # Every downstream check treats a null digest as "nothing to compare":
         # the screening comparison skips, the run spec records null, and the
@@ -231,6 +237,7 @@ def build_pilot(
                 "experiment_config_sha256": config_sha256,
                 "controller_harness_sha256": controller_harness_sha256,
                 "move_flow_sha256": move_flow_sha256,
+                **shell_build,
                 "required_contract_categories": task["categories"],
                 "prove_timeout_seconds": task.get("prove_timeout_seconds"),
                 "package_relpath": ".",
@@ -251,6 +258,7 @@ def build_pilot(
         "controller_harness_sha256": controller_harness_sha256,
         "controller_prompts_sha256": controller_prompts_sha256,
         "move_flow_sha256": move_flow_sha256,
+        **shell_build,
         "randomization_seed": seed,
         "replicates": max_replicates,
         "replicates_by_level": level_replicates,

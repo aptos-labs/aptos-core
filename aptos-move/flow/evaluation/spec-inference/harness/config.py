@@ -126,6 +126,7 @@ class RunSpec:
     # its own observations.
     controller_harness_sha256: str | None = None
     move_flow_sha256: str | None = None
+    move_cli_sha256: str | None = None
     # Solver budget for judging and scoring this task, when the round's single
     # budget does not fit it. One target sitting at the solver boundary would
     # otherwise force the whole round to run at its timeout, which hides the

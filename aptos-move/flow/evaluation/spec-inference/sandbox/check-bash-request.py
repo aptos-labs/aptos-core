@@ -6,16 +6,41 @@ import asyncio
 import hashlib
 import importlib.metadata
 import json
+import os
+import re
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, PermissionResultAllow
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 
 from harness import isolated_shell, kimi
 from harness.artifacts import JsonlWriter
 from harness.sdk_metrics import recording_transport
+
+COMMANDS = [
+    "pwd",
+    "echo hello > /tmp/w/x; cat /tmp/w/x",
+    "mkdir -p sub; cd sub; echo relative > marker",
+    "pwd",
+    None,
+    "echo ok >/tmp/state; export TEST_VAR=123",
+    "cat /tmp/state; echo ${TEST_VAR-unset}",
+    "echo fail >&2; exit 7",
+]
+
+
+scenario = os.getenv("STRESS")
+if scenario == "timeout":
+    COMMANDS = ["sleep 2", None]
+elif scenario == "background":
+    COMMANDS = ["sleep 0.2; echo bg", None]
+elif scenario == "large":
+    COMMANDS = ["python3 -c 'print(str(1234567890)*4000)'", None]
+else:
+    COMMANDS.append("kill -TERM $$")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -23,23 +48,53 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        p = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if not self.server.bodies:
+            self.server.initial = raw
+        p = json.loads(raw)
 
-        if self.server.n == 0:
-            self.server.body = json.dumps(p, sort_keys=True).encode()
+        self.server.bodies.append(json.dumps(p, sort_keys=True).encode())
 
         n = self.server.n
         self.server.n += 1
+        marker = "marker"
+        if scenario == "large" and n == 1:
+            marker = re.search(
+                r"/tmp/h/[^\s]+/tool-results/[a-z0-9]+[.]txt", str(p["messages"])
+            ).group()
+            self.server.output = Path(marker).read_bytes()
+            assert Path(marker).read_text().strip() == "1234567890" * 4000
+        if scenario in ("background", "timeout") and n == 1:
+            marker = re.search(
+                r"/tmp/claude-\d+/[^\s]+/tasks/[a-z0-9]+[.]output", str(p["messages"])
+            ).group()
+            time.sleep(1.3)
+            assert Path(marker).is_file()
+            self.server.output = Path(marker).read_bytes()
+            if scenario == "background":
+                assert Path(marker).read_text() == "bg\n\n[exited with code 0]\n"
         contents = [
             {
                 "type": "tool_use",
                 "id": "tool_" + str(n),
-                "name": "Bash",
-                "input": {"command": c},
+                "name": "Bash" if c else "Read",
+                "input": (
+                    {
+                        "command": c,
+                        **({"timeout": 150} if c == "sleep 2" else {}),
+                        **(
+                            {"run_in_background": True}
+                            if c == "sleep 0.2; echo bg"
+                            else {}
+                        ),
+                    }
+                    if c
+                    else {"file_path": marker, "limit": 1}
+                ),
             }
-            for c in ["pwd", "echo hello > x"][n : n + 1]
+            for c in COMMANDS[n : n + 1]
         ] or [{"type": "text", "text": "OK"}]
-        end = "tool_use" if n < 2 else "end_turn"
+        end = "tool_use" if n < len(COMMANDS) else "end_turn"
         m = {
             "type": "message",
             "id": "msg_" + str(n),
@@ -111,13 +166,14 @@ async def main():
         assert redirect.updated_input["command"].startswith(
             "/usr/bin/python3 -I /opt/bash-client.py "
         )
-        # Exercise SDK consent with a sentinel only. The actual worker has separate process tests.
-        return PermissionResultAllow(updated_input={**data, "command": "echo BRIDGED"})
+        return redirect
 
-    for mode in ["stock", "ask"]:
+    for mode in ["stock", "repeat", "ask"]:
         print("mode", mode)
         server.n = 0
-        server.body = None
+        server.bodies = []
+        server.output = b""
+        inventory = None
         opts = ClaudeAgentOptions(
             extra_args={
                 "session-id": "d6df414d-5915-4ccf-aa6d-8024d47632c9",
@@ -126,10 +182,10 @@ async def main():
             model="ccs-kimi-k3.1-pro",
             cli_path="/opt/claude",
             tools=["Bash", "Read", "Write", "Edit", "Glob", "Grep"],
-            allowed_tools=["Bash"] if mode == "stock" else [],
+            allowed_tools=["Bash", "Read"] if mode != "ask" else ["Read"],
             can_use_tool=cb if mode == "ask" else None,
             permission_mode="default",
-            max_turns=3,
+            max_turns=len(COMMANDS) + 1,
             cwd="/tmp/w",
             setting_sources=[],
             settings=json.dumps(
@@ -152,12 +208,23 @@ async def main():
                 async for msg in client.receive_response():
                     if getattr(msg, "subtype", None) == "init":
                         inventory = msg.data["tools"]
-        assert server.body and "Bash" in inventory
+        assert server.bodies and inventory and "Bash" in inventory
+        Path("/records/" + mode + ".json").write_text(
+            json.dumps([json.loads(r) for r in server.bodies], indent=2)
+        )
         if mode == "stock":
-            stock = server.body, inventory
-        assert stock == (server.body, inventory)
-        print(mode, hashlib.sha256(server.body).hexdigest(), inventory)
-    assert calls == ["pwd", "echo hello > x"], calls
+            stock = server.initial, inventory, server.output
+        assert stock == (server.initial, inventory, server.output)
+        Path("/records/" + mode + ".initial").write_bytes(server.initial)
+        Path("/records/" + mode + ".output").write_bytes(server.output)
+        print(
+            mode,
+            hashlib.sha256(server.initial).hexdigest(),
+            inventory,
+            len(server.bodies),
+        )
+    assert calls == [c for c in COMMANDS if c], calls
+    Path("/records/calls.json").write_text(json.dumps(calls))
     server.shutdown()
 
 

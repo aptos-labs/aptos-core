@@ -4,16 +4,19 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
+from harness.artifacts import JsonlWriter
 from harness.isolated_shell import (
+    ProofService,
     Toolchain,
     bridge,
     command,
-    require_private_proc,
     snapshot,
 )
 
@@ -59,28 +62,31 @@ class ShellTest(unittest.TestCase):
             argv = command(
                 self.tools, self.work, proof=proof, socket=Path("/tmp/test.sock")
             )
-            self.assertIn("--proc", argv)
+            self.assertNotIn("--proc", argv)
             self.assertIn("--unshare-all", argv)
             self.assertIn("--deny-network", argv)
-            self.assertEqual(argv.count("/proc"), 1)
+            self.assertEqual(argv.count("/proc"), 2 if proof else 0)
             self.assertNotIn("/usr", argv)
             self.assertNotIn("/opt/gateway.sock", argv)
             self.assertEqual("/bin/boogie" in argv, proof)
 
     def test_state_background_and_deadline(self):
-        require_private_proc()
         with bridge(self.work.parent, self.tools) as endpoint:
             self.assertEqual(self.shell("cd sources", endpoint).returncode, 0)
-            self.assertEqual(self.shell("pwd", endpoint).stdout, "/work/sources\n")
+            self.assertEqual(
+                self.shell("pwd", endpoint).stdout, str(self.work / "sources") + "\n"
+            )
             self.assertEqual(
                 self.shell(
-                    "cd /work; exit 7", endpoint, run_in_background=True
+                    "cd ..; exit 7", endpoint, run_in_background=True
                 ).returncode,
                 7,
             )
-            self.assertEqual(self.shell("pwd", endpoint).stdout, "/work/sources\n")
+            self.assertEqual(
+                self.shell("pwd", endpoint).stdout, str(self.work / "sources") + "\n"
+            )
             result = self.shell(
-                "(sleep 0.4; echo leak > /work/leak) & wait", endpoint, timeout=100
+                "(sleep 0.4; echo leak > ../leak) & wait", endpoint, timeout=100
             )
             self.assertEqual(result.returncode, 124)
             time.sleep(0.5)
@@ -89,12 +95,86 @@ class ShellTest(unittest.TestCase):
         self.assertEqual(log.count("bash_start"), 5)
         self.assertEqual(log.count("bash_end"), 5)
 
+    def test_early_output_close_and_cancel(self):
+        for disconnect in (True, False):
+            started = time.monotonic()
+            with bridge(self.work.parent, self.tools) as endpoint:
+                client = socket.socket(socket.AF_UNIX)
+                client.connect(str(endpoint))
+                client.sendall(
+                    json.dumps(
+                        {
+                            "command": "echo ready; exec >&- 2>&-; (sleep 0.5; echo late > leak) & wait"
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                self.assertIn(b"ready", client.recv(100))
+                time.sleep(0.05)
+                if disconnect:
+                    client.close()
+                    time.sleep(0.1)
+            client.close()
+            self.assertLess(time.monotonic() - started, 1.5)
+            time.sleep(0.55)
+            self.assertFalse((self.work / "leak").exists())
+            log = (self.work.parent / "shell-events.jsonl").read_text()
+            self.assertIn("disconnected" if disconnect else "shutdown", log)
+
+    def test_absolute_paths_and_temp(self):
+        with bridge(self.work.parent, self.tools) as endpoint:
+            first = self.shell(
+                f"cat {self.work}/sources/a.move; echo ok > /tmp/session; export FOO=bar",
+                endpoint,
+            )
+            self.assertEqual(first.stdout, "original")
+            self.assertEqual(
+                self.shell("cat /tmp/session; echo ${FOO-unset}", endpoint).stdout,
+                "ok\nunset\n",
+            )
+
+    def test_proof_cancellation_with_queued_input_and_shutdown(self):
+        for stop in (True, False):
+            with (
+                self.subTest(stop=stop),
+                JsonlWriter(self.work.parent / "proof.log") as log,
+                ProofService(
+                    self.work.parent / f"proof-{stop}",
+                    self.tools,
+                    self.work,
+                    self.base,
+                    log,
+                ) as service,
+            ):
+                child = MagicMock(returncode=-9)
+                child.__enter__.return_value = child
+                child.communicate.side_effect = [
+                    subprocess.TimeoutExpired("move", 0.1),
+                    ("", None),
+                ]
+                reader, writer = socket.socketpair()
+                with (
+                    reader,
+                    writer,
+                    patch(
+                        "harness.isolated_shell.subprocess.Popen",
+                        return_value=child,
+                    ),
+                ):
+                    if stop:
+                        service.stopping.set()
+                    else:
+                        writer.sendall(b"extra queued bytes")
+                        writer.close()
+                    service.prove(reader)
+                    child.kill.assert_called_once()
+
     def test_mounts_and_descendants(self):
         result = self.shell(
             """set -eu
-test "$PWD" = /work
+test "$PWD" = WORKSPACE
 test -z "${ANTHROPIC_API_KEY-}"
-test -r /proc/self/status
+test ! -e /proc
 for p in /proc/HOST_PID/cmdline /proc/HOST_PID/environ /opt/gateway.sock /tmp/move-inference-boogie.sock /tmp/move-inference-mcp.sock /usr/local/cargo/bin/move-flow /bin/boogie /bin/z3 /home/wrw; do
     test ! -e "$p"
 done
@@ -103,7 +183,7 @@ done
 bash -c 'python3 -I -c "import socket; socket.socket(socket.AF_INET)"' && exit 7
 bash -c 'python3 -I -c "import socket; socket.socket(socket.AF_INET6)"' && exit 8
 echo edited > sources/a.move
-echo done""".replace("HOST_PID", str(os.getpid()))
+echo done""".replace("HOST_PID", str(os.getpid())).replace("WORKSPACE", str(self.work))
         )
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(
@@ -122,7 +202,6 @@ echo done""".replace("HOST_PID", str(os.getpid()))
         """The identity function returns x. Reject the specification requiring a different result."""
         from harness.pilot_sandbox import PROBE_MODULE
 
-        require_private_proc()
         binaries = []
         for name in ("move", "boogie", "z3"):
             executable = os.environ.get(name.upper() + "_EXE") or shutil.which(name)
@@ -143,7 +222,7 @@ echo done""".replace("HOST_PID", str(os.getpid()))
             )
             bad = self.shell(script, endpoint)
             self.assertNotEqual(bad.returncode, 0, bad.stdout)
-            self.assertIn("postcondition", bad.stdout.lower())
+            self.assertIn("post-condition does not hold", bad.stdout.lower())
         records = [
             json.loads(line)
             for line in (self.work.parent / "shell-events.jsonl")

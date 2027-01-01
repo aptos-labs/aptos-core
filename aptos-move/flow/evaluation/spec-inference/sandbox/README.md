@@ -320,15 +320,20 @@ denied list selects the worker. Historical configurations are unchanged.
 The only supported package layout has the scheduled package at the workspace
 root. The host needs a pinned stock `move` executable on PATH, matching the
 MoveFlow prover build, with Boogie and Z3, a compiled Landlock launcher and
-Bubblewrap with permission to create a PID namespace and mount a new procfs.
-A failed private procfs probe stops launch before a model session. Never bind
-the host process table into a worker.
+Bubblewrap with user, PID and network namespaces. The CLI and trusted stock
+prover share read-only container procfs. The Bash worker has no procfs mount.
+Only a random ticket appears in the native command. The script travels through
+the control socket and a read-only input file. A per-user host lock serializes
+cells using this bridge. Each log records shared procfs and zero concurrent
+peer cells. Other processes in the container can still observe process
+metadata. Do not run unrelated sensitive workloads in that container.
 
 The auth-only HOME file remains separate from the common runtime permission
 setting in `shell-settings.json`. The SDK asks about every Bash invocation.
 Without the explicit ask rule the pinned CLI can execute simple commands
-such as `pwd` before the callback sees them. The callback replaces only the
-command with a fixed client plus an encoded argument. The native tool handles
+such as `pwd` before the callback sees them. The callback substitutes a fixed
+client and single-use ticket, retaining the original description or using the
+original command as the default background notification description. The native tool handles
 output, exit status and backgrounding. The SDK recording transport must request
 the stdio permission protocol explicitly. Claude Code's own sandbox option
 adds a sandbox section to the model-facing system prompt, so this experiment
@@ -336,8 +341,10 @@ does not use it.
 
 The host writes `shell-events.jsonl` outside the workspace. A new Bash process
 starts with a fixed environment per command. The foreground working directory
-is carried between calls. Each command gets a private process tree, network,
-temporary directory and explicit tool mounts. The only service mounted in
+and per-cell temporary files survive calls. Shell exports are per command.
+Each invocation has a private process tree and network and explicit tool
+mounts. Rejected stock proof invocations return exit 125 and an OS-style
+permission error; no additional diagnostics are supplied by the harness. The only service mounted in
 Bash accepts the scheduled stock proof command, with the exact target and VC
 timeout. Its separate worker sees a fresh copy of the sealed baseline with
 existing source bytes replaced from the workspace through no-follow file
@@ -350,22 +357,17 @@ Run the adversarial checks with
 `python3 -B -m unittest discover -s tests -p test_isolated_shell.py -v`
 after building `sandbox/landlock-exec`. On a capable worker, run the offline
 request comparison with the pinned SDK installed in a standalone directory
-and the CLI at the specified native path. The fixture compares the entire
-first request and init inventory using a fixed session ID. It substitutes a
-sentinel for the client to test callback routing independently of the worker.
+and the CLI at the specified native path. Set `SDK_DIR`, `NATIVE_CLAUDE`,
+`STRESS` (one of `basic`, `large`, `background`, `timeout`) and `EVIDENCE`
+(a different output directory for each scenario). Run
+`PYTHONPATH=. python3 -B sandbox/run-bash-check.py` once for each scenario.
 
-```sh
-bwrap --unshare-all --die-with-parent --clearenv \
-  --setenv HOME /tmp/h --setenv PATH /bin:/usr/bin --setenv PYTHONPATH /sdk:/eval \
-  --ro-bind /usr /usr --ro-bind /lib /lib --symlink usr/bin /bin --dev /dev \
-  --proc /proc --tmpfs /tmp --dir /tmp/h --dir /tmp/w --chdir /tmp/w \
-  --ro-bind "$SDK_DIR" /sdk --ro-bind "$NATIVE_CLAUDE" /opt/claude \
-  --ro-bind "$PWD/harness" /eval/harness \
-  --ro-bind "$PWD/sandbox/check-bash-request.py" /probe.py -- /usr/bin/python3 -B /probe.py
-```
-
-On hosts using /lib64, add its read-only bind. The fixture has no gateway
-mount. Before live use, require the probe and worker checks, comparison with
-the full scheduled tool and plugin set, matching CLI and MCP prover identities,
-and an end-to-end proof on an actual scheduled package. This change alone
-does not create a plugin-free schedule or establish these prerequisites.
+The fixture drives two stock sessions and one real worker through the pinned
+SDK with a local scripted HTTP responder and a fixed session ID. It compares
+the complete initial bytes and init tool inventory. For later requests it
+records a native-to-native diff and permits substitution only at differing
+occurrences of shaped task IDs and UUIDs, preserving directory structure
+and repeated references. It compares saved output bytes, native Read results
+and the callback sequence against the trusted execution log. The fixture uses
+the common file tools and Bash. Repeat with each scheduled plugin inventory
+before the pilot. No model service is connected to this control.

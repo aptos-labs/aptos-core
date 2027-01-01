@@ -533,11 +533,14 @@ def parse_launch(argv: list[str]) -> Launch:
             raise SystemExit("isolated Bash requires the Kimi profile and consistent tool lists")
         if resolved_run.spec.package_relpath != ".":
             raise SystemExit("isolated Bash requires a self-contained package at workspace root")
+        move_cli = _required_executable("move")
+        if sha256_file(move_cli) != resolved_run.spec.move_cli_sha256:
+            raise SystemExit("stock move executable differs from scheduled digest")
         shell = isolated_shell.Toolchain(
-            landlock, _required_executable("move"), boogie, z3, resolved_run.spec.target,
+            landlock, move_cli, boogie, z3, resolved_run.spec.target,
             resolved_run.spec.prove_timeout_seconds or experiment_config.eventual_timeout_seconds,
         )
-        isolated_shell.require_private_proc()
+
     return Launch(
         command=tuple(argv),
         config=config,
@@ -772,7 +775,7 @@ def run_isolated(launch: Launch) -> int:
             with contextlib.ExitStack() as stack:
                 route = stack.enter_context(kimi.broker()) if launch.kimi_gateway else None
                 endpoint = stack.enter_context(isolated_shell.bridge(
-                    staging / launch.run_id, launch.shell
+                    staging / launch.run_id, launch.shell, published / "workspace"
                 )) if launch.shell else None
                 if route:
                     settings = staging / ".sandbox-home/.claude/settings.json"

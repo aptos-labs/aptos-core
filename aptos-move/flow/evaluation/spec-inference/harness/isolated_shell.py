@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-import base64
+import fcntl
 import json
 import os
+import secrets
 import selectors
 import socket
 import socketserver
@@ -80,9 +81,15 @@ class Toolchain:
 
 
 def command(
-    tools: Toolchain, workspace: Path, *, proof: bool, socket: Path | None = None
+    tools: Toolchain,
+    workspace: Path,
+    *,
+    proof: bool,
+    socket: Path | None = None,
+    visible: Path | None = None,
 ):
-    """Positive mount list. In particular, never bind /usr, /opt or host /proc."""
+    """Only the trusted prover gets read-only container procfs."""
+    mount = str(visible or workspace) if not proof else "/work"
     argv = [
         "/usr/bin/bwrap",
         "--die-with-parent",
@@ -98,18 +105,17 @@ def command(
         "/tmp/home",
         "--bind",
         str(workspace),
-        "/work",
+        mount,
         "--chdir",
-        "/work",
+        mount,
     ]
     for path in ("/lib", "/lib64", "/usr/lib"):
         if Path(path).is_dir():
             argv.extend(["--ro-bind", path, path])
     argv.extend(["--ro-bind", str(tools.landlock), "/guard"])
-    argv.extend(["--proc", "/proc"])
     if proof:
-        # A private procfs is required for CoreCLR. A mount failure must stop
-        # the proof, never introduce a bind of the host process table.
+        # CoreCLR needs procfs. The untrusted shell never receives this bind.
+        argv.extend(["--ro-bind", "/proc", "/proc"])
         for name in ("move", "boogie", "z3"):
             argv.extend(["--ro-bind", str(getattr(tools, name)), "/bin/" + name])
     else:
@@ -140,7 +146,7 @@ def command(
             "--ro",
             "/",
             "--rw",
-            "/work",
+            mount,
             "--rw",
             "/tmp",
             "--rw",
@@ -185,8 +191,10 @@ def snapshot(baseline: Path, workspace: Path, destination: Path):
 
 
 class ProofHandler(socketserver.StreamRequestHandler):
+    rbufsize = 0
+
     def handle(self):
-        self.connection.settimeout(5)
+        self.connection.settimeout(1)
         try:
             args = json.loads(self.rfile.readline(16384))
             if args != self.server.tools.arguments():
@@ -195,7 +203,7 @@ class ProofHandler(socketserver.StreamRequestHandler):
             result = self.server.prove(self.connection)
             response = [result.returncode, result.stdout]
         except (ValueError, OSError, subprocess.TimeoutExpired):
-            response = [125, "proof service rejected the invocation or could not run\n"]
+            response = [125, "move: Operation not permitted\n"]
         self.wfile.write(json.dumps(response).encode())
 
 
@@ -209,6 +217,7 @@ class ProofService(socketserver.UnixStreamServer):
             baseline,
             log,
         )
+        self.stopping = threading.Event()
         super().__init__(str(path), ProofHandler)
 
     def prove(self, client):
@@ -240,14 +249,19 @@ class ProofService(socketserver.UnixStreamServer):
                         # The worker's private PID namespace dies with its Bash
                         # client. Do not leave a detached solver behind.
                         try:
-                            disconnected = not client.recv(
-                                1, socket.MSG_PEEK | socket.MSG_DONTWAIT
+                            client.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                            disconnected = (
+                                True  # EOF or unexpected extra protocol bytes
                             )
                         except BlockingIOError:
                             disconnected = False
                         except OSError:
                             disconnected = True
-                        if disconnected or time.monotonic() >= deadline:
+                        if (
+                            disconnected
+                            or self.stopping.is_set()
+                            or time.monotonic() >= deadline
+                        ):
                             child.kill()
                             diagnostics, _ = child.communicate()
                             break
@@ -268,11 +282,32 @@ async def redirect_bash(name, data, context):
 
     if name != "Bash":
         return PermissionResultDeny(message="Tool outside configured inventory")
-    payload = base64.b64encode(json.dumps(data).encode()).decode()
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect("/opt/bash.sock")
+        client.sendall(json.dumps({"prepare": data}).encode() + b"\n")
+        token = client.makefile("rb").readline().decode().strip()
+    if len(token) != 32 or not token.isalnum():
+        raise RuntimeError("missing worker ticket")
+    # Only the random single-use ticket crosses the process argument boundary.
+    sync_cwd = any(name in data["command"] for name in ("cd", "pushd", "popd"))
+    command = (
+        f"/usr/bin/python3 -I /opt/bash-client.py {token}; __rc=$?; "
+        + (
+            f'if [[ -s /tmp/{token} ]]; then builtin cd -- "$(< /tmp/{token})"; fi; '
+            if sync_cwd
+            else ""
+        )
+        + f'if [[ -s /tmp/{token}.sig ]]; then builtin kill -"$(< /tmp/{token}.sig)" $$; fi; '
+        '(exit "$__rc")'
+    )
+    if data.get("run_in_background"):
+        command = f"/usr/bin/python3 -I /opt/bash-client.py {token}"
     return PermissionResultAllow(
         updated_input={
             **data,
-            "command": "/usr/bin/python3 -I /opt/bash-client.py " + payload,
+            "description": data.get("description") or data["command"],
+            "command": command,
         }
     )
 
@@ -280,14 +315,28 @@ async def redirect_bash(name, data, context):
 class ShellHandler(socketserver.StreamRequestHandler):
     def handle(self):
         server = self.server
-        self.connection.settimeout(5)
+        self.connection.settimeout(2)
         data = json.loads(self.rfile.readline(1024 * 1024))
+        if "prepare" in data:
+            token = secrets.token_hex(16)
+            server.tickets[token] = data["prepare"]
+            self.wfile.write(token.encode() + b"\n")
+            return
+        native = "ticket" in data
+        if native:
+            data = server.tickets.pop(data["ticket"])
         script = data["command"]
-        deadline = time.monotonic() + min(
-            600, max(0.001, data.get("timeout", 120000) / 1000)
+        # Let the native CLI expire its own timer and close the client pipe
+        # first so the ordinary timeout result is preserved.
+        deadline = (
+            time.monotonic()
+            + min(600, max(0.001, data.get("timeout", 120000) / 1000))
+            + (1800 if native else 0)
         )
-        status = 125
         start = time.monotonic_ns()
+        self.status = None
+        self.signal = None
+        self.outcome = "failed"
         server.log.emit(
             "bash_start",
             invocation=start,
@@ -296,17 +345,18 @@ class ShellHandler(socketserver.StreamRequestHandler):
             background=data.get("run_in_background", False),
         )
         try:
-            status = self.execute(script, deadline, bool(data.get("run_in_background")))
-            self.wfile.write(f"{-status}\n".encode())
-        except (
-            BrokenPipeError,
-            ConnectionResetError,
-            TimeoutError,
-            subprocess.TimeoutExpired,
-        ):
-            status = 124
+            self.execute(script, deadline, bool(data.get("run_in_background")))
+            self.wfile.write(
+                f"{-(self.status if self.status is not None else 124)}\n".encode()
+            )
+            if native:
+                self.wfile.write(json.dumps([server.cwd, self.signal]).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.outcome = "disconnected"
         finally:
-            server.log.emit("bash_end", invocation=start, exit=status)
+            server.log.emit(
+                "bash_end", invocation=start, exit=self.status, transport=self.outcome
+            )
 
     def execute(self, script, deadline, background):
         server = self.server
@@ -318,23 +368,39 @@ class ShellHandler(socketserver.StreamRequestHandler):
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             state = Path(directory) / "cwd"
             state.touch()
+            signal_path = Path(directory) / "signal"
+            signal_path.touch()
             argv = command(
-                server.tools, server.workspace, proof=False, socket=server.proof
+                server.tools,
+                server.workspace,
+                proof=False,
+                socket=server.proof,
+                visible=server.visible,
             )
+            source = Path(directory) / "command"
+            source.write_text(script)
+            index = argv.index("--tmpfs")
+            argv[index : index + 2] = ["--bind", str(server.temp), "/tmp"]
             index = argv.index("--chdir")
-            argv[index:index] = ["--bind", str(state), "/tmp/cwd"]
+            argv[index + 1] = server.cwd
+            argv[index:index] = [
+                "--bind",
+                str(signal_path),
+                "/state/signal",
+                "--ro-bind",
+                str(Path(__file__).resolve().parents[1] / "sandbox/bash-supervisor.py"),
+                "/state/supervisor",
+                "--bind",
+                str(state),
+                "/state/cwd",
+                "--ro-bind",
+                str(source),
+                "/state/script",
+            ]
+            index = argv.index("--rw")
+            argv[index:index] = ["--rw", "/state/signal", "--rw", "/state/cwd"]
             with subprocess.Popen(
-                [
-                    *argv,
-                    "/bin/bash",
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    "cd -- \"$1\" || exit 1; shift; trap 'pwd -P > /tmp/cwd' EXIT\n"
-                    + script,
-                    "bash",
-                    server.cwd,
-                ],
+                [*argv, "/bin/python3", "-I", "/state/supervisor"],
                 env=ENV,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -344,32 +410,60 @@ class ShellHandler(socketserver.StreamRequestHandler):
                     with selectors.DefaultSelector() as selector:
                         selector.register(self.connection, selectors.EVENT_READ)
                         selector.register(proc.stdout, selectors.EVENT_READ)
+                        eof = False
                         while True:
                             remaining = deadline - time.monotonic()
                             if server.stopping.is_set() or remaining <= 0:
-                                return 124
-                            for key, _ in selector.select(min(remaining, 0.1)):
+                                self.outcome = (
+                                    "shutdown"
+                                    if server.stopping.is_set()
+                                    else "deadline"
+                                )
+                                return
+                            if eof and proc.poll() is not None:
+                                with signal_path.open("rb") as stream:
+                                    marker = stream.read(3)
+                                if (
+                                    marker.isdigit()
+                                    and 0 < int(marker) < 65
+                                    and proc.returncode == 128 + int(marker)
+                                ):
+                                    self.signal = int(marker)
+                                self.status = (
+                                    proc.returncode
+                                    if proc.returncode >= 0
+                                    else 128 - proc.returncode
+                                )
+                                self.outcome = "completed"
+                                if not background:
+                                    with state.open("rb") as stream:
+                                        cwd = (
+                                            stream.read(4096)
+                                            .decode(errors="replace")
+                                            .rstrip("\n")
+                                        )
+                                    if (
+                                        cwd
+                                        and Path(cwd).is_relative_to(server.visible)
+                                        and ".." not in Path(cwd).parts
+                                    ):
+                                        server.cwd = cwd
+                                return
+                            for key, _ in selector.select(min(remaining, 0.03)):
                                 if key.fileobj is self.connection:
-                                    return 124
+                                    self.outcome = "disconnected"
+                                    return
                                 chunk = os.read(proc.stdout.fileno(), 65536)
                                 if not chunk:
-                                    status = proc.wait(
-                                        timeout=max(0, deadline - time.monotonic())
-                                    )
-                                    if not background:
-                                        with state.open("rb") as stream:
-                                            cwd = (
-                                                stream.read(4096)
-                                                .decode(errors="replace")
-                                                .rstrip("\n")
-                                            )
-                                        if cwd == "/work" or cwd.startswith("/work/"):
-                                            server.cwd = cwd
-                                    return status if status >= 0 else 128 - status
-                                self.wfile.write(f"{len(chunk)}\n".encode() + chunk)
+                                    eof = True
+                                    selector.unregister(proc.stdout)
+                                else:
+                                    self.wfile.write(f"{len(chunk)}\n".encode() + chunk)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+                    elif self.status is None:
+                        self.status = proc.returncode
 
 
 class ShellServer(socketserver.ThreadingUnixStreamServer):
@@ -377,7 +471,7 @@ class ShellServer(socketserver.ThreadingUnixStreamServer):
 
 
 @contextmanager
-def bridge(directory: Path, tools: Toolchain):
+def bridge(directory: Path, tools: Toolchain, visible: Path | None = None):
     """Host service. Only the client socket enters the CLI domain."""
     workspace = directory / "workspace"
     baseline = directory / "baseline"
@@ -386,17 +480,32 @@ def bridge(directory: Path, tools: Toolchain):
         proof = root / "prove.sock"
         endpoint = root / "bash.sock"
         with (
+            (Path("/tmp") / f"move-evaluation-{os.getuid()}.lock").open("a") as lock,
             JsonlWriter(root / "shell.jsonl") as log,
             ProofService(proof, tools, workspace, baseline, log) as prover,
             ShellServer(str(endpoint), ShellHandler) as server,
         ):
             server.tools, server.proof, server.workspace = tools, proof, workspace
-            server.cwd, server.log, server.stopping = "/work", log, threading.Event()
+            server.visible = visible or workspace
+            server.temp = root / "tmp"
+            server.temp.mkdir()
+            server.tickets = {}
+            server.cwd, server.log, server.stopping = (
+                str(server.visible),
+                log,
+                prover.stopping,
+            )
             for worker in (server, prover):
                 threading.Thread(
                     target=worker.serve_forever, args=(0.05,), daemon=True
                 ).start()
             try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                log.emit(
+                    "isolation",
+                    proc="shared container, not mounted in Bash",
+                    concurrent_other_cells=0,
+                )
                 yield endpoint
             finally:
                 server.stopping.set()
@@ -410,37 +519,3 @@ def bridge(directory: Path, tools: Toolchain):
                     (directory / "shell-settings.json").write_text(
                         json.dumps(RUNTIME_SETTINGS) + "\n"
                     )
-
-
-def require_private_proc():
-    """Refuse the launch before Claude starts if the worker lacks a private procfs."""
-    child = subprocess.run(
-        [
-            "/usr/bin/bwrap",
-            "--unshare-all",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            *(["--ro-bind", "/lib64", "/lib64"] if Path("/lib64").is_dir() else []),
-            "--proc",
-            "/proc",
-            "--",
-            "/usr/bin/test",
-            "-r",
-            "/proc/self/status",
-        ],
-        env=ENV,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if child.returncode:
-        raise RuntimeError(
-            f"isolated Bash requires private procfs: {child.stderr.strip()}"
-        )
