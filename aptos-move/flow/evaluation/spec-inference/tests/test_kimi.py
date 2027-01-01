@@ -63,7 +63,7 @@ class KimiTest(unittest.TestCase):
             https.assert_called_once_with("ai-gateway.aptoslabs.com", timeout=290)
             self.assertEqual(https.return_value.request.call_args.args[3]["x-api-key"], "fake-token")
 
-    def cell(self, name, *, count=1, output=3, first_model=kimi.MODEL, background=False):
+    def cell(self, name, *, count=1, output=3, first_model=kimi.MODEL, background=False, warmup=False):
         root = self.root / name
         root.mkdir()
         write_json(root / "run.json", {"config": {"model": kimi.MODEL}, "run_id": name,
@@ -84,7 +84,12 @@ class KimiTest(unittest.TestCase):
                 "modelUsage": {kimi.MODEL: {}, **({"other": {}} if background else {})},
                 "total_cost_usd": 88.0})
         write_sdk_metrics(events, root / "sdk-metrics.json")
-        kimi.audit_cell(root, Mock(requests=count, wrong_model=False, response_ids=["a"], efforts=["max"]))
+        attempts = [{"id": "a", "started_monotonic_ns": 2}]
+        if warmup:
+            attempts.insert(0, {"id": "startup", "started_monotonic_ns": 0})
+        kimi.audit_cell(root, Mock(requests=count + int(warmup), wrong_model=False,
+                                  response_ids=[a["id"] for a in attempts],
+                                  attempts=attempts, efforts=["max"]))
         return json.loads((root / "sdk-metrics.json").read_text())
 
     def test_checks_streamed_identity(self):
@@ -92,6 +97,12 @@ class KimiTest(unittest.TestCase):
             kimi.observe_response(server, b'{"type":"message_start","message":{"id":"b","model":"other"}}')
             self.assertTrue(server.wrong_model)
             self.assertEqual(server.response_ids, ["b"])
+
+    def test_excludes_pre_query_requests_only(self):
+        metrics = self.cell("startup", warmup=True)
+        self.assertTrue(metrics["totals_complete"])
+        self.assertEqual(metrics["startup_warmups"][0]["id"], "startup")
+        self.assertEqual(len(metrics["task_requests"]), 1)
 
     def test_gated_totals(self):
         good = self.cell("good")

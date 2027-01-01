@@ -291,7 +291,7 @@ without starting inference. The worker needs the native Claude binary under
 pinned Python SDK, and the normal Bubblewrap and Landlock prerequisites.
 Run each pilot with concurrency one until gateway limits are known.
 
-The fresh HOME and explicit compiler-independent Claude settings contain only
+The fresh HOME and explicit Claude settings contain only
 an apiKeyHelper returning a public placeholder. The sandbox has its own network
 namespace. Its loopback relay connects to a host Unix socket scoped to this
 cell. The host accepts only Messages POSTs for `ccs-kimi-k3.1-pro`, gets the
@@ -307,5 +307,5 @@ stay in the archive and are excluded from token aggregates. Raw SDK estimates
 are diagnostic only. USD stays null until independent gateway records confirm
 the alias, tier and billing classes against the dated vendor tariff. Before a
 round, check one cell against those records, including startup traffic and any
-unclassified cache writes. The broker counts every forwarded Messages call so
+unclassified cache writes. The broker records pre-query startup requests separately and excludes them from task usage. After the first query,
 an unexplained background request prevents a complete usage claim.

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 MODEL = "ccs-kimi-k3.1-pro"
@@ -40,7 +41,7 @@ def token():
     return value.decode("ascii")
 
 
-def observe_response(server, data):
+def observe_response(server, data, request=None):
     """Inspect only response identity, including calls the CLI might hide."""
     try:
         event = json.loads(data)
@@ -57,6 +58,9 @@ def observe_response(server, data):
             server.wrong_model = True
         if isinstance(event.get("id"), str):
             server.response_ids.append(event["id"])
+            if request is not None:
+                request["id"] = event["id"]
+                request["model"] = event.get("model")
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -82,6 +86,8 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_error(429)
                     return
                 self.server.requests += 1
+                request = {"started_monotonic_ns": time.monotonic_ns()}
+                self.server.attempts.append(request)
                 output = payload.get("output_config")
                 effort = output.get("effort") if isinstance(output, dict) else None
                 self.server.efforts.append(effort if effort in ("low", "medium", "high", "max") else None)
@@ -101,11 +107,11 @@ class Gateway(BaseHTTPRequestHandler):
                 if response.getheader("Content-Type", "").startswith("text/event-stream"):
                     for line in response:
                         if line.startswith(b"data:"):
-                            observe_response(self.server, line[5:])
+                            observe_response(self.server, line[5:], request)
                         self.wfile.write(line)
                 else:
                     data = response.read()
-                    observe_response(self.server, data)
+                    observe_response(self.server, data, request)
                     self.wfile.write(data)
             finally:
                 connection.close()
@@ -133,6 +139,7 @@ def broker(limit=None):
         with Broker(str(path), Gateway) as server:
             server.requests = 0
             server.response_ids = []
+            server.attempts = []
             server.efforts = []
             server.wrong_model = False
             server.limit = limit
@@ -161,6 +168,13 @@ def audit_cell(directory, server):
     metrics.setdefault("result_usage_totals", {})
     requests = list(metrics.get("api_messages_by_id", {}).values())
     results = [entry["result"] for entry in metrics.get("results", [])]
+    # The controller and broker share the Linux monotonic clock. Only calls
+    # started before the very first query are unambiguously startup traffic.
+    # Later unaccounted calls, including retries, keep coverage partial.
+    timings = metrics.get("query_receipt_timings") or []
+    first_query = timings[0]["started_monotonic_ns"] if timings else 0
+    warmups = [a for a in server.attempts if a["started_monotonic_ns"] < first_query]
+    task = [a for a in server.attempts if a["started_monotonic_ns"] >= first_query]
     valid = bool(requests and results) and not (
         server.wrong_model or metrics.get("missing_response_identity", True)
     ) and metrics.get("response_models") == [MODEL] and all(
@@ -168,8 +182,10 @@ def audit_cell(directory, server):
     ) and all(set(result.get("modelUsage") or {}) == {MODEL} for result in results)
     complete = (
         valid and metrics.get("totals_complete", False)
-        and len(requests) == server.requests
-        and sorted(server.response_ids) == sorted(r["id"] for r in requests)
+        and len(requests) == len(task)
+        and len(server.response_ids) == server.requests
+        and all(a.get("id") for a in server.attempts)
+        and sorted(a["id"] for a in task) == sorted(r["id"] for r in requests)
         and len(results) == len(metrics["query_receipt_timings"])
         and all(r.get("session_id") and not r.get("is_error") for r in results)
         and all(type((message.get("usage") or {}).get(field)) is int
@@ -186,6 +202,7 @@ def audit_cell(directory, server):
         coverage="complete" if complete else "partial coverage",
         totals_complete=bool(complete), identity_valid=valid,
         gateway_requests=server.requests, request_usage_totals=request_totals,
+        startup_warmups=warmups, task_requests=task,
         gateway_response_ids=server.response_ids, forwarded_efforts=server.efforts,
         cost_usd=None, thinking_tokens=sum(thinking) if thinking and all(
             type(t) is int for t in thinking) else None,
