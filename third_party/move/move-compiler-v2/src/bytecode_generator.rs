@@ -1263,10 +1263,14 @@ impl Generator<'_> {
             .collect::<Vec<_>>();
         let args = self.gen_arg_list(&args);
         // Targets may need conversion as well.
-        let fun_env = self.env().get_function(fun);
+        let result_type = self
+            .env()
+            .get_function(fun)
+            .get_result_type()
+            .instantiate(&type_args);
         let mut actual_targets = vec![];
         let mut conversion_ops = vec![];
-        for (target, actual_type) in targets.iter().zip(fun_env.get_result_type().flatten()) {
+        for (target, actual_type) in targets.iter().zip(result_type.flatten()) {
             let target_ty = self.temp_type(*target).clone();
             if let Some((new_target, oper)) = self.get_conversion(&target_ty, &actual_type) {
                 // Conversion required
