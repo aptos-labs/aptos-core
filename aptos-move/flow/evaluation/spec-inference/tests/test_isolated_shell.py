@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import os
+import shutil
 import socket
 import tempfile
 import time
@@ -116,6 +117,40 @@ echo done""".replace("HOST_PID", str(os.getpid()))
         self.assertNotIn(
             "stock_move_start", (self.work.parent / "shell-events.jsonl").read_text()
         )
+
+    def test_stock_move_proof_and_rejection(self):
+        """The identity function returns x. Reject the specification requiring a different result."""
+        from harness.pilot_sandbox import PROBE_MODULE
+
+        require_private_proc()
+        binaries = []
+        for name in ("move", "boogie", "z3"):
+            executable = os.environ.get(name.upper() + "_EXE") or shutil.which(name)
+            self.assertTrue(executable, f"worker lacks stock {name}")
+            binaries.append(Path(executable).resolve(strict=True))
+        self.tools = Toolchain(self.tools.landlock, *binaries, "probe::identity", 40)
+        for package in (self.work, self.base):
+            (package / "Move.toml").write_text(
+                '[package]\nname = "probe"\nversion = "0.0.0"\n'
+            )
+            (package / "sources/a.move").write_text(PROBE_MODULE)
+        script = "move prove --package-dir . --only probe::identity --vc-timeout 40"
+        with bridge(self.work.parent, self.tools) as endpoint:
+            good = self.shell(script, endpoint)
+            self.assertEqual(good.returncode, 0, good.stdout)
+            (self.work / "sources/a.move").write_text(
+                PROBE_MODULE.replace("result == x", "result != x")
+            )
+            bad = self.shell(script, endpoint)
+            self.assertNotEqual(bad.returncode, 0, bad.stdout)
+            self.assertIn("postcondition", bad.stdout.lower())
+        records = [
+            json.loads(line)
+            for line in (self.work.parent / "shell-events.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(sum(r["event"] == "stock_move_result" for r in records), 2)
 
     def test_snapshot(self):
         (self.work / "Prover.toml").write_text("unsafe")
