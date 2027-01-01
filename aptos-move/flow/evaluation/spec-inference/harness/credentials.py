@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import kimi
 from .artifacts import _walk
 
 
@@ -36,6 +37,11 @@ def require_provider_auth(model: str, endpoint: str) -> None:
     """Fail closed before a real session can select paid API credentials."""
     if os.environ.get("ANTHROPIC_API_KEY"):
         raise ValueError("ANTHROPIC_API_KEY is forbidden for evaluation runs")
+    if model == kimi.MODEL or endpoint == kimi.ENDPOINT:
+        if ((model, endpoint) != kimi.PROFILE or os.environ.get("MOVE_INFERENCE_KIMI") != "1"
+                or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+            raise ValueError("Kimi requires the isolated prod gateway")
+        return
     if model.startswith("claude-") or endpoint == "https://api.anthropic.com":
         if endpoint != "https://api.anthropic.com":
             raise ValueError("Claude subscription requires the Anthropic endpoint")

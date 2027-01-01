@@ -26,7 +26,7 @@ class ModelProfileTest(unittest.TestCase):
         self.config = replace(
             ExperimentConfig.load(ROOT / "config/default.json"),
             model=PROFILES["opus"][0], provider_base_url=PROFILES["opus"][1],
-            effort="xhigh",
+            effort="xhigh", claude_code_version="2.1.358",
         )
 
     def test_select_preserves_limits_and_cannot_overwrite(self) -> None:

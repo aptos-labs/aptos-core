@@ -1,0 +1,189 @@
+# Copyright © Aptos Foundation
+# SPDX-License-Identifier: Apache-2.0
+"""Cell-scoped Claude gateway. Only the host broker can obtain a prod token."""
+
+from contextlib import contextmanager
+import http.client
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+MODEL = "ccs-kimi-k3.1-pro"
+ENDPOINT = "https://ai-gateway.aptoslabs.com"
+PROFILE = (MODEL, ENDPOINT)
+LOCAL = "http://127.0.0.1:18431"
+SOCKET = "/opt/gateway.sock"
+SETTINGS = {"apiKeyHelper": "printf '%s' cell-local"}
+CLI = "2.1.358"
+SDK = "0.2.139"
+
+
+def token():
+    lite = shutil.which("lite")
+    if not lite:
+        raise ValueError("lite is required for Kimi")
+    result = subprocess.run(
+        [lite, "--base-url", ENDPOINT, "auth", "print-token"],
+        capture_output=True, timeout=20, check=False,
+    )
+    value = result.stdout.strip()
+    if result.returncode or not value or not all(32 < byte < 127 for byte in value):
+        raise ValueError("prod lite authentication unavailable")
+    return value.decode("ascii")
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log request paths, payloads or credentials.
+
+    def do_POST(self):
+        try:
+            url = urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            if (url.path != "/v1/messages" or url.query not in ("", "beta=true")
+                    or not 0 < length <= 64 * 1024 * 1024):
+                self.send_error(403)
+                return
+            body = self.rfile.read(length)
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or payload.get("model") != MODEL:
+                self.server.wrong_model = True
+                self.send_error(403)
+                return
+            with self.server.lock:
+                if self.server.limit is not None and self.server.requests >= self.server.limit:
+                    self.send_error(429)
+                    return
+                self.server.requests += 1
+            headers = {k: self.headers[k] for k in ("anthropic-version", "anthropic-beta")
+                       if k in self.headers}
+            headers.update({"Content-Type": "application/json", "x-api-key": token()})
+            connection = http.client.HTTPSConnection(urlsplit(ENDPOINT).hostname, timeout=290)
+            try:
+                connection.request("POST", self.path, body, headers)
+                response = connection.getresponse()
+                if response.status != 200:
+                    self.send_error(response.status if 400 <= response.status < 600 else 502)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", response.getheader("Content-Type"))
+                self.end_headers()
+                while chunk := response.read1(65536):
+                    self.wfile.write(chunk)
+            finally:
+                connection.close()
+        except (ValueError, OSError, http.client.HTTPException, subprocess.SubprocessError):
+            self.send_error(502)
+
+
+class Broker(socketserver.ThreadingUnixStreamServer):
+    # Drain outstanding requests before publishing the number attempted.
+    daemon_threads = False
+    def handle_error(self, *args):
+        pass
+
+
+@contextmanager
+def broker(limit=None):
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "gateway.sock"
+        with Broker(str(path), Gateway) as server:
+            server.requests = 0
+            server.wrong_model = False
+            server.limit = limit
+            server.lock = threading.Lock()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield path, server
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+TOKEN_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+
+
+def audit_cell(directory, server):
+    """Reconcile the CLI reports with each other and with host request count."""
+    from .artifacts import write_json
+
+    write_json(directory / "gateway-settings.json", SETTINGS)
+    path = directory / "sdk-metrics.json"
+    metrics = json.loads(path.read_text()) if path.exists() else {}
+    requests = list(metrics.get("api_messages_by_id", {}).values())
+    results = [entry["result"] for entry in metrics.get("results", [])]
+    valid = bool(requests and results) and not (
+        server.wrong_model or metrics.get("missing_response_identity", True)
+    ) and metrics.get("response_models") == [MODEL] and all(
+        request.get("model") == MODEL for request in requests
+    ) and all(set(result.get("modelUsage") or {}) == {MODEL} for result in results)
+    complete = (
+        valid and metrics.get("totals_complete", False)
+        and len(requests) == server.requests
+        and len(results) == len(metrics["query_receipt_timings"])
+        and all(r.get("session_id") and not r.get("is_error") for r in results)
+        and all(type((message.get("usage") or {}).get(field)) is int
+                and message["usage"][field] >= 0
+                for message in requests + results for field in TOKEN_FIELDS)
+    )
+    request_totals = {}
+    if complete:
+        request_totals = {field: sum(m["usage"][field] for m in requests) for field in TOKEN_FIELDS}
+        complete = request_totals == metrics["result_usage_totals"]
+    thinking = [(r.get("usage", {}).get("output_tokens_details") or {}).get("thinking_tokens")
+                for r in results]
+    metrics.update(
+        coverage="complete" if complete else "partial coverage",
+        totals_complete=bool(complete), identity_valid=valid,
+        gateway_requests=server.requests, request_usage_totals=request_totals,
+        cost_usd=None, thinking_tokens=sum(thinking) if thinking and all(
+            type(t) is int for t in thinking) else None,
+    )
+    if "sdk_estimated_cost_usd" in metrics:
+        metrics["sdk_cost_raw"] = metrics.pop("sdk_estimated_cost_usd")
+    write_json(path, metrics)
+    judge_path = directory / "judge.json"
+    judge = json.loads(judge_path.read_text())
+    judge.update(usage_coverage=metrics["coverage"], identity_valid=valid)
+    if not valid:
+        judge.update(terminal_status="invalid_model_identity", operational_success=False)
+    write_json(judge_path, judge)
+    record_path = directory / "run.json"
+    record = json.loads(record_path.read_text())
+    record["result"] = judge
+    write_json(record_path, record)
+    (directory / "stdout.log").write_text(json.dumps(judge, sort_keys=True) + "\n")
+
+
+class Relay(socketserver.BaseRequestHandler):
+    """Bridge loopback in the private net namespace to its sole gateway."""
+    def handle(self):
+        with socket.socket(socket.AF_UNIX) as upstream:
+            upstream.connect(SOCKET)
+            # One HTTP request per connection. The broker closes after its reply.
+            import selectors
+            with selectors.DefaultSelector() as selector:
+                selector.register(self.request, selectors.EVENT_READ, upstream)
+                selector.register(upstream, selectors.EVENT_READ, self.request)
+                while True:
+                    for key, _ in selector.select():
+                        data = key.fileobj.recv(65536)
+                        if not data:
+                            return
+                        key.data.sendall(data)
+
+
+if __name__ == "__main__":
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 18431), Relay) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        sys.exit(subprocess.call(sys.argv[1:]))

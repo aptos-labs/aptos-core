@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from . import kimi
 from .artifacts import _walk, sha256_file, write_json
 from .boogie_proxy import BoogieProxy
 from .config import ExperimentConfig, RunSpec
@@ -90,6 +91,7 @@ class Launch:
     #: the controller and withheld from the agent by its Landlock ruleset.
     refutation_mutants: Path | None = None
     agent_runtime: str = "claude"
+    kimi_gateway: bool = False
     codex: Path | None = None
     codex_code_mode_host: Path | None = None
 
@@ -461,6 +463,15 @@ def parse_launch(argv: list[str]) -> Launch:
             f"pilot sandbox requires the canonical config or {round_dir / 'config.json'}"
         )
     experiment_config = ExperimentConfig.load(config)
+    use_gateway = experiment_config.model == kimi.MODEL
+    if use_gateway and (
+        experiment_config.provider_base_url != kimi.ENDPOINT
+        or experiment_config.agent_runtime != "claude"
+        or experiment_config.claude_code_version != kimi.CLI
+        or experiment_config.claude_agent_sdk_version != kimi.SDK
+        or os.environ.get("MOVE_INFERENCE_KIMI") != "1"
+    ):
+        raise SystemExit("Kimi requires the pinned prod gateway profile")
     resolved_run = RunSpec.load(run_manifest).resolve_paths(run_manifest)
 
     artifacts = args.artifacts.resolve()
@@ -489,6 +500,7 @@ def parse_launch(argv: list[str]) -> Launch:
         )
     move_flow = _required_executable("move-flow")
     claude = (
+        Path(os.environ["CLAUDE_CODE_EXECUTABLE"]) if use_gateway else
         _required_executable("claude", preserve_lookup_path=True)
         if experiment_config.agent_runtime == "claude"
         else Path("/opt/bin/unused-claude")
@@ -537,6 +549,7 @@ def parse_launch(argv: list[str]) -> Launch:
         landlock=landlock,
         refutation_mutants=refutation_mutants,
         agent_runtime=experiment_config.agent_runtime,
+        kimi_gateway=use_gateway,
         codex=codex,
         codex_code_mode_host=codex_code_mode_host,
     )
@@ -742,12 +755,20 @@ def run_isolated(launch: Launch) -> int:
     # ordinary unwind so the cleanup happens.
     with _cleanup_on_termination():
         try:
-            command = build_bwrap_command(launch, staging)
-            process = subprocess.run(
-                command, check=False, env=build_bwrap_environment(launch)
-            )
+            with (kimi.broker() if launch.kimi_gateway else contextlib.nullcontext()) as route:
+                if route:
+                    settings = staging / ".sandbox-home/.claude/settings.json"
+                    settings.parent.mkdir()
+                    write_json(settings, kimi.SETTINGS)
+                command = (build_bwrap_command(launch, staging, route[0]) if route
+                           else build_bwrap_command(launch, staging))
+                process = subprocess.run(
+                    command, check=False, env=build_bwrap_environment(launch)
+                )
             staged_run = staging / launch.run_id
             if (staged_run / "judge.json").is_file():
+                if route:
+                    kimi.audit_cell(staged_run, route[1])
                 if published.exists():
                     raise RuntimeError(f"refusing to overwrite run artifact: {published}")
                 staged_run.rename(published)
@@ -845,13 +866,17 @@ def _cleanup_on_termination():
                 signal.signal(number, handler)
 
 
-def build_bwrap_command(launch: Launch, staging: Path) -> list[str]:
+def build_bwrap_command(launch: Launch, staging: Path, gateway: Path | None = None) -> list[str]:
     bwrap = _required_executable("bwrap")
     mounts: list[tuple[Path, Path, bool]] = []
 
     def mount(source: Path, target: Path | None = None, writable: bool = False) -> None:
         mounts.append((source.resolve(), (target or source).absolute(), writable))
 
+    if launch.kimi_gateway:
+        if gateway is None:
+            raise ValueError("gateway socket missing")
+        mount(gateway, Path(kimi.SOCKET))
     mount(launch.evaluation_root / "harness")
     mount(launch.evaluation_root / "prompts")
     mount(launch.config)
@@ -945,7 +970,11 @@ def build_bwrap_command(launch: Launch, staging: Path) -> list[str]:
     # Bubblewrap inherits the deliberately minimized environment supplied by
     # run_isolated.  Do not spell environment values with bwrap --setenv:
     # command-line inspection would then expose subscription credentials.
+    if launch.kimi_gateway:
+        command.append("--unshare-net")
     command.extend(("--chdir", str(launch.evaluation_root), "--"))
+    if launch.kimi_gateway:
+        command.extend((launch.command[0], "-m", "harness.kimi"))
     command.extend(launch.command)
     return command
 
@@ -1003,6 +1032,17 @@ def build_bwrap_environment(launch: Launch) -> dict[str, str]:
                 "MOVE_INFERENCE_MCP_CLIENT": str(AGENT_MCP),
             }
         )
+    if launch.kimi_gateway:
+        environment.update({
+            "MOVE_INFERENCE_KIMI": "1",
+            "ANTHROPIC_BASE_URL": kimi.LOCAL,
+            "ANTHROPIC_MODEL": kimi.MODEL,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": kimi.MODEL,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": kimi.MODEL,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": kimi.MODEL,
+            "ANTHROPIC_SMALL_FAST_MODEL": kimi.MODEL,
+        })
+        return environment
     provider_environment = (
         (
             "ANTHROPIC_AUTH_TOKEN",

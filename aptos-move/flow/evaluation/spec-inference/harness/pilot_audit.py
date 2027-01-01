@@ -9,6 +9,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from . import kimi
 from .artifacts import load_object, sha256_file, tree_hash, write_json
 from .config import ARM_TO_TACTIC, ExperimentConfig, RunSpec
 from .pilot import load_round_shape
@@ -167,6 +168,11 @@ def audit_pilot(
         elif run.get("sdk_telemetry_schema") == 1:
             try:
                 metrics = load_object(artifact / "sdk-metrics.json")
+                if config.model == kimi.MODEL:
+                    if not metrics.get("identity_valid"):
+                        issues.append(_issue(spec.run_id, "unverified Kimi model identity"))
+                    if not metrics.get("totals_complete") or metrics.get("coverage") != "complete":
+                        issues.append(_issue(spec.run_id, "partial Kimi usage coverage"))
                 raw_results = [e for e in provider_events if e.get("event") == "sdk_message"
                                and (e.get("message") or {}).get("type") == "result"]
                 typed_results = [e for e in provider_events if e.get("event") == "claude_message"

@@ -6,8 +6,10 @@ from collections import Counter
 import json
 from pathlib import Path
 import time
+import os
 from typing import Any
 
+from . import kimi
 from .artifacts import JsonlWriter, write_json
 from .credentials import redact
 
@@ -115,6 +117,8 @@ def write_sdk_metrics(events_path: Path, output_path: Path, *, allow_incomplete_
     tokens: Counter = Counter()
     queries: list[dict[str, Any]] = []
     query: dict[str, Any] | None = None
+    observed_models = set()
+    missing_identity = False
     lines = events_path.read_bytes().splitlines(keepends=True)
     truncated_tail_bytes = 0
     for index, line in enumerate(lines):
@@ -141,7 +145,14 @@ def write_sdk_metrics(events_path: Path, output_path: Path, *, allow_incomplete_
             if kind == "result":
                 query["result_received_ms"] = elapsed
                 query = None
+        if kind == "assistant" or (
+            kind == "stream_event" and (message.get("event") or {}).get("type") == "message_start"
+        ):
+            response = (message.get("event", message).get("message") or {})
+            missing_identity |= not response.get("id") or not response.get("model")
+            observed_models.add(response.get("model"))
         if kind == "result":
+            observed_models.update(message.get("modelUsage") or {})
             # Retain all native result fields, including extensions not yet
             # understood by the typed SDK or this summary.
             results.append({"utc_ms": event["utc_ms"], "result": message})
@@ -160,19 +171,22 @@ def write_sdk_metrics(events_path: Path, output_path: Path, *, allow_incomplete_
                 key = f"{message.get('session_id')}:{identifier}"
                 requests[key] = {"utc_ms": event["utc_ms"], **assistant}
     costs = [result.get("total_cost_usd") for result in sessions.values()]
+    is_kimi = kimi.MODEL in observed_models or os.environ.get("MOVE_INFERENCE_KIMI") == "1"
     write_json(output_path, redact({
+        "response_models": sorted(m for m in observed_models if m),
+        "missing_response_identity": missing_identity,
         "schema_version": 1,
         "source": events_path.name,
         "coverage": "CLI stdout before SDK parsing; no hidden HTTP headers or account billing data",
         "usage_scope": "result usage is per query; modelUsage, cost and API duration are cumulative per session",
-        "cost_semantics": "SDK-reported API-equivalent estimate, not a subscription charge",
+        "cost_semantics": "raw SDK estimate excluded, no approved tariff" if is_kimi else "SDK-reported API-equivalent estimate, not a subscription charge",
         "message_counts": dict(counts),
         "result_count": len(results),
         "incomplete_query_count": sum(q["result_received_ms"] is None for q in queries),
         "totals_complete": bool(results) and not truncated_tail_bytes and all(q["result_received_ms"] is not None for q in queries),
         "truncated_tail_bytes": truncated_tail_bytes,
         "result_usage_totals": dict(tokens),
-        "sdk_estimated_cost_usd": sum(costs) if costs and all(isinstance(c, (int, float)) for c in costs) else None,
+        ("sdk_cost_raw" if is_kimi else "sdk_estimated_cost_usd"): sum(costs) if costs and all(isinstance(c, (int, float)) for c in costs) else None,
         "latest_result_by_session": sessions,
         "results": results,
         "api_messages_by_id": requests,

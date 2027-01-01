@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from . import kimi
 from .artifacts import JsonlWriter
 from .codex_otel import CodexOtelCollector
 from .config import ExperimentConfig
@@ -99,6 +100,7 @@ class ClaudeAgentSession:
             mcp_servers=mcp_config,
             strict_mcp_config=True,
             setting_sources=[],
+            settings=json.dumps(kimi.SETTINGS) if config.model == kimi.MODEL else None,
             permission_mode="dontAsk",
             include_partial_messages=True,
             env={
@@ -108,7 +110,7 @@ class ClaudeAgentSession:
                 # starts with no tactic, feedback level, or candidate check.
                 "MOVE_FLOW_ARGS": move_flow_args,
                 "CLAUDE_AGENT_SDK_CLIENT_APP": "move-spec-inference-evaluation/0.1.0",
-                "ANTHROPIC_BASE_URL": config.provider_base_url,
+                "ANTHROPIC_BASE_URL": kimi.LOCAL if config.model == kimi.MODEL else config.provider_base_url,
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "API_TIMEOUT_MS": "3000000",
                 "MOVE_INFERENCE_SANDBOX_WORKSPACE": str(workspace),

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from harness import kimi
 from harness.mutants import refutation_confirms
 
 FLOW_TOOL_PREFIX = "mcp__move-flow__move_package_"
@@ -58,6 +59,11 @@ def collect_run(artifact: Path) -> dict[str, Any] | None:
         usage.get("outputTokens", 0) for usage in session_usage.values()
     )
     cost = sum(usage.get("costUSD", 0.0) for usage in session_usage.values())
+    if record.get("config", {}).get("model") == kimi.MODEL:
+        metrics = json.loads((artifact / "sdk-metrics.json").read_text())
+        output_tokens = (metrics["result_usage_totals"]["output_tokens"]
+                         if metrics.get("coverage") == "complete" else None)
+        cost = None
 
     tools: collections.Counter[str] = collections.Counter()
     transcript = artifact / "claude-events.jsonl"
@@ -136,7 +142,7 @@ def collect_run(artifact: Path) -> dict[str, Any] | None:
         "controller_turns": controller_turns,
         "turns": turns,
         "output_tokens": output_tokens,
-        "cost_usd": round(cost, 4),
+        "cost_usd": round(cost, 4) if cost is not None else None,
         "wall_seconds": round(result.get("controller_wall_ms", 0) / 1000, 1),
         "tools": {
             name.removeprefix(FLOW_TOOL_PREFIX) if name.startswith(FLOW_TOOL_PREFIX) else name: count
