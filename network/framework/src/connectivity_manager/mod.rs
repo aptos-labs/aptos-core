@@ -95,6 +95,13 @@ const MAX_SOCKET_ADDRESSES_TO_PING: usize = 2;
 /// It's currently set to 3 minutes to ensure rotation through all (or most) peers
 const TRY_DIAL_BACKOFF_TIME: Duration = Duration::from_secs(180);
 
+/// The initial delay before retrying to upgrade a classical connection to hybrid (doubles with
+/// each attempt).
+const PQ_UPGRADE_RETRY_BASE: Duration = Duration::from_secs(600);
+
+/// The maximum delay before retrying to upgrade a classical connection to hybrid.
+const PQ_UPGRADE_RETRY_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+
 /// The ConnectivityManager actor.
 pub struct ConnectivityManager<TBackoff> {
     network_context: NetworkContext,
@@ -145,6 +152,19 @@ pub struct ConnectivityManager<TBackoff> {
     /// Post-quantum public keys discovered for the local node itself (tracked separately because
     /// `discovered_peers` / `trusted_peers` exclude `self.network_context.peer_id()`).
     self_pq_keys: PqPublicKeys,
+    /// The discovery sources that currently include the local node.
+    self_discovery_sources: HashSet<DiscoverySource>,
+    /// Attempts to upgrade classical connections to hybrid, by peer.
+    pq_upgrade_attempts: HashMap<PeerId, PqUpgradeAttempts>,
+}
+
+/// Tracks attempts to move a classical connection to hybrid by reconnecting. A peer can advertise a
+/// PQ key but still only accept classical connections (e.g., if it was rolled back to
+/// `classical_only`), so attempts must back off rather than continuously drop a working connection.
+#[derive(Clone, Copy, Debug)]
+struct PqUpgradeAttempts {
+    count: u32,
+    next_attempt: Instant,
 }
 
 /// Different sources for peer addresses, ordered by priority (Onchain=highest,
@@ -451,7 +471,10 @@ where
             max_parallel_peer_latency_pings,
             local_pq_suites: HashSet::new(),
             self_pq_keys: PqPublicKeys::default(),
+            self_discovery_sources: HashSet::new(),
+            pq_upgrade_attempts: HashMap::new(),
         };
+
         // Set the initial seed config addresses and public keys
         connmgr.handle_update_discovered_peers(DiscoverySource::Config, seeds);
         connmgr
@@ -599,6 +622,8 @@ where
             // Phase 2 live upgrade: if our own PQ key is published on-chain for a locally enabled
             // suite, gracefully disconnect at most ONE long-lived classical connection per tick
             // (initiated only by the lower PeerId) so it immediately reconnects over hybrid pqIK.
+            // Each peer is retried with an exponential backoff, and peers with the fewest attempts
+            // go first, so peers that stay classical aren't churned and don't starve the others.
             if !self.local_pq_suites.is_empty() {
                 let local_peer_id = self.network_context.peer_id();
                 let published_self_suites: HashSet<PqNoiseSuite> = self
@@ -610,6 +635,7 @@ where
                     .collect();
 
                 if !published_self_suites.is_empty() {
+                    let now = self.time_service.now();
                     let upgrade_candidate = self
                         .connected
                         .iter()
@@ -622,10 +648,18 @@ where
                                         .any(|k| published_self_suites.contains(&k.suite()))
                                 })
                         })
-                        .map(|(peer_id, _)| *peer_id)
+                        .filter_map(|(peer_id, _)| match self.pq_upgrade_attempts.get(peer_id) {
+                            Some(attempts) if now < attempts.next_attempt => None,
+                            Some(attempts) => Some((attempts.count, *peer_id)),
+                            None => Some((0, *peer_id)),
+                        })
                         .min();
 
-                    if let Some(peer_id) = upgrade_candidate {
+                    if let Some((attempts, peer_id)) = upgrade_candidate {
+                        self.pq_upgrade_attempts.insert(peer_id, PqUpgradeAttempts {
+                            count: attempts.saturating_add(1),
+                            next_attempt: now + pq_upgrade_retry_delay(attempts),
+                        });
                         info!(
                             NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
                             "{} Gracefully reconnecting classical peer {} to upgrade to hybrid PQ",
@@ -1051,6 +1085,7 @@ where
 
         // Remove peers that no longer have state
         for peer_id in peers_to_check_remove {
+            self.pq_upgrade_attempts.remove(&peer_id);
             self.discovered_peers.write().remove_peer_if_empty(&peer_id);
         }
 
@@ -1058,9 +1093,29 @@ where
         // `discovered_peers` and `trusted_peers`), clearing this source if self is absent.
         let local_peer_id = self.network_context.peer_id();
         if let Some(self_peer) = new_discovered_peers.get(&local_peer_id) {
-            self.self_pq_keys.update(src, self_peer.pq_keys.clone());
+            self.self_discovery_sources.insert(src);
+            if self.self_pq_keys.update(src, self_peer.pq_keys.clone()) {
+                // Peers can authenticate different keys now, so retry upgrades immediately
+                self.pq_upgrade_attempts.clear();
+            }
         } else {
+            self.self_discovery_sources.remove(&src);
             self.self_pq_keys.clear_src(src);
+        }
+
+        // Tell the transport which local keys peers can authenticate. This must happen before the
+        // trusted peers are updated below, so that we never dial using an unpublished key.
+        let published_local_pq_keys =
+            (!self.self_discovery_sources.is_empty()).then(|| self.self_pq_keys.union());
+        if let Err(error) = self.peers_and_metadata.set_published_local_pq_keys(
+            &self.network_context.network_id(),
+            published_local_pq_keys,
+        ) {
+            error!(
+                NetworkSchema::new(&self.network_context),
+                error = %error,
+                "Failed to update the published local PQ keys"
+            );
         }
 
         // Make updates to the peers accordingly
@@ -1103,6 +1158,7 @@ where
                     self.network_context,
                     peer_id.short_str(),
                 );
+                self.pq_upgrade_attempts.remove(&peer_id);
                 keys_updated = true;
                 peer_updated = true;
             }
@@ -1163,6 +1219,9 @@ where
             peer_manager::ConnectionNotification::NewPeer(metadata, _network_id) => {
                 let peer_id = metadata.remote_peer_id;
                 counters::peer_connected(&self.network_context, &peer_id, 1);
+                if metadata.handshake_suite.is_post_quantum() {
+                    self.pq_upgrade_attempts.remove(&peer_id);
+                }
                 self.connected.insert(peer_id, metadata);
 
                 // Cancel possible queued dial to this peer.
@@ -1489,6 +1548,13 @@ impl fmt::Debug for PublicKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
+}
+
+/// Returns the delay before the next upgrade attempt, given the number of previous attempts
+fn pq_upgrade_retry_delay(previous_attempts: u32) -> Duration {
+    PQ_UPGRADE_RETRY_BASE
+        .saturating_mul(2u32.saturating_pow(previous_attempts))
+        .min(PQ_UPGRADE_RETRY_MAX)
 }
 
 impl PqPublicKeys {

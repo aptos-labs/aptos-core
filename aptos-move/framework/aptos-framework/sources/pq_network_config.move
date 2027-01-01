@@ -28,6 +28,15 @@ module aptos_framework::pq_network_config {
     /// Maximum number of PQ public keys allowed per role (2 enables zero-downtime rotation).
     const MAX_KEYS_PER_ROLE: u64 = 2;
 
+    /// Maximum total size (in bytes) of the entries in `ValidatorPqNetworkSet`. The set is a single
+    /// resource, so it must stay below the 1 MiB limit per write op (with some slack for the vector
+    /// lengths and the state key). Exceeding that limit would make epoch changes fail.
+    const MAX_PQ_NETWORK_SET_BYTES: u64 = 1_040_000;
+    /// Serialized size of a `ValidatorPqInfo` without keys (the address and two vector lengths).
+    const PQ_INFO_BASE_BYTES: u64 = 34;
+    /// Serialized size of a `PqNetworkPublicKey` besides the key (suite ID and vector length).
+    const PQ_KEY_BASE_BYTES: u64 = 4;
+
     /// Feature flag `PQ_NETWORK_CONFIG` is not enabled.
     const EFEATURE_NOT_ENABLED: u64 = 1;
     /// `suite_ids` and `public_keys` vectors have mismatched lengths.
@@ -154,7 +163,14 @@ module aptos_framework::pq_network_config {
 
     /// Snapshot published validator PQ configs into `ValidatorPqNetworkSet` at epoch boundary.
     /// If `PQ_NETWORK_CONFIG` is disabled via governance, clears `ValidatorPqNetworkSet` so
-    /// disabling the feature flag acts as a clean one-epoch rollback kill switch.
+    /// disabling the feature flag acts as a one-epoch rollback kill switch.
+    ///
+    /// WARNING: nodes using the `require_hybrid` policy can't establish new connections once the set
+    /// is cleared. They must be moved to `prefer_hybrid` or `classical_only` before the feature flag
+    /// is disabled.
+    ///
+    /// Validators whose keys don't fit in `MAX_PQ_NETWORK_SET_BYTES` are left out of the set, and
+    /// continue to use classical handshakes.
     public(friend) fun on_new_epoch() acquires PendingValidatorPqConfigs, ValidatorPqNetworkSet {
         if (!exists<ValidatorPqNetworkSet>(@aptos_framework)) {
             return
@@ -179,15 +195,33 @@ module aptos_framework::pq_network_config {
         let pending = borrow_global<PendingValidatorPqConfigs>(@aptos_framework);
         let pq_set = borrow_global_mut<ValidatorPqNetworkSet>(@aptos_framework);
 
-        pq_set.active_validators = collect_infos(&pending.configs, &active_addrs);
-        pq_set.pending_inactive = collect_infos(&pending.configs, &pending_inactive_addrs);
-        pq_set.pending_active = collect_infos(&pending.configs, &pending_active_addrs);
+        let (active, remaining_bytes) =
+            collect_infos(&pending.configs, &active_addrs, MAX_PQ_NETWORK_SET_BYTES);
+        let (pending_inactive, remaining_bytes) =
+            collect_infos(&pending.configs, &pending_inactive_addrs, remaining_bytes);
+        let (pending_active, _) =
+            collect_infos(&pending.configs, &pending_active_addrs, remaining_bytes);
+        pq_set.active_validators = active;
+        pq_set.pending_inactive = pending_inactive;
+        pq_set.pending_active = pending_active;
     }
 
+    /// Returns the serialized size of the given keys (excluding the vector length).
+    fun keys_size(keys: &vector<PqNetworkPublicKey>): u64 {
+        let size = 0;
+        keys.for_each_ref(|key| {
+            size += PQ_KEY_BASE_BYTES + key.public_key.length();
+        });
+        size
+    }
+
+    /// Returns the published infos for the given validators, skipping those that don't fit in
+    /// `remaining_bytes`, along with the number of bytes that are left.
     fun collect_infos(
         configs: &Table<address, ValidatorPqNetworkConfig>,
         addrs: &vector<address>,
-    ): vector<ValidatorPqInfo> {
+        remaining_bytes: u64,
+    ): (vector<ValidatorPqInfo>, u64) {
         let out = vector::empty<ValidatorPqInfo>();
         let len = addrs.length();
         let i = 0;
@@ -196,12 +230,18 @@ module aptos_framework::pq_network_config {
             if (configs.contains(addr)) {
                 let cfg = *configs.borrow(addr);
                 if (!cfg.validator_pq_keys.is_empty() || !cfg.fullnode_pq_keys.is_empty()) {
-                    out.push_back(ValidatorPqInfo { addr, config: cfg });
+                    let size = PQ_INFO_BASE_BYTES
+                        + keys_size(&cfg.validator_pq_keys)
+                        + keys_size(&cfg.fullnode_pq_keys);
+                    if (size <= remaining_bytes) {
+                        remaining_bytes -= size;
+                        out.push_back(ValidatorPqInfo { addr, config: cfg });
+                    };
                 };
             };
             i += 1;
         };
-        out
+        (out, remaining_bytes)
     }
 
     fun build_and_validate_keys(
@@ -264,6 +304,18 @@ module aptos_framework::pq_network_config {
     #[test_only]
     public fun on_new_epoch_for_test() acquires PendingValidatorPqConfigs, ValidatorPqNetworkSet {
         on_new_epoch();
+    }
+
+    #[test_only]
+    /// Returns the number of validators whose infos fit in `max_bytes`, and the remaining bytes.
+    public fun collect_infos_for_test(
+        addrs: vector<address>, max_bytes: u64
+    ): (u64, u64) acquires PendingValidatorPqConfigs {
+        let pending = borrow_global<PendingValidatorPqConfigs>(@aptos_framework);
+        let (infos, remaining_bytes) = collect_infos(&pending.configs, &addrs, max_bytes);
+        // The size accounting must match the actual serialized size (minus the outer vector length)
+        assert!(std::bcs::to_bytes(&infos).length() == 1 + max_bytes - remaining_bytes, 0);
+        (infos.length(), remaining_bytes)
     }
 
     #[test_only]

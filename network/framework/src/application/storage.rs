@@ -14,12 +14,13 @@ use aptos_config::{
     config::{Peer, PeerSet},
     network_id::{NetworkId, PeerNetworkId},
 };
+use aptos_crypto::ml_kem::PqPublicKey;
 use aptos_infallible::RwLock;
 use aptos_peer_monitoring_service_types::PeerMonitoringMetadata;
 use aptos_types::{account_address::AccountAddress, PeerId};
 use arc_swap::ArcSwap;
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, HashMap, HashSet},
     sync::{Arc, RwLockWriteGuard},
 };
 
@@ -37,6 +38,11 @@ pub struct PeersAndMetadata {
     peers_and_metadata: RwLock<HashMap<NetworkId, HashMap<PeerId, Arc<PeerMetadata>>>>,
     trusted_peers: HashMap<NetworkId, Arc<ArcSwap<PeerSet>>>,
 
+    /// The PQ public keys that discovery currently publishes for the local node itself
+    /// (`None` if the local node does not appear in any discovery source). Trusted peer sets
+    /// exclude the local node, so this is tracked separately.
+    published_local_pq_keys: HashMap<NetworkId, ArcSwap<Option<HashSet<PqPublicKey>>>>,
+
     // We maintain a cached copy of the peers and metadata. This is useful to
     // reduce lock contention, as we expect very heavy and frequent reads,
     // but infrequent writes. The cache is updated on all underlying updates.
@@ -52,6 +58,7 @@ impl PeersAndMetadata {
         let mut peers_and_metadata = PeersAndMetadata {
             peers_and_metadata: RwLock::new(HashMap::new()),
             trusted_peers: HashMap::new(),
+            published_local_pq_keys: HashMap::new(),
             cached_peers_and_metadata: Arc::new(ArcSwap::from(Arc::new(HashMap::new()))),
         };
 
@@ -68,6 +75,11 @@ impl PeersAndMetadata {
                 *network_id,
                 Arc::new(ArcSwap::from(Arc::new(PeerSet::new()))),
             );
+
+            // Until discovery says otherwise, the local node has published nothing
+            peers_and_metadata
+                .published_local_pq_keys
+                .insert(*network_id, ArcSwap::from(Arc::new(None)));
         });
 
         // Initialize the cached peers and metadata (cheap: only clones Arc pointers)
@@ -366,6 +378,36 @@ impl PeersAndMetadata {
     ) -> Result<(), Error> {
         let trusted_peers = self.get_trusted_peer_set_for_network(network_id)?;
         trusted_peers.store(Arc::new(trusted_peer_set));
+        Ok(())
+    }
+
+    /// Returns the PQ public keys that remote peers can currently discover for the local node,
+    /// or `None` if the local node does not appear in any discovery source.
+    pub fn get_published_local_pq_keys(
+        &self,
+        network_id: &NetworkId,
+    ) -> Option<HashSet<PqPublicKey>> {
+        self.published_local_pq_keys
+            .get(network_id)
+            .and_then(|keys| (**keys.load()).clone())
+    }
+
+    /// Updates the PQ public keys that discovery publishes for the local node
+    pub fn set_published_local_pq_keys(
+        &self,
+        network_id: &NetworkId,
+        pq_keys: Option<HashSet<PqPublicKey>>,
+    ) -> Result<(), Error> {
+        let published = self
+            .published_local_pq_keys
+            .get(network_id)
+            .ok_or_else(|| {
+                Error::UnexpectedError(format!(
+                    "No published PQ keys entry was found for the given network id: {:?}",
+                    network_id
+                ))
+            })?;
+        published.store(Arc::new(pq_keys));
         Ok(())
     }
 

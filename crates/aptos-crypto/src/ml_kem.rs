@@ -654,6 +654,97 @@ mod tests {
         assert_ne!(ss_enc.as_bytes(), ss_dec.as_bytes());
     }
 
+    /// An RNG that returns fixed bytes, to make encapsulation deterministic.
+    struct FixedRng(Vec<u8>);
+
+    impl RngCore for FixedRng {
+        fn next_u32(&mut self) -> u32 {
+            unimplemented!("only fill_bytes is supported")
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            unimplemented!("only fill_bytes is supported")
+        }
+
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.copy_from_slice(&self.0);
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl CryptoRng for FixedRng {}
+
+    /// Checks key generation, encapsulation and decapsulation (including implicit rejection)
+    /// against a subset of the NIST ACVP vectors for FIPS 203.
+    #[test]
+    fn test_nist_known_answers() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../test_vectors/ml_kem_nist_acvp.json")).unwrap();
+        let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+
+        for (name, suite) in [
+            ("ML-KEM-768", PqNoiseSuite::X25519MlKem768AesGcmSha256),
+            ("ML-KEM-1024", PqNoiseSuite::X25519MlKem1024AesGcmSha256),
+        ] {
+            let vector = &vectors["suites"][name];
+
+            // Key generation from the (d, z) seed
+            let keygen = &vector["keygen"];
+            let seed: [u8; ML_KEM_SEED_LEN] = [bytes(&keygen["d"]), bytes(&keygen["z"])]
+                .concat()
+                .try_into()
+                .unwrap();
+            let key = PqPrivateKey::from_seed(suite, seed).decapsulation_key();
+            assert_eq!(key.public_key().as_bytes(), bytes(&keygen["ek"]));
+            let expanded_sk = match &key.expanded_sk {
+                ExpandedDecapsKey::MlKem768(sk) => sk.as_slice().to_vec(),
+                ExpandedDecapsKey::MlKem1024(sk) => sk.as_slice().to_vec(),
+            };
+            assert_eq!(expanded_sk, bytes(&keygen["dk"]));
+
+            // Encapsulation with fixed randomness
+            let encap = &vector["encap"];
+            let public_key = PqPublicKey::from_bytes(suite, &bytes(&encap["ek"])).unwrap();
+            let (ct, ss) = public_key
+                .encapsulate(&mut FixedRng(bytes(&encap["m"])))
+                .unwrap();
+            assert_eq!(ct.as_bytes(), bytes(&encap["c"]));
+            assert_eq!(ss.as_bytes().to_vec(), bytes(&encap["k"]));
+
+            // Decapsulation of valid and modified ciphertexts
+            let dk = bytes(&vector["decap_dk"]);
+            let expanded_sk = match suite {
+                PqNoiseSuite::X25519MlKem768AesGcmSha256 => ExpandedDecapsKey::MlKem768(Box::new(
+                    mlkem768::MlKem768PrivateKey::try_from(dk.as_slice()).unwrap(),
+                )),
+                PqNoiseSuite::X25519MlKem1024AesGcmSha256 => ExpandedDecapsKey::MlKem1024(
+                    Box::new(mlkem1024::MlKem1024PrivateKey::try_from(dk.as_slice()).unwrap()),
+                ),
+            };
+            let key = PqDecapsulationKey {
+                suite,
+                public_key, // Not used for decapsulation
+                expanded_sk,
+            };
+            let decap_vectors = vector["decap"].as_array().unwrap();
+            assert_eq!(decap_vectors.len(), 2);
+            for decap in decap_vectors {
+                let ct = PqCiphertext::from_bytes(suite, &bytes(&decap["c"])).unwrap();
+                let ss = key.decapsulate(&ct).unwrap();
+                assert_eq!(
+                    ss.as_bytes().to_vec(),
+                    bytes(&decap["k"]),
+                    "{}",
+                    decap["reason"]
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_suite_mismatch_length_and_modulus_validation() {
         let err = PqPublicKey::from_bytes(PqNoiseSuite::X25519MlKem768AesGcmSha256, &[0u8; 32]);

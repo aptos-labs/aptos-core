@@ -21,8 +21,8 @@ use aptos_types::{
     account_address::AccountAddress,
     network_address::{NetworkAddress, Protocol},
     on_chain_config::{
-        FeatureFlag, Features, OnChainConfigPayload, OnChainConfigProvider, ValidatorPqNetworkSet,
-        ValidatorSet,
+        FeatureFlag, Features, OnChainConfigDeserializationError, OnChainConfigPayload,
+        OnChainConfigProvider, OnChainPqNetworkPublicKey, ValidatorPqNetworkSet, ValidatorSet,
     },
 };
 use futures::Stream;
@@ -132,7 +132,7 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
                 let pq_enabled = payload
                     .get::<Features>()
                     .is_ok_and(|f| f.is_enabled(FeatureFlag::PQ_NETWORK_CONFIG));
-                let is_deserialize_err = err.to_string().contains("Failed to deserialize");
+                let is_deserialize_err = err.is::<OnChainConfigDeserializationError>();
                 if pq_enabled || is_deserialize_err {
                     return Err(DiscoveryError::Parsing(format!(
                         "failed to load ValidatorPqNetworkSet: {}",
@@ -219,7 +219,7 @@ pub(crate) fn extract_validator_set_updates_with_pq(
                 );
                 let pq_keys: HashSet<PqPublicKey> = pq_map
                     .get(&peer_id)
-                    .map(|cfg| cfg.validator_pq_public_keys().into_iter().collect())
+                    .map(|cfg| extract_pq_keys(&cfg.validator_pq_keys, network_context, peer_id))
                     .unwrap_or_default();
                 (addrs, PeerRole::Validator, pq_keys)
             } else if !is_pfn_with_validator_connections {
@@ -231,7 +231,7 @@ pub(crate) fn extract_validator_set_updates_with_pq(
                 );
                 let pq_keys: HashSet<PqPublicKey> = pq_map
                     .get(&peer_id)
-                    .map(|cfg| cfg.fullnode_pq_public_keys().into_iter().collect())
+                    .map(|cfg| extract_pq_keys(&cfg.fullnode_pq_keys, network_context, peer_id))
                     .unwrap_or_default();
                 (addrs, PeerRole::ValidatorFullNode, pq_keys)
             } else {
@@ -260,13 +260,18 @@ pub(crate) fn extract_validator_set_updates_with_pq(
                     .chain(fullnode_network_addresses)
                     .collect();
                 // Union of validator + fullnode PQ keys so either endpoint authenticates cleanly.
+                // The transport cycles through these keys separately for each address.
                 let pq_keys: HashSet<PqPublicKey> = pq_map
                     .get(&peer_id)
                     .map(|cfg| {
-                        cfg.validator_pq_public_keys()
-                            .into_iter()
-                            .chain(cfg.fullnode_pq_public_keys())
-                            .collect()
+                        let mut keys =
+                            extract_pq_keys(&cfg.validator_pq_keys, network_context, peer_id);
+                        keys.extend(extract_pq_keys(
+                            &cfg.fullnode_pq_keys,
+                            network_context,
+                            peer_id,
+                        ));
+                        keys
                     })
                     .unwrap_or_default();
                 (addrs, PeerRole::Validator, pq_keys)
@@ -298,6 +303,31 @@ fn extract_addresses<E: std::error::Error + Send + Sync + 'static>(
             )
         })
         .unwrap_or_default()
+}
+
+/// Parses a list of on-chain PQ keys, logging and counting any that can't be used. Move only checks
+/// the key lengths, so without this a malformed key would silently leave the peer on classical.
+fn extract_pq_keys(
+    onchain_keys: &[OnChainPqNetworkPublicKey],
+    network_context: NetworkContext,
+    peer_id: AccountAddress,
+) -> HashSet<PqPublicKey> {
+    onchain_keys
+        .iter()
+        .filter_map(|onchain_key| {
+            let key = onchain_key.to_pq_public_key();
+            if key.is_none() {
+                inc_by_with_context(&DISCOVERY_COUNTS, &network_context, "pq_key_invalid", 1);
+                warn!(
+                    NetworkSchema::new(&network_context),
+                    "OnChainDiscovery: Ignoring unsupported or malformed PQ key: peer: {}, suite id: {}",
+                    peer_id,
+                    onchain_key.suite_id
+                );
+            }
+            key
+        })
+        .collect()
 }
 
 /// Set the port in the given network address to the default public network port

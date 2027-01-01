@@ -68,7 +68,9 @@ pub enum PqHandshakePolicy {
     #[default]
     PreferHybrid,
     /// Require hybrid `pqIK` for all inbound and outbound connections; reject classical
-    /// handshakes and peers missing PQ keys.
+    /// handshakes and peers missing PQ keys. All nodes must leave this policy before governance
+    /// disables `PQ_NETWORK_CONFIG`: that removes all on-chain PQ keys, and nodes using this
+    /// policy can't establish any new connections without them.
     RequireHybrid,
 }
 
@@ -366,6 +368,16 @@ impl NetworkConfig {
             if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid && pq_keys.is_empty() {
                 return Err(Error::InvariantViolation(
                     "pq_handshake_policy=require_hybrid requires at least one local PQ private key"
+                        .to_string(),
+                ));
+            }
+            if self.pq_handshake_policy == PqHandshakePolicy::RequireHybrid
+                && !pq_keys
+                    .iter()
+                    .any(|key| self.pq_preferred_suites.contains(&key.suite()))
+            {
+                return Err(Error::InvariantViolation(
+                    "pq_handshake_policy=require_hybrid requires a local PQ private key for one of the pq_preferred_suites"
                         .to_string(),
                 ));
             }
@@ -959,6 +971,13 @@ mod tests {
             PeerId::random(),
         );
         assert!(net.verify_pq_config().is_ok());
+
+        // RequireHybrid without a local key for any preferred suite must fail verify_pq_config.
+        let mut mismatched = net.clone();
+        mismatched.identity =
+            Identity::from_config_with_pq(x_sk.clone(), vec![pq_sk_1.clone()], PeerId::random());
+        mismatched.pq_preferred_suites = vec![PqNoiseSuite::X25519MlKem1024AesGcmSha256];
+        assert!(mismatched.verify_pq_config().is_err());
         assert_eq!(net.pq_identity_keys().len(), 2);
 
         // Round-trip NetworkConfig YAML with PQ fields.

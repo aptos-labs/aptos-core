@@ -150,6 +150,12 @@ pub trait ConfigStorage {
     fn fetch_config_bytes(&self, state_key: &StateKey) -> Result<Option<Bytes>>;
 }
 
+/// The bytes of an on-chain config were found, but could not be deserialized. Callers can use
+/// `anyhow::Error::is` to distinguish this from a missing config.
+#[derive(Debug, thiserror::Error)]
+#[error("[on-chain config] Failed to deserialize into config: {0}")]
+pub struct OnChainConfigDeserializationError(#[source] bcs::Error);
+
 /// Trait to be implemented by a Rust struct representation of an on-chain config
 /// that is stored in storage as a serialized byte array
 pub trait OnChainConfig: Send + Sync + DeserializeOwned {
@@ -170,8 +176,7 @@ pub trait OnChainConfig: Send + Sync + DeserializeOwned {
     // Note: we cannot directly call the default `deserialize_into_config` implementation
     // in its override - this will just refer to the override implementation itself
     fn deserialize_default_impl(bytes: &[u8]) -> Result<Self> {
-        bcs::from_bytes::<Self>(bytes)
-            .map_err(|e| format_err!("[on-chain config] Failed to deserialize into config: {}", e))
+        bcs::from_bytes::<Self>(bytes).map_err(|e| OnChainConfigDeserializationError(e).into())
     }
 
     // Function for deserializing bytes to `Self`

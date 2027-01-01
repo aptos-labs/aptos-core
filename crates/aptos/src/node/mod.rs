@@ -1170,7 +1170,8 @@ impl CliCommand<TransactionSummary> for UpdateValidatorNetworkAddresses {
 /// Update the current validator's post-quantum ML-KEM network public keys on-chain.
 ///
 /// Stored separately from `stake::ValidatorConfig` in `0x1::pq_network_config` so legacy nodes
-/// remain unaffected. Takes effect at the next epoch boundary. Pass empty lists to clear keys.
+/// remain unaffected. Takes effect at the next epoch boundary. This replaces both key lists, so each
+/// one must either be provided or explicitly cleared.
 #[derive(Parser)]
 pub struct UpdatePqNetworkKeys {
     #[clap(flatten)]
@@ -1178,11 +1179,27 @@ pub struct UpdatePqNetworkKeys {
     #[clap(flatten)]
     pub(crate) operator_args: OperatorArgs,
     /// Encoded validator PQ public keys (up to 2 for zero-downtime rotation, e.g. `pq-pub-0x...` or hex)
-    #[clap(long, value_delimiter = ',')]
+    #[clap(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "clear_validator_pq_public_keys",
+        conflicts_with = "clear_validator_pq_public_keys"
+    )]
     pub(crate) validator_pq_public_keys: Vec<String>,
     /// Encoded fullnode (VFN) PQ public keys (up to 2 for zero-downtime rotation)
-    #[clap(long, value_delimiter = ',')]
+    #[clap(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "clear_fullnode_pq_public_keys",
+        conflicts_with = "clear_fullnode_pq_public_keys"
+    )]
     pub(crate) fullnode_pq_public_keys: Vec<String>,
+    /// Publish no validator PQ public keys, removing any that are currently published
+    #[clap(long)]
+    pub(crate) clear_validator_pq_public_keys: bool,
+    /// Publish no fullnode (VFN) PQ public keys, removing any that are currently published
+    #[clap(long)]
+    pub(crate) clear_fullnode_pq_public_keys: bool,
 }
 
 #[async_trait]
@@ -1726,5 +1743,43 @@ mod tests {
                 expected_string, message
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pq_network_keys_tests {
+    use super::*;
+
+    #[test]
+    fn test_update_pq_network_keys_requires_explicit_clear() {
+        let parse = |args: &[&str]| {
+            UpdatePqNetworkKeys::try_parse_from([&["update-pq-network-keys"], args].concat())
+        };
+
+        // Omitting either key list must be an error, because it would erase the published keys
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--validator-pq-public-keys", "a"]).is_err());
+        assert!(parse(&["--fullnode-pq-public-keys", "a"]).is_err());
+        assert!(parse(&[
+            "--validator-pq-public-keys",
+            "a",
+            "--clear-validator-pq-public-keys",
+            "--clear-fullnode-pq-public-keys"
+        ])
+        .is_err());
+
+        let args = parse(&[
+            "--validator-pq-public-keys",
+            "a,b",
+            "--clear-fullnode-pq-public-keys",
+        ])
+        .unwrap();
+        assert_eq!(args.validator_pq_public_keys, vec!["a", "b"]);
+        assert!(args.fullnode_pq_public_keys.is_empty());
+        assert!(parse(&[
+            "--clear-validator-pq-public-keys",
+            "--clear-fullnode-pq-public-keys"
+        ])
+        .is_ok());
     }
 }

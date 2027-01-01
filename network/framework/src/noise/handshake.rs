@@ -28,7 +28,12 @@ use aptos_logger::{error, trace};
 use aptos_short_hex_str::{AsShortHexStr, ShortHexStr};
 use aptos_types::PeerId;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use std::{collections::HashMap, convert::TryFrom as _, fmt::Debug, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::TryFrom as _,
+    fmt::Debug,
+    sync::Arc,
+};
 
 /// 16-byte fixed wire envelope magic for hybrid PQNoise handshakes (final byte = version 1).
 pub const PQ_WIRE_MAGIC: [u8; 16] = *b"APTOS_PQ_NOISE\x00\x01";
@@ -305,6 +310,11 @@ impl NoiseUpgrader {
     /// Deterministically select the best remote PQ public key for `remote_peer_id` from
     /// `trusted_peers`, preferring the highest-priority suite supported by both peers and
     /// round-robining via `rotation_index` when the peer publishes 2 keys mid-rotation.
+    ///
+    /// Under `PreferHybrid`, a suite is only selected if the remote peer can authenticate our
+    /// local key for it (see [`Self::can_dial_with_suite`]). Otherwise the responder would reject
+    /// the handshake and, because hybrid dials never fall back, the peer would be unreachable
+    /// between configuring a PQ key and that key being published.
     pub fn select_outbound_pq_key(
         &self,
         remote_peer_id: PeerId,
@@ -328,7 +338,7 @@ impl NoiseUpgrader {
         }
 
         for &suite in &self.pq_preferred_suites {
-            if !self.pq_configs.iter().any(|cfg| cfg.suite() == suite) {
+            if !self.can_dial_with_suite(suite) {
                 continue;
             }
             let mut matching: Vec<&PqPublicKey> = peer
@@ -344,7 +354,41 @@ impl NoiseUpgrader {
         None
     }
 
-    /// Find the first locally configured `PqNoiseConfig` matching `suite` (if enabled by preference list).
+    /// Return the local PQ keys that remote peers can discover (`None` if the local node does not
+    /// appear in any discovery source).
+    fn published_local_pq_keys(&self) -> Option<HashSet<PqPublicKey>> {
+        let peers_and_metadata = match &self.auth_mode {
+            HandshakeAuthMode::Mutual {
+                peers_and_metadata, ..
+            } => peers_and_metadata,
+            HandshakeAuthMode::MaybeMutual(peers_and_metadata) => peers_and_metadata,
+        };
+        peers_and_metadata.get_published_local_pq_keys(&self.network_context.network_id())
+    }
+
+    /// Whether an outbound hybrid dial using `suite` can be authenticated by the remote peer.
+    fn can_dial_with_suite(&self, suite: PqNoiseSuite) -> bool {
+        let mut local_keys = self
+            .pq_configs
+            .iter()
+            .filter(|cfg| cfg.suite() == suite)
+            .map(|cfg| cfg.pq_public_key());
+        if self.pq_policy == PqHandshakePolicy::RequireHybrid {
+            // There is no classical alternative, so always attempt the hybrid handshake.
+            return local_keys.next().is_some();
+        }
+        match (self.published_local_pq_keys(), &self.auth_mode) {
+            (Some(published), _) => local_keys.any(|key| published.contains(key)),
+            // Responders on mutually authenticated networks reject undiscoverable keys
+            (None, HandshakeAuthMode::Mutual { .. }) => false,
+            // Responders accept peers that they don't know about (e.g., PFNs dialing VFNs)
+            (None, HandshakeAuthMode::MaybeMutual(_)) => local_keys.next().is_some(),
+        }
+    }
+
+    /// Find the locally configured `PqNoiseConfig` to use for `suite` (if enabled by preference
+    /// list). Keys that are already published are preferred, so that the order in which old and
+    /// new keys are configured during a rotation doesn't matter.
     fn find_local_pq_config_for_suite(
         &self,
         suite: PqNoiseSuite,
@@ -352,7 +396,13 @@ impl NoiseUpgrader {
         if !self.pq_preferred_suites.contains(&suite) {
             return None;
         }
-        self.pq_configs.iter().find(|cfg| cfg.suite() == suite)
+        let published = self.published_local_pq_keys().unwrap_or_default();
+        let matches_suite = |cfg: &&noise_pq::PqNoiseConfig| cfg.suite() == suite;
+        self.pq_configs
+            .iter()
+            .filter(matches_suite)
+            .find(|cfg| published.contains(cfg.pq_public_key()))
+            .or_else(|| self.pq_configs.iter().find(matches_suite))
     }
 
     /// Perform an outbound protocol upgrade on this connection (classical or policy-checked).
@@ -2224,6 +2274,88 @@ mod test {
             c_res.unwrap();
             s_res.unwrap();
         }
+    }
+
+    /// Nodes must only dial hybrid using keys that the remote peer can authenticate.
+    #[test]
+    fn test_outbound_pq_key_selection_requires_published_local_key() {
+        let mut rng = StdRng::from_seed(TEST_SEED);
+        let suite = PqNoiseSuite::X25519MlKem768AesGcmSha256;
+        let network_id = NetworkId::Validator;
+        let remote_peer_id = PeerId::random();
+        let remote_pq = PqPrivateKey::generate(suite, &mut rng).public_key();
+        let old_key = PqPrivateKey::generate(suite, &mut rng);
+        let new_key = PqPrivateKey::generate(suite, &mut rng);
+
+        let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+        let remote_peer = Peer::new_with_pq(
+            vec![],
+            HashSet::new(),
+            [remote_pq.clone()].into_iter().collect(),
+            PeerRole::Validator,
+        );
+        peers_and_metadata
+            .set_trusted_peers(&network_id, [(remote_peer_id, remote_peer)].into())
+            .unwrap();
+        let publish = |keys: Option<Vec<PqPublicKey>>| {
+            peers_and_metadata
+                .set_published_local_pq_keys(
+                    &network_id,
+                    keys.map(|keys| keys.into_iter().collect()),
+                )
+                .unwrap()
+        };
+
+        // The new key is configured first, as in the middle of a rotation
+        let x25519_key = PrivateKey::generate(&mut rng);
+        let create_upgrader = |policy, auth_mode| {
+            NoiseUpgrader::new_with_pq(
+                NetworkContext::new(RoleType::Validator, network_id, PeerId::random()),
+                x25519_key.clone(),
+                vec![new_key.clone(), old_key.clone()],
+                policy,
+                vec![suite],
+                auth_mode,
+            )
+        };
+        let mutual = || HandshakeAuthMode::mutual(peers_and_metadata.clone());
+        let maybe_mutual = || HandshakeAuthMode::maybe_mutual(peers_and_metadata.clone());
+        let prefer = create_upgrader(PqHandshakePolicy::PreferHybrid, mutual());
+        let require = create_upgrader(PqHandshakePolicy::RequireHybrid, mutual());
+        let prefer_maybe = create_upgrader(PqHandshakePolicy::PreferHybrid, maybe_mutual());
+        let select = |upgrader: &NoiseUpgrader| upgrader.select_outbound_pq_key(remote_peer_id, 0);
+        let local_key = |upgrader: &NoiseUpgrader| {
+            upgrader
+                .find_local_pq_config_for_suite(suite)
+                .unwrap()
+                .pq_public_key()
+                .clone()
+        };
+
+        // Not in discovery: only unauthenticated networks (and RequireHybrid) can use hybrid
+        assert_eq!(select(&prefer), None);
+        assert_eq!(select(&require), Some(remote_pq.clone()));
+        assert_eq!(select(&prefer_maybe), Some(remote_pq.clone()));
+
+        // In discovery without any (matching) keys: responders would reject our key
+        for keys in [vec![], vec![remote_pq.clone()]] {
+            publish(Some(keys));
+            assert_eq!(select(&prefer), None);
+            assert_eq!(select(&require), Some(remote_pq.clone()));
+            assert_eq!(select(&prefer_maybe), None);
+        }
+
+        // Only the old key is published: it must be used even though it's configured last
+        publish(Some(vec![old_key.public_key()]));
+        for upgrader in [&prefer, &require, &prefer_maybe] {
+            assert_eq!(select(upgrader), Some(remote_pq.clone()));
+            assert_eq!(local_key(upgrader), old_key.public_key());
+        }
+
+        // Both keys are published
+        publish(Some(vec![old_key.public_key(), new_key.public_key()]));
+        assert_eq!(select(&prefer), Some(remote_pq));
+        assert_eq!(local_key(&prefer), new_key.public_key());
     }
 
     #[test]

@@ -1172,3 +1172,142 @@ async fn test_phase2_live_pq_upgrade_reconnect() {
     cm.close_stale_connections().await;
     assert!(connection_reqs_rx.next().now_or_never().is_none());
 }
+
+/// Peers that advertise a PQ key but stay on classical connections (e.g., because they were rolled
+/// back to `classical_only`) must not be disconnected repeatedly, or block upgrades of other peers.
+#[tokio::test]
+async fn test_pq_upgrade_attempts_back_off() {
+    use aptos_crypto::{
+        ml_kem::{PqNoiseSuite, PqPrivateKey},
+        test_utils::TEST_SEED,
+        Uniform,
+    };
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::from_seed(TEST_SEED);
+    let suite = PqNoiseSuite::X25519MlKem768AesGcmSha256;
+    let local_peer_id = PeerId::from_hex_literal("0x1").unwrap();
+    let peer_a = PeerId::from_hex_literal("0x2").unwrap();
+    let peer_b = PeerId::from_hex_literal("0x3").unwrap();
+    let network_context = NetworkContext::mock_with_peer_id(local_peer_id);
+    let network_id = network_context.network_id();
+    let peers_and_metadata = PeersAndMetadata::new(&[network_id]);
+    let (connection_reqs_tx, mut connection_reqs_rx) =
+        aptos_channel::new(QueueStyle::FIFO, 8, None);
+    let (_, connection_notifs_rx) = conn_notifs_channel::new();
+    let (_, conn_mgr_reqs_rx) = aptos_channels::new_test(0);
+    let time_service = MockTimeService::new();
+
+    let mut cm = ConnectivityManager::new(
+        network_context,
+        time_service.clone().into(),
+        peers_and_metadata.clone(),
+        HashMap::new(),
+        ConnectionRequestSender::new(connection_reqs_tx),
+        connection_notifs_rx,
+        conn_mgr_reqs_rx,
+        CONNECTIVITY_CHECK_INTERVAL,
+        FixedInterval::new(CONNECTION_DELAY),
+        MAX_CONNECTION_DELAY,
+        Some(MAX_TEST_CONNECTIONS),
+        true,
+        false,
+        None,
+        2,
+        2,
+    );
+    cm.set_local_pq_suites([suite].into_iter().collect());
+
+    let mut new_peer = || {
+        Peer::new_with_pq(
+            vec![],
+            [x25519::PrivateKey::generate(&mut rng).public_key()]
+                .into_iter()
+                .collect(),
+            [PqPrivateKey::generate(suite, &mut rng).public_key()]
+                .into_iter()
+                .collect(),
+            PeerRole::Validator,
+        )
+    };
+    let local_peer = new_peer();
+    let peers = hashmap! {
+        local_peer_id => local_peer.clone(),
+        peer_a => new_peer(),
+        peer_b => new_peer(),
+    };
+
+    // The published local keys must be shared with the transport
+    assert_eq!(
+        peers_and_metadata.get_published_local_pq_keys(&network_id),
+        None
+    );
+    cm.handle_update_discovered_peers(DiscoverySource::OnChainValidatorSet, peers.clone());
+    assert_eq!(
+        peers_and_metadata.get_published_local_pq_keys(&network_id),
+        Some(local_peer.pq_keys)
+    );
+
+    // Both connections always remain classical
+    for peer_id in [peer_a, peer_b] {
+        cm.connected.insert(
+            peer_id,
+            ConnectionMetadata::mock_with_role_and_origin(
+                peer_id,
+                PeerRole::Validator,
+                ConnectionOrigin::Inbound,
+            ),
+        );
+    }
+
+    // Runs a connectivity check and returns the peer that was disconnected (if any)
+    macro_rules! check {
+        () => {{
+            let respond = async {
+                match tokio::time::timeout(Duration::from_millis(200), connection_reqs_rx.next())
+                    .await
+                {
+                    Ok(Some(ConnectionRequest::DisconnectPeer(peer_id, _, tx))) => {
+                        let _ = tx.send(Ok(()));
+                        Some(peer_id)
+                    },
+                    Ok(other) => panic!("unexpected ConnectionRequest: {:?}", other),
+                    Err(_) => None,
+                }
+            };
+            futures::future::join(cm.close_stale_connections(), respond)
+                .await
+                .1
+        }};
+    }
+
+    // Each peer is tried once, and then they're left alone
+    assert_eq!(check!(), Some(peer_a));
+    assert_eq!(check!(), Some(peer_b));
+    assert_eq!(check!(), None);
+
+    // They're retried after the initial delay, and then the delay doubles
+    time_service.advance(Duration::from_secs(600));
+    assert_eq!(check!(), Some(peer_a));
+    assert_eq!(check!(), Some(peer_b));
+    time_service.advance(Duration::from_secs(600));
+    assert_eq!(check!(), None);
+    time_service.advance(Duration::from_secs(600));
+    assert_eq!(check!(), Some(peer_a));
+    assert_eq!(check!(), Some(peer_b));
+    assert_eq!(check!(), None);
+
+    // Publishing a new key triggers an immediate retry for that peer only
+    let mut new_peers = peers;
+    new_peers.insert(peer_b, new_peer());
+    cm.handle_update_discovered_peers(DiscoverySource::OnChainValidatorSet, new_peers);
+    assert_eq!(check!(), Some(peer_b));
+    assert_eq!(check!(), None);
+
+    // If the local node disappears from discovery, no local keys are published
+    cm.handle_update_discovered_peers(DiscoverySource::OnChainValidatorSet, HashMap::new());
+    assert_eq!(
+        peers_and_metadata.get_published_local_pq_keys(&network_id),
+        None
+    );
+}

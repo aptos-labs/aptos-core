@@ -226,4 +226,34 @@ module aptos_framework::pq_network_config_tests {
         pq_network_config::on_new_epoch_for_test();
         assert!(pq_network_config::get_active_validator_count() == 0, 2);
     }
+
+    #[test(aptos_framework = @0x1, validator = @0x123)]
+    fun test_collect_infos_respects_size_limit(
+        aptos_framework: &signer,
+        validator: &signer,
+    ) {
+        setup_test_validator(aptos_framework, validator, true);
+        pq_network_config::update_pq_network_keys(
+            validator,
+            @0x123,
+            vector[SUITE_X25519_MLKEM768, SUITE_X25519_MLKEM1024],
+            vector[make_bytes(MLKEM768_PUBLIC_KEY_LEN, 1), make_bytes(MLKEM1024_PUBLIC_KEY_LEN, 2)],
+            vector[SUITE_X25519_MLKEM768],
+            vector[make_bytes(MLKEM768_PUBLIC_KEY_LEN, 3)],
+        );
+
+        let entry_size = 34 + 3 * 4 + 2 * MLKEM768_PUBLIC_KEY_LEN + MLKEM1024_PUBLIC_KEY_LEN;
+        let addrs = vector[@0x123, @0x123, @0x123];
+
+        // Everything fits exactly
+        let (count, remaining) = pq_network_config::collect_infos_for_test(addrs, 3 * entry_size);
+        assert!(count == 3 && remaining == 0, 1);
+
+        // The last entry is one byte too large and must be skipped rather than aborting
+        let (count, remaining) = pq_network_config::collect_infos_for_test(addrs, 3 * entry_size - 1);
+        assert!(count == 2 && remaining == entry_size - 1, 2);
+
+        let (count, _) = pq_network_config::collect_infos_for_test(addrs, 0);
+        assert!(count == 0, 3);
+    }
 }

@@ -1070,3 +1070,39 @@ fn test_failed_handshake_msg_does_not_commit_hybrid_anti_replay() {
 
     rt.block_on(future::join(server_task, client_task));
 }
+
+/// The PQ key index must be independent for each address of a peer, and only advance on failures.
+/// Otherwise, it could stay out of phase with the address round-robin when a peer's addresses
+/// terminate at different nodes.
+#[test]
+fn test_pq_key_index_is_tracked_per_address() {
+    let mut rng = StdRng::from_seed(TEST_SEED);
+    let network_context = NetworkContext::mock();
+    let ctxt = UpgradeContext::new(
+        NoiseUpgrader::new(
+            network_context,
+            PrivateKey::generate(&mut rng),
+            HandshakeAuthMode::server_only(&[network_context.network_id()]),
+        ),
+        HANDSHAKE_VERSION,
+        BTreeMap::new(),
+        ChainId::default(),
+        network_context.network_id(),
+    );
+    let peer_id = PeerId::random();
+    let validator_addr: NetworkAddress = "/ip4/10.0.0.1/tcp/6182".parse().unwrap();
+    let fullnode_addr: NetworkAddress = "/ip4/10.0.0.2/tcp/6182".parse().unwrap();
+
+    // Reading the index doesn't change it
+    assert_eq!(ctxt.pq_key_index(peer_id, &validator_addr), 0);
+    assert_eq!(ctxt.pq_key_index(peer_id, &validator_addr), 0);
+
+    // Alternate between the addresses, as the connectivity manager does
+    for attempt in 0..4 {
+        for addr in [&validator_addr, &fullnode_addr] {
+            assert_eq!(ctxt.pq_key_index(peer_id, addr), attempt);
+            ctxt.record_pq_dial_failure(peer_id, addr);
+        }
+    }
+    assert_eq!(ctxt.pq_key_index(PeerId::random(), &validator_addr), 0);
+}

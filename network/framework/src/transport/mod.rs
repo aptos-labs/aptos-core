@@ -37,7 +37,14 @@ use futures::{
     stream::{Stream, StreamExt, TryStreamExt},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, convert::TryFrom, fmt, io, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::TryFrom,
+    fmt, io,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(test)]
 mod test;
@@ -242,8 +249,11 @@ pub struct UpgradeContext {
     supported_protocols: Arc<BTreeMap<MessagingProtocolVersion, ProtocolIdSet>>,
     chain_id: ChainId,
     network_id: NetworkId,
-    /// Per-peer round-robin index for cycling across rotated PQ keys when a peer advertises 2 keys.
-    pq_dial_attempts: aptos_infallible::Mutex<std::collections::HashMap<PeerId, usize>>,
+    /// Number of failed handshakes per peer address, used to cycle through the PQ keys that the
+    /// peer advertises. This is tracked per address (and not per peer) because different addresses
+    /// can terminate at different nodes, e.g., a validator and its VFN. A per-peer index would
+    /// advance in lockstep with the address round-robin and might never pair them up correctly.
+    pq_dial_failures: aptos_infallible::Mutex<HashMap<(PeerId, NetworkAddress), usize>>,
 }
 
 impl UpgradeContext {
@@ -260,16 +270,24 @@ impl UpgradeContext {
             supported_protocols: Arc::new(supported_protocols),
             chain_id,
             network_id,
-            pq_dial_attempts: aptos_infallible::Mutex::new(std::collections::HashMap::new()),
+            pq_dial_failures: aptos_infallible::Mutex::new(HashMap::new()),
         }
     }
 
-    fn next_pq_dial_attempt(&self, peer_id: PeerId) -> usize {
-        let mut map = self.pq_dial_attempts.lock();
-        let entry = map.entry(peer_id).or_insert(0);
-        let idx = *entry;
-        *entry = entry.wrapping_add(1);
-        idx
+    /// Returns the index of the PQ key to use when dialing the peer at the given address
+    fn pq_key_index(&self, peer_id: PeerId, addr: &NetworkAddress) -> usize {
+        self.pq_dial_failures
+            .lock()
+            .get(&(peer_id, addr.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Moves on to the next PQ key for the peer at the given address
+    fn record_pq_dial_failure(&self, peer_id: PeerId, addr: &NetworkAddress) {
+        let mut failures = self.pq_dial_failures.lock();
+        let count = failures.entry((peer_id, addr.clone())).or_insert(0);
+        *count = count.wrapping_add(1);
     }
 }
 
@@ -400,8 +418,10 @@ pub async fn upgrade_outbound<T: TSocket>(
     let socket = fut_socket.await?;
 
     // Deterministically select peer's PQ key if both sides support a common suite.
-    let dial_idx = ctxt.next_pq_dial_attempt(remote_peer_id);
-    let remote_pq_pubkey = ctxt.noise.select_outbound_pq_key(remote_peer_id, dial_idx);
+    let pq_key_index = ctxt.pq_key_index(remote_peer_id, &addr);
+    let remote_pq_pubkey = ctxt
+        .noise
+        .select_outbound_pq_key(remote_peer_id, pq_key_index);
 
     // noise handshake (strict no-downgrade enforced inside upgrade_outbound_with_pq)
     let (mut socket, peer_role) = ctxt
@@ -415,6 +435,9 @@ pub async fn upgrade_outbound<T: TSocket>(
         )
         .await
         .map_err(|err| {
+            if remote_pq_pubkey.is_some() {
+                ctxt.record_pq_dial_failure(remote_peer_id, &addr);
+            }
             if err.should_security_log() {
                 sample!(
                     SampleRate::Duration(Duration::from_secs(15)),
