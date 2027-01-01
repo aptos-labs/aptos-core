@@ -114,6 +114,15 @@ class KimiTest(unittest.TestCase):
         server.attempts = [{}]
         self.assertTrue(kimi.identities_verified(server))
 
+    def test_wire_usage_keeps_final_delta_and_no_content(self):
+        request = {}
+        with kimi.broker() as (_, server):
+            kimi.observe_response(server, json.dumps({"type": "message_start", "message": {
+                "model": kimi.MODEL, "id": "a", "usage": {"input_tokens": 1808, "output_tokens": 0}
+            }}), request)
+            kimi.observe_response(server, b'{"type":"message_delta","usage":{"output_tokens":55,"text":"private"}}', request)
+        self.assertEqual(request["wire_usage"], {"input_tokens": 1808, "output_tokens": 55})
+
     def test_checks_streamed_identity(self):
         with kimi.broker() as (_, server):
             kimi.observe_response(server, b'{"type":"message_start","message":{"id":"b","model":"other"}}')

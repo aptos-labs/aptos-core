@@ -49,9 +49,21 @@ def observe_response(server, data, request=None):
         return
     if not isinstance(event, dict):
         return
+    # Streaming APIs report input on message_start and final cumulative
+    # output on message_delta. Retain only counters, never response content.
     if event.get("type") == "message_start":
         event = event.get("message") or {}
-    elif event.get("type") != "message":
+    elif event.get("type") not in ("message", "message_delta"):
+        return
+    if not isinstance(event, dict):
+        return
+    usage = event.get("usage")
+    if request is not None and isinstance(usage, dict):
+        request.setdefault("wire_usage", {}).update({
+            key: usage[key] for key in TOKEN_FIELDS
+            if type(usage.get(key)) is int and usage[key] >= 0
+        })
+    if event.get("type") == "message_delta":
         return
     with server.lock:
         if event.get("model") != MODEL:
@@ -217,12 +229,17 @@ def audit_cell(directory, server):
     if requests and all(type((m.get("usage") or {}).get(f)) is int for m in requests for f in TOKEN_FIELDS):
         request_totals = {field: sum(m["usage"][field] for m in requests) for field in TOKEN_FIELDS}
         complete = complete and request_totals == metrics["result_usage_totals"]
+    wire_totals = None
+    if task and all(set(a.get("wire_usage", {})) == set(TOKEN_FIELDS) for a in task):
+        wire_totals = {field: sum(a["wire_usage"][field] for a in task) for field in TOKEN_FIELDS}
+        complete = complete and wire_totals == metrics["result_usage_totals"]
     thinking = [((r.get("usage") or {}).get("output_tokens_details") or {}).get("thinking_tokens")
                 for r in results]
     metrics.update(
         coverage="complete" if complete else "partial coverage",
         totals_complete=bool(complete), identity_valid=valid,
         gateway_requests=server.requests, request_usage_totals=request_totals,
+        wire_usage_totals=wire_totals,
         startup_warmups=warmups, task_requests=task,
         gateway_response_ids=server.response_ids, forwarded_efforts=server.efforts,
         cost_usd=None, thinking_tokens=sum(thinking) if thinking and all(

@@ -442,6 +442,32 @@ class InterruptedEvidenceTest(unittest.TestCase):
             self.assertGreater(metrics['truncated_tail_bytes'], 0)
 
 
+    def test_kimi_signal_retains_hidden_response_without_judge(self):
+        import contextlib
+        import signal
+        from types import SimpleNamespace
+        from harness.pilot_sandbox import run_isolated
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch = dataclasses.replace(_example_launch(root), kimi_gateway=True)
+            server = SimpleNamespace(attempts=[{"http_status": 200, "model": "other", "id": "hidden"}],
+                                     wrong_model=True, efforts=["max"])
+
+            def interrupt(_launch, staging, socket):
+                (staging / launch.run_id).mkdir()
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with patch("harness.pilot_sandbox.kimi.broker", return_value=contextlib.nullcontext(
+                (root / "gateway.sock", server)
+            )), patch("harness.pilot_sandbox.build_bwrap_command", side_effect=interrupt):
+                with self.assertRaises(SystemExit):
+                    run_isolated(launch)
+            evidence = next((launch.artifacts / "interrupted-runs").glob(
+                "*/test-run/gateway-interruption.json"))
+            self.assertTrue(json.loads(evidence.read_text())["wrong_model"])
+            self.assertFalse((evidence.parent / "judge.json").exists())
+
     def test_signal_archives_evidence_and_cleans_private_staging(self):
         import signal
         from harness.pilot_sandbox import run_isolated
