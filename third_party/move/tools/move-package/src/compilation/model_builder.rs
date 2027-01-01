@@ -11,7 +11,8 @@ use anyhow::Result;
 use itertools::Itertools;
 use legacy_move_compiler::shared::PackagePaths;
 use move_compiler_v2::{
-    run_checker_and_rewriters, run_move_compiler_to_model, Experiment, Options,
+    run_checker_and_rewriters, run_move_compiler_to_model, run_move_compiler_to_typed_ast,
+    Experiment, Options,
 };
 use move_model::model::GlobalEnv;
 
@@ -43,16 +44,30 @@ impl ModelBuilder {
     ///
     /// See [`ModelConfig::with_bytecode`] for the effect of that flag.
     pub fn build_model(&self) -> Result<GlobalEnv> {
-        // Analysis models may include native declarations at non-special addresses;
-        // that check only applies when compiling for execution.
-        let options = self
-            .build_compiler_options()?
-            .set_experiment(Experiment::NATIVE_CHECK, false);
+        let options = self.build_analysis_options()?;
         if self.model_config.with_bytecode {
             run_move_compiler_to_model(options)
         } else {
             run_checker_and_rewriters(options)
         }
+    }
+
+    /// Build the typed AST model of a package the compiler accepts
+    /// ([`run_move_compiler_to_typed_ast`]); [`ModelConfig::with_bytecode`] has no effect.
+    pub fn build_typed_ast_model(
+        &self,
+        further_checks: impl FnOnce(&GlobalEnv),
+    ) -> Result<GlobalEnv> {
+        run_move_compiler_to_typed_ast(self.build_analysis_options()?, further_checks)
+    }
+
+    /// The compiler options of a model built for analysis. Such a model may include native
+    /// declarations at non-special addresses; that check only applies when compiling for
+    /// execution.
+    fn build_analysis_options(&self) -> Result<Options> {
+        Ok(self
+            .build_compiler_options()?
+            .set_experiment(Experiment::NATIVE_CHECK, false))
     }
 
     /// Build the compiler `Options` from the resolved package graph and model config.

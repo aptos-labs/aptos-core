@@ -362,6 +362,42 @@ pub fn run_move_compiler_to_model(mut options: Options) -> anyhow::Result<Global
     Ok(env)
 }
 
+/// Builds the model which source-level verification reads, for sources the compiler accepts:
+/// the typed AST after the checker and the rewriters, before AST optimization, so that it
+/// keeps its source shape.
+///
+/// That model alone does not show that the sources compile: reference safety, abilities and
+/// bytecode verification are checked by later phases, which run on a model the optimizations
+/// transform. So the sources first go through the full pipeline, and through `further_checks`
+/// of the platform on the compiled model. If any of them reports an error, the compiled model
+/// is returned with its diagnostics, as `run_move_compiler_to_model` does; refuse it with
+/// [`ensure_compiles`].
+pub fn run_move_compiler_to_typed_ast(
+    options: Options,
+    further_checks: impl FnOnce(&GlobalEnv),
+) -> anyhow::Result<GlobalEnv> {
+    let compiled = run_move_compiler_to_model(options.clone())?;
+    if !compiled.has_errors() {
+        further_checks(&compiled);
+    }
+    if compiled.has_errors() {
+        return Ok(compiled);
+    }
+    run_checker_and_rewriters(options)
+}
+
+/// Reports the diagnostics of `env` from `severity` on, and fails if there are errors: a
+/// package the compiler refuses is not verified.
+pub fn ensure_compiles(
+    env: &GlobalEnv,
+    error_writer: &mut impl WriteColor,
+    severity: Severity,
+) -> anyhow::Result<()> {
+    env.report_diag(error_writer, severity);
+    anyhow::ensure!(!env.has_errors(), "the package does not compile");
+    Ok(())
+}
+
 /// Run the type checker and return the global env (with errors if encountered). The result
 /// fails not on context checking errors, but possibly on i/o errors.
 pub fn run_checker(options: Options) -> anyhow::Result<GlobalEnv> {

@@ -1,0 +1,10 @@
+Move prover returns: exiting with compilation errors
+error: cannot write local `m` since it is borrowed
+  ┌─ tests/sources/functional/write_while_reborrowed_err.move:8:9
+  │
+7 │         let r = &*same(m);
+  │                   ------- previously borrowed here
+8 │         *m = 7;
+  │         ^^^^^^ write attempted here
+9 │         *r
+  │         -- conflicting reference `r` used here

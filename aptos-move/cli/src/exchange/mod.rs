@@ -51,7 +51,7 @@ use move_stackless_bytecode::{
 };
 #[cfg(test)]
 pub(crate) use source::single_file_options;
-pub use source::{move_file_to_ast, move_file_to_module, move_source_to_module};
+pub use source::{ensure_compiles, move_file_to_ast, move_file_to_module, move_source_to_module};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Runs the full frontend: masm source to the exchange module.

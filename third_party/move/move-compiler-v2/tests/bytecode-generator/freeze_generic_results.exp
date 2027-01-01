@@ -1,0 +1,208 @@
+// -- Model dump before first bytecode pipeline
+module 0x42::freeze_generic_results {
+    struct Pair<T> {
+        left: T,
+        right: T,
+    }
+    private fun shared(pair: &mut Pair<u64>): (&u64, &u64) {
+        freeze_generic_results::split<u64>(pair)
+    }
+    private fun split<T>(pair: &mut Pair<T>): (&mut T, &mut T) {
+        Tuple(Borrow(Mutable)(select freeze_generic_results::Pair.left<&mut Pair<T>>(pair)), Borrow(Mutable)(select freeze_generic_results::Pair.right<&mut Pair<T>>(pair)))
+    }
+    private fun sum(): u64 {
+        {
+          let pair: Pair<u64> = pack freeze_generic_results::Pair<u64>(4, 5);
+          {
+            let (left: &u64, right: &u64): (&u64, &u64) = freeze_generic_results::shared(Borrow(Mutable)(pair));
+            Add<u64>(Deref(left), Deref(right))
+          }
+        }
+    }
+} // end 0x42::freeze_generic_results
+
+// -- Sourcified model before first bytecode pipeline
+module 0x42::freeze_generic_results {
+    struct Pair<T> has copy, drop {
+        left: T,
+        right: T,
+    }
+    fun shared(pair: &mut Pair<u64>): (&u64, &u64) {
+        split<u64>(pair)
+    }
+    fun split<T>(pair: &mut Pair<T>): (&mut T, &mut T) {
+        (&mut pair.left, &mut pair.right)
+    }
+    fun sum(): u64 {
+        let pair = Pair<u64>{left: 4, right: 5};
+        let (left,right) = shared(&mut pair);
+        *left + *right
+    }
+}
+
+============ bytecode before first stackless bytecode pipeline ================
+
+[variant baseline]
+fun freeze_generic_results::shared($t0: &mut 0x42::freeze_generic_results::Pair<u64>): (&u64, &u64) {
+     var $t1: &u64
+     var $t2: &u64
+     var $t3: &mut u64
+     var $t4: &mut u64
+  0: ($t3, $t4) := freeze_generic_results::split<u64>($t0)
+  1: $t1 := freeze_ref(implicit)($t3)
+  2: $t2 := freeze_ref(implicit)($t4)
+  3: return ($t1, $t2)
+}
+
+
+[variant baseline]
+fun freeze_generic_results::split<#0>($t0: &mut 0x42::freeze_generic_results::Pair<#0>): (&mut #0, &mut #0) {
+     var $t1: &mut #0
+     var $t2: &mut #0
+  0: $t1 := borrow_field<0x42::freeze_generic_results::Pair<#0>>.left($t0)
+  1: $t2 := borrow_field<0x42::freeze_generic_results::Pair<#0>>.right($t0)
+  2: return ($t1, $t2)
+}
+
+
+[variant baseline]
+fun freeze_generic_results::sum(): u64 {
+     var $t0: u64
+     var $t1: 0x42::freeze_generic_results::Pair<u64>
+     var $t2: u64
+     var $t3: u64
+     var $t4: &u64
+     var $t5: &u64
+     var $t6: &mut 0x42::freeze_generic_results::Pair<u64>
+     var $t7: u64
+     var $t8: u64
+  0: $t2 := 4
+  1: $t3 := 5
+  2: $t1 := pack 0x42::freeze_generic_results::Pair<u64>($t2, $t3)
+  3: $t6 := borrow_local($t1)
+  4: ($t4, $t5) := freeze_generic_results::shared($t6)
+  5: $t7 := read_ref($t4)
+  6: $t8 := read_ref($t5)
+  7: $t0 := +($t7, $t8)
+  8: return $t0
+}
+
+// -- Model dump before second bytecode pipeline
+module 0x42::freeze_generic_results {
+    struct Pair<T> {
+        left: T,
+        right: T,
+    }
+    private fun shared(pair: &mut Pair<u64>): (&u64, &u64) {
+        freeze_generic_results::split<u64>(pair)
+    }
+    private fun split<T>(pair: &mut Pair<T>): (&mut T, &mut T) {
+        Tuple(Borrow(Mutable)(select freeze_generic_results::Pair.left<&mut Pair<T>>(pair)), Borrow(Mutable)(select freeze_generic_results::Pair.right<&mut Pair<T>>(pair)))
+    }
+    private fun sum(): u64 {
+        {
+          let pair: Pair<u64> = pack freeze_generic_results::Pair<u64>(4, 5);
+          {
+            let (left: &u64, right: &u64): (&u64, &u64) = freeze_generic_results::shared(Borrow(Mutable)(pair));
+            Add<u64>(Deref(left), Deref(right))
+          }
+        }
+    }
+} // end 0x42::freeze_generic_results
+
+============ bytecode before second stackless bytecode pipeline ================
+
+[variant baseline]
+fun freeze_generic_results::shared($t0: &mut 0x42::freeze_generic_results::Pair<u64>): (&u64, &u64) {
+     var $t1: &u64
+     var $t2: &u64
+     var $t3: &mut u64
+     var $t4: &mut u64
+  0: ($t3, $t4) := freeze_generic_results::split<u64>($t0)
+  1: $t1 := freeze_ref(implicit)($t3)
+  2: $t2 := freeze_ref(implicit)($t4)
+  3: return ($t1, $t2)
+}
+
+
+[variant baseline]
+fun freeze_generic_results::split<#0>($t0: &mut 0x42::freeze_generic_results::Pair<#0>): (&mut #0, &mut #0) {
+     var $t1: &mut #0
+     var $t2: &mut #0
+  0: $t1 := borrow_field<0x42::freeze_generic_results::Pair<#0>>.left($t0)
+  1: $t2 := borrow_field<0x42::freeze_generic_results::Pair<#0>>.right($t0)
+  2: return ($t1, $t2)
+}
+
+
+[variant baseline]
+fun freeze_generic_results::sum(): u64 {
+     var $t0: u64
+     var $t1: 0x42::freeze_generic_results::Pair<u64>
+     var $t2: u64
+     var $t3: u64
+     var $t4: &u64
+     var $t5: &u64
+     var $t6: &mut 0x42::freeze_generic_results::Pair<u64>
+     var $t7: u64
+     var $t8: u64
+  0: $t2 := 4
+  1: $t3 := 5
+  2: $t1 := pack 0x42::freeze_generic_results::Pair<u64>($t2, $t3)
+  3: $t6 := borrow_local($t1)
+  4: ($t4, $t5) := freeze_generic_results::shared($t6)
+  5: $t7 := read_ref($t4)
+  6: $t8 := read_ref($t5)
+  7: $t0 := +($t7, $t8)
+  8: return $t0
+}
+
+
+============ disassembled file-format ==================
+// Bytecode version v10
+module 0x42::freeze_generic_results
+struct Pair<T0> has copy + drop
+  left: T0
+  right: T0
+
+// Function definition at index 0
+fun shared(l0: &mut Pair<u64>): (&u64, &u64)
+    local l1: &mut u64
+    move_loc l0
+    call split<u64>
+    st_loc l1
+    freeze_ref
+    move_loc l1
+    // @5
+    freeze_ref
+    ret
+
+// Function definition at index 1
+fun split<T0>(l0: &mut Pair<T0>): (&mut T0, &mut T0)
+    copy_loc l0
+    mut_borrow_field Pair<T0>, left
+    move_loc l0
+    mut_borrow_field Pair<T0>, right
+    ret
+
+// Function definition at index 2
+fun sum(): u64
+    local l0: Pair<u64>
+    local l1: &u64
+    ld_u64 4
+    ld_u64 5
+    pack Pair<u64>
+    st_loc l0
+    mut_borrow_loc l0
+    // @5
+    call shared
+    st_loc l1
+    read_ref
+    move_loc l1
+    read_ref
+    // @10
+    add
+    ret
+
+
+============ bytecode verification succeeded ========
