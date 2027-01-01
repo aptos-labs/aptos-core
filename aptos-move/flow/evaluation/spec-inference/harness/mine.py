@@ -469,8 +469,11 @@ def _aggregate(analyses: list[RunAnalysis], key) -> dict[str, Any]:
         grouped.setdefault(key(analysis), []).append(analysis)
     summary = {}
     for name, group in sorted(grouped.items()):
+        invalid = sum(item.terminal_status == "invalid_model_identity" for item in group)
+        group = [item for item in group if item.terminal_status != "invalid_model_identity"]
         eligible = [item for item in group if item.usage_complete]
         summary[name] = {
+            "invalid_identity_runs": invalid,
             "usage_complete_runs": len(eligible),
             "runs": len(group),
             "operational_success": sum(

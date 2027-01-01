@@ -63,7 +63,7 @@ class KimiTest(unittest.TestCase):
             https.assert_called_once_with("ai-gateway.aptoslabs.com", timeout=290)
             self.assertEqual(https.return_value.request.call_args.args[3]["x-api-key"], "fake-token")
 
-    def cell(self, name, *, count=1, output=3, first_model=kimi.MODEL, background=False, warmup=False):
+    def cell(self, name, *, count=1, output=3, first_model=kimi.MODEL, background=False, warmup=False, malformed=False, duplicate=False):
         root = self.root / name
         root.mkdir()
         write_json(root / "run.json", {"config": {"model": kimi.MODEL}, "run_id": name,
@@ -83,14 +83,36 @@ class KimiTest(unittest.TestCase):
                 "type": "result", "session_id": "s", "usage": dict(usage, output_tokens=output),
                 "modelUsage": {kimi.MODEL: {}, **({"other": {}} if background else {})},
                 "total_cost_usd": 88.0})
+        if duplicate:
+            text = events.read_text()
+            events.write_text(text + text.replace('"s"', '"s2"'))
         write_sdk_metrics(events, root / "sdk-metrics.json")
         attempts = [{"id": "a", "started_monotonic_ns": 2}]
+        if duplicate:
+            attempts.append(dict(attempts[0]))
+            count += 1
+        if malformed:
+            attempts.append({"http_status": 200, "started_monotonic_ns": 0})
+            count += 1
         if warmup:
             attempts.insert(0, {"id": "startup", "started_monotonic_ns": 0})
         kimi.audit_cell(root, Mock(requests=count + int(warmup), wrong_model=False,
-                                  response_ids=[a["id"] for a in attempts],
+                                  response_ids=[a["id"] for a in attempts if "id" in a],
                                   attempts=attempts, efforts=["max"]))
         return json.loads((root / "sdk-metrics.json").read_text())
+
+    def test_ambiguous_and_hidden_requests(self):
+        self.assertFalse(self.cell("hidden", malformed=True)["identity_valid"])
+        self.assertFalse(self.cell("duplicate", duplicate=True)["totals_complete"])
+
+    def test_interruption_without_judge_or_sdk(self):
+        server = Mock(attempts=[{"http_status": 200}], wrong_model=False, efforts=["max"])
+        kimi.archive_interruption(self.root, server)
+        evidence = json.loads((self.root / "gateway-interruption.json").read_text())
+        self.assertFalse(evidence["gateway_identities_verified"])
+        self.assertEqual(evidence["forwarded_efforts"], ["max"])
+        server.attempts = [{}]
+        self.assertTrue(kimi.identities_verified(server))
 
     def test_checks_streamed_identity(self):
         with kimi.broker() as (_, server):
@@ -115,6 +137,8 @@ class KimiTest(unittest.TestCase):
         self.assertFalse(self.cell("fallback", first_model="other")["identity_valid"])
         self.assertFalse(self.cell("background", background=True)["identity_valid"])
         group = analyze_round(self.root)["by_arm"]["agent_only"]
+        self.assertEqual(group["runs"], 3)
+        self.assertEqual(group["invalid_identity_runs"], 2)
         self.assertEqual(group["usage_complete_runs"], 1)
         self.assertEqual(group["output_tokens"]["total"], 3)
         self.assertIsNone(group["cost_usd"])

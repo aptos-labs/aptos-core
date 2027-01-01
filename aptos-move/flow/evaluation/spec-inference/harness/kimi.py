@@ -56,7 +56,7 @@ def observe_response(server, data, request=None):
     with server.lock:
         if event.get("model") != MODEL:
             server.wrong_model = True
-        if isinstance(event.get("id"), str):
+        if isinstance(event.get("id"), str) and event["id"]:
             server.response_ids.append(event["id"])
             if request is not None:
                 request["id"] = event["id"]
@@ -98,6 +98,7 @@ class Gateway(BaseHTTPRequestHandler):
             try:
                 connection.request("POST", self.path, body, headers)
                 response = connection.getresponse()
+                request["http_status"] = response.status
                 if response.status != 200:
                     self.send_error(response.status if 400 <= response.status < 600 else 502)
                     return
@@ -156,6 +157,25 @@ def broker(limit=None):
 TOKEN_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 
 
+def identities_verified(server):
+    return not server.wrong_model and all(
+        attempt.get("model") == MODEL and bool(attempt.get("id"))
+        for attempt in server.attempts if attempt.get("http_status") == 200
+    )
+
+
+def archive_interruption(directory, server):
+    from .artifacts import write_json
+
+    write_json(directory / "gateway-settings.json", SETTINGS)
+    write_json(directory / "gateway-interruption.json", {
+        "coverage": "partial coverage", "totals_complete": False,
+        "gateway_attempts": server.attempts, "forwarded_efforts": server.efforts,
+        "gateway_identities_verified": identities_verified(server),
+        "wrong_model": server.wrong_model,
+    })
+
+
 def audit_cell(directory, server):
     """Reconcile the CLI reports with each other and with host request count."""
     from .artifacts import write_json
@@ -176,13 +196,14 @@ def audit_cell(directory, server):
     warmups = [a for a in server.attempts if a["started_monotonic_ns"] < first_query]
     task = [a for a in server.attempts if a["started_monotonic_ns"] >= first_query]
     valid = bool(requests and results) and not (
-        server.wrong_model or metrics.get("missing_response_identity", True)
+        not identities_verified(server) or metrics.get("missing_response_identity", True)
     ) and metrics.get("response_models") == [MODEL] and all(
         request.get("model") == MODEL for request in requests
     ) and all(set(result.get("modelUsage") or {}) == {MODEL} for result in results)
     complete = (
         valid and metrics.get("totals_complete", False)
         and len(requests) == len(task)
+        and len({r["id"] for r in requests}) == len(requests)
         and len(server.response_ids) == server.requests
         and all(a.get("id") for a in server.attempts)
         and sorted(a["id"] for a in task) == sorted(r["id"] for r in requests)

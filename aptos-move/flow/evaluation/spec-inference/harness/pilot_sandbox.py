@@ -753,6 +753,7 @@ def run_isolated(launch: Launch) -> int:
     # agent wrote into its workspace, including a credential it read from its
     # own `/proc/self`. Raising from the handler turns the signal into an
     # ordinary unwind so the cleanup happens.
+    route = None
     with _cleanup_on_termination():
         try:
             with (kimi.broker() if launch.kimi_gateway else contextlib.nullcontext()) as route:
@@ -774,14 +775,14 @@ def run_isolated(launch: Launch) -> int:
                 staged_run.rename(published)
             elif staged_run.exists():
                 if route:
-                    write_json(staged_run / "gateway-settings.json", kimi.SETTINGS)
+                    kimi.archive_interruption(staged_run, route[1])
                 preserve_interrupted_run(staged_run, launch.artifacts, "no terminal judge")
             return process.returncode if (published / "judge.json").is_file() else (process.returncode or 1)
         except BaseException as error:
             staged_run = staging / launch.run_id
             if staged_run.exists():
-                if launch.kimi_gateway:
-                    write_json(staged_run / "gateway-settings.json", kimi.SETTINGS)
+                if route:
+                    kimi.archive_interruption(staged_run, route[1])
                 preserve_interrupted_run(staged_run, launch.artifacts, type(error).__name__)
             raise
         finally:
