@@ -463,7 +463,7 @@ class InterruptedEvidenceTest(unittest.TestCase):
             )), patch("harness.pilot_sandbox.build_bwrap_command", side_effect=interrupt):
                 with self.assertRaises(SystemExit):
                     run_isolated(launch)
-            evidence = next((launch.artifacts / "interrupted-runs").glob(
+            evidence = next((launch.artifacts.parent / "interrupted-runs").glob(
                 "*/test-run/gateway-interruption.json"))
             self.assertTrue(json.loads(evidence.read_text())["wrong_model"])
             self.assertFalse((evidence.parent / "judge.json").exists())
